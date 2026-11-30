@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Fast multibody simulation for robotics, including kinematic loops.</strong>
+  <strong>Multibody simulation for robots, linkages and suspension systems.</strong>
 </p>
 
 <p align="center">
@@ -15,27 +15,26 @@
 
 ## Overview
 
-**rapide** is a rigid multibody simulator for robotics, written in C++20. Mechanisms are arbitrary
-joint graphs, so closed kinematic loops such as parallel linkages, four-bars and suspension rockers
-are modelled directly. One authored model runs on two interchangeable backends:
-
-- **[Maximal coordinates](rapide/maximal/README.md).** Every body carries a full pose. Joints are analytic bilateral
-  constraints solved with a dense, rank-aware impulse solve, so closed loops and redundant
-  constraints (four-bars, rockers, parallel linkages) need no tree-cutting.
-- **Articulated Body Algorithm (ABA).** A scalar-templated, reduced-coordinate backend for tree
-  models, kept for speed comparisons and future autodiff.
-
-Both backends share the same `Model`, the same COM body-state representation, and the same force
-interface, so tires, springs, actuators and recording work unchanged on either.
+**rapide** is a C++20 rigid multibody simulator for robots and mechanical systems. Build mechanisms
+by connecting bodies with joints, including closed loops such as four-bar linkages and parallel
+mechanisms, without cutting them into trees. Combine joints, springs, actuators and contact to
+simulate motion, suspension response and tire dynamics, then replay the results in your browser.
 
 ### Features
 
-- Ball, fixed, revolute and prismatic joints in arbitrary graphs, including kinematic loops
-- Mass-weighted position/velocity projection with numerical-rank and residual diagnostics
-- Point spring-dampers, scalar joint springs, and torque/force actuation
-- Compliant elliptic-torus tire with independent longitudinal/lateral slip and a friction circle
-- [Coal](https://github.com/coal-library/coal) broad phase, collision filtering and compliant contact with sliding friction
-- Recording export and browser playback through [Meshcat](https://github.com/meshcat-dev/meshcat), including tire deformation
+- **Closed-loop mechanisms.** Ball, fixed, revolute and prismatic joints in arbitrary graphs,
+  with support for redundant constraints and position/velocity projection to maintain joint closure.
+- **Rigid and compliant contact.** Frictional contact modelled with rigid constraints solved
+  alongside joints or compliant spring-damper forces, with collision detection and filtering
+  built on [Coal](https://github.com/coal-library/coal).
+- **Springs and actuation.** Point spring-dampers, joint springs, applied forces and joint torques
+  for suspension, passive mechanisms and driven motion.
+- **Tire dynamics.** Compliant elliptic-torus tires with independent longitudinal and lateral
+  slip responses, limited by a shared friction circle.
+- **Simulation diagnostics.** Joint and contact impulses, constraint residuals and numerical rank
+  for inspecting loads, joint closure and redundant constraints.
+- **Record and replay.** Export simulations for browser playback, including tire deformation,
+  using [Meshcat](https://github.com/meshcat-dev/meshcat).
 
 ## Quick look
 
