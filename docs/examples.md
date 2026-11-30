@@ -1,6 +1,6 @@
 # Examples
 
-Each example is a standalone executable under `build/Release/` that writes CSV to stdout and, with `--record`, a JSON recording for the [Meshcat viewer](#meshcat-playback). Build instructions are in [development.md](development.md).
+Examples are standalone executables under `build/Release/`. Rollouts write CSV or summary diagnostics to stdout and, with `--record`, a JSON recording for the [Meshcat viewer](#meshcat-playback). Build instructions are in [development.md](development.md).
 
 ## Four-bar linkage (closed loop)
 
@@ -156,3 +156,38 @@ RAPIDE_FOUR_BAR_EXECUTABLE=./build/Release/four_bar_rollout \
 RAPIDE_WHEEL_EXECUTABLE=./build/Release/wheel_rollout \
   tools/viewer/.venv/bin/python -m unittest discover -s tools/viewer -p 'test_*.py'
 ```
+
+## Compound T: drop and horizontal push
+
+`t_drop_rollout` uses two box colliders on one 5 kg rigid body. The default scene
+drops it at an angle; `--push` starts it flat on frictionless hard ground and
+applies a 5 N world-X force through its COM from 0.20 to 0.70 seconds. No torque
+or horizontal velocity is prescribed. It accelerates at 1 m/s², then coasts at
+0.5 m/s after the force is removed. Both scenes record two seconds at 100 fps
+using a 1 ms simulation timestep.
+
+```bash
+./build/Release/t_drop_rollout --record build/recordings/t_push.json --push
+```
+
+This applies an external force directly; it is not a colliding pusher or a
+frictional Push-T benchmark. The same recording can be loaded in the Meshcat viewer.
+
+Use `--push-offset` instead of `--push` to apply the same world-X force to
+a body-attached point at the stem end, authored coordinates (0, -0.3, 0).
+The initial COM lever arm is 0.38 m and the initial yaw torque is 1.9 N m.
+The application point rotates with the T, so the torque changes during the push.
+
+Add `--friction 0.1` to either T push to enable Coulomb friction on its ground
+contacts. Add `--convex` to explicitly select the convex cone approximation.
+Omitting `--friction` retains the original frictionless recordings. For example:
+
+```bash
+./build/Release/t_drop_rollout --record build/recordings/t_friction.json --push-offset --friction 0.1
+```
+
+The offset T with `mu=0.1` converges in Coulomb mode with the default 20,000-iteration
+limit. The convex approximation is slower on this redundant patch: use
+`--convex --contact-iterations 100000` for this example. The default convex budget
+can exhaust near t=1.004 s; failure is reported rather than silently accepted.
+The two modes produce different trajectories because they use different contact laws.

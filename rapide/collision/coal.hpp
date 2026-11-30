@@ -1,4 +1,6 @@
 #pragma once
+#include "rapide/collision/plane_manifold.hpp"
+#include "rapide/contact/hard_contact.hpp"
 #include "rapide/math/pose.hpp"
 #include "rapide/model/forces.hpp"
 #include <coal/broadphase/broadphase_callbacks.h>
@@ -95,7 +97,35 @@ public:
     excluded_.erase(ordered(a, b));
   }
 
-  std::vector<Contact> contacts(const rapide::State &state) {
+  std::vector<Contact> contacts(const rapide::State &state, double margin = 0) {
+    return query_contacts(state, margin, false);
+  }
+
+  /** Query near-contact geometry for the maximal hard-contact solver. The
+   *  distance broad phase includes separated pairs within the supplied margin.
+   *  Box/plane and cylinder/plane pairs expand to support manifolds. */
+  std::vector<HardContact> hard_contacts(const rapide::State &state,
+                                         double margin, double friction = 0) {
+    if (!std::isfinite(friction) || friction < 0) {
+      throw std::invalid_argument("Invalid friction coefficient");
+    }
+    std::vector<HardContact> result;
+    for (const auto &c : query_contacts(state, margin, true)) {
+      if (c.normal.norm() <= 1e-12) {
+        throw std::runtime_error("Coal returned a zero contact normal");
+      }
+      result.push_back({c.body_a, c.body_b, c.midpoint, c.normal.normalized(),
+                        c.gap, friction});
+    }
+    return result;
+  }
+
+private:
+  std::vector<Contact> query_contacts(const rapide::State &state, double margin,
+                                      bool manifolds) {
+    if (!std::isfinite(margin) || margin < 0) {
+      throw std::invalid_argument("Invalid collision margin");
+    }
     model_.validate_state(state);
     for (const auto &collider : colliders_) {
       const auto &s = state.bodies[collider->body];
@@ -107,17 +137,20 @@ public:
       collider->object->computeAABB();
     }
     manager_.update();
-    Callback callback(*this, state);
-    manager_.collide(&callback);
-    std::sort(callback.result.begin(), callback.result.end(),
-              [](const Contact &a, const Contact &b) {
-                return std::pair{a.collider_a, a.collider_b} <
-                       std::pair{b.collider_a, b.collider_b};
-              });
+    Callback callback(*this, state, margin, manifolds);
+    if (margin > 0) {
+      manager_.distance(&callback);
+    } else {
+      manager_.collide(&callback);
+    }
+    std::stable_sort(callback.result.begin(), callback.result.end(),
+                     [](const Contact &a, const Contact &b) {
+                       return std::pair{a.collider_a, a.collider_b} <
+                              std::pair{b.collider_a, b.collider_b};
+                     });
     return std::move(callback.result);
   }
 
-private:
   struct Collider {
     ColliderId id;
     BodyId body;
@@ -125,11 +158,20 @@ private:
     std::unique_ptr<coal::CollisionObject> object;
   };
 
-  struct Callback : coal::CollisionCallBackBase {
+  struct Callback : coal::CollisionCallBackBase, coal::DistanceCallBackBase {
     const World &world;
     const rapide::State &state;
     std::vector<Contact> result;
-    Callback(const World &w, const rapide::State &s) : world(w), state(s) {}
+    double margin;
+    bool manifolds;
+    Callback(const World &w, const rapide::State &s, double m, bool patches)
+        : world(w), state(s), margin(m), manifolds(patches) {}
+
+    bool distance(coal::CollisionObject *first, coal::CollisionObject *second,
+                  coal::CoalScalar &distance) override {
+      distance = margin;
+      return collide(first, second);
+    }
 
     bool collide(coal::CollisionObject *first,
                  coal::CollisionObject *second) override {
@@ -144,8 +186,21 @@ private:
            !world.model_.bodies[b->body].dynamic())) {
         return false;
       }
+      if (manifolds) {
+        if (auto patch = plane_manifold(*a->object, *b->object, margin)) {
+          for (const auto &point : *patch) {
+            result.push_back({a->id, b->id, a->body, b->body,
+                              local_point(a->body, point.on_a),
+                              local_point(b->body, point.on_b),
+                              .5 * (point.on_a + point.on_b), point.normal,
+                              point.gap});
+          }
+          return false;
+        }
+      }
       coal::CollisionRequest request;
       request.enable_contact = true;
+      request.security_margin = margin;
       request.num_max_contacts = 8;
       coal::CollisionResult hits;
       coal::collide(a->object.get(), b->object.get(), request, hits);

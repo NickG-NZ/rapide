@@ -4,8 +4,10 @@ How the shared model, simulator, and backends fit together. For runnable demos s
 
 ## Limitations
 
-Hard contact, joint limits, restitution, continuous collision detection, and
-autodiff are not implemented in the maximal backend. Compliant contacts permit
+Joint limits, restitution, continuous collision detection, and autodiff are not
+implemented in the maximal backend. Hard contacts support circular Coulomb
+friction via ADMM with a de Saxce correction, or an explicitly selected convex
+cone approximation. Compliant contacts permit
 penetration and need a timestep appropriate to stiffness and mass.
 
 ## Shared simulator and model
@@ -72,8 +74,9 @@ same projection. `set_state` and `step` leave the simulator unchanged on failure
 
 For maximal, `report()` exposes numerical rank, row count, projection iterations, and maximum
 position, orientation, and velocity residuals. `constraint_impulses` come from the
-pre-integration velocity solve; `projection_impulses` are separate numerical
-corrections. Redundant constraints can have nonunique reactions even when motion
+pre-integration velocity solve; `projection_impulses` are separate post-integration
+joint corrections. With hard contacts, these may also transmit newly detected impacts;
+normal contact impulses and geometry are in `contact` and `contact_projection`. Redundant constraints can have nonunique reactions even when motion
 is unique. Residual tolerances are per component; angular residuals are in radians.
 
 ABA eliminates joint constraints in coordinates and does not report projection
@@ -102,7 +105,7 @@ Link `rapide_collision` and include `rapide/collision/coal.hpp` to use the selec
 collision backend. `rapide::collision::World` owns geometry and a dynamic AABB tree.
 Attach a Coal primitive or convex geometry to a body with `add(body, geometry, pose)`.
 Static ground can be a `coal::Halfspace` attached to body 0. Queries update shape
-transforms from the supplied maximal state; they do not integrate or solve dynamics.
+transforms from the supplied shared body state; they do not integrate or solve dynamics.
 
 By default, same-body, fixed-cluster, neighboring-cluster, and static-static pairs
 are filtered. `include`/`exclude` change the body-pair policy; same-body and
@@ -110,11 +113,45 @@ static-static pairs remain excluded. A `World` is mutable and cannot be shared b
 concurrent queries; separate worlds can be used for independent simulations.
 
 Contacts contain body/collider IDs, authored-local witness points, a world midpoint,
-an A-to-B world normal, and a signed gap (negative penetration). Coal 3.0.3 is the
+an A-to-B world normal, and a signed gap (negative penetration). Coal 3.0.4 is the
 tested API. `add_compliant_forces` adds equal-and-opposite penalty forces at the
 contact midpoint with regularized sliding friction. It does not provide static
 sticking or a persistent multi-point manifold. Stiffness/damping are per contact.
 The existing specialized tire model remains in the ABA motorcycle example.
+
+### Frictionless hard contact
+
+`Simulator::set_contact_callback` installs a geometry query for the maximal backend.
+Use `world.hard_contacts(state, margin)` to obtain Coal contacts within the requested
+margin. The callback is queried at current, integrated, and position-correction trial
+states, and must not advance simulation. ABA explicitly rejects hard-contact callbacks.
+
+Joint multipliers are free and contact normal impulses are nonnegative. A scaled
+ADMM solve enforces their coupled dynamics and complementarity; no penalty spring or
+physical compliance is added. The existing direct joint solve remains in use when
+there are no contacts. Position projection corrects penetration and joint error
+together. Installing a callback and assigning state also assemble contact constraints.
+
+Contact is discrete: near contacts use a gap/time-step velocity allowance, but fast
+objects can still tunnel through thin geometry. Restitution is not implemented. Do not apply penalty forces and hard constraints to the same contact.
+Tire spring-damper forces remain a separate, intentionally compliant model.
+
+Hard-contact queries build analytic manifolds for boxes and cylinders against
+infinite halfspaces or two-sided planes. Boxes supply vertices within the margin
+(normally four for a resting face); cylinders supply the two side-contact endpoints
+or an eight-point rim for a nearly flat end cap. Every point retains its own signed
+gap and normal constraint. An exact lowest rim point is also included for a tilted
+cap when it differs from the samples. The cap's finite polygon approximates the
+continuous support disk, so tipping very near its circular boundary is approximate.
+Transforms, authored COM offsets, and either collider ordering are supported.
+
+Other pairs (including box-box and convex meshes), and shapes with swept-sphere
+inflation, retain Coal's ordinary contact output. There is no persistent manifold
+matching or warm start yet. `World::contacts` continues returning the raw Coal
+contacts for the penalty-force path, preserving its per-contact stiffness.
+
+See the [hard-contact derivation](../rapide/maximal/README.md#8-frictionless-hard-contact)
+for equations, diagnostics, defaults, and a runnable drop-and-slide example.
 
 ## Architecture
 
@@ -248,9 +285,9 @@ its existing flat-ground tire calculation.
 - Reuse Coal's broad-phase acceleration and primitive/convex geometry queries.
 - Keep shape ownership, self-collision exclusions, and contact response in Rapide.
 - Normalize contact normals and signed gaps at the backend boundary.
-- Start with compliant tire/contact forces; hard-contact constraints are a later step.
-- Add multi-point contact processing if required; do not assume a pairwise query
-  supplies a persistent contact manifold.
+- Keep tires compliant; hard contacts with optional Coulomb friction are available for rigid geometry.
+- Primitive-plane hard-contact manifolds are implemented. Box-box/mesh manifolds
+  and persistent contact matching remain future work.
 - Target CPU execution, with multithreading available where useful; no autodiff
   requirement for this implementation.
 
@@ -274,3 +311,20 @@ with up to 704 shapes. See the [results and decision](../experiments/collision/R
   also vary, so reserve capacity with explicit growth handling for contact buffers.
 - Compare performance and physics residuals before and after optimization. Establish
   the allocation baseline before choosing sparse matrices or parallel execution.
+
+### Compound-body collision regression coverage
+
+The manifold tests include a T-shaped rigid body assembled from two or four adjacent
+rectangular prisms, using summed mass and COM inertia. They check eccentric static
+loading, duplicate seam contacts, an angled drop, and all prism vertices against
+the ground. The resting patches have 8 or 16 normal rows with rank three. A separate test
+collides three dynamic boxes without any environment collider and checks momentum,
+energy, and separation. Box-box contacts still use Coal's ordinary output.
+
+Position correction now preserves each body's linear and total angular momentum,
+including compensation for orbital momentum when translating the COM. This fixes
+the dominant yaw drift in the angled T drop; a smaller rotational integration
+error remains. See [the angular-momentum investigation](yaw-drift.md) for staged
+measurements and the correction policy. Frictionless contacts do not damp yaw,
+and friction is now available for table and pusher contacts. Full Push-T validation
+with a moving pusher remains future work.

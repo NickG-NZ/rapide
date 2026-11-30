@@ -7,21 +7,23 @@ rows to the same system; it does not require cutting the loop into a tree.
 
 This document describes the implementation in [backend.hpp](backend.hpp),
 [constraints.hpp](constraints.hpp), and [state.hpp](state.hpp). Read the loop diagrams
-first, then the mathematical derivation below.
+first, then the mathematical derivation below. Sections 2–7 derive the bilateral
+joint path; section 8 derives frictionless hard contact and then its Coulomb extension.
 
 ## 1. The loops
 
-There are three levels of repetition:
+The main loops are:
 
 | Level | What repeats | What changes |
 |---|---|---|
 | Outer simulation loop | `Simulator::step(dt)` | Physical time and the accepted state |
 | Inner position-projection loop | `MaximalBackend::assemble` | A candidate configuration, at the same physical time |
 | Backtracking loop | Up to 16 trials per position correction | The fraction of that correction to apply |
+| Contact ADMM loop | Within each mixed joint/contact linear solve | Impulse, projected impulse, and dual iterates |
 
-Each constraint linear system is solved by a **dense direct decomposition**. There
-is no iterative per-joint impulse sweep, contact active-set loop, or complementarity
-solve inside it.
+Joint-only linear systems use a **dense direct decomposition**. With hard-contact
+rows, a coupled ADMM solve enforces normal-impulse nonnegativity and complementarity;
+see the additional loop in section 8.
 
 ### Outer loop: one physical timestep
 
@@ -29,10 +31,10 @@ solve inside it.
 flowchart TD
     A["Accepted body poses and velocities at time t"] --> B["Evaluate forces, spring loads and joint efforts"]
     B --> C["Predict unconstrained velocities using forces and gravity"]
-    C --> D["Assemble joint Jacobian at the current poses"]
-    D --> E["Solve joint impulses and correct predicted velocities"]
+    C --> D["Assemble joint and contact Jacobians at current poses"]
+    D --> E["Solve coupled impulses and correct predicted velocities"]
     E --> F["Integrate poses using the corrected velocities"]
-    F --> G["Inner assembly: project positions, then velocities"]
+    F --> G["Inner assembly: resolve impacts, project positions, then velocities"]
     G --> H{"Assembly and state validation succeed?"}
     H -->|Yes| I["Commit state and advance time by dt"]
     I --> A
@@ -52,14 +54,17 @@ with the **new poses**.
 ### Inner loop: assemble a joint-consistent state
 
 This routine runs both after pose integration and when setting an initial state.
-Physical time does not advance within it.
+Physical time does not advance within it. If the candidate state penetrates, a
+coupled impact velocity solve runs before position correction, so geometric
+correction cannot erase the contact before its approaching velocity is resolved.
 
 ```mermaid
 flowchart TD
     A["Candidate body state"] --> B["Compute joint residuals and Jacobian"]
-    B --> C{"Position and orientation errors within tolerance?"}
+    B --> IMP["Resolve penetrating impacts before correcting poses"]
+    IMP --> C{"Joint errors and penetration within tolerance?"}
     C -->|Yes| V["Project velocities at the final poses"]
-    V --> W{"Velocity residual within tolerance?"}
+    V --> W{"Joint and contact velocity conditions within tolerance?"}
     W -->|Yes| DONE["Return assembled state and diagnostics"]
     W -->|No| FAIL["Throw assembly error"]
     C -->|No| LIMIT{"Projection iteration limit reached?"}
@@ -81,9 +86,9 @@ trials do not accumulate pose changes. The next projection iteration recomputes 
 correction using the accepted trial's Jacobian. The final velocity projection is one
 linear solve, followed by a residual check.
 
-### The linear solve shared by all three corrections
+### The shared linear solve
 
-The same `solve(J, rhs)` routine handles the timestep impulse, each position
+The same `solve(J, rhs)` routine handles the timestep impulse, newly detected impacts, each position
 correction, and the final velocity projection. Only the Jacobian and right-hand side
 change.
 
@@ -92,7 +97,7 @@ flowchart TD
     A["J and rhs"] --> B["A = inverse(M) times transpose(J)"]
     B --> C["W = J times A"]
     C --> D["Scale rows and columns of W"]
-    D --> E["Rank-revealing complete orthogonal decomposition"]
+    D --> E["Direct joint decomposition or contact ADMM"]
     E --> F["Recover multipliers p"]
     F --> G["Return correction A times p, multipliers and rank"]
 ```
@@ -374,18 +379,21 @@ Empty row groups contribute zero. Accept only if $E$ strictly decreases. Otherwi
 halve $\alpha$ and retry, up to 16 trials. Position projection finishes when
 $E\le1$, or throws if it stalls or exceeds its iteration limit.
 
-During each accepted orientation correction, the body-frame angular velocity is
-also transported:
+Position correction preserves each body's linear momentum $p_i=m_i v_i$ and
+world angular momentum about a fixed origin. If the accepted translation is
+$\Delta x_i$, the corrected body angular velocity is
 
 $$
-\omega_i^{\mathrm{trial}}=
-\operatorname{Exp}(\alpha\delta\theta_i)^T\omega_i.
+\omega_i^{\mathrm{trial}}=I_i^{-1}(R_i^{\mathrm{trial}})^T
+\left(R_i I_i\omega_i-\Delta x_i\times p_i\right).
 $$
 
-This preserves the existing **world** angular velocity while changing the pose:
-$R_i^{\mathrm{trial}}\omega_i^{\mathrm{trial}}=R_i\omega_i$. It prevents a numerical
-pose correction from accidentally rotating the physical angular-velocity vector.
-The later velocity projection may then change that vector to satisfy the joints.
+The cross product compensates for the change in orbital angular momentum from
+moving the COM. Without it, translation at fixed linear velocity could change
+total angular momentum. With zero translation, the rule preserves COM spin
+momentum while rotating the inertia tensor. It does not preserve kinetic energy.
+The subsequent velocity solve can apply constraint impulses at the corrected poses.
+Physical timestep integration remains separate and retains its existing scheme.
 
 ### Final velocity projection
 
@@ -401,7 +409,211 @@ Require $\|Ju_{n+1}\|_\infty\le\varepsilon_v$. This single tolerance is applied
 numerically to all velocity rows, which mix translational and angular units.
 Only after this check and state validation does the backend commit the step.
 
-## 8. Initialization, diagnostics, and limits
+## 8. Frictionless hard contact
+
+Hard contacts extend the bilateral formulation above with a nonnegative normal
+impulse per contact point. The derivation starts with the frictionless convex
+case; the friction extension below adds two tangential impulses. ADMM solves
+the discrete problem to configured tolerances, not symbolically or in a fixed
+number of iterations.
+
+### Geometry and the coupled problem
+
+A `HardContact` stores two body IDs, a shared world-space application point, an
+A-to-B unit normal, and a signed gap $g$ (negative in penetration). Its Jacobian
+row measures relative normal point velocity, $v_n=J_n u$. Using the same application
+point for both bodies gives equal-and-opposite forces and conserves total angular
+momentum under the contact impulse. The Coal adapter supplies the contact midpoint.
+
+Stack the joint and contact rows into $J=[J_b;J_n]$ and the multipliers into
+$p=[p_b;p_n]$. Joint multipliers are unrestricted; contact impulses satisfy
+$p_n\ge0$. At a velocity solve, define
+
+$$
+b_b=-J_b u^*,\qquad
+b_n=-J_n u^*-\frac{\max(g-\varepsilon_x,0)}{h}.
+$$
+
+The positive-gap allowance lets nearby separated bodies approach the surface;
+it does not glue them together at the query margin. At state initialization there
+is no timestep, so only touching/penetrating contacts participate in velocity
+projection, with zero allowance.
+
+The coupled problem is
+
+$$
+\min_{p_b\in\mathbb R^{m_b},\ p_n\ge0}
+\frac12p^TWp-b^Tp,\qquad W=JM^{-1}J^T.
+$$
+
+Its optimality conditions are
+
+$$
+(Wp-b)_b=0,\qquad
+p_n\ge0,\quad (Wp-b)_n\ge0,\quad
+p_{n,i}(Wp-b)_{n,i}=0.
+$$
+
+Thus a contact either carries a compressive impulse with zero allowed closing
+residual, or has zero impulse and can separate. The joint and contact blocks are
+coupled through $W$; an impact on a linked body propagates through the mechanism.
+With no contact rows, the original rank-aware direct joint solve is used.
+
+### ADMM iterations
+
+[admm.hpp](admm.hpp) uses the same diagonal scaling $p=Dz$ as the joint solve.
+Let $H=DWD$, $c=Db$, and $K$ be the product of free joint coordinates and
+nonnegative contact coordinates. With scaled dual iterate $y$, ADMM repeats
+
+$$
+(H+\rho\mathbf{1})x^{k+1}=c+\rho(z^k-y^k),
+$$
+
+$$
+z^{k+1}=\Pi_K(x^{k+1}+y^k),\qquad
+y^{k+1}=y^k+x^{k+1}-z^{k+1}.
+$$
+
+Projection leaves bilateral entries unchanged and clamps normal entries to zero
+from below. The shifted matrix factorization is reused until the penalty changes.
+Every 25 iterations, scaled consensus and dual residuals are compared. A ratio
+above ten doubles or halves the penalty, bounded to $[10^{-8},10^8]$; the scaled
+dual is rescaled and the matrix refactored. The shift $\rho$ is an algorithmic penalty; it does not add
+compliance to the physical contact law.
+
+```mermaid
+flowchart TD
+    A["Assemble coupled W and right-hand side"] --> B["Scale and factor H plus rho times identity"]
+    B --> C["Solve linear subproblem for x"]
+    C --> D["Project: free joint entries, nonnegative contact entries"]
+    D --> E["Update scaled dual iterate"]
+    E --> F{"Consensus, dual change, feasibility and complementarity converged?"}
+    F -->|Yes| G["Return body velocity or position correction"]
+    F -->|No| H{"Iteration budget remains?"}
+    H -->|Yes| R["Balance residuals every 25 iterations; refactor if penalty changes"]
+    R --> C
+    H -->|No| X["Throw; do not commit simulator state"]
+```
+
+The implementation checks physical-coordinate consensus $\|D(x-z)\|_\infty$,
+dual change $\|\rho D^{-1}(z^k-z^{k-1})\|_\infty$, bilateral equality residuals,
+negative normal residuals, and the maximum absolute contact complementarity
+product. All must meet tolerance. For velocity solves these measures have impulse,
+velocity, and impulse-times-velocity units respectively; the current implementation
+uses a common numerical threshold. Solves start from zero; there is no persistent
+warm start or cached factorization across timesteps yet.
+
+### Position correction and newly detected impacts
+
+Position assembly solves the analogous minimum-mass correction with
+$J_b\delta=-\phi_b$ and $g+J_n\delta\ge0$. Its impulse-space dual uses
+$b=[-\phi_b;-g]$ with the same nonnegative contact multipliers. These multipliers
+are position corrections, not physical impulses.
+
+The line search reevaluates geometry at each trial pose and includes maximum
+penetration in its merit function. This avoids correcting joints and contacts
+independently and undoing one another's work. Before position correction, penetrating
+contacts receive a coupled impact velocity solve at the candidate poses. This avoids
+losing an impact when nonlinear pose correction moves the body outside the query
+margin. After positions converge, the final velocity solve again enforces both joint
+and contact conditions at the corrected poses.
+
+A discrete collision query cannot guarantee detection of a fast object crossing
+an entire thin obstacle between samples. There is no continuous collision detection.
+The solver does not enforce restitution or joint limits.
+Tires and any deliberately compliant contacts continue to use their force models;
+do not register the same response as both a penalty contact and a hard contact.
+
+### API, diagnostics, and example
+
+```cpp
+collision::World world(sim.model());
+world.add(0, std::make_shared<coal::Halfspace>(Vec3::UnitZ(), 0));
+world.add(body, std::make_shared<coal::Box>(.2, .2, .2));
+sim.set_contact_callback([&](const Model &, const State &state, double margin) {
+  return world.hard_contacts(state, margin);
+});
+```
+
+Include `rapide/collision/coal.hpp` and `rapide/simulator.hpp`, and link
+`rapide_collision`. The world must outlive the callback. Installing the callback
+assembles the current state immediately; failure preserves the previous callback
+and state. ABA rejects hard-contact callbacks. Custom geometry providers can return
+`HardContact` arrays without depending on Coal. They must report all penetrations
+and near contacts within the requested margin, use the supplied candidate state,
+and avoid simulation side effects: queries repeat during projection and backtracking.
+
+The Coal adapter uses a distance broad-phase traversal for positive margins and a
+collision query with the corresponding security margin. Reported gaps remain true
+geometric gaps, rather than margin-adjusted penetration. This finds separated
+pairs within the margin even when their unexpanded AABBs do not intersect.
+
+For box/plane and cylinder/plane pairs, Rapide expands the hard-contact query into
+a manifold using [plane_manifold.hpp](../collision/plane_manifold.hpp):
+
+| Geometry | Representative normal contacts |
+|---|---|
+| Box face | Four nearby vertices; tilted edges/corners naturally leave two/one |
+| Cylinder side | Both ends of the lowest axial line, filtered by their individual gaps |
+| Cylinder end cap | Eight rim samples when nearly parallel to the plane, plus the exact lowest rim point if distinct |
+
+Box generation checks all eight vertices, so deeply intersecting initial guesses can
+produce more than four candidates. Cylinder points are regenerated at every query;
+the material points under a rolling cylinder change. Every point uses its own true
+gap and the midpoint of its shape witness and its projection onto the plane. Plane
+orientation, offset, collider-local transforms, COM offsets, and reversed pair order
+are respected. A two-sided plane chooses the side containing the shape center.
+
+The end-cap polygon is an approximation to a continuous disk; it slightly
+underestimates the support region between rim samples. Unsupported geometry pairs
+and swept-sphere-inflated primitives retain the ordinary Coal contact output.
+Box-box clipping, general convex manifolds, persistent matching, and warm starts
+are not implemented. The raw `World::contacts` penalty path does not expand its
+contacts, so this change does not multiply penalty stiffness.
+
+The solver keeps redundant normal rows. Four coplanar box contacts have rank three;
+their impulse split need not be unique. Tests check net wrench, nonpenetration, and
+motion rather than a particular per-point distribution. Multiple normal contacts
+resist tipping, but frictionless contacts do not resist spin about the plane normal.
+
+`report.contact` records the pre-integration velocity solve; `report.contact_impact`
+records newly detected penetrating impacts before pose correction;
+`report.contact_projection` records the final velocity solve. Each contains the actual contact geometry,
+aligned normal `impulses`, `iterations`, `primal_error`, `dual_error`, and
+`complementarity_error`. They are separate because the contact set can change.
+Initialization can populate `contact_impact` and `contact_projection`. Position-correction multipliers
+are not included. `penetration_error` is final maximum penetration, while
+`contact_velocity_error` is the maximum violation of the normal velocity condition
+including the positive-gap allowance. Existing `rank`, `constraint_rows`, and joint
+impulse arrays remain bilateral diagnostics.
+
+| Option | Default | Meaning |
+|---|---:|---|
+| `contact_margin` | $10^{-6}$ m | Distance within which geometry queries supply contact candidates |
+| `contact_tolerance` | $10^{-11}$ | ADMM convergence threshold, further tightened if pose/velocity tolerances require it |
+| `contact_admm_penalty` | 1 | Initial positive ADMM penalty in the diagonally scaled system |
+| `friction_tolerance` | $10^{-8}$ | Frictional velocity-solve tolerance, capped by `velocity_tolerance` |
+| `friction_model` | `Coulomb` | Coulomb NCP or explicit `ConvexCone` relaxation |
+| `max_contact_iterations` | 20000 | Iteration limit per mixed linear solve |
+
+Run the frictionless drop-and-slide box demo, then use the existing Meshcat viewer:
+
+```bash
+cmake --build --preset conan-release --target hard_contact_rollout
+./build/Release/hard_contact_rollout --record /tmp/hard-contact.json > /tmp/hard-contact.csv
+python tools/viewer/view_recording.py --recording /tmp/hard-contact.json --open
+```
+
+The box drops onto a rigid plane, stops vertically without a spring, and keeps its
+horizontal velocity because friction is absent. Coal support must be enabled to
+build this example. [Hard-contact tests](../../test/test_hard_contact.cpp) cover
+impacts, separation, load transfer through joints, closed loops, duplicate contacts,
+stacking, off-center impulses, and transactional failure; the
+[Coal tests](../../test/test_collision.cpp) exercise the geometry adapter.
+[Manifold tests](../../test/test_manifold.cpp) cover rotated geometry, asymmetric
+loading, tipping, rolling, cap support, and a tilted cylinder drop.
+
+## 9. Initialization, diagnostics, and limits
 
 Construction assembles `model.initial_state`. `sim.set_state(state)` uses the same
 position and velocity projection, without advancing or resetting time. Supply a
@@ -429,17 +641,20 @@ Default settings in [SolverOptions](../backend.hpp):
 - `projection_iterations`: accepted position corrections, excluding rejected trials.
 - `position_error`, `orientation_error`, `velocity_error`: final maximum-component residuals.
 - `constraint_impulses`: multipliers from the pre-integration velocity solve.
+- `impact_impulses`: bilateral multipliers from the pre-correction impact solve.
 - `projection_impulses`: multipliers from the final velocity projection, **not** the position corrections.
 
 Dividing `constraint_impulses` by the timestep gives a timestep-averaged joint
 reaction estimate in the chosen row coordinates. Individual reactions are not
-uniquely determined for redundant constraints. Projection multipliers describe
-numerical corrections and should not be interpreted as physical contact forces.
+uniquely determined for redundant constraints. For joint-only models, projection
+multipliers describe numerical corrections.
+With hard contacts, the post-integration solve may also contain newly detected
+impacts; contact impulses and their geometry are reported separately.
 
 The current solver is first order and is not energy-conserving. It handles bilateral
-joints; tires and compliant collisions supply external forces rather than unilateral
-constraint rows. There is no hard-contact nonpenetration, joint-limit, or Coulomb
-friction complementarity solve here. Dense Jacobians, constraint matrices, and
+joints and hard contacts with optional Coulomb friction; tires and compliant
+collisions supply external forces. Joint limits, restitution, and continuous
+collision detection remain unimplemented. Dense Jacobians, constraint matrices, and
 factorizations are rebuilt and allocated during solves. Preallocation, sparse
 structure, and performance benchmarking remain future work.
 
@@ -451,7 +666,90 @@ structure, and performance benchmarking remain future work.
 | [MaximalBackend::advance](backend.hpp) | Velocity prediction, joint impulses, pose integration, assembly |
 | [MaximalBackend::assemble](backend.hpp) | Nonlinear position projection and final velocity projection |
 | [MaximalBackend::solve](backend.hpp) | Scaled, rank-aware constraint-space solve |
+| [solve_contact_admm](admm.hpp) | Coupled joint/contact convex QP with nonnegative normal impulses |
+| [assemble_contacts](contact.hpp) | Validate geometry and assemble normal velocity Jacobians |
 | [assemble_constraints](constraints.hpp) | Joint residuals and analytic Jacobians |
 | [retract](state.hpp) | Pose increments and angular-velocity transport |
 | [Shared integration helpers](../integration/configuration.hpp) | Linear and quaternion updates |
 | [Maximal tests](../../test/test_maximal.cpp) | Loop closure, redundant constraints, Jacobians, projection, and failure behavior |
+
+## Circular Coulomb friction and the convex alternative
+
+`HardContact::friction` is a finite, nonnegative coefficient, defaulting to zero.
+For a uniform pair coefficient, Coal accepts `world.hard_contacts(state, margin, mu)`.
+For heterogeneous contacts, assign each returned contact's coefficient in the callback.
+There is no material mixing policy or separate static/dynamic coefficient yet.
+
+Each frictional velocity solve stacks bilateral rows followed by contact blocks
+ordered normal, tangent 1, tangent 2. Tangents form an orthonormal world frame and
+both bodies use the same application point. Zero-friction contacts in a mixed
+solve have zero tangential impulse. Position correction still uses normal rows
+only; it does not create tangential position constraints.
+
+Let `u = W*p - rhs` be post-impulse contact velocity, including the existing normal
+gap allowance. The circular impulse cone is `K_mu = {p_n >= 0, |p_t| <= mu*p_n}`.
+The default `FrictionModel::Coulomb` solves the NCP
+
+```
+p in K_mu,  u + Gamma(u) in dual(K_mu),  dot(p, u + Gamma(u)) = 0
+Gamma(u) = (mu * norm(u_t), 0, 0)
+```
+
+This gives normal complementarity and maximum-dissipation stick/slip friction.
+`FrictionModel::ConvexCone` instead sets Gamma to zero and solves the associated
+convex quadratic program over the same circular cones. During sliding its normal
+velocity can be positive: the relaxation can produce artificial separation. It is
+an explicit alternative contact model, not a fallback that silently changes physics.
+
+Both modes use the same ADMM implementation. All three coordinates of each contact
+share a diagonal scale, preserving the circular cone. A small algorithmic proximal
+term (1e-6 in scaled coordinates) shifts the linear system and also contributes the
+previous unconstrained iterate to the right-hand side; it cancels at convergence
+and is not physical compliance. Coulomb mode updates the de Saxce term using the
+unscaled dual velocity estimate on every iteration. Convex mode omits that update.
+The existing residual-balanced penalty adaptation is shared by both modes.
+
+Stopping requires consensus, dual change, bilateral feasibility, dual-cone
+feasibility, complementarity, and the physical-coordinate cone natural-map residual
+`p - project_K(p - u - Gamma(u))` to meet tolerance. Frictional velocity
+solves use the minimum of `friction_tolerance` (default 1e-8) and
+`velocity_tolerance`; normal-only position solves retain `contact_tolerance`. The NCP has no general global
+convergence guarantee; exhausted iterations throw and do not commit the candidate
+state. Convex-mode convergence checks use its own law rather than Coulomb's law.
+The existing shared numerical tolerance still mixes physical units.
+
+```cpp
+SolverOptions options;
+options.friction_model = FrictionModel::Coulomb; // default
+// Select FrictionModel::ConvexCone explicitly to use the relaxation.
+Simulator sim(model, options);
+sim.set_contact_callback([&](const Model &, const State &state, double margin) {
+  return world.hard_contacts(state, margin, 0.4);
+});
+```
+
+`ContactReport::impulses` remains the normal-impulse vector. `tangent_impulses`
+contains one world-space tangential impulse on body B per column, aligned with
+`contacts`; it is zero for frictionless solves. `friction_error` reports the cone
+natural-map residual for the selected law. Add normal and tangential vectors when
+computing full contact wrenches. All three velocity-solve phases report them.
+There is no separate torsional or rolling-friction row; separated point contacts
+can nevertheless oppose yaw through their tangential forces.
+
+Tests cover analytic cone projection, the differing NCP/convex sliding solutions,
+coupled bilateral and mixed-coefficient blocks, no-contact-force separation,
+static loads, oblique sliding deceleration and stopping distance, inclined planes,
+spin damping, and transactional convergence failure. Frictionless regression tests
+exercise the original scalar solve.
+
+The de Saxce/proximal iteration follows the formulation in
+[Carpentier, Le Lidec, and Montaut, RSS 2024](https://roboticsproceedings.org/rss20/p108.pdf),
+Algorithm 1. Our penalty adaptation remains residual-based; this is not a complete
+port of Kamino's implementation or its spectral penalty policy.
+
+The offset T demo at mu=0.1 converges with the default 20,000-iteration budget in
+Coulomb mode. Convex mode requires a larger budget on this redundant patch; the
+complete two-second rollout was verified with 100,000 iterations allowed per
+solve. These are limits, not mandatory iteration counts. A convex formulation
+does not guarantee faster convergence for this implementation. There is no
+persistent warm start yet.

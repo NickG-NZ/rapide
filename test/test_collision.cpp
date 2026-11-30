@@ -77,3 +77,61 @@ TEST_CASE("Maximal body lands on Coal ground and can leave it") {
   REQUIRE(sim.state().bodies[ball].pose.position.z() > .15);
   REQUIRE(world.contacts(sim.state()).empty());
 }
+
+TEST_CASE(
+    "Coal hard contacts include near separated pairs through broad phase") {
+  ModelBuilder builder;
+  const auto a = builder.add_body("a", 1, Mat3::Identity());
+  const auto b = builder.add_body("b", 1, Mat3::Identity(), {{.2005, 0, 0}});
+  const auto model = builder.build();
+  collision::World world(model);
+  world.add(a, std::make_shared<coal::Sphere>(.1));
+  world.add(b, std::make_shared<coal::Sphere>(.1));
+  REQUIRE(world.contacts(model.initial_state).empty());
+  auto contacts = world.hard_contacts(model.initial_state, .001);
+  REQUIRE(contacts.size() == 1);
+  REQUIRE(contacts[0].gap == Approx(.0005).margin(1e-8));
+  REQUIRE(contacts[0].normal.x() == Approx(1));
+}
+
+TEST_CASE("Coal sphere rests on a hard plane without penalty penetration") {
+  ModelBuilder builder;
+  const auto ball = builder.add_body("ball", 1, Mat3::Identity(), {{0, 0, .3}});
+  Simulator sim(builder.build());
+  collision::World world(sim.model());
+  world.add(0, std::make_shared<coal::Halfspace>(Vec3::UnitZ(), 0));
+  world.add(ball, std::make_shared<coal::Sphere>(.1));
+  sim.set_contact_callback(
+      [&](const Model &, const State &state, double margin) {
+        return world.hard_contacts(state, margin);
+      });
+  for (int i = 0; i < 200; ++i) {
+    sim.step(.005);
+    REQUIRE(sim.state().bodies[ball].pose.position.z() >= .1 - 1e-9);
+  }
+  REQUIRE(sim.state().bodies[ball].pose.position.z() ==
+          Approx(.1).margin(1e-9));
+  REQUIRE(sim.state().bodies[ball].velocity.norm() < 1e-8);
+  REQUIRE(sim.report().contact.impulses.sum() ==
+          Approx(9.81 * .005).margin(1e-8));
+}
+
+TEST_CASE("Coal box can settle on frictionless hard ground") {
+  ModelBuilder builder;
+  const auto box =
+      builder.add_body("box", 1, .01 * Mat3::Identity(), {{0, 0, .3}});
+  Simulator sim(builder.build());
+  collision::World world(sim.model());
+  world.add(0, std::make_shared<coal::Halfspace>(Vec3::UnitZ(), 0));
+  world.add(box, std::make_shared<coal::Box>(.2, .2, .2));
+  sim.set_contact_callback(
+      [&](const Model &, const State &state, double margin) {
+        return world.hard_contacts(state, margin);
+      });
+  for (int i = 0; i < 200; ++i) {
+    sim.step(.005);
+  }
+  REQUIRE(sim.state().bodies[box].pose.position.z() == Approx(.1).margin(1e-8));
+  REQUIRE(sim.state().bodies[box].velocity.norm() < 1e-8);
+  REQUIRE(sim.report().penetration_error <= 1e-9);
+}

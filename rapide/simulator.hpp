@@ -43,6 +43,12 @@ public:
     callback_ = std::move(callback);
   }
 
+  /** Install discrete hard-contact queries; maximal assembles the current
+   *  state immediately. Unsupported backends reject the callback. */
+  void set_contact_callback(ContactCallback callback) {
+    backend_->set_contact_callback(std::move(callback));
+  }
+
   void set_joint_effort(JointId joint, double effort) {
     joint_position(model_, state(), joint);
     if (!std::isfinite(effort)) {

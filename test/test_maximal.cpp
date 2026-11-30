@@ -287,3 +287,32 @@ TEST_CASE("Maximal builder accepts shared joint types and rejects unsupported "
       std::invalid_argument);
   REQUIRE(builder.build().joints.size() == 1);
 }
+
+TEST_CASE("Pose correction preserves linear and total angular momentum") {
+  ModelBuilder builder;
+  const auto body =
+      builder.add_body("asymmetric", 2, Vec3{.2, .3, .4}.asDiagonal(),
+                       {{.3, -.4, .8}, rotation_increment(Vec3{.3, -.2, .1})});
+  const auto model = builder.build();
+  auto state = model.initial_state;
+  auto &s = state.bodies[body];
+  s.velocity = {1, -.2, .4};
+  s.omega = {.7, -.4, .3};
+  const Vec3 momentum = model.bodies[body].mass * s.velocity;
+  const auto angular = [&]() -> Vec3 {
+    return s.pose.orientation * (model.bodies[body].inertia * s.omega) +
+           s.pose.position.cross(model.bodies[body].mass * s.velocity);
+  };
+  const Vec3 initial = angular();
+  Eigen::VectorXd delta = Eigen::VectorXd::Zero(model.nv);
+  SECTION("Orientation correction") { delta.head<3>() = Vec3{.1, -.2, .07}; }
+  SECTION("Translation correction") { delta.tail<3>() = Vec3{.03, -.02, .04}; }
+  SECTION("Combined correction") { delta << .1, -.2, .07, .03, -.02, .04; }
+  correct_poses(model, state, delta);
+  REQUIRE((angular() - initial).norm() < 1e-12);
+  REQUIRE((model.bodies[body].mass * s.velocity - momentum).norm() < 1e-12);
+  REQUIRE((s.pose.position - model.initial_state.bodies[body].pose.position -
+           delta.tail<3>())
+              .norm() < 1e-12);
+  REQUIRE(s.pose.orientation.norm() == Approx(1));
+}

@@ -1,17 +1,21 @@
 #pragma once
 #include "rapide/backend.hpp"
+#include "rapide/maximal/admm.hpp"
 #include "rapide/maximal/constraints.hpp"
+#include "rapide/maximal/contact.hpp"
 #include <Eigen/QR>
 #include <functional>
 #include <utility>
 
 namespace rapide::maximal {
 
-/** Dense, rank-aware bilateral impulse solver with mass-weighted position
- *  projection. Steps and state assembly commit only after convergence. */
+/** Dense joint solver with hard contacts and optional Coulomb friction and
+ * mass-weighted projection. Joint-only solves use rank-revealing decomposition;
+ * mixed contact/joint solves use ADMM. State commits only after convergence. */
 class MaximalBackend final : public SimulationBackend {
 public:
   void setup(const Model &model, const SolverOptions &options) override {
+    contact_callback_ = {};
     model_ = model;
     state_ = model.initial_state;
     options_ = options;
@@ -28,16 +32,25 @@ public:
    *  This enforces joint compatibility, not spring/contact equilibrium. */
   void set_state(State state) override {
     model_.validate_state(state);
-    auto report = assemble(state);
+    auto report = assemble(state, contact_callback_);
     state_ = std::move(state);
+    report_ = std::move(report);
+  }
+
+  void set_contact_callback(ContactCallback callback) override {
+    State next = state_;
+    auto report = assemble(next, callback);
+    model_.validate_state(next);
+    contact_callback_ = std::move(callback);
+    state_ = std::move(next);
     report_ = std::move(report);
   }
 
   /** Predict velocities from world forces/COM torques and gyroscopic bias,
    *  then apply joint impulses to enforce J*v = 0. Integrate poses using those
    *  velocities and project away position and velocity drift before committing.
-   *  Loads stay constant over dt. Projection impulses are reported separately
-   *  and are not physical reaction-force measurements. */
+   *  Loads stay constant over dt. Post-integration impulses are reported
+   *  separately and can include impacts first detected at the updated poses. */
   StepReport advance(double dt, const Forces &forces,
                      const Vec3 &gravity) override {
     if (!std::isfinite(dt) || dt <= 0 || !gravity.allFinite()) {
@@ -69,13 +82,15 @@ public:
       v.segment<3>(body.velocity_offset + 3) =
           integration::advance_linear(s.velocity, linear_acceleration, dt);
     }
-    auto constraints = assemble_constraints(model_, next);
-    const auto impulse = solve(constraints.jacobian, -constraints.jacobian * v);
+    auto constraints = system(next, contact_callback_);
+    const auto impulse = velocity_solve(constraints, v, dt);
     v += impulse.delta;
     set_velocities(model_, next, v);
     retract(model_, next, dt * v);
-    StepReport report = assemble(next);
-    report.constraint_impulses = impulse.impulses;
+    StepReport report = assemble(next, contact_callback_, dt);
+    report.constraint_impulses =
+        impulse.impulses.head(constraints.joint_rows());
+    report.contact = contact_report(constraints, impulse);
     model_.validate_state(next);
     state_ = std::move(next);
     report_ = std::move(report);
@@ -86,7 +101,105 @@ private:
   struct Solution {
     Eigen::VectorXd delta, impulses;
     int rank;
+    ImpulseSolution contact;
+    Eigen::Matrix<double, 3, Eigen::Dynamic> tangent_impulses = {};
   };
+
+  struct System {
+    Constraints joints;
+    ContactConstraints contacts;
+    Eigen::MatrixXd jacobian;
+    Eigen::VectorXd residual;
+    int joint_rows() const { return static_cast<int>(joints.residual.size()); }
+  };
+
+  System system(const State &state, const ContactCallback &callback,
+                bool touching_only = false) const {
+    System out;
+    out.joints = assemble_constraints(model_, state);
+    out.contacts =
+        assemble_contacts(model_, state, callback,
+                          touching_only ? std::min(options_.contact_margin,
+                                                   options_.position_tolerance)
+                                        : options_.contact_margin);
+    const int nb = out.joint_rows();
+    const int nc = static_cast<int>(out.contacts.gaps.size());
+    out.jacobian.resize(nb + nc, model_.nv);
+    out.jacobian.topRows(nb) = out.joints.jacobian;
+    out.jacobian.bottomRows(nc) = out.contacts.jacobian;
+    out.residual.resize(nb + nc);
+    out.residual.head(nb) = out.joints.residual;
+    out.residual.tail(nc) = out.contacts.gaps;
+    return out;
+  }
+
+  Eigen::VectorXd velocity_rhs(const System &constraints,
+                               const Eigen::VectorXd &v, double dt) const {
+    Eigen::VectorXd rhs = -constraints.jacobian * v;
+    if (dt > 0) {
+      rhs.tail(constraints.contacts.gaps.size()) -=
+          (constraints.contacts.gaps.array() - options_.position_tolerance)
+              .max(0.)
+              .matrix() /
+          dt;
+    }
+    return rhs;
+  }
+
+  Solution velocity_solve(const System &constraints, const Eigen::VectorXd &v,
+                          double dt) const {
+    const auto &contacts = constraints.contacts;
+    const int nb = constraints.joint_rows();
+    const int nc = static_cast<int>(contacts.contacts.size());
+    bool frictional = false;
+    for (const auto &contact : contacts.contacts) {
+      frictional |= contact.friction > 0;
+    }
+    if (!frictional) {
+      return solve(constraints.jacobian, velocity_rhs(constraints, v, dt), nb);
+    }
+    Eigen::MatrixXd jacobian(nb + 3 * nc, model_.nv);
+    jacobian.topRows(nb) = constraints.joints.jacobian;
+    Eigen::VectorXd rhs(nb + 3 * nc), friction(nc);
+    const Eigen::VectorXd normal_rhs = velocity_rhs(constraints, v, dt);
+    rhs.head(nb) = normal_rhs.head(nb);
+    for (int i = 0; i < nc; ++i) {
+      const int o = nb + 3 * i;
+      jacobian.row(o) = contacts.jacobian.row(i);
+      jacobian.middleRows(o + 1, 2) =
+          contacts.tangent_jacobian.middleRows(2 * i, 2);
+      rhs(o) = normal_rhs(nb + i);
+      rhs.segment<2>(o + 1) = -jacobian.middleRows(o + 1, 2) * v;
+      friction(i) = contacts.contacts[i].friction;
+    }
+    auto result = solve(jacobian, rhs, nb, friction);
+    const Eigen::VectorXd full = result.impulses;
+    result.impulses.resize(nb + nc);
+    result.impulses.head(nb) = full.head(nb);
+    result.tangent_impulses.resize(3, nc);
+    for (int i = 0; i < nc; ++i) {
+      result.impulses(nb + i) = full(nb + 3 * i);
+      result.tangent_impulses.col(i) =
+          contacts.frames[i].rightCols<2>() * full.segment<2>(nb + 3 * i + 1);
+    }
+    return result;
+  }
+
+  static ContactReport contact_report(const System &constraints,
+                                      const Solution &solution) {
+    const auto &c = solution.contact;
+    return {constraints.contacts.contacts,
+            solution.impulses.tail(constraints.contacts.gaps.size()),
+            c.iterations,
+            c.primal_error,
+            c.dual_error,
+            c.complementarity_error,
+            solution.tangent_impulses.cols()
+                ? solution.tangent_impulses
+                : Eigen::Matrix<double, 3, Eigen::Dynamic>::Zero(
+                      3, constraints.contacts.gaps.size()),
+            c.friction_error};
+  }
 
   Eigen::MatrixXd inverse_mass_times(const Eigen::MatrixXd &rhs) const {
     Eigen::MatrixXd out(rhs.rows(), rhs.cols());
@@ -105,10 +218,15 @@ private:
    *  For consistent rows, delta minimizes 0.5*delta^T*M*delta subject to
    *  J*delta = rhs. M uses body-frame inertia and world-frame COM mass blocks.
    *  Diagonal scaling and rank-revealing decomposition handle redundant rows;
-   *  incompatible rows produce a least-squares result checked by assembly. */
-  Solution solve(const Eigen::MatrixXd &j, const Eigen::VectorXd &rhs) const {
+   *  incompatible rows produce a least-squares result checked by assembly.
+   *  Normal-only rows use a nonnegative QP. Friction blocks use circular-cone
+   *  ADMM with the selected Coulomb or convex law. Bilateral rank remains a
+   *  separate diagnostic. */
+  Solution solve(const Eigen::MatrixXd &j, const Eigen::VectorXd &rhs,
+                 int bilateral_rows,
+                 const Eigen::VectorXd &friction = {}) const {
     if (j.rows() == 0) {
-      return {Eigen::VectorXd::Zero(model_.nv), Eigen::VectorXd{}, 0};
+      return {Eigen::VectorXd::Zero(model_.nv), Eigen::VectorXd{}, 0, {}};
     }
     const Eigen::MatrixXd response = inverse_mass_times(j.transpose());
     const Eigen::MatrixXd w = j * response;
@@ -120,36 +238,60 @@ private:
         scale.asDiagonal() * w * scale.asDiagonal();
     Eigen::CompleteOrthogonalDecomposition<Eigen::MatrixXd> decomposition;
     decomposition.setThreshold(options_.rank_threshold);
-    decomposition.compute(normalized);
-    const Eigen::VectorXd p =
-        scale.asDiagonal() * decomposition.solve(scale.asDiagonal() * rhs);
+    if (bilateral_rows > 0) {
+      decomposition.compute(
+          normalized.topLeftCorner(bilateral_rows, bilateral_rows));
+    }
+    ImpulseSolution contact;
+    Eigen::VectorXd p;
+    if (bilateral_rows < j.rows()) {
+      contact = solve_contact_admm(w, rhs, bilateral_rows, options_, friction);
+      p = contact.impulses;
+    } else {
+      p = scale.asDiagonal() * decomposition.solve(scale.asDiagonal() * rhs);
+    }
     const Eigen::VectorXd delta = response * p;
     if (!delta.allFinite() || !p.allFinite()) {
       throw std::runtime_error("Nonfinite constraint solve");
     }
-    return {delta, p, static_cast<int>(decomposition.rank())};
+    return {delta, p,
+            bilateral_rows ? static_cast<int>(decomposition.rank()) : 0,
+            contact};
   }
 
-  double error(const Constraints &c) const {
-    return std::max(c.position_error() / options_.position_tolerance,
-                    c.orientation_error() / options_.orientation_tolerance);
+  double error(const System &c) const {
+    return std::max(
+        {c.joints.position_error() / options_.position_tolerance,
+         c.joints.orientation_error() / options_.orientation_tolerance,
+         c.contacts.penetration() / options_.position_tolerance});
   }
 
-  /** Assemble nonlinear joint constraints with repeated mass-weighted solves
-   *  J*delta = -residual, quaternion retraction, and backtracking for descent.
-   *  Once poses converge, project velocities onto J*v = 0 at the final poses.
+  /** Assemble joint equalities and contact gap inequalities with repeated
+   *  mass-weighted corrections, quaternion retraction, and backtracking.
+   *  Resolve penetrating impact velocities before pose correction can move
+   *  contacts outside the query margin. Re-query geometry at trial poses,
+   *  then project velocities jointly at the final configuration.
    *  This is a local feasibility solve, not a globally nearest-pose optimizer;
    *  inconsistent geometry or a poor initial guess can prevent convergence. */
-  StepReport assemble(State &state) const {
+  StepReport assemble(State &state, const ContactCallback &callback = {},
+                      double dt = 0) const {
     StepReport report;
-    auto constraints = assemble_constraints(model_, state);
+    auto constraints = system(state, callback);
+    if (constraints.contacts.penetration() > options_.position_tolerance) {
+      Eigen::VectorXd incoming = velocities(model_, state);
+      const auto impact = velocity_solve(constraints, incoming, dt);
+      incoming += impact.delta;
+      set_velocities(model_, state, incoming);
+      report.impact_impulses = impact.impulses.head(constraints.joint_rows());
+      report.contact_impact = contact_report(constraints, impact);
+    }
     for (; error(constraints) > 1; ++report.projection_iterations) {
       if (report.projection_iterations >= options_.max_projection_iterations) {
         throw std::runtime_error("Position projection did not converge; "
                                  "inspect linkage geometry and singularities");
       }
-      const auto correction =
-          solve(constraints.jacobian, -constraints.residual);
+      const auto correction = solve(constraints.jacobian, -constraints.residual,
+                                    constraints.joint_rows());
       double alpha = 1;
       for (const auto &body : model_.bodies) {
         if (!body.dynamic()) {
@@ -169,8 +311,8 @@ private:
       bool accepted = false;
       for (int attempt = 0; attempt < 16; ++attempt, alpha *= .5) {
         State candidate = state;
-        retract(model_, candidate, alpha * correction.delta);
-        auto trial = assemble_constraints(model_, candidate);
+        correct_poses(model_, candidate, alpha * correction.delta);
+        auto trial = system(candidate, callback);
         if (error(trial) < error(constraints)) {
           state = std::move(candidate);
           constraints = std::move(trial);
@@ -183,11 +325,20 @@ private:
             "Position projection stalled; constraints may be inconsistent");
       }
     }
+    constraints = system(state, callback, dt == 0);
     Eigen::VectorXd v = velocities(model_, state);
-    const auto correction =
-        solve(constraints.jacobian, -constraints.jacobian * v);
+    const auto correction = velocity_solve(constraints, v, dt);
     v += correction.delta;
-    const Eigen::VectorXd residual = constraints.jacobian * v;
+    const Eigen::VectorXd residual = constraints.joints.jacobian * v;
+    const Eigen::VectorXd contact_residual =
+        -velocity_rhs(constraints, v, dt)
+             .tail(constraints.contacts.gaps.size());
+    report.contact_velocity_error =
+        contact_residual.size() ? std::max(0., -contact_residual.minCoeff())
+                                : 0.;
+    if (report.contact_velocity_error > options_.velocity_tolerance) {
+      throw std::runtime_error("Contact velocity projection did not converge");
+    }
     report.velocity_error =
         residual.size() ? residual.lpNorm<Eigen::Infinity>() : 0;
     if (report.velocity_error > options_.velocity_tolerance) {
@@ -195,13 +346,17 @@ private:
     }
     set_velocities(model_, state, v);
     report.rank = correction.rank;
-    report.constraint_rows = static_cast<int>(constraints.residual.size());
-    report.position_error = constraints.position_error();
-    report.orientation_error = constraints.orientation_error();
-    report.projection_impulses = correction.impulses;
+    report.constraint_rows = constraints.joint_rows();
+    report.position_error = constraints.joints.position_error();
+    report.orientation_error = constraints.joints.orientation_error();
+    report.projection_impulses =
+        correction.impulses.head(constraints.joint_rows());
+    report.penetration_error = constraints.contacts.penetration();
+    report.contact_projection = contact_report(constraints, correction);
     return report;
   }
 
+  ContactCallback contact_callback_;
   Model model_;
   State state_;
   SolverOptions options_;

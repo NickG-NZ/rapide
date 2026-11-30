@@ -141,3 +141,8 @@ rg --files -0 rapide examples test -g '*.hpp' -g '*.cpp' | xargs -0 clang-format
 
 Viewer integration tests and other workflow details are in
 [`docs/development.md`](docs/development.md) and [`docs/examples.md`](docs/examples.md).
+
+Hard-contact friction supports a circular Coulomb cone by default when a nonzero
+coefficient is supplied. `SolverOptions::friction_model` can explicitly select
+`FrictionModel::ConvexCone` instead. See the
+[friction formulation and diagnostics](rapide/maximal/README.md#circular-coulomb-friction-and-the-convex-alternative).
