@@ -35,11 +35,15 @@ inline Vec3 project_friction_cone(const Vec3 &value, double mu) {
  *  scalar normal rows; otherwise contact blocks are n,t1,t2. Coulomb updates
  *  the de Saxce correction from the dual iterate; ConvexCone omits it. Uniform
  *  scaling within each block preserves its circular cone. Proximal/penalty
- *  shifts are algorithmic and do not add physical compliance. */
-inline ImpulseSolution
-solve_contact_admm(const Eigen::MatrixXd &w, const Eigen::VectorXd &rhs,
-                   int bilateral_rows, const SolverOptions &options,
-                   const Eigen::VectorXd &friction = {}) {
+ *  shifts are algorithmic and do not add physical compliance. An optional
+ *  multiplier tolerance separates force/impulse splitting error from the
+ *  geometric residual tolerance; negative preserves the original criterion. */
+inline ImpulseSolution solve_contact_admm(const Eigen::MatrixXd &w,
+                                          const Eigen::VectorXd &rhs,
+                                          int bilateral_rows,
+                                          const SolverOptions &options,
+                                          const Eigen::VectorXd &friction = {},
+                                          double multiplier_tolerance = -1) {
   const int rows = static_cast<int>(rhs.size());
   Eigen::VectorXd scale(rows);
   for (int i = 0; i < rows; ++i) {
@@ -143,8 +147,10 @@ solve_contact_admm(const Eigen::MatrixXd &w, const Eigen::VectorXd &rhs,
                          .1 * std::min({options.position_tolerance,
                                         options.orientation_tolerance,
                                         options.velocity_tolerance}));
-    if (result.primal_error <= tolerance && result.dual_error <= tolerance &&
-        feasibility <= tolerance && result.complementarity_error <= tolerance &&
+    if (result.primal_error <=
+            (multiplier_tolerance < 0 ? tolerance : multiplier_tolerance) &&
+        result.dual_error <= tolerance && feasibility <= tolerance &&
+        result.complementarity_error <= tolerance &&
         result.friction_error <= tolerance) {
       return result;
     }

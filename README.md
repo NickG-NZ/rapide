@@ -31,10 +31,18 @@ simulate motion, suspension response and tire dynamics, then replay the results 
   for suspension, passive mechanisms and driven motion.
 - **Tire dynamics.** Compliant elliptic-torus tires with independent longitudinal and lateral
   slip responses, limited by a shared friction circle.
+- **Cross-section loop tire.** An experimental 3D surface model with lateral
+  deformation and sidewall bulging; see [model and examples](docs/loop-tire.md).
+- A [3D full-suspension bicycle stair demo](docs/loop-tire.md#full-suspension-bicycle-descending-stairs)
+  with a four-bar rear linkage, telescopic fork, and lateral balancing force.
+  [Watch the demo](docs/media/suspension-stairs.mp4).
 - **Simulation diagnostics.** Joint and contact impulses, constraint residuals and numerical rank
   for inspecting loads, joint closure and redundant constraints.
 - **Record and replay.** Export simulations for browser playback, including tire deformation,
   using [Meshcat](https://github.com/meshcat-dev/meshcat).
+
+The earlier 2D ring-tire prototype is preserved in [the archive](archive/ring_tire),
+with an optional build for reproducing its experiments.
 
 ## Quick look
 

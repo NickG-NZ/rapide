@@ -1,0 +1,22 @@
+# Kept buildable for historical comparisons; excluded from the normal build.
+add_library(rapide_archived_ring INTERFACE)
+target_include_directories(rapide_archived_ring INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(rapide_archived_ring INTERFACE rapide)
+
+if(RAPIDE_WITH_COAL)
+    add_executable(ring_tire_rollout examples/ring_tire_rollout.cpp)
+    target_link_libraries(ring_tire_rollout PRIVATE rapide_archived_ring rapide_collision)
+    target_compile_options(ring_tire_rollout PRIVATE -Wall -Wextra)
+    set_target_properties(ring_tire_rollout PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+endif()
+
+if(BUILD_TESTING)
+    add_executable(test_ring_tire test/test_ring_tire.cpp)
+    target_link_libraries(test_ring_tire PRIVATE rapide_archived_ring Catch2::Catch2WithMain)
+    add_test(NAME archived_ring_tire COMMAND test_ring_tire)
+    if(RAPIDE_WITH_COAL)
+        add_executable(test_ring_terrain test/test_ring_terrain.cpp)
+        target_link_libraries(test_ring_terrain PRIVATE rapide_archived_ring rapide_collision Catch2::Catch2WithMain)
+        add_test(NAME archived_ring_terrain COMMAND test_ring_terrain)
+    endif()
+endif()
