@@ -30,19 +30,12 @@ simulate motion, suspension response and tire dynamics, then replay the results 
 - **Springs and actuation.** Point spring-dampers, joint springs, applied forces and joint torques
   for suspension, passive mechanisms and driven motion.
 - **Tire dynamics.** Compliant elliptic-torus tires with independent longitudinal and lateral
-  slip responses, limited by a shared friction circle.
-- **Cross-section loop tire.** An experimental 3D surface model with lateral
-  deformation and sidewall bulging; see [model and examples](docs/loop-tire.md).
-- A [3D full-suspension bicycle stair demo](docs/loop-tire.md#full-suspension-bicycle-descending-stairs)
-  with a four-bar rear linkage, telescopic fork, and lateral balancing force.
-  [Watch the demo](docs/media/suspension-stairs.mp4).
+  slip responses, limited by a shared friction circle, plus an experimental 3D cross-section
+  loop model with lateral deformation and sidewall bulging; see [model and examples](docs/loop-tire.md).
 - **Simulation diagnostics.** Joint and contact impulses, constraint residuals and numerical rank
   for inspecting loads, joint closure and redundant constraints.
 - **Record and replay.** Export simulations for browser playback, including tire deformation,
   using [Meshcat](https://github.com/meshcat-dev/meshcat).
-
-The earlier 2D ring-tire prototype is preserved in [the archive](archive/ring_tire),
-with an optional build for reproducing its experiments.
 
 ## Quick look
 
@@ -102,35 +95,31 @@ collision.
 
 ## Getting started
 
-**Prerequisites:** a C++20 compiler, CMake 3.23+, Ninja and Python 3. Native dependencies
+**Prerequisites:** a C++20 compiler and [uv](https://docs.astral.sh/uv/getting-started/installation/). Native dependencies
 (Eigen 3.4, Coal 3.0, Catch2 3.8) are pinned in `conan.lock` and installed by Conan 2.
 
 ```bash
 git clone git@github.com:NickG-NZ/rapide.git
 cd rapide
 
-python3 -m venv .venv && source .venv/bin/activate
-python -m pip install -r tools/requirements-build.txt
-conan profile detect
+uv sync --locked
+uv run --locked conan profile detect
 
-conan install . -pr:h=conan/profiles/release -pr:b=default --build=missing
-cmake --preset conan-release
-cmake --build --preset conan-release -j 2
-ctest --preset conan-release --output-on-failure
+uv run --locked conan install . -pr:h=conan/profiles/release -pr:b=default --build=missing
+uv run --locked cmake --preset conan-release
+uv run --locked cmake --build --preset conan-release -j 2
+uv run --locked ctest --preset conan-release --output-on-failure
 ```
 
-The first `conan install` can take several minutes. Debug builds, build options and lockfile
+The first `uv run --locked conan install` can take several minutes. Debug builds, build options and lockfile
 updates are covered in [`docs/development.md`](docs/development.md).
 
 **Run a rollout and watch it.** Drop a two-wheel bike with rear suspension onto the ground, then
 open the recording in the browser:
 
 ```bash
-python3 -m venv tools/viewer/.venv
-tools/viewer/.venv/bin/python -m pip install -r tools/viewer/requirements.txt
-
 ./build/Release/bike_rollout --record /tmp/bike.json > /tmp/bike.csv
-tools/viewer/.venv/bin/python tools/viewer/view_recording.py \
+uv run --locked --group viewer python tools/viewer/view_recording.py \
   --recording /tmp/bike.json --html /tmp/bike.html --open
 ```
 
@@ -141,7 +130,7 @@ contains.
 ## Development
 
 ```bash
-ctest --preset conan-release --output-on-failure        # C++ tests
+uv run --locked ctest --preset conan-release --output-on-failure        # C++ tests
 
 # Format (clang-format 15+, requires ripgrep)
 rg --files -0 rapide examples test -g '*.hpp' -g '*.cpp' | xargs -0 clang-format -i

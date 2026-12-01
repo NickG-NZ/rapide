@@ -9,10 +9,12 @@ It does not impose a single-thread restriction on the eventual implementation.
 
 Run
 ---
-Create a separate Python environment, install requirements.txt, then run:
+Create a separate environment with uv, install requirements.txt, then run:
 
-    python experiments/collision/compare.py --frames 300
-    python experiments/collision/render_models.py
+    uv venv /tmp/rapide-collision-venv
+    uv pip install --python /tmp/rapide-collision-venv/bin/python -r experiments/collision/requirements.txt
+    /tmp/rapide-collision-venv/bin/python experiments/collision/compare.py --frames 300
+    /tmp/rapide-collision-venv/bin/python experiments/collision/render_models.py
 
 Results are written to experiments/collision/results.json. Timings include the
 Python API costs indicated below; they are not a native C++ throughput ranking.
@@ -28,7 +30,7 @@ was replaced with
     #if (defined(MACOS) || defined(TARGET_OS_MAC)) && !defined(__APPLE__)
 to avoid redefining fdopen for modern macOS. This is the bundled compression
 library's classic-Mac compatibility branch, not collision code. The patched
-source is in /tmp/rapide-collision-downloads/pybullet-3.2.7. Build with pip install
+source is in /tmp/rapide-collision-downloads/pybullet-3.2.7. Build with uv pip install --python /tmp/rapide-collision-venv/bin/python
 on that directory. The initial unsuccessful build logs are also under /tmp.
 
 Models and provenance

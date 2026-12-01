@@ -131,7 +131,7 @@ coefficients.
 The mass matrix in these coordinates is
 
 $$
-M=\operatorname{blockdiag}(I_1,m_1\mathbf{1}_3,\ldots,I_N,m_N\mathbf{1}_3).
+M=\mathrm{blockdiag}(I_1,m_1\mathbf{1}_3,\ldots,I_N,m_N\mathbf{1}_3).
 $$
 
 Mixed frames are valid because **every Jacobian column and mass block uses the same
@@ -153,7 +153,7 @@ $$
 Here $J$ is the derivative with respect to the six-component body pose increments:
 
 $$
-\phi(\operatorname{retract}(x,q,\delta))
+\phi(\mathrm{retract}(x,q,\delta))
 =\phi(x,q)+J\delta+O(\|\delta\|^2).
 $$
 
@@ -177,7 +177,7 @@ If $F_a,F_b$ are the attachment rotations relative to each body, their world
 orientations are $Q_a=R_aF_a$ and $Q_b=R_bF_b$. Define the relative rotation vector
 
 $$
-e=\operatorname{Log}(Q_a^TQ_b).
+e=\mathrm{Log}(Q_a^TQ_b).
 $$
 
 `Log` is the principal SO(3) logarithm, represented as a three-component axis-angle
@@ -324,14 +324,14 @@ Use $u^+$ to advance each COM and orientation:
 
 $$
 x_i'=x_i+h v_i^+,\qquad
-q_i'=\operatorname{normalize}\left(q_i\otimes
-\operatorname{Exp}_q(h\omega_i^+)\right).
+q_i'=\mathrm{normalize}\left(q_i\otimes
+\mathrm{Exp}_q(h\omega_i^+)\right).
 $$
 
 For a rotation vector $\theta$, the increment quaternion is
 
 $$
-\operatorname{Exp}_q(\theta)=
+\mathrm{Exp}_q(\theta)=
 \left(\cos\frac{\|\theta\|}{2},\;
 \frac{\sin(\|\theta\|/2)}{\|\theta\|}\theta\right),
 $$
@@ -360,8 +360,8 @@ For a candidate step fraction $\alpha$, apply
 
 $$
 x_i^{\mathrm{trial}}=x_i+\alpha\delta x_i,\qquad
-q_i^{\mathrm{trial}}=\operatorname{normalize}\left(
-q_i\otimes\operatorname{Exp}_q(\alpha\delta\theta_i)\right).
+q_i^{\mathrm{trial}}=\mathrm{normalize}\left(
+q_i\otimes\mathrm{Exp}_q(\alpha\delta\theta_i)\right).
 $$
 
 The initial fraction is the minimum of 1 and the per-body rotation/translation

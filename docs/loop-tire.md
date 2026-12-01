@@ -96,15 +96,15 @@ force callback that could be evaluated multiple times per accepted timestep.
 ## Examples and export
 
 ```bash
-cmake --build --preset conan-release --target loop_tire_demo
+uv run --locked cmake --build --preset conan-release --target loop_tire_demo
 mkdir -p build/loop-examples
 ./build/Release/loop_tire_demo edge > build/loop-examples/edge.json
 ./build/Release/loop_tire_demo ridge > build/loop-examples/ridge.json
 
 # Requires Pillow and ffmpeg.
-python tools/viewer/render_loop_tire.py build/loop-examples/edge.json \
+uv run --locked --group viewer python tools/viewer/render_loop_tire.py build/loop-examples/edge.json \
   --output build/loop-examples/edge.mp4
-python tools/viewer/render_loop_tire.py build/loop-examples/ridge.json \
+uv run --locked --group viewer python tools/viewer/render_loop_tire.py build/loop-examples/ridge.json \
   --output build/loop-examples/ridge.mp4
 ```
 
@@ -142,7 +142,7 @@ The controlled examples accept a sample rate. A separate free-wheel example
 runs a 12 kg wheel for two seconds and writes CSV diagnostics:
 
 ```bash
-cmake --build --preset conan-release --target loop_tire_demo loop_tire_drop
+uv run --locked cmake --build --preset conan-release --target loop_tire_demo loop_tire_drop
 ./build/Release/loop_tire_demo edge 100 > build/loop-examples/edge-100hz.json
 ./build/Release/loop_tire_demo ridge 100 > build/loop-examples/ridge-100hz.json
 ./build/Release/loop_tire_drop 1000 > build/loop-examples/drop-1000hz.csv
@@ -250,11 +250,11 @@ independent-wheel implicit helper to a jointed bicycle. Offline runtime is
 preferred over taking a coarser step or approximating the joint mass response.
 
 ```bash
-cmake --build --preset conan-release --target suspension_stairs
+uv run --locked cmake --build --preset conan-release --target suspension_stairs
 mkdir -p build/suspension-stairs
 ./build/Release/suspension_stairs 2000 6 \
   > build/suspension-stairs/recording.json
-.venv/bin/python tools/viewer/render_suspension_stairs.py \
+uv run --locked --group viewer python tools/viewer/render_suspension_stairs.py \
   build/suspension-stairs/recording.json \
   --output build/suspension-stairs/stair-descent.mp4
 ```

@@ -55,7 +55,7 @@ The example uses a 1 ms timestep; stiffness and mass constrain explicit integrat
 
 ```bash
 ./build/Release/wheel_rollout --camber 0.35 --record /tmp/wheel.json > /tmp/wheel.csv
-tools/viewer/.venv/bin/python tools/viewer/view_recording.py \
+uv run --locked --group viewer python tools/viewer/view_recording.py \
   --recording /tmp/wheel.json --html /tmp/wheel.html --open
 ```
 
@@ -98,7 +98,7 @@ longitudinal and lateral slip stiffness. All six body motions remain active.
 
 ```bash
 ./build/Release/bike_rollout --record /tmp/bike.json > /tmp/bike.csv
-tools/viewer/.venv/bin/python tools/viewer/view_recording.py \
+uv run --locked --group viewer python tools/viewer/view_recording.py \
   --recording /tmp/bike.json --html /tmp/bike.html --open
 ```
 
@@ -118,9 +118,7 @@ The optional Python viewer displays the C++ solver's recorded body poses. Meshca
 provides the browser UI and timeline; Python is not used to simulate the linkage.
 
 ```bash
-python3 -m venv tools/viewer/.venv
-tools/viewer/.venv/bin/python -m pip install -r tools/viewer/requirements.txt
-tools/viewer/.venv/bin/python tools/viewer/view_recording.py \
+uv run --locked --group viewer python tools/viewer/view_recording.py \
   --executable ./build/Release/four_bar_rollout --open
 ```
 
@@ -134,7 +132,7 @@ To keep a recording and create a standalone HTML viewer:
 
 ```bash
 ./build/Release/four_bar_rollout --record /tmp/four_bar.json > /tmp/four_bar.csv
-tools/viewer/.venv/bin/python tools/viewer/view_recording.py \
+uv run --locked --group viewer python tools/viewer/view_recording.py \
   --recording /tmp/four_bar.json --html /tmp/four_bar.html --export-only
 ```
 
@@ -154,7 +152,7 @@ Run the viewer integration checks after building the example:
 ```bash
 RAPIDE_FOUR_BAR_EXECUTABLE=./build/Release/four_bar_rollout \
 RAPIDE_WHEEL_EXECUTABLE=./build/Release/wheel_rollout \
-  tools/viewer/.venv/bin/python -m unittest discover -s tools/viewer -p 'test_*.py'
+  uv run --locked --group viewer python -m unittest discover -s tools/viewer -p 'test_*.py'
 ```
 
 ## Compound T: drop and horizontal push

@@ -12,17 +12,17 @@ options; `conan.lock` fixes the resolved dependency versions and recipe revision
 including transitive dependencies. Coal's Python bindings, OctoMap, and Qhull are
 not needed by the current adapter and are disabled. Assimp's unused 3MF exporter
 is also disabled, avoiding its kuba-zip dependency with a failing source checksum.
-Viewer Python dependencies remain separate in `tools/viewer/requirements.txt`.
+Python tooling is declared in `pyproject.toml` and pinned in `uv.lock`. The default
+`build` group contains Conan, CMake, and Ninja; the optional `viewer` group contains
+Meshcat, NumPy, and Pillow. uv uses the Python version in `.python-version`.
 
 ## Building
 
-Install the build tools in a local environment and detect your compiler once:
+Install uv, then sync the build tools and detect your compiler once:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r tools/requirements-build.txt
-conan profile detect
+uv sync --locked
+uv run --locked conan profile detect
 ```
 
 Inspect the detected profile before building. The repository's release/debug
@@ -31,10 +31,10 @@ On this Mac, the compiler is Apple Clang 17 targeting ARM64. Linux users should
 use their own detected compiler profile rather than copying the Mac settings.
 
 ```bash
-conan install . -pr:h=conan/profiles/release -pr:b=default --build=missing
-cmake --preset conan-release
-cmake --build --preset conan-release -j 2
-ctest --preset conan-release --output-on-failure
+uv run --locked conan install . -pr:h=conan/profiles/release -pr:b=default --build=missing
+uv run --locked cmake --preset conan-release
+uv run --locked cmake --build --preset conan-release -j 2
+uv run --locked ctest --preset conan-release --output-on-failure
 ```
 
 Conan automatically reads `conan.lock`, downloads compatible binaries when
@@ -47,7 +47,7 @@ from the previous dependency setup.
 
 For Debug, use `conan/profiles/debug` and the `conan-debug` presets. To omit
 collision support or tests, add `-o '&:with_coal=False'` or
-`-o '&:with_tests=False'` to `conan install`; these options also configure CMake.
+`-o '&:with_tests=False'` to `uv run --locked conan install`; these options also configure CMake.
 Tests are enabled by default and require Catch2 rather than silently skipping it.
 
 Coal remains a shared library. Development builds use the Conan cache at runtime;
@@ -57,11 +57,20 @@ shared-library dependencies separately.
 To deliberately refresh the dependency lock after editing the manifest:
 
 ```bash
-conan lock create . -pr:h=conan/profiles/release -pr:b=default --lockfile="" --lockfile-out=conan.lock
+uv run --locked conan lock create . -pr:h=conan/profiles/release -pr:b=default --lockfile="" --lockfile-out=conan.lock
 ```
 
 Review the lockfile change and repeat the build/tests. A lockfile fixes dependency
 recipes, not the local compiler or SDK; those remain part of the build environment.
+
+## Python tooling
+
+Run viewer scripts with `uv run --locked --group viewer python ...`; no environment
+activation is needed. To change dependencies, use `uv add --group build PACKAGE`
+or `uv add --group viewer PACKAGE` and commit both `pyproject.toml` and `uv.lock`.
+Use `uv lock --upgrade` to deliberately refresh Python dependency versions.
+The collision-library experiment keeps its separate requirements and environment
+because it needs an independently patched PyBullet build.
 
 ## C++ formatting
 

@@ -8,9 +8,9 @@ The archived model is excluded from normal builds and tests.
 To reproduce its experiments from the repository root:
 
 ```sh
-cmake --preset conan-release -DRAPIDE_BUILD_ARCHIVED_RING_TIRE=ON
-cmake --build --preset conan-release --target ring_tire_rollout test_ring_tire test_ring_terrain
-ctest --preset conan-release -R '^archived_ring_' --output-on-failure
+uv run --locked cmake --preset conan-release -DRAPIDE_BUILD_ARCHIVED_RING_TIRE=ON
+uv run --locked cmake --build --preset conan-release --target ring_tire_rollout test_ring_tire test_ring_terrain
+uv run --locked ctest --preset conan-release -R '^archived_ring_' --output-on-failure
 ```
 
 The opt-in target supplies this directory as an include root, preserving the

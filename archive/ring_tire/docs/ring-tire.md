@@ -119,7 +119,7 @@ point convention. `offset` supports a frozen collision-skin offset.
 Build with Coal enabled, then run:
 
 ```bash
-cmake --build --preset conan-release --target ring_tire_rollout
+uv run --locked cmake --build --preset conan-release --target ring_tire_rollout
 mkdir -p build/ring-examples
 ./build/Release/ring_tire_rollout drop > build/ring-examples/drop.csv
 ./build/Release/ring_tire_rollout step > build/ring-examples/step.csv
@@ -135,8 +135,7 @@ vertices, forces, compression, geometry-iteration count, and residual penetratio
 An optional side-view video renderer uses Pillow and ffmpeg:
 
 ```bash
-python -m pip install Pillow
-python archive/ring_tire/tools/viewer/render_ring_rollout.py build/ring-examples/stairs.csv \
+uv run --locked --group viewer python archive/ring_tire/tools/viewer/render_ring_rollout.py build/ring-examples/stairs.csv \
   --scene stairs --output build/ring-examples/stairs.mp4
 ```
 
