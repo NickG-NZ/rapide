@@ -164,7 +164,7 @@ inflation, retain Coal's ordinary contact output. There is no persistent manifol
 matching or warm start. `World::contacts` continues returning the raw Coal
 contacts for the penalty-force path, preserving its per-contact stiffness.
 
-See the [hard-contact derivation](../rapide/maximal/README.md#8-frictionless-hard-contact)
+See the [hard-contact derivation](../rapide/maximal/README.md#8-hard-contact)
 and [Coulomb friction formulation](../rapide/maximal/README.md#circular-coulomb-friction-and-the-convex-alternative)
 for equations, diagnostics, defaults, and usage examples.
 

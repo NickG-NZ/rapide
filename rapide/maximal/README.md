@@ -273,33 +273,33 @@ The cross product is the gyroscopic term in body coordinates. The predicted
 velocities are
 
 $$
-\omega_i^*=\omega_i+h\dot\omega_i,\qquad
-v_i^*=v_i+h\dot v_i.
+\omega_i^{\ast}=\omega_i+h\dot\omega_i,\qquad
+v_i^{\ast}=v_i+h\dot v_i.
 $$
 
-Stack these into $u^*$. Forces are evaluated from the start-of-step state. There is
+Stack these into $u^{\ast}$. Forces are evaluated from the start-of-step state. There is
 no implicit spring-force iteration, so stiff springs and penalty contacts still
 require an appropriately small timestep.
 
 ## 5. Solve joint impulses
 
-At the current configuration, seek the smallest mass-weighted change to $u^*$ that
+At the current configuration, seek the smallest mass-weighted change to $u^{\ast}$ that
 satisfies the velocity constraints:
 
 $$
 \min_{\Delta u}\ \frac12\Delta u^TM\Delta u
-\quad\text{subject to}\quad J(u^*+\Delta u)=0.
+\quad\text{subject to}\quad J(u^{\ast}+\Delta u)=0.
 $$
 
 Using a multiplier $p$ with the sign convention
 $M\Delta u=J^Tp$ gives
 
 $$
-W p=-Ju^*,\qquad W=JM^{-1}J^T,
+W p=-Ju^{\ast},\qquad W=JM^{-1}J^T,
 $$
 
 $$
-\Delta u=M^{-1}J^Tp,\qquad u^+=u^*+\Delta u.
+\Delta u=M^{-1}J^Tp,\qquad u^{+}=u^{\ast}+\Delta u.
 $$
 
 $J^Tp$ is the generalized body impulse. The multiplier components correspond to
@@ -341,12 +341,12 @@ configurations can change the rank.
 
 ## 6. Integrate poses
 
-Use $u^+$ to advance each COM and orientation:
+Use $u^{+}$ to advance each COM and orientation:
 
 $$
-x_i'=x_i+h v_i^+,\qquad
+x_i'=x_i+h v_i^{+},\qquad
 q_i'=\mathrm{normalize}\left(q_i\otimes
-\mathrm{Exp}_q(h\omega_i^+)\right).
+\mathrm{Exp}_q(h\omega_i^{+})\right).
 $$
 
 For a rotation vector $\theta$, the increment quaternion is
@@ -430,7 +430,7 @@ Require $\|Ju_{n+1}\|_\infty\le\varepsilon_v$. This single tolerance is applied
 numerically to all velocity rows, which mix translational and angular units.
 Only after this check and state validation does the backend commit the step.
 
-## 8. Frictionless hard contact
+## 8. Hard contact
 
 Hard contacts extend the bilateral formulation above with a nonnegative normal
 impulse per contact point. The derivation starts with the frictionless convex
@@ -451,8 +451,8 @@ $p=[p_b;p_n]$. Joint multipliers are unrestricted; contact impulses satisfy
 $p_n\ge0$. At a velocity solve, define
 
 $$
-b_b=-J_b u^*,\qquad
-b_n=-J_n u^*-\frac{\max(g-\varepsilon_x,0)}{h}.
+b_b=-J_b u^{\ast},\qquad
+b_n=-J_n u^{\ast}-\frac{\max(g-\varepsilon_x,0)}{h}.
 $$
 
 The positive-gap allowance lets nearby separated bodies approach the surface;
@@ -551,6 +551,87 @@ an entire thin obstacle between samples. There is no continuous collision detect
 The solver does not enforce restitution or joint limits.
 Tires and any deliberately compliant contacts continue to use their force models;
 do not register the same response as both a penalty contact and a hard contact.
+
+### Circular Coulomb friction and the convex alternative
+
+`HardContact::friction` is a finite, nonnegative coefficient, defaulting to zero.
+For a uniform pair coefficient, Coal accepts `world.hard_contacts(state, margin, mu)`.
+For heterogeneous contacts, assign each returned contact's coefficient in the callback.
+There is no material mixing policy or separate static/dynamic coefficient yet.
+
+Each frictional velocity solve stacks bilateral rows followed by contact blocks
+ordered normal, tangent 1, tangent 2. Tangents form an orthonormal world frame and
+both bodies use the same application point. Zero-friction contacts in a mixed
+solve have zero tangential impulse. Position correction still uses normal rows
+only; it does not create tangential position constraints.
+
+Let `u = W*p - rhs` be post-impulse contact velocity, including the existing normal
+gap allowance. The circular impulse cone is `K_mu = {p_n >= 0, |p_t| <= mu*p_n}`.
+The default `FrictionModel::Coulomb` solves the NCP
+
+```
+p in K_mu,  u + Gamma(u) in dual(K_mu),  dot(p, u + Gamma(u)) = 0
+Gamma(u) = (mu * norm(u_t), 0, 0)
+```
+
+This gives normal complementarity and maximum-dissipation stick/slip friction.
+`FrictionModel::ConvexCone` instead sets Gamma to zero and solves the associated
+convex quadratic program over the same circular cones. During sliding its normal
+velocity can be positive: the relaxation can produce artificial separation. It is
+an explicit alternative contact model, not a fallback that silently changes physics.
+
+Both modes use the same ADMM implementation. All three coordinates of each contact
+share a diagonal scale, preserving the circular cone. A small algorithmic proximal
+term (1e-6 in scaled coordinates) shifts the linear system and also contributes the
+previous unconstrained iterate to the right-hand side; it cancels at convergence
+and is not physical compliance. Coulomb mode updates the de Saxce term using the
+unscaled dual velocity estimate on every iteration. Convex mode omits that update.
+The existing residual-balanced penalty adaptation is shared by both modes.
+
+Stopping requires consensus, dual change, bilateral feasibility, dual-cone
+feasibility, complementarity, and the physical-coordinate cone natural-map residual
+`p - project_K(p - u - Gamma(u))` to meet tolerance. Frictional velocity
+solves use the minimum of `friction_tolerance` (default 1e-8) and
+`velocity_tolerance`; normal-only position solves retain `contact_tolerance`. The NCP has no general global
+convergence guarantee; exhausted iterations throw and do not commit the candidate
+state. Convex-mode convergence checks use its own law rather than Coulomb's law.
+The existing shared numerical tolerance still mixes physical units.
+
+```cpp
+SolverOptions options;
+options.friction_model = FrictionModel::Coulomb; // default
+// Select FrictionModel::ConvexCone explicitly to use the relaxation.
+Simulator sim(model, options);
+sim.set_contact_callback([&](const Model &, const State &state, double margin) {
+  return world.hard_contacts(state, margin, 0.4);
+});
+```
+
+`ContactReport::impulses` remains the normal-impulse vector. `tangent_impulses`
+contains one world-space tangential impulse on body B per column, aligned with
+`contacts`; it is zero for frictionless solves. `friction_error` reports the cone
+natural-map residual for the selected law. Add normal and tangential vectors when
+computing full contact wrenches. All three velocity-solve phases report them.
+There is no separate torsional or rolling-friction row; separated point contacts
+can nevertheless oppose yaw through their tangential forces.
+
+Tests cover analytic cone projection, the differing NCP/convex sliding solutions,
+coupled bilateral and mixed-coefficient blocks, no-contact-force separation,
+static loads, oblique sliding deceleration and stopping distance, inclined planes,
+spin damping, and transactional convergence failure. Frictionless regression tests
+exercise the original scalar solve.
+
+The de Saxce/proximal iteration follows the formulation in
+[Carpentier, Le Lidec, and Montaut, RSS 2024](https://roboticsproceedings.org/rss20/p108.pdf),
+Algorithm 1. Our penalty adaptation remains residual-based; this is not a complete
+port of Kamino's implementation or its spectral penalty policy.
+
+The offset T demo at mu=0.1 converges with the default 20,000-iteration budget in
+Coulomb mode. Convex mode requires a larger budget on this redundant patch; the
+complete two-second rollout was verified with 100,000 iterations allowed per
+solve. These are limits, not mandatory iteration counts. A convex formulation
+does not guarantee faster convergence for this implementation. There is no
+persistent warm start yet.
 
 ### API, diagnostics, and example
 
@@ -700,84 +781,3 @@ structure, and performance benchmarking remain future work.
 | [retract](state.hpp) | Pose increments and angular-velocity transport |
 | [Shared integration helpers](../integration/configuration.hpp) | Linear and quaternion updates |
 | [Maximal tests](../../test/test_maximal.cpp) | Loop closure, redundant constraints, Jacobians, projection, and failure behavior |
-
-## Circular Coulomb friction and the convex alternative
-
-`HardContact::friction` is a finite, nonnegative coefficient, defaulting to zero.
-For a uniform pair coefficient, Coal accepts `world.hard_contacts(state, margin, mu)`.
-For heterogeneous contacts, assign each returned contact's coefficient in the callback.
-There is no material mixing policy or separate static/dynamic coefficient yet.
-
-Each frictional velocity solve stacks bilateral rows followed by contact blocks
-ordered normal, tangent 1, tangent 2. Tangents form an orthonormal world frame and
-both bodies use the same application point. Zero-friction contacts in a mixed
-solve have zero tangential impulse. Position correction still uses normal rows
-only; it does not create tangential position constraints.
-
-Let `u = W*p - rhs` be post-impulse contact velocity, including the existing normal
-gap allowance. The circular impulse cone is `K_mu = {p_n >= 0, |p_t| <= mu*p_n}`.
-The default `FrictionModel::Coulomb` solves the NCP
-
-```
-p in K_mu,  u + Gamma(u) in dual(K_mu),  dot(p, u + Gamma(u)) = 0
-Gamma(u) = (mu * norm(u_t), 0, 0)
-```
-
-This gives normal complementarity and maximum-dissipation stick/slip friction.
-`FrictionModel::ConvexCone` instead sets Gamma to zero and solves the associated
-convex quadratic program over the same circular cones. During sliding its normal
-velocity can be positive: the relaxation can produce artificial separation. It is
-an explicit alternative contact model, not a fallback that silently changes physics.
-
-Both modes use the same ADMM implementation. All three coordinates of each contact
-share a diagonal scale, preserving the circular cone. A small algorithmic proximal
-term (1e-6 in scaled coordinates) shifts the linear system and also contributes the
-previous unconstrained iterate to the right-hand side; it cancels at convergence
-and is not physical compliance. Coulomb mode updates the de Saxce term using the
-unscaled dual velocity estimate on every iteration. Convex mode omits that update.
-The existing residual-balanced penalty adaptation is shared by both modes.
-
-Stopping requires consensus, dual change, bilateral feasibility, dual-cone
-feasibility, complementarity, and the physical-coordinate cone natural-map residual
-`p - project_K(p - u - Gamma(u))` to meet tolerance. Frictional velocity
-solves use the minimum of `friction_tolerance` (default 1e-8) and
-`velocity_tolerance`; normal-only position solves retain `contact_tolerance`. The NCP has no general global
-convergence guarantee; exhausted iterations throw and do not commit the candidate
-state. Convex-mode convergence checks use its own law rather than Coulomb's law.
-The existing shared numerical tolerance still mixes physical units.
-
-```cpp
-SolverOptions options;
-options.friction_model = FrictionModel::Coulomb; // default
-// Select FrictionModel::ConvexCone explicitly to use the relaxation.
-Simulator sim(model, options);
-sim.set_contact_callback([&](const Model &, const State &state, double margin) {
-  return world.hard_contacts(state, margin, 0.4);
-});
-```
-
-`ContactReport::impulses` remains the normal-impulse vector. `tangent_impulses`
-contains one world-space tangential impulse on body B per column, aligned with
-`contacts`; it is zero for frictionless solves. `friction_error` reports the cone
-natural-map residual for the selected law. Add normal and tangential vectors when
-computing full contact wrenches. All three velocity-solve phases report them.
-There is no separate torsional or rolling-friction row; separated point contacts
-can nevertheless oppose yaw through their tangential forces.
-
-Tests cover analytic cone projection, the differing NCP/convex sliding solutions,
-coupled bilateral and mixed-coefficient blocks, no-contact-force separation,
-static loads, oblique sliding deceleration and stopping distance, inclined planes,
-spin damping, and transactional convergence failure. Frictionless regression tests
-exercise the original scalar solve.
-
-The de Saxce/proximal iteration follows the formulation in
-[Carpentier, Le Lidec, and Montaut, RSS 2024](https://roboticsproceedings.org/rss20/p108.pdf),
-Algorithm 1. Our penalty adaptation remains residual-based; this is not a complete
-port of Kamino's implementation or its spectral penalty policy.
-
-The offset T demo at mu=0.1 converges with the default 20,000-iteration budget in
-Coulomb mode. Convex mode requires a larger budget on this redundant patch; the
-complete two-second rollout was verified with 100,000 iterations allowed per
-solve. These are limits, not mandatory iteration counts. A convex formulation
-does not guarantee faster convergence for this implementation. There is no
-persistent warm start yet.
