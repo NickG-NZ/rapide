@@ -1,0 +1,111 @@
+#pragma once
+#include "rapide/gpu/math.hpp"
+#include "rapide/model/forces.hpp"
+#include <limits>
+#include <span>
+
+namespace rapide::gpu::detail {
+inline std::size_t checked_product(std::size_t a, std::size_t b) {
+  if (b && a > std::numeric_limits<std::size_t>::max() / b) {
+    throw std::length_error("GPU batch size overflows addressable storage");
+  }
+  return a * b;
+}
+inline std::size_t batch_entries(const Model &model, std::size_t worlds) {
+  if (!worlds) {
+    throw std::invalid_argument("GPU batch must contain at least one world");
+  }
+  const auto count = checked_product(model.bodies.size(), worlds);
+  checked_product(checked_product(count, state_fields), sizeof(double));
+  return count;
+}
+inline Vector pack_vector(const Vec3 &v) { return {v.x(), v.y(), v.z()}; }
+inline Vec3 unpack_vector(Vector v) { return {v.x, v.y, v.z}; }
+inline PackedBodyState pack_body(const BodyState &s) {
+  return {pack_vector(s.pose.position),
+          {s.pose.orientation.w(), s.pose.orientation.x(),
+           s.pose.orientation.y(), s.pose.orientation.z()},
+          pack_vector(s.omega),
+          pack_vector(s.velocity)};
+}
+inline BodyState unpack_body(const PackedBodyState &s) {
+  return {{unpack_vector(s.position),
+           Eigen::Quaterniond{s.orientation.w, s.orientation.x, s.orientation.y,
+                              s.orientation.z}},
+          unpack_vector(s.omega),
+          unpack_vector(s.velocity)};
+}
+inline std::vector<BodyProperties> pack_model(const Model &model) {
+  model.validate();
+  if (!model.joints.empty()) {
+    throw std::invalid_argument("CUDA backend currently supports free bodies "
+                                "only; joints are not implemented");
+  }
+  std::vector<BodyProperties> out(model.bodies.size());
+  for (std::size_t i = 0; i < model.bodies.size(); ++i) {
+    const auto &body = model.bodies[i];
+    if (!body.dynamic()) {
+      continue;
+    }
+    out[i].inverse_mass = 1 / body.mass;
+    for (int row = 0; row < 3; ++row) {
+      for (int col = 0; col < 3; ++col) {
+        out[i].inertia.values[3 * row + col] = body.inertia(row, col);
+        out[i].inverse_inertia.values[3 * row + col] =
+            body.inverse_inertia(row, col);
+      }
+    }
+  }
+  return out;
+}
+inline std::vector<double> pack_states(const Model &model,
+                                       std::span<const State> states) {
+  const auto count = batch_entries(model, states.size());
+  std::vector<double> out(count * state_fields);
+  for (std::size_t world = 0; world < states.size(); ++world) {
+    model.validate_state(states[world]);
+    for (std::size_t body = 0; body < model.bodies.size(); ++body) {
+      store_state(out.data(), count, body * states.size() + world,
+                  pack_body(states[world].bodies[body]));
+    }
+  }
+  return out;
+}
+inline std::vector<State> unpack_states(const Model &model, std::size_t worlds,
+                                        std::span<const double> data) {
+  const auto count = batch_entries(model, worlds);
+  if (data.size() != count * state_fields) {
+    throw std::invalid_argument("GPU state buffer size does not match batch");
+  }
+  std::vector<State> states(worlds, model.initial_state);
+  for (std::size_t world = 0; world < worlds; ++world) {
+    for (std::size_t body = 0; body < model.bodies.size(); ++body) {
+      states[world].bodies[body] =
+          unpack_body(load_state(data.data(), count, body * worlds + world));
+    }
+    model.validate_state(states[world]);
+  }
+  return states;
+}
+inline std::vector<double> pack_forces(const Model &model,
+                                       std::span<const Forces> forces) {
+  const auto count = batch_entries(model, forces.size());
+  std::vector<double> out(count * force_fields);
+  for (std::size_t world = 0; world < forces.size(); ++world) {
+    if (forces[world].size() != model.bodies.size()) {
+      throw std::invalid_argument("Force count does not match model");
+    }
+    for (std::size_t body = 0; body < model.bodies.size(); ++body) {
+      const auto &f = forces[world][body];
+      if (!f.force.allFinite() || !f.torque.allFinite()) {
+        throw std::invalid_argument("Nonfinite force");
+      }
+      for (int axis = 0; axis < 3; ++axis) {
+        out[axis * count + body * forces.size() + world] = f.force(axis);
+        out[(axis + 3) * count + body * forces.size() + world] = f.torque(axis);
+      }
+    }
+  }
+  return out;
+}
+} // namespace rapide::gpu::detail

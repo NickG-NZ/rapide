@@ -63,6 +63,96 @@ uv run --locked conan lock create . -pr:h=conan/profiles/release -pr:b=default -
 Review the lockfile change and repeat the build/tests. A lockfile fixes dependency
 recipes, not the local compiler or SDK; those remain part of the build environment.
 
+## Optional CUDA backend
+
+CUDA support is opt-in and does not change the default CPU build. It requires
+Linux or Windows with an NVIDIA CUDA toolkit supporting C++20 and a compatible
+host compiler. Running the backend also requires an NVIDIA GPU and driver.
+Docker can supply the Linux build environment, but GPU execution still requires
+a GPU host with the NVIDIA Container Toolkit; a local macOS VM or container does
+not provide an NVIDIA device.
+
+After installing dependencies and configuring the native compiler profile as
+above, enable CUDA with:
+
+```bash
+uv run --locked cmake --preset conan-release -DRAPIDE_WITH_CUDA=ON
+uv run --locked cmake --build --preset conan-release --target gpu_batch_rollout test_cuda -j 2
+uv run --locked ctest --preset conan-release -L cuda --output-on-failure
+./build/Release/gpu_batch_rollout
+```
+
+CMake uses its detected CUDA compiler and default target architecture. Override
+`CMAKE_CUDA_COMPILER` or `CMAKE_CUDA_ARCHITECTURES` when targeting a particular
+installation or GPU. Enabling CUDA without a compiler is an explicit configuration
+error. Disable it again with `-DRAPIDE_WITH_CUDA=OFF`.
+
+Link applications against `rapide_cuda`, which also supplies the normal `rapide`
+headers and dependencies. `gpu_batch_rollout` runs 1,024 independent free-body
+worlds and prints their final positions. It is a functional example, not a
+performance benchmark.
+
+The always-enabled `gpu_packing` test checks buffer layout, validation, and the
+shared integration math against the CPU maximal backend. It does not execute
+CUDA. The optional `cuda` test checks actual GPU batches against CPU worlds,
+including a batch larger than one thread block, persistent forces, failed-step
+rollback, and the single-world adapter. It returns CTest's skip code 77 when no
+usable NVIDIA device is available; a skipped CUDA test is not GPU validation.
+
+## Batched GPU API
+
+The initial CUDA backend supports free rigid bodies and static bodies. It rejects
+models with joints, and the single-world adapter rejects hard-contact callbacks.
+There is no GPU collision pipeline, ADMM solve, or joint stabilization yet.
+
+```cpp
+#include "rapide/gpu/batch.hpp"
+
+rapide::gpu::BatchSimulator batch(model, 1024);
+std::vector<rapide::State> initial(1024, model.initial_state);
+batch.set_states(initial);
+
+// Each world has its own world-space forces and COM torques.
+std::vector<rapide::Forces> loads(1024, rapide::zero_forces(model));
+batch.set_forces(loads);
+for (int step = 0; step < 1000; ++step) {
+  batch.step(0.001); // Shared timestep and gravity, independent world states.
+}
+auto final_states = batch.states(); // Explicit device-to-host transfer.
+```
+
+All worlds share one immutable model, but poses, velocities, and applied loads
+are independent. Forces persist until `set_forces` replaces them. `set_states`
+replaces the full batch without resetting time or forces. State and force uploads
+validate the entire host batch before copying. The backend uses double precision
+and the same semi-implicit integration and angular-velocity transport as maximal.
+
+Body properties and field-major state/force arrays remain on the device. Worlds
+are contiguous within each body's field, so adjacent threads access adjacent
+world values. A step writes candidate states to a second device buffer and reads
+one scalar failure flag. If any world produces a nonfinite state, the batch and
+its time remain unchanged. Calls synchronize the instance's CUDA stream; this
+initial interface is not asynchronous and does not capture a CUDA graph. GPU
+runtime/device errors throw, and a device fault may require recreating the batch.
+Instances are not safe for concurrent calls. An optional constructor device index
+selects the GPU; operations restore the caller's previous active device.
+
+For integration with the existing single-world interface:
+
+```cpp
+#include "rapide/simulator.hpp"
+#include "rapide/gpu/backend.hpp"
+
+rapide::Simulator sim(model, std::make_unique<rapide::gpu::CudaBackend>());
+sim.step(0.001);
+```
+
+This adapter uploads loads and downloads state each step. Host force callbacks
+still execute on the CPU. Use `BatchSimulator` directly for batched work and
+explicit transfer control. Since there are no constraints in this initial
+backend, the adapter's constraint diagnostics are zero/empty and solver tuning
+options have no effect beyond validation.
+
 ## Python tooling
 
 Run viewer scripts with `uv run --locked --group viewer python ...`; no environment

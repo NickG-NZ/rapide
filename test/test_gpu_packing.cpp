@@ -1,0 +1,123 @@
+#include "rapide/gpu/backend.hpp"
+#include "rapide/gpu/packing.hpp"
+#include "rapide/maximal/backend.hpp"
+#include "test/gpu_fixture.hpp"
+#include <catch2/catch_test_macros.hpp>
+#include <limits>
+
+using namespace rapide;
+namespace packed = rapide::gpu::detail;
+
+TEST_CASE("GPU packing preserves world body and coordinate conventions") {
+  const auto model = test_gpu::model();
+  const auto states = test_gpu::states(model, 3);
+  const auto data = packed::pack_states(model, states);
+  const auto decoded = packed::unpack_states(model, 3, data);
+  const auto forces = test_gpu::forces(model, 3);
+  const auto force_data = packed::pack_forces(model, forces);
+  const auto properties = packed::pack_model(model);
+  const auto count = model.bodies.size() * 3;
+  for (std::size_t w = 0; w < 3; ++w) {
+    for (std::size_t b = 0; b < model.bodies.size(); ++b) {
+      const auto &actual = decoded[w].bodies[b];
+      const auto &expected = states[w].bodies[b];
+      REQUIRE((actual.pose.position - expected.pose.position).norm() == 0);
+      REQUIRE((actual.pose.orientation.coeffs() -
+               expected.pose.orientation.coeffs())
+                  .norm() == 0);
+      REQUIRE((actual.omega - expected.omega).norm() == 0);
+      REQUIRE((actual.velocity - expected.velocity).norm() == 0);
+      const auto force =
+          packed::load_force(force_data.data(), count, b * 3 + w);
+      REQUIRE(
+          (packed::unpack_vector(force.force) - forces[w][b].force).norm() ==
+          0);
+      REQUIRE(
+          (packed::unpack_vector(force.torque) - forces[w][b].torque).norm() ==
+          0);
+    }
+  }
+  REQUIRE(properties[0].inverse_mass == 0);
+  REQUIRE(properties[2].inverse_mass == 0);
+  REQUIRE(properties[1].inverse_mass == .5);
+}
+
+TEST_CASE("GPU integration math matches the CPU maximal reference") {
+  const auto model = test_gpu::model();
+  for (std::size_t worlds : {1, 3, 65}) {
+    const auto initial = test_gpu::states(model, worlds);
+    const auto forces = test_gpu::forces(model, worlds);
+    auto data = packed::pack_states(model, initial);
+    const auto force_data = packed::pack_forces(model, forces);
+    const auto bodies = packed::pack_model(model);
+    const auto count = worlds * bodies.size();
+    std::vector<maximal::MaximalBackend> reference(worlds);
+    for (std::size_t w = 0; w < worlds; ++w) {
+      reference[w].setup(model, {});
+      reference[w].set_state(initial[w]);
+    }
+    const Vec3 gravity{.2, -.3, -9.81};
+    for (int step = 0; step < 30; ++step) {
+      for (std::size_t i = 0; i < count; ++i) {
+        const auto next = packed::integrate(
+            bodies[i / worlds], packed::load_state(data.data(), count, i),
+            packed::load_force(force_data.data(), count, i),
+            packed::pack_vector(gravity), .002);
+        REQUIRE(packed::finite(next));
+        packed::store_state(data.data(), count, i, next);
+      }
+      for (std::size_t w = 0; w < worlds; ++w) {
+        reference[w].advance(.002, forces[w], gravity);
+      }
+    }
+    const auto actual = packed::unpack_states(model, worlds, data);
+    for (std::size_t w = 0; w < worlds; ++w) {
+      for (std::size_t b = 0; b < bodies.size(); ++b) {
+        const auto &a = actual[w].bodies[b];
+        const auto &r = reference[w].state().bodies[b];
+        REQUIRE((a.pose.position - r.pose.position).norm() < 1e-11);
+        REQUIRE(a.pose.orientation.angularDistance(r.pose.orientation) < 1e-11);
+        REQUIRE((a.omega - r.omega).norm() < 1e-11);
+        REQUIRE((a.velocity - r.velocity).norm() < 1e-11);
+      }
+    }
+  }
+}
+
+TEST_CASE("GPU packing rejects unsupported or malformed batches") {
+  auto model = test_gpu::model();
+  auto states = test_gpu::states(model, 2);
+  REQUIRE_THROWS_AS(packed::batch_entries(model, 0), std::invalid_argument);
+  REQUIRE_THROWS_AS(
+      packed::batch_entries(model, std::numeric_limits<std::size_t>::max()),
+      std::length_error);
+  states[1].bodies[0].pose.position.x() = 1;
+  REQUIRE_THROWS_AS(packed::pack_states(model, states), std::invalid_argument);
+  states = test_gpu::states(model, 2);
+  states[1].bodies[1].velocity.z() = std::numeric_limits<double>::infinity();
+  REQUIRE_THROWS_AS(packed::pack_states(model, states), std::invalid_argument);
+  auto forces = test_gpu::forces(model, 2);
+  forces[1].pop_back();
+  REQUIRE_THROWS_AS(packed::pack_forces(model, forces), std::invalid_argument);
+  forces = test_gpu::forces(model, 2);
+  forces[1][1].torque.x() = std::numeric_limits<double>::quiet_NaN();
+  REQUIRE_THROWS_AS(packed::pack_forces(model, forces), std::invalid_argument);
+  const std::vector<double> truncated(3);
+  REQUIRE_THROWS_AS(packed::unpack_states(model, 2, truncated),
+                    std::invalid_argument);
+  model.joints.push_back({JointType::Ball, 0, 1, {}, {}});
+  REQUIRE_THROWS_AS(packed::pack_model(model), std::invalid_argument);
+}
+
+TEST_CASE(
+    "GPU integration handles tiny rotations and detects numerical overflow") {
+  const auto model = test_gpu::model();
+  const auto properties = packed::pack_model(model);
+  auto state = packed::pack_body(model.initial_state.bodies[1]);
+  state.omega = {1e-15, 0, 0};
+  REQUIRE(
+      packed::finite(packed::integrate(properties[1], state, {}, {}, 1e-3)));
+  state.velocity.x = std::numeric_limits<double>::max();
+  REQUIRE_FALSE(
+      packed::finite(packed::integrate(properties[1], state, {}, {}, 2)));
+}

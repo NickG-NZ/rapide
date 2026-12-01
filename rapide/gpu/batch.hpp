@@ -1,0 +1,43 @@
+#pragma once
+#include "rapide/model/forces.hpp"
+#include <memory>
+#include <span>
+
+namespace rapide::gpu {
+
+/** Runtime probe; false if no usable CUDA device/driver is available. */
+bool cuda_available() noexcept;
+
+/** Many independent free-body worlds sharing one model. Link rapide_cuda.
+ *  Model properties, state, and forces remain on the selected CUDA device.
+ *  Host transfers are explicit, except a scalar failure flag read per step.
+ *  Calls are synchronous and an instance is not safe for concurrent use.
+ *  Joints, contacts, and device force callbacks are not implemented. */
+class BatchSimulator {
+public:
+  BatchSimulator(Model model, std::size_t worlds, int device = 0);
+  ~BatchSimulator();
+  BatchSimulator(const BatchSimulator &) = delete;
+  BatchSimulator &operator=(const BatchSimulator &) = delete;
+  BatchSimulator(BatchSimulator &&) = delete;
+  BatchSimulator &operator=(BatchSimulator &&) = delete;
+
+  const Model &model() const;
+  std::size_t world_count() const;
+  double time() const;
+  /** Upload a full batch. Does not change time or applied forces. */
+  void set_states(std::span<const State> states);
+  /** Download a full batch; step() does not download body states. */
+  std::vector<State> states() const;
+  /** Persistent world forces and COM torques; initially zero. */
+  void set_forces(std::span<const Forces> forces);
+  /** Advance all worlds with a shared timestep and world gravity.
+   *  Numerical failure in any world leaves the entire batch and time unchanged.
+   */
+  void step(double dt, const Vec3 &gravity = Vec3{0, 0, -9.81});
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+} // namespace rapide::gpu
