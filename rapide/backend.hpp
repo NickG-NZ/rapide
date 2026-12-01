@@ -10,6 +10,9 @@ enum class Backend { ABA, Maximal };
  */
 enum class FrictionModel { Coulomb, ConvexCone };
 
+/** Maximal timestep drift correction; initialization always assembles poses. */
+enum class ConstraintStabilization { Projection, Baumgarte };
+
 struct SolverOptions {
   double position_tolerance = 1e-9;
   double orientation_tolerance = 1e-9;
@@ -24,8 +27,20 @@ struct SolverOptions {
   int max_contact_iterations = 20000;
   double friction_tolerance = 1e-8;
   FrictionModel friction_model = FrictionModel::Coulomb;
+  ConstraintStabilization stabilization = ConstraintStabilization::Projection;
+  double baumgarte_joint_factor = .01;
+  double baumgarte_contact_factor = .01;
 
   void validate() const {
+    if (stabilization != ConstraintStabilization::Projection &&
+        stabilization != ConstraintStabilization::Baumgarte) {
+      throw std::invalid_argument("Invalid constraint stabilization mode");
+    }
+    for (double factor : {baumgarte_joint_factor, baumgarte_contact_factor}) {
+      if (!std::isfinite(factor) || factor < 0 || factor > 1) {
+        throw std::invalid_argument("Baumgarte factors must be in [0, 1]");
+      }
+    }
     for (double x :
          {position_tolerance, orientation_tolerance, velocity_tolerance,
           rank_threshold, max_translation_correction, max_rotation_correction,
@@ -59,6 +74,10 @@ struct StepReport {
   Eigen::VectorXd impact_impulses;
   double penetration_error = 0;
   double contact_velocity_error = 0;
+  /** Baumgarte pre-integration biased velocity residual (zero in projection
+   * mode). Final pose/velocity diagnostics above remain physical, uncorrected
+   * errors. */
+  double stabilization_error = 0;
   ContactReport contact, contact_impact, contact_projection;
 };
 

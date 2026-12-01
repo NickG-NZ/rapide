@@ -66,8 +66,10 @@ body-velocity vector; ABA's smaller generalized-coordinate dimensions are intern
 See the [maximal solver README](../rapide/maximal/README.md) for loop diagrams,
 coordinate conventions, and the mathematical derivation.
 
-Each maximal step predicts unconstrained velocity, solves bilateral constraint impulses,
-integrates poses, then projects position and velocity. The solve uses mass-scaled
+By default, each maximal step predicts unconstrained velocity, solves constraint
+impulses, integrates poses, then projects position and velocity. An optional
+Baumgarte mode corrects drift in the initial velocity solve instead, as described
+below. The solve uses mass-scaled
 constraint rows and complete orthogonal decomposition, accommodating redundant rows
 without silently softening joints. Initial configurations are assembled through the
 same projection. `set_state` and `step` leave the simulator unchanged on failure.
@@ -89,6 +91,66 @@ configuration. Singular linkage positions and inconsistent constraints can fail
 assembly. Explicit force integration and projection are first order; projection is
 not energy-preserving. Dense matrices prioritize small-mechanism correctness over
 large-scene throughput, and workspaces currently allocate during solves.
+
+### Optional Baumgarte stabilization
+
+Select velocity-level drift correction for maximal timesteps with:
+
+```cpp
+SolverOptions options;
+options.stabilization = ConstraintStabilization::Baumgarte;
+options.baumgarte_joint_factor = 0.01;
+options.baumgarte_contact_factor = 0.01;
+Simulator sim(model, options);
+```
+
+`ConstraintStabilization::Projection` is the default. Both factors must be finite
+and lie in `[0, 1]`; zero disables the corresponding positional recovery, while
+one requests full linearized recovery within a step. ABA does not use these
+maximal-backend settings.
+
+For a joint residual `phi`, the velocity solve targets
+`J * v_next = -baumgarte_joint_factor * phi / dt`. This applies to both linear and
+angular joint rows. For a signed contact gap `g` (negative in penetration), the
+normal velocity bias is:
+
+```text
+bias = (max(g - position_tolerance, 0)
+        + baumgarte_contact_factor * min(g + position_tolerance, 0)) / dt
+```
+
+Normal complementarity uses `J_normal * v_next + bias`. Penetration recovery is
+relaxed, but positive gaps keep their full closing-velocity allowance. Friction
+uses the existing Coulomb or convex-cone velocity solver and adds no tangential
+position bias. Recovery velocities can inject energy, especially with large
+factors or deep penetration; this method does not guarantee exact closure or
+nonpenetration after each step. Contacts first encountered after integration are
+handled on the next step, so collision margins and timestep still matter.
+
+A Baumgarte timestep performs one coupled velocity solve and integrates once.
+It skips position projection, backtracking, post-integration impact solving, and
+final velocity reprojection. Construction, `set_state`, and contact-callback
+installation still use exact assembly; no timestep is available for a recovery
+bias during those operations. Nonfinite states and failed solves still throw
+without committing state or advancing time.
+
+`position_error`, `orientation_error`, `velocity_error`, `penetration_error`, and
+`contact_velocity_error` describe the final state and can exceed projection
+tolerances. `stabilization_error` measures the biased joint equality and normal
+inequality residuals at the pre-integration solve; it must meet
+`velocity_tolerance`. `rank` describes that solve. `projection_iterations` is
+zero, and projection/impact impulse reports are empty. `constraint_impulses` and
+`contact` contain the single velocity solve's impulses.
+
+The hard-row bias follows Kamino's `_constraint_recovery_parameters`,
+`_build_free_velocity_bias_joint_kinematics`, and `_build_free_velocity_bias_contacts`
+in [dual.py at Newton commit 4430544](https://github.com/newton-physics/newton/blob/4430544f8a334879c1e601f16d57ffceda64bc8b/newton/_src/solvers/kamino/_src/dynamics/dual.py).
+Its [configuration](https://github.com/newton-physics/newton/blob/4430544f8a334879c1e601f16d57ffceda64bc8b/newton/_src/solvers/kamino/config.py)
+also defaults the joint and contact fractions to `0.01`. Rapide uses its existing
+position tolerance for the contact dead zone. Kamino additionally supports
+recovery times, speed caps, and compliant rows; those extensions are not included
+here. Removing repeated projection solves simplifies the timestep, but Rapide's
+velocity solve still uses dense CPU matrices and factorization.
 
 ### Joints
 

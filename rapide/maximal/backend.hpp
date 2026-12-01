@@ -10,8 +10,9 @@
 namespace rapide::maximal {
 
 /** Dense joint solver with hard contacts and optional Coulomb friction and
- * mass-weighted projection. Joint-only solves use rank-revealing decomposition;
- * mixed contact/joint solves use ADMM. State commits only after convergence. */
+ * mass-weighted projection or velocity-level Baumgarte stabilization.
+ * Joint-only solves use rank-revealing decomposition; mixed contact/joint
+ * solves use ADMM. State commits only after convergence. */
 class MaximalBackend final : public SimulationBackend {
 public:
   void setup(const Model &model, const SolverOptions &options) override {
@@ -47,8 +48,9 @@ public:
   }
 
   /** Predict velocities from world forces/COM torques and gyroscopic bias,
-   *  then apply joint impulses to enforce J*v = 0. Integrate poses using those
-   *  velocities and project away position and velocity drift before committing.
+   *  then enforce joint/contact velocity conditions. Integrate poses using those
+   *  velocities. Projection mode assembles the integrated state; Baumgarte mode
+   *  instead adds drift bias to this solve and skips post-step assembly.
    *  Loads stay constant over dt. Post-integration impulses are reported
    *  separately and can include impacts first detected at the updated poses. */
   StepReport advance(double dt, const Forces &forces,
@@ -83,11 +85,51 @@ public:
           integration::advance_linear(s.velocity, linear_acceleration, dt);
     }
     auto constraints = system(next, contact_callback_);
-    const auto impulse = velocity_solve(constraints, v, dt);
+    const bool baumgarte =
+        options_.stabilization == ConstraintStabilization::Baumgarte;
+    const auto impulse = velocity_solve(constraints, v, dt, baumgarte);
     v += impulse.delta;
+    double stabilization_error = 0;
+    if (baumgarte) {
+      const Eigen::VectorXd residual = velocity_rhs(constraints, v, dt, true);
+      if (constraints.joint_rows()) {
+        stabilization_error =
+            residual.head(constraints.joint_rows()).lpNorm<Eigen::Infinity>();
+      }
+      if (constraints.contacts.gaps.size()) {
+        stabilization_error = std::max(
+            stabilization_error,
+            residual.tail(constraints.contacts.gaps.size()).maxCoeff());
+      }
+      if (!std::isfinite(stabilization_error) ||
+          stabilization_error > options_.velocity_tolerance) {
+        throw std::runtime_error("Baumgarte velocity solve did not converge");
+      }
+    }
     set_velocities(model_, next, v);
     retract(model_, next, dt * v);
-    StepReport report = assemble(next, contact_callback_, dt);
+    StepReport report;
+    if (baumgarte) {
+      const auto final = system(next, contact_callback_);
+      const Eigen::VectorXd final_v = velocities(model_, next);
+      const Eigen::VectorXd joint_velocity = final.joints.jacobian * final_v;
+      const Eigen::VectorXd contact_rhs = velocity_rhs(final, final_v, dt);
+      report.constraint_rows = final.joint_rows();
+      report.rank = impulse.rank;
+      report.position_error = final.joints.position_error();
+      report.orientation_error = final.joints.orientation_error();
+      report.penetration_error = final.contacts.penetration();
+      report.velocity_error =
+          joint_velocity.size() ? joint_velocity.lpNorm<Eigen::Infinity>() : 0.;
+      report.contact_velocity_error =
+          final.contacts.gaps.size()
+              ? std::max(
+                    0., contact_rhs.tail(final.contacts.gaps.size()).maxCoeff())
+              : 0.;
+      report.stabilization_error = stabilization_error;
+    } else {
+      report = assemble(next, contact_callback_, dt);
+    }
     report.constraint_impulses =
         impulse.impulses.head(constraints.joint_rows());
     report.contact = contact_report(constraints, impulse);
@@ -134,9 +176,23 @@ private:
   }
 
   Eigen::VectorXd velocity_rhs(const System &constraints,
-                               const Eigen::VectorXd &v, double dt) const {
+                               const Eigen::VectorXd &v, double dt,
+                               bool baumgarte = false) const {
     Eigen::VectorXd rhs = -constraints.jacobian * v;
     if (dt > 0) {
+      if (baumgarte) {
+        rhs.head(constraints.joint_rows()) -=
+            (options_.baumgarte_joint_factor / dt) *
+            constraints.joints.residual;
+        // Kamino's hard-row law: recover negative gaps gradually, retain the
+        // full speculative closing allowance for positive gaps. A symmetric
+        // dead zone avoids correcting contact noise inside position_tolerance.
+        rhs.tail(constraints.contacts.gaps.size()) -=
+            (options_.baumgarte_contact_factor / dt) *
+            (constraints.contacts.gaps.array() + options_.position_tolerance)
+                .min(0.)
+                .matrix();
+      }
       rhs.tail(constraints.contacts.gaps.size()) -=
           (constraints.contacts.gaps.array() - options_.position_tolerance)
               .max(0.)
@@ -147,7 +203,7 @@ private:
   }
 
   Solution velocity_solve(const System &constraints, const Eigen::VectorXd &v,
-                          double dt) const {
+                          double dt, bool baumgarte = false) const {
     const auto &contacts = constraints.contacts;
     const int nb = constraints.joint_rows();
     const int nc = static_cast<int>(contacts.contacts.size());
@@ -156,12 +212,14 @@ private:
       frictional |= contact.friction > 0;
     }
     if (!frictional) {
-      return solve(constraints.jacobian, velocity_rhs(constraints, v, dt), nb);
+      return solve(constraints.jacobian,
+                   velocity_rhs(constraints, v, dt, baumgarte), nb);
     }
     Eigen::MatrixXd jacobian(nb + 3 * nc, model_.nv);
     jacobian.topRows(nb) = constraints.joints.jacobian;
     Eigen::VectorXd rhs(nb + 3 * nc), friction(nc);
-    const Eigen::VectorXd normal_rhs = velocity_rhs(constraints, v, dt);
+    const Eigen::VectorXd normal_rhs =
+        velocity_rhs(constraints, v, dt, baumgarte);
     rhs.head(nb) = normal_rhs.head(nb);
     for (int i = 0; i < nc; ++i) {
       const int o = nb + 3 * i;
