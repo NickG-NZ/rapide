@@ -7,7 +7,7 @@ rows to the same system; it does not require cutting the loop into a tree.
 
 This document describes the implementation in [backend.hpp](backend.hpp),
 [constraints.hpp](constraints.hpp), and [state.hpp](state.hpp). Read the loop diagrams
-first, then the mathematical derivation below. Sections 2–7 derive the bilateral
+alongside the solver overview, then the mathematical derivation below. Sections 2–7 derive the bilateral
 joint path; section 8 derives frictionless hard contact and then its Coulomb extension.
 
 ## 1. The loops
@@ -21,9 +21,77 @@ The main loops are:
 | Backtracking loop | Up to 16 trials per position correction | The fraction of that correction to apply |
 | Contact ADMM loop | Within each mixed joint/contact linear solve | Impulse, projected impulse, and dual iterates |
 
-Joint-only linear systems use a **dense direct decomposition**. With hard-contact
-rows, a coupled ADMM solve enforces normal-impulse nonnegativity and complementarity;
-see the additional loop in section 8.
+### Which solver runs at each stage?
+
+The default `ConstraintStabilization::Projection` timestep uses the following
+stages. The distinction is between solving for **velocities/impulses** and
+correcting **poses**; they share linear algebra but solve different problems.
+
+| Stage | Problem and unknowns | Numerical method |
+|---|---|---|
+| Force prediction | Unconstrained body velocities from forces, gravity, and gyroscopic terms | Explicit update; no constraint solve |
+| Velocity constraint solve | Joint and contact impulses that correct predicted velocities | Direct joint solve or coupled contact ADMM, as detailed below |
+| Pose integration | Advance positions and orientations using corrected velocities | Euler translation and quaternion rotation; no optimization |
+| Newly detected impacts | Velocity impulses for penetrating contacts at integrated poses, coupled to joints | Same velocity constraint solver |
+| Position projection | Minimum-mass pose increments to reduce joint errors and penetration | Nonlinear iteration: linearize, solve each correction, retract, and backtrack; direct joint solve or normal-only contact QP via ADMM |
+| Final velocity projection | Impulses enforcing velocity conditions at the corrected poses | Same velocity constraint solver |
+
+`ConstraintStabilization::Baumgarte` runs the first velocity solve with a
+position-error bias, then integrates once. It skips the post-integration impact,
+position-projection, and final velocity-projection stages. Initialization and
+explicit state assignment still use assembly. See
+[configuration and diagnostics](../../docs/design.md#optional-baumgarte-stabilization).
+The outer and inner loop diagrams below describe the default projection mode.
+
+### What problem does the velocity solver solve?
+
+The unknowns are **constraint impulses**, not body velocities. The solver builds
+$W=JM^{-1}J^T$, which couples all joint and contact rows through body inertia.
+The right-hand side contains predicted constraint velocities and any gap or
+Baumgarte bias. The resulting impulses change body velocities by $M^{-1}J^Tp$.
+
+| Active constraints | Mathematical problem | Implementation |
+|---|---|---|
+| Joints only | Linear system for unrestricted joint impulses; rank-deficient systems can have nonunique multipliers | Dense, scaled complete orthogonal decomposition (rank-revealing direct solve) |
+| Joints and frictionless contacts | Convex QP with unrestricted joint impulses and nonnegative normal impulses; its contact optimality conditions form linear complementarity | ADMM with scalar clamping for contact impulses |
+| Joints and friction, `FrictionModel::ConvexCone` | Convex QP over circular friction cones, with unrestricted joint impulses | ADMM with contact-cone projection |
+| Joints and friction, default `FrictionModel::Coulomb` | Nonlinear cone complementarity with the de Saxce correction | Proximal ADMM with an updated nonlinear correction and contact-cone projection |
+
+Frictionless contact is still a cone problem: each impulse lies in the
+nonnegative ray, and multiple contacts form the nonnegative orthant. It has no
+tangential friction-cone block. Position correction also uses only normal
+contact rows, even when the velocity solve includes friction.
+
+### What happens inside ADMM?
+
+ADMM does **not** call a separate iterative QP solver. Each iteration has three
+steps:
+
+1. **Unconstrained quadratic minimization:** solve a shifted dense linear system
+   using Eigen `LDLT`. The unknown vector includes both joint and contact
+   impulses. There are no explicit equality or inequality constraints in this
+   subproblem. Frictional solves add a proximal term, and Coulomb mode updates
+   the de Saxce correction on the right-hand side.
+2. **Constraint projection:** leave joint impulse entries unrestricted; clamp
+   frictionless normal impulses to nonnegative values, or project each
+   frictional contact block onto its circular cone.
+3. **Dual update and convergence checks:** update the splitting dual variable
+   and check consensus, joint feasibility, and contact feasibility and
+   complementarity. Continue until the configured tolerances are met or throw
+   on failure.
+
+The **overall impulse-space QP** in the convex cases has contact constraints but
+no explicit joint equality constraints. Joint velocity equalities appear as
+stationarity equations for the unrestricted joint impulses. Thus joints are
+included in the coupled matrix and right-hand side, although the inner quadratic
+is unconstrained. Their velocity conditions hold at convergence, not necessarily
+at each intermediate ADMM iterate. In the body-velocity formulation, those same
+joint conditions would be explicit equality constraints.
+
+The shifted factorization is reused within a solve until penalty adaptation
+changes the matrix. It is not cached across timesteps. Baumgarte removes repeated
+pose-projection solves, but both solver paths still use dense CPU matrices and
+factorizations; the optional stabilization mode is not a GPU solver.
 
 ### Outer loop: one physical timestep
 
@@ -60,7 +128,8 @@ with the **new poses**.
 
 ### Inner loop: assemble a joint-consistent state
 
-This routine runs both after pose integration and when setting an initial state.
+In projection mode, this routine runs after pose integration. In both modes it
+also runs during initialization, state assignment, and contact-callback installation.
 Physical time does not advance within it. If the candidate state penetrates, a
 coupled impact velocity solve runs before position correction, so geometric
 correction cannot erase the contact before its approaching velocity is resolved.
@@ -98,9 +167,9 @@ flowchart TD
 Every backtracking trial starts from the current accepted projection iterate; rejected
 trials do not accumulate pose changes. The next projection iteration recomputes the
 correction using the accepted trial's Jacobian. The final velocity projection is one
-linear solve, followed by a residual check.
+constraint solve (direct or ADMM), followed by a residual check.
 
-### The shared linear solve
+### The shared constraint solve
 
 The same `solve(J, rhs)` routine handles the timestep impulse, newly detected impacts, each position
 correction, and the final velocity projection. Only the Jacobian and right-hand side
@@ -775,7 +844,7 @@ structure, and performance benchmarking remain future work.
 | [MaximalBackend::advance](backend.hpp) | Velocity prediction, joint impulses, pose integration, assembly |
 | [MaximalBackend::assemble](backend.hpp) | Nonlinear position projection and final velocity projection |
 | [MaximalBackend::solve](backend.hpp) | Scaled, rank-aware constraint-space solve |
-| [solve_contact_admm](admm.hpp) | Coupled joint/contact convex QP with nonnegative normal impulses |
+| [solve_contact_admm](admm.hpp) | Coupled joint/contact ADMM: nonnegative QP, convex friction-cone QP, or Coulomb nonlinear complementarity |
 | [assemble_contacts](contact.hpp) | Validate geometry and assemble normal velocity Jacobians |
 | [assemble_constraints](constraints.hpp) | Joint residuals and analytic Jacobians |
 | [retract](state.hpp) | Pose increments and angular-velocity transport |
