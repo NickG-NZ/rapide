@@ -64,32 +64,75 @@ contact rows, even when the velocity solve includes friction.
 
 ### What happens inside ADMM?
 
-ADMM does **not** call a separate iterative QP solver. Each iteration has three
-steps:
+The quadratic step (the **x-step**) has **no constraints at all**: it is a single
+linear solve. Every inequality and cone constraint moves into the **z-step**,
+which is a projection. Here `z` is the projected impulse and `y` is the scaled
+dual variable, matching the notation and implementation used below.
 
-1. **Unconstrained quadratic minimization:** solve a shifted dense linear system
-   using Eigen `LDLT`. The unknown vector includes both joint and contact
-   impulses. There are no explicit equality or inequality constraints in this
-   subproblem. Frictional solves add a proximal term, and Coulomb mode updates
-   the de Saxce correction on the right-hand side.
-2. **Constraint projection:** leave joint impulse entries unrestricted; clamp
-   frictionless normal impulses to nonnegative values, or project each
-   frictional contact block onto its circular cone.
-3. **Dual update and convergence checks:** update the splitting dual variable
-   and check consensus, joint feasibility, and contact feasibility and
-   complementarity. Continue until the configured tolerances are met or throw
-   on failure.
+Let $H=DWD$ be the scaled constraint-space matrix, $c=Db$ the scaled right-hand
+side, and $\ell=-c+\Gamma$ the quadratic's linear coefficient. The de Saxce
+correction $\Gamma$ is zero in the convex cases and updated each iteration in
+Coulomb mode. Holding that correction fixed during the x-step:
 
-The **overall impulse-space QP** in the convex cases has contact constraints but
-no explicit joint equality constraints. Joint velocity equalities appear as
-stationarity equations for the unrestricted joint impulses. Thus joints are
-included in the coupled matrix and right-hand side, although the inner quadratic
-is unconstrained. Their velocity conditions hold at convergence, not necessarily
-at each intermediate ADMM iterate. In the body-velocity formulation, those same
-joint conditions would be explicit equality constraints.
+$$
+x \leftarrow \arg\min_{x\in\mathbb{R}^{n}}
+\left[
+\frac{1}{2}x^{T}Hx+x^{T}\ell
++\frac{\rho}{2}\lVert x-z+y\rVert^{2}
++\frac{\eta}{2}\lVert x-x_{\mathrm{prev}}\rVert^{2}
+\right].
+$$
 
-The shifted factorization is reused within a solve until penalty adaptation
-changes the matrix. It is not cached across timesteps. Baumgarte removes repeated
+Equivalently, this is the single linear system
+
+$$
+\big(H+(\rho+\eta)I\big)x
+=\rho(z-y)+\eta x_{\mathrm{prev}}-\ell.
+$$
+
+Here $\rho$ is the ADMM penalty and $\eta$ is the algorithmic proximal coefficient
+(zero for normal-only solves, $10^{-6}$ for friction-cone solves). Neither adds
+physical compliance. Eigen `LDLT` solves the system; the factorization is reused
+within a solve until penalty adaptation changes the matrix.
+
+Where each constraint lives:
+
+- **Joint velocity equalities:** eliminating body velocities produces the Schur
+  complement $W=JM^{-1}J^{T}$. The joint rows remain coupled to contacts in $H$
+  and $c$. Their impulses are unrestricted, so their part of the admissible set
+  is $\mathbb{R}^{m_b}$. There are no explicit joint equalities in the impulse
+  subproblem: joint velocity conditions are its stationarity equations at
+  convergence. The projection leaves joint entries unchanged. Baumgarte changes
+  the target joint velocity through the bias in $c$.
+- **Contact inequalities and friction cones:** normal impulses must be
+  nonnegative, and frictional impulses satisfy
+  $\lVert p_T\rVert\le\mu p_N$. These constraints are enforced only in the
+  projection, independently for each contact. Frictionless contacts use scalar
+  clamping. Joint limits would add unilateral constraints, but Rapide does not
+  currently implement them.
+- **Coulomb coupling:** the de Saxce term $\Gamma$ changes the linear coefficient
+  $\ell$; it adds no constraint to the x-step. It depends on the current iterate,
+  so default Coulomb mode is a nonlinear complementarity solve, not a single
+  fixed convex QP.
+
+The projection and dual update are
+
+$$
+z\leftarrow\Pi_{\mathcal{K}}(x+y),\qquad
+ y\leftarrow y+x-z.
+$$
+
+Thus the overall impulse problem is constrained, while ADMM splits each
+iteration into an **unconstrained global quadratic** and a **local projection
+onto the constraints**. The projection is analytic, per contact. The copies are
+tied together by `x = z`: the penalty discourages disagreement, and the dual
+update accumulates that disagreement and feeds it back into the next iteration.
+Both copies can violate the full coupled physics during intermediate iterates;
+consensus, joint feasibility, contact feasibility, and complementarity must all
+pass before the solver accepts the result. See
+[the dual update and convergence checks](#why-update-and-check-the-dual-variable).
+
+The factorization is not cached across timesteps. Baumgarte removes repeated
 pose-projection solves, but both solver paths still use dense CPU matrices and
 factorizations; the optional stabilization mode is not a GPU solver.
 
