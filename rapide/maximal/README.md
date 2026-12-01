@@ -244,7 +244,7 @@ Here $J$ is the derivative with respect to the six-component body pose increment
 
 $$
 \phi(\mathrm{retract}(x,q,\delta))
-=\phi(x,q)+J\delta+O(\|\delta\|^2).
+=\phi(x,q)+J\delta+O(\lVert \delta \rVert^2).
 $$
 
 The code computes these derivatives analytically. No autodiff is used. The same
@@ -321,7 +321,7 @@ the first two rows. [rotation.hpp](../math/rotation.hpp) implements
 $$
 L^{-1}(e)=\mathbf{1}_3-\tfrac12[e]_\times+
 \frac{1-\tfrac12\theta\cot(\theta/2)}{\theta^2}[e]_\times^2,
-\qquad \theta=\|e\|,
+\qquad \theta=\lVert e \rVert,
 $$
 
 using a series for the coefficient near zero. The principal-log chart is
@@ -422,8 +422,8 @@ For a rotation vector $\theta$, the increment quaternion is
 
 $$
 \mathrm{Exp}_q(\theta)=
-\left(\cos\frac{\|\theta\|}{2},\;
-\frac{\sin(\|\theta\|/2)}{\|\theta\|}\theta\right),
+\left(\cos\frac{\lVert \theta \rVert}{2},\;
+\frac{\sin(\lVert \theta \rVert/2)}{\lVert \theta \rVert}\theta\right),
 $$
 
 written here as scalar then vector, with a small-angle branch in the code.
@@ -460,8 +460,8 @@ The acceptance measure is
 
 $$
 E(\phi)=\max\left(
-\frac{\|\phi_{\mathrm{linear}}\|_\infty}{\varepsilon_x},
-\frac{\|\phi_{\mathrm{angular}}\|_\infty}{\varepsilon_\theta}
+\frac{\lVert \phi_{\mathrm{linear}} \rVert_{\infty}}{\varepsilon_x},
+\frac{\lVert \phi_{\mathrm{angular}} \rVert_{\infty}}{\varepsilon_\theta}
 \right).
 $$
 
@@ -495,7 +495,7 @@ W p_v=-J\tilde u,\qquad
 u_{n+1}=\tilde u+M^{-1}J^Tp_v.
 $$
 
-Require $\|Ju_{n+1}\|_\infty\le\varepsilon_v$. This single tolerance is applied
+Require $\lVert Ju_{n+1} \rVert_{\infty}\le\varepsilon_v$. This single tolerance is applied
 numerically to all velocity rows, which mix translational and angular units.
 Only after this check and state validation does the backend commit the step.
 
@@ -592,13 +592,50 @@ flowchart TD
     H -->|No| X["Throw; do not commit simulator<br/>state"]
 ```
 
-The implementation checks physical-coordinate consensus $\|D(x-z)\|_\infty$,
-dual change $\|\rho D^{-1}(z^k-z^{k-1})\|_\infty$, bilateral equality residuals,
-negative normal residuals, and the maximum absolute contact complementarity
-product. All must meet tolerance. For velocity solves these measures have impulse,
-velocity, and impulse-times-velocity units respectively; the current implementation
-uses a common numerical threshold. Solves start from zero; there is no persistent
-warm start or cached factorization across timesteps yet.
+#### Why update and check the dual variable?
+
+ADMM keeps two copies of the impulse vector: `x` from the coupled quadratic
+solve and `z` from the constraint projection. They must agree at convergence.
+The scaled dual variable `y` is the multiplier for this agreement condition,
+not another physical contact impulse. Its update accumulates their mismatch:
+
+```text
+y_next = y + x_next - z_next
+```
+
+That accumulated mismatch feeds back into the next quadratic solve through
+`rho * (z - y)` and into the projection through `x + y`. It makes the two
+subproblems account for their disagreement instead of repeatedly returning
+incompatible answers. Coulomb mode additionally uses the contact components of
+the dual iterate to update the de Saxce correction.
+
+The implementation checks two different splitting residuals, expressed in
+physical coordinates:
+
+$$
+r_{\mathrm{primal}} = \lVert D(x-z) \rVert_{\infty},
+$$
+
+$$
+r_{\mathrm{dual}} = \lVert \rho D^{-1}(z^{k}-z^{k-1}) \rVert_{\infty}.
+$$
+
+The infinity norm is the largest absolute component. The **primal residual**
+checks whether the two impulse copies agree. The **dual residual** checks
+whether the projected impulse is still changing, with penalty and coordinate
+scaling applied; it is not the change in `y`. Agreement alone is insufficient
+if the iterates are still moving, and a stationary projection alone does not
+establish agreement. For the convex QP, the dual residual measures the
+stationarity defect induced by the splitting.
+
+The solver also checks bilateral equality residuals, contact feasibility, and
+complementarity; frictional solves include the selected friction law's residual.
+These physical checks are especially important for the nonlinear Coulomb mode.
+All required checks must meet their tolerances. In velocity solves the splitting
+residuals have impulse and velocity units, respectively, while the contact
+complementarity product has impulse-times-velocity units. These checks share
+numerical tolerances despite their different units. Solves start from zero;
+there is no persistent warm start or cached factorization across timesteps.
 
 ### Position correction and newly detected impacts
 
