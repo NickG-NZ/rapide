@@ -28,17 +28,24 @@ see the additional loop in section 8.
 ### Outer loop: one physical timestep
 
 ```mermaid
+---
+config:
+  htmlLabels: false
+  flowchart:
+    padding: 24
+    diagramPadding: 24
+---
 flowchart TD
-    A["Accepted body poses and velocities at time t"] --> B["Evaluate forces, spring loads and joint efforts"]
-    B --> C["Predict unconstrained velocities using forces and gravity"]
-    C --> D["Assemble joint and contact Jacobians at current poses"]
-    D --> E["Solve coupled impulses and correct predicted velocities"]
-    E --> F["Integrate poses using the corrected velocities"]
-    F --> G["Inner assembly: resolve impacts, project positions, then velocities"]
-    G --> H{"Assembly and state validation succeed?"}
-    H -->|Yes| I["Commit state and advance time by dt"]
+    A["Accepted body poses and<br/>velocities at time t"] --> B["Evaluate forces, spring loads<br/>and joint efforts"]
+    B --> C["Predict unconstrained<br/>velocities using forces and<br/>gravity"]
+    C --> D["Assemble joint and contact<br/>Jacobians at current poses"]
+    D --> E["Solve coupled impulses and<br/>correct predicted velocities"]
+    E --> F["Integrate poses using the<br/>corrected velocities"]
+    F --> G["Inner assembly: resolve<br/>impacts, project positions,<br/>then velocities"]
+    G --> H{"Assembly and state validation<br/>succeed?"}
+    H -->|Yes| I["Commit state and advance time<br/>by dt"]
     I --> A
-    H -->|No| X["Throw; keep the previous state and time"]
+    H -->|No| X["Throw; keep the previous state<br/>and time"]
 ```
 
 `Simulator::step(dt)` evaluates its force callback once and adds persistent joint
@@ -59,23 +66,30 @@ coupled impact velocity solve runs before position correction, so geometric
 correction cannot erase the contact before its approaching velocity is resolved.
 
 ```mermaid
+---
+config:
+  htmlLabels: false
+  flowchart:
+    padding: 24
+    diagramPadding: 24
+---
 flowchart TD
-    A["Candidate body state"] --> B["Compute joint residuals and Jacobian"]
-    B --> IMP["Resolve penetrating impacts before correcting poses"]
-    IMP --> C{"Joint errors and penetration within tolerance?"}
-    C -->|Yes| V["Project velocities at the final poses"]
-    V --> W{"Joint and contact velocity conditions within tolerance?"}
-    W -->|Yes| DONE["Return assembled state and diagnostics"]
+    A["Candidate body state"] --> B["Compute joint residuals and<br/>Jacobian"]
+    B --> IMP["Resolve penetrating impacts<br/>before correcting poses"]
+    IMP --> C{"Joint errors and penetration<br/>within tolerance?"}
+    C -->|Yes| V["Project velocities at the<br/>final poses"]
+    V --> W{"Joint and contact velocity<br/>conditions within tolerance?"}
+    W -->|Yes| DONE["Return assembled state and<br/>diagnostics"]
     W -->|No| FAIL["Throw assembly error"]
-    C -->|No| LIMIT{"Projection iteration limit reached?"}
+    C -->|No| LIMIT{"Projection iteration limit<br/>reached?"}
     LIMIT -->|Yes| FAIL
-    LIMIT -->|No| S["Solve a mass-weighted position correction"]
-    S --> CAP["Choose step fraction from rotation and translation limits"]
-    CAP --> TRY["Retract a trial pose; recompute residuals and Jacobian"]
-    TRY --> BETTER{"Normalized error strictly decreases?"}
-    BETTER -->|Yes| ACCEPT["Accept trial; increment projection iteration"]
+    LIMIT -->|No| S["Solve a mass-weighted position<br/>correction"]
+    S --> CAP["Choose step fraction from<br/>rotation and translation<br/>limits"]
+    CAP --> TRY["Retract a trial pose;<br/>recompute residuals and<br/>Jacobian"]
+    TRY --> BETTER{"Normalized error strictly<br/>decreases?"}
+    BETTER -->|Yes| ACCEPT["Accept trial; increment<br/>projection iteration"]
     ACCEPT --> C
-    BETTER -->|No| BACK{"Another backtracking trial available?"}
+    BETTER -->|No| BACK{"Another backtracking trial<br/>available?"}
     BACK -->|Yes| HALF["Halve step fraction"]
     HALF --> TRY
     BACK -->|No| FAIL
@@ -93,13 +107,20 @@ correction, and the final velocity projection. Only the Jacobian and right-hand 
 change.
 
 ```mermaid
+---
+config:
+  htmlLabels: false
+  flowchart:
+    padding: 24
+    diagramPadding: 24
+---
 flowchart TD
-    A["J and rhs"] --> B["A = inverse(M) times transpose(J)"]
+    A["J and rhs"] --> B["A = inverse(M) times<br/>transpose(J)"]
     B --> C["W = J times A"]
     C --> D["Scale rows and columns of W"]
-    D --> E["Direct joint decomposition or contact ADMM"]
+    D --> E["Direct joint decomposition or<br/>contact ADMM"]
     E --> F["Recover multipliers p"]
-    F --> G["Return correction A times p, multipliers and rank"]
+    F --> G["Return correction A times p,<br/>multipliers and rank"]
 ```
 
 ## 2. State and coordinate conventions
@@ -482,17 +503,24 @@ dual is rescaled and the matrix refactored. The shift $\rho$ is an algorithmic p
 compliance to the physical contact law.
 
 ```mermaid
+---
+config:
+  htmlLabels: false
+  flowchart:
+    padding: 24
+    diagramPadding: 24
+---
 flowchart TD
-    A["Assemble coupled W and right-hand side"] --> B["Scale and factor H plus rho times identity"]
+    A["Assemble coupled W and<br/>right-hand side"] --> B["Scale and factor H plus rho<br/>times identity"]
     B --> C["Solve linear subproblem for x"]
-    C --> D["Project: free joint entries, nonnegative contact entries"]
+    C --> D["Project: free joint entries,<br/>nonnegative contact entries"]
     D --> E["Update scaled dual iterate"]
-    E --> F{"Consensus, dual change, feasibility and complementarity converged?"}
-    F -->|Yes| G["Return body velocity or position correction"]
+    E --> F{"Consensus, dual change,<br/>feasibility and<br/>complementarity converged?"}
+    F -->|Yes| G["Return body velocity or<br/>position correction"]
     F -->|No| H{"Iteration budget remains?"}
-    H -->|Yes| R["Balance residuals every 25 iterations; refactor if penalty changes"]
+    H -->|Yes| R["Balance residuals every 25<br/>iterations; refactor if<br/>penalty changes"]
     R --> C
-    H -->|No| X["Throw; do not commit simulator state"]
+    H -->|No| X["Throw; do not commit simulator<br/>state"]
 ```
 
 The implementation checks physical-coordinate consensus $\|D(x-z)\|_\infty$,
