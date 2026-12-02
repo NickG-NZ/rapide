@@ -1,6 +1,7 @@
 """Build and validate the CUDA backend on Modal; see docs/development.md."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -11,6 +12,9 @@ ROOT = Path(__file__).resolve().parents[1]
 REMOTE = "/workspace/rapide"
 UV = "uv run --locked --only-group build"
 
+# Older workspaces may still default to a builder unsupported by this SDK.
+os.environ.setdefault("MODAL_IMAGE_BUILDER_VERSION", "2025.06")
+
 app = modal.App("rapide-cuda")
 image = (
     modal.Image.from_registry(
@@ -19,6 +23,8 @@ image = (
     .entrypoint([])
     .apt_install("g++", "git", "ca-certificates")
     .uv_pip_install("uv==0.9.7")
+    # Match the registry recorded in uv.lock rather than Modal's mirror default.
+    .env({"UV_DEFAULT_INDEX": "https://pypi.org/simple"})
     .workdir(REMOTE)
 )
 
@@ -47,9 +53,12 @@ for directory in ("rapide", "examples", "test"):
         ignore=["__pycache__", "*.pyc"],
     )
 image = image.run_commands(
-    f"{UV} cmake --preset conan-release -DRAPIDE_WITH_CUDA=ON "
+    # Conan runs before CMakeLists.txt is copied, so no root preset is generated.
+    f"{UV} cmake -S . -B build/Release -G Ninja "
+    "-DCMAKE_TOOLCHAIN_FILE=build/Release/generators/conan_toolchain.cmake "
+    "-DCMAKE_BUILD_TYPE=Release -DRAPIDE_WITH_CUDA=ON "
     "'-DCMAKE_CUDA_ARCHITECTURES=80;89'",
-    f"{UV} cmake --build --preset conan-release --parallel 2 "
+    f"{UV} cmake --build build/Release --parallel 2 "
     "--target test_gpu_packing test_cuda gpu_batch_rollout",
 )
 
