@@ -106,7 +106,9 @@ TEST_CASE("GPU packing rejects unsupported or malformed batches") {
   REQUIRE_THROWS_AS(packed::unpack_states(model, 2, truncated),
                     std::invalid_argument);
   model.joints.push_back({JointType::Ball, 0, 1, {}, {}});
-  REQUIRE_THROWS_AS(packed::pack_model(model), std::invalid_argument);
+  REQUIRE(packed::pack_joints(model).size() == 3);
+  model.joints.assign(11, model.joints.front());
+  REQUIRE_THROWS_AS(packed::pack_joints(model), std::invalid_argument);
 }
 
 TEST_CASE(
@@ -120,4 +122,62 @@ TEST_CASE(
   state.velocity.x = std::numeric_limits<double>::max();
   REQUIRE_FALSE(
       packed::finite(packed::integrate(properties[1], state, {}, {}, 2)));
+}
+
+TEST_CASE(
+    "GPU joint assembly matches CPU residuals Jacobians and mass response") {
+  for (auto type : {JointType::Ball, JointType::Fixed, JointType::Revolute,
+                    JointType::Prismatic}) {
+    auto model = test_gpu::model();
+    model.joints.push_back(
+        {type,
+         1,
+         3,
+         {{.3, -.2, .1}, rotation_increment(Vec3{.1, .2, -.3})},
+         {{-.2, .1, .4}, rotation_increment(Vec3{-.2, .3, .1})}});
+    const auto descriptors = packed::pack_joints(model);
+    const auto bodies = packed::pack_model(model);
+    for (const auto &state : test_gpu::states(model, 4)) {
+      const auto expected = maximal::assemble_constraints(model, state);
+      Eigen::MatrixXd actual =
+          Eigen::MatrixXd::Zero(descriptors.size(), model.nv);
+      std::vector<packed::RowValues> values;
+      for (int i = 0; i < static_cast<int>(descriptors.size()); ++i) {
+        const auto &j = descriptors[i];
+        const auto row =
+            packed::assemble_row(j, packed::pack_body(state.bodies[j.a]),
+                                 packed::pack_body(state.bodies[j.b]));
+        values.push_back(row);
+        REQUIRE(std::abs(row.residual - expected.residual(i)) < 1e-12);
+        actual.block<1, 3>(i, model.bodies[j.a].velocity_offset) =
+            packed::unpack_vector(row.angular_a).transpose();
+        actual.block<1, 3>(i, model.bodies[j.a].velocity_offset + 3) =
+            packed::unpack_vector(row.linear_a).transpose();
+        actual.block<1, 3>(i, model.bodies[j.b].velocity_offset) =
+            packed::unpack_vector(row.angular_b).transpose();
+        actual.block<1, 3>(i, model.bodies[j.b].velocity_offset + 3) =
+            packed::unpack_vector(row.linear_b).transpose();
+      }
+      REQUIRE((actual - expected.jacobian).norm() < 1e-12);
+      Eigen::MatrixXd response = actual.transpose();
+      for (const auto &body : model.bodies) {
+        if (!body.dynamic()) {
+          continue;
+        }
+        const int o = body.velocity_offset;
+        response.middleRows(o, 3) =
+            (body.inverse_inertia * response.middleRows(o, 3)).eval();
+        response.middleRows(o + 3, 3) /= body.mass;
+      }
+      const Eigen::MatrixXd w = actual * response;
+      for (int i = 0; i < w.rows(); ++i) {
+        for (int j = 0; j < w.cols(); ++j) {
+          REQUIRE(std::abs(packed::delassus(descriptors[i], values[i],
+                                            descriptors[j], values[j],
+                                            bodies.data()) -
+                           w(i, j)) < 1e-12);
+        }
+      }
+    }
+  }
 }

@@ -111,12 +111,12 @@ RAPIDE_GPU_HD inline Quaternion rotation_increment(Vector angle) {
   return {::cos(n / 2), scale * angle.x, scale * angle.y, scale * angle.z};
 }
 
-/** Same semi-implicit free-body step and angular transport as MaximalBackend.
+/** Predict velocities from applied loads and gyroscopic bias; keep poses fixed.
  */
-RAPIDE_GPU_HD inline PackedBodyState integrate(const BodyProperties &body,
-                                               PackedBodyState state,
-                                               Wrench wrench, Vector gravity,
-                                               double dt) {
+RAPIDE_GPU_HD inline PackedBodyState predict(const BodyProperties &body,
+                                             PackedBodyState state,
+                                             Wrench wrench, Vector gravity,
+                                             double dt) {
   if (body.inverse_mass == 0) {
     return state;
   }
@@ -127,11 +127,25 @@ RAPIDE_GPU_HD inline PackedBodyState integrate(const BodyProperties &body,
   state.omega = state.omega + angular_acceleration * dt;
   state.velocity =
       state.velocity + (gravity + wrench.force * body.inverse_mass) * dt;
+  return state;
+}
+
+RAPIDE_GPU_HD inline PackedBodyState retract(PackedBodyState state, double dt) {
   const auto delta = rotation_increment(state.omega * dt);
   state.orientation = (state.orientation * delta).normalized();
   state.position = state.position + state.velocity * dt;
   state.omega = delta.conjugate().rotate(state.omega);
   return state;
+}
+
+RAPIDE_GPU_HD inline PackedBodyState integrate(const BodyProperties &body,
+                                               PackedBodyState state,
+                                               Wrench wrench, Vector gravity,
+                                               double dt) {
+  if (body.inverse_mass == 0) {
+    return state;
+  }
+  return retract(predict(body, state, wrench, gravity, dt), dt);
 }
 
 // Field-major arrays, with body-major/world-minor entries inside each field.

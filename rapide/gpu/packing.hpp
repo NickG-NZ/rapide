@@ -1,5 +1,6 @@
 #pragma once
-#include "rapide/gpu/math.hpp"
+#include "rapide/gpu/joints.hpp"
+#include "rapide/maximal/constraints.hpp"
 #include "rapide/model/forces.hpp"
 #include <limits>
 #include <span>
@@ -43,10 +44,6 @@ inline BodyState unpack_body(const PackedBodyState &s) {
 
 inline std::vector<BodyProperties> pack_model(const Model &model) {
   model.validate();
-  if (!model.joints.empty()) {
-    throw std::invalid_argument("CUDA backend currently supports free bodies "
-                                "only; joints are not implemented");
-  }
   std::vector<BodyProperties> out(model.bodies.size());
   for (std::size_t i = 0; i < model.bodies.size(); ++i) {
     const auto &body = model.bodies[i];
@@ -60,6 +57,32 @@ inline std::vector<BodyProperties> pack_model(const Model &model) {
         out[i].inverse_inertia.values[3 * row + col] =
             body.inverse_inertia(row, col);
       }
+    }
+  }
+  return out;
+}
+
+inline std::vector<JointRow> pack_joints(const Model &model) {
+  model.validate();
+  std::vector<JointRow> out;
+  for (const auto &joint : model.joints) {
+    const maximal::JointConstraints layout(joint.type);
+    const auto pack_q = [](const Eigen::Quaterniond &q) {
+      return Quaternion{q.w(), q.x(), q.y(), q.z()};
+    };
+    for (int k = 0; k < layout.rows(); ++k) {
+      const bool angular = k >= layout.linear_rows;
+      out.push_back(
+          {joint.a, joint.b, angular ? k - layout.linear_rows : k, angular,
+           joint.type == JointType::Prismatic,
+           pack_vector(joint.frame_a.position - model.bodies[joint.a].com),
+           pack_vector(joint.frame_b.position - model.bodies[joint.b].com),
+           pack_q(joint.frame_a.orientation),
+           pack_q(joint.frame_b.orientation)});
+    }
+    if (out.size() > max_joint_rows) {
+      throw std::invalid_argument(
+          "CUDA joint solver supports at most 32 scalar rows per world");
     }
   }
   return out;

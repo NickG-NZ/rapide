@@ -93,7 +93,7 @@ worlds and prints their final positions. It is a functional example, not a
 performance benchmark.
 
 The always-enabled `gpu_packing` test checks buffer layout, validation, and the
-shared integration math against the CPU maximal backend. It does not execute
+shared integration and joint assembly math against the CPU maximal backend. It does not execute
 CUDA. The optional `cuda` test checks actual GPU batches against CPU worlds,
 including a batch larger than one thread block, persistent forces, failed-step
 rollback, and the single-world adapter. It returns CTest's skip code 77 when no
@@ -101,9 +101,11 @@ usable NVIDIA device is available; a skipped CUDA test is not GPU validation.
 
 ## Batched GPU API
 
-The initial CUDA backend supports free rigid bodies and static bodies. It rejects
-models with joints, and the single-world adapter rejects hard-contact callbacks.
-There is no GPU collision pipeline, ADMM solve, or joint stabilization yet.
+The CUDA backend supports free and static rigid bodies, plus ball, fixed,
+revolute, and prismatic joints with up to 32 scalar constraint rows per world.
+Closed loops and redundant rows are supported. The single-world adapter rejects
+hard-contact callbacks; GPU collision detection, contacts, and ADMM are not yet
+implemented.
 
 ```cpp
 #include "rapide/gpu/batch.hpp"
@@ -123,15 +125,16 @@ auto final_states = batch.states(); // Explicit device-to-host transfer.
 
 All worlds share one immutable model, but poses, velocities, and applied loads
 are independent. Forces persist until `set_forces` replaces them. `set_states`
-replaces the full batch without resetting time or forces. State and force uploads
+replaces the full batch without resetting time or forces, and clears joint solve
+reports. It validates but does not project joint poses or velocities. State and force uploads
 validate the entire host batch before copying. The backend uses double precision
 and the same semi-implicit integration and angular-velocity transport as maximal.
 
 Body properties and field-major state/force arrays remain on the device. Worlds
 are contiguous within each body's field, so adjacent threads access adjacent
 world values. A step writes candidate states to a second device buffer and reads
-one scalar failure flag. If any world produces a nonfinite state, the batch and
-its time remain unchanged. Calls synchronize the instance's CUDA stream; this
+one scalar failure flag. If any world produces a nonfinite state or fails its
+joint solve, every world retains its previous state, time, and solve report. Calls synchronize the instance's CUDA stream; this
 initial interface is not asynchronous and does not capture a CUDA graph. GPU
 runtime/device errors throw, and a device fault may require recreating the batch.
 Instances are not safe for concurrent calls. An optional constructor device index
@@ -143,15 +146,70 @@ For integration with the existing single-world interface:
 #include "rapide/simulator.hpp"
 #include "rapide/gpu/backend.hpp"
 
-rapide::Simulator sim(model, std::make_unique<rapide::gpu::CudaBackend>());
+rapide::SolverOptions options;
+options.stabilization = rapide::ConstraintStabilization::Baumgarte;
+rapide::Simulator sim(model, std::make_unique<rapide::gpu::CudaBackend>(), options);
 sim.step(0.001);
 ```
 
 This adapter uploads loads and downloads state each step. Host force callbacks
 still execute on the CPU. Use `BatchSimulator` directly for batched work and
-explicit transfer control. Since there are no constraints in this initial
-backend, the adapter's constraint diagnostics are zero/empty and solver tuning
-options have no effect beyond validation.
+explicit transfer control. For joint models the adapter requires Baumgarte mode,
+uses CPU assembly at initialization and explicit `set_state`, and computes final
+pose/velocity diagnostics on the CPU after each GPU timestep. The actual timestep
+joint solve stays on the GPU. Its report includes rank, impulses, and the biased
+velocity residual. There is no post-step position projection.
+
+### GPU joint solve
+
+Configure the batched joint solver independently of the single-world adapter:
+
+```cpp
+rapide::gpu::JointSolverOptions options;
+options.baumgarte_factor = .2;
+options.rank_threshold = 1e-10;
+options.velocity_tolerance = 1e-8;
+rapide::gpu::BatchSimulator batch(model, 129, /*device=*/0, options);
+batch.step(.001);
+auto reports = batch.joint_reports(); // Explicit download, one per world.
+```
+
+Each step predicts velocities and assembles joint errors and Jacobians on the
+GPU, then forms `W = J M^-1 J^T`. Diagonal scaling gives `A = S W S`, where
+`S[i] = 1/sqrt(W[i,i])` for positive diagonal entries. The right-hand side is
+`b = -J v_predicted - baumgarte_factor * phi / dt`.
+
+The solver uses cuSOLVER's batched Jacobi symmetric eigendecomposition in double
+precision. Eigenvalues above `rank_threshold * largest_eigenvalue` are retained;
+the remaining modes are dropped when computing `p = S A^+ S b`. This handles
+redundant rows without adding compliance. The cutoff is spectral, unlike the
+CPU solver's rank-revealing QR threshold, so rank decisions can differ near a
+singularity. Every solve must satisfy the original unscaled equation
+`max(abs(W p - b)) <= velocity_tolerance`, including discarded modes. A failed
+eigendecomposition or incompatible equality rejects the whole batch step.
+
+Corrected velocities `v_predicted + M^-1 J^T p` drive semi-implicit integration
+and angular-velocity transport. Baumgarte stabilization allows small position
+drift rather than projecting positions. Start batches from assembled poses and
+compatible velocities, or use the CPU maximal backend to assemble them before
+upload. Attachment offsets, COM conventions, rotating prismatic axes, and the
+principal-log orientation chart match the CPU implementation.
+
+The implementation uses
+[`cusolverDnDsyevjBatched`](https://docs.nvidia.com/cuda/archive/12.8.1/cusolver/index.html),
+with a current implementation limit of 32 scalar rows for bounded per-world
+reconstruction storage. This is a backend limit, not a cuSOLVER API limit.
+Matrix storage scales quadratically
+with row count and linearly with world count. Workspaces persist on-device;
+factorizations are recomputed as joint geometry changes. Row/matrix assembly and
+body updates are parallel kernels; spectral reconstruction and residual checks
+currently use one thread per world. This is a correctness foundation, with no
+throughput advantage claimed yet.
+
+The CUDA tests compare 129 spatial four-bars (20 rows, rank 17) against independent
+CPU Baumgarte worlds over 300 steps, with different poses and loads, as well as
+all joint types with rotated frames and COM offsets. They also exercise the
+32-row limit, redundant constraints, incompatible equalities, and batch rollback.
 
 ## CUDA validation on Modal
 
@@ -177,7 +235,7 @@ image, installs the locked build dependencies, and compiles the selected C++
 targets during image construction, before allocating the execution GPU. Modal
 caches those image layers; source changes rebuild the C++ layer. The binaries
 include architectures 80 and 89 for A100 and L4. Coal is disabled because the
-current CUDA backend supports free bodies only.
+current CUDA tests do not use the collision pipeline.
 
 Successful runs download device information, test logs, and `rollout.csv` into
 `build/modal/`; `result.json` records success. Use `--output-dir PATH` to change

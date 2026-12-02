@@ -24,6 +24,8 @@ public:
 private:
   int device_;
   std::unique_ptr<BatchSimulator> batch_;
+  Model model_;
+  SolverOptions options_;
   State state_;
   StepReport report_;
 };

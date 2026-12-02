@@ -1,6 +1,8 @@
 #include "rapide/gpu/batch.hpp"
 #include "rapide/gpu/kernels.hpp"
 #include "rapide/gpu/packing.hpp"
+#include <climits>
+#include <cusolverDn.h>
 #include <string>
 #include <utility>
 
@@ -10,6 +12,13 @@ void check(cudaError_t error, const char *operation) {
   if (error != cudaSuccess) {
     throw std::runtime_error(std::string(operation) + ": " +
                              cudaGetErrorString(error));
+  }
+}
+
+void check(cusolverStatus_t status, const char *operation) {
+  if (status != CUSOLVER_STATUS_SUCCESS) {
+    throw std::runtime_error(std::string(operation) + ": cuSOLVER status " +
+                             std::to_string(static_cast<int>(status)));
   }
 }
 
@@ -52,10 +61,33 @@ struct BatchSimulator::Impl {
   detail::BodyProperties *properties = nullptr;
   double *current = nullptr, *candidate = nullptr, *forces = nullptr;
   int *failure = nullptr;
+  int rows = 0, solver_work_size = 0;
+  JointSolverOptions options;
+  detail::JointRow *joints = nullptr;
+  detail::JointWorkspace ws;
+  JointSolveReport *committed_reports = nullptr;
+  double *solver_work = nullptr;
+  cusolverDnHandle_t solver = nullptr;
+  syevjInfo_t solver_params = nullptr;
 
-  Impl(Model input, std::size_t world_count, int device_id)
+  Impl(Model input, std::size_t world_count, int device_id,
+       JointSolverOptions config)
       : model(std::move(input)), worlds(world_count),
-        count(detail::batch_entries(model, world_count)), device(device_id) {
+        count(detail::batch_entries(model, world_count)), device(device_id),
+        options(config) {
+    if (!std::isfinite(options.baumgarte_factor) ||
+        options.baumgarte_factor < 0 || options.baumgarte_factor > 1 ||
+        !std::isfinite(options.rank_threshold) || options.rank_threshold <= 0 ||
+        options.rank_threshold >= 1 ||
+        !std::isfinite(options.velocity_tolerance) ||
+        options.velocity_tolerance <= 0) {
+      throw std::invalid_argument("Invalid CUDA joint solver options");
+    }
+    const auto packed_joints = detail::pack_joints(model);
+    rows = static_cast<int>(packed_joints.size());
+    if (rows && detail::checked_product(worlds, rows * rows) > INT_MAX) {
+      throw std::length_error("CUDA joint batch exceeds cuSOLVER index range");
+    }
     const auto packed_model = detail::pack_model(model);
     const std::vector<State> initial(worlds, model.initial_state);
     const auto packed_state = detail::pack_states(model, initial);
@@ -73,6 +105,41 @@ struct BatchSimulator::Impl {
       allocate(candidate, count * detail::state_fields);
       allocate(forces, count * detail::force_fields);
       allocate(failure, 1);
+      if (rows) {
+        const auto entries = detail::checked_product(worlds, rows);
+        allocate(joints, rows);
+        allocate(ws.rows, entries);
+        allocate(ws.matrix, detail::checked_product(entries, rows));
+        allocate(ws.eigenvalues, entries);
+        allocate(ws.rhs, entries);
+        allocate(ws.scale, entries);
+        allocate(ws.impulses, entries);
+        allocate(ws.info, worlds);
+        allocate(ws.reports, worlds);
+        allocate(committed_reports, worlds);
+        check(cudaMemsetAsync(committed_reports, 0,
+                              worlds * sizeof(JointSolveReport), stream),
+              "Zero joint reports");
+        check(cudaMemcpyAsync(joints, packed_joints.data(),
+                              rows * sizeof(detail::JointRow),
+                              cudaMemcpyHostToDevice, stream),
+              "Upload joint rows");
+        check(cusolverDnCreate(&solver), "Create cuSOLVER");
+        check(cusolverDnSetStream(solver, stream), "Set cuSOLVER stream");
+        check(cusolverDnCreateSyevjInfo(&solver_params),
+              "Create eigensolver parameters");
+        check(cusolverDnXsyevjSetTolerance(solver_params, 1e-14),
+              "Set eigensolver tolerance");
+        check(cusolverDnXsyevjSetMaxSweeps(solver_params, 100),
+              "Set eigensolver sweep limit");
+        check(cusolverDnXsyevjSetSortEig(solver_params, 1), "Sort eigenvalues");
+        check(cusolverDnDsyevjBatched_bufferSize(
+                  solver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER,
+                  rows, ws.matrix, rows, ws.eigenvalues, &solver_work_size,
+                  solver_params, static_cast<int>(worlds)),
+              "Size batched eigensolver");
+        allocate(solver_work, solver_work_size);
+      }
       check(
           cudaMemcpyAsync(properties, packed_model.data(),
                           packed_model.size() * sizeof(detail::BodyProperties),
@@ -102,6 +169,23 @@ struct BatchSimulator::Impl {
     if (stream) {
       cudaStreamSynchronize(stream);
     }
+    if (solver) {
+      cusolverDnDestroy(solver);
+    }
+    if (solver_params) {
+      cusolverDnDestroySyevjInfo(solver_params);
+    }
+    cudaFree(solver_work);
+    cudaFree(committed_reports);
+    cudaFree(ws.reports);
+    cudaFree(ws.info);
+    cudaFree(ws.impulses);
+    cudaFree(ws.scale);
+    cudaFree(ws.rhs);
+    cudaFree(ws.eigenvalues);
+    cudaFree(ws.matrix);
+    cudaFree(ws.rows);
+    cudaFree(joints);
     cudaFree(failure);
     cudaFree(forces);
     cudaFree(candidate);
@@ -116,8 +200,10 @@ struct BatchSimulator::Impl {
   }
 };
 
-BatchSimulator::BatchSimulator(Model model, std::size_t worlds, int device)
-    : impl_(std::make_unique<Impl>(std::move(model), worlds, device)) {}
+BatchSimulator::BatchSimulator(Model model, std::size_t worlds, int device,
+                               JointSolverOptions options)
+    : impl_(std::make_unique<Impl>(std::move(model), worlds, device, options)) {
+}
 
 BatchSimulator::~BatchSimulator() = default;
 
@@ -138,6 +224,11 @@ void BatchSimulator::set_states(std::span<const State> states) {
                         packed.size() * sizeof(double), cudaMemcpyHostToDevice,
                         p.stream),
         "Upload states");
+  if (p.rows) {
+    check(cudaMemsetAsync(p.committed_reports, 0,
+                          p.worlds * sizeof(JointSolveReport), p.stream),
+          "Reset joint reports");
+  }
   check(cudaStreamSynchronize(p.stream), "Finish state upload");
   std::swap(p.current, p.candidate);
 }
@@ -152,6 +243,20 @@ std::vector<State> BatchSimulator::states() const {
         "Download states");
   check(cudaStreamSynchronize(p.stream), "Finish state download");
   return detail::unpack_states(p.model, p.worlds, packed);
+}
+
+std::vector<JointSolveReport> BatchSimulator::joint_reports() const {
+  const auto &p = *impl_;
+  std::vector<JointSolveReport> reports(p.worlds);
+  if (p.rows) {
+    DeviceScope scope(p.device);
+    check(cudaMemcpyAsync(reports.data(), p.committed_reports,
+                          reports.size() * sizeof(JointSolveReport),
+                          cudaMemcpyDeviceToHost, p.stream),
+          "Download joint reports");
+    check(cudaStreamSynchronize(p.stream), "Finish joint report download");
+  }
+  return reports;
 }
 
 void BatchSimulator::set_forces(std::span<const Forces> forces) {
@@ -177,9 +282,26 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
   DeviceScope scope(p.device);
   check(cudaMemsetAsync(p.failure, 0, sizeof(int), p.stream),
         "Clear failure flag");
-  detail::launch_integrate(p.properties, p.current, p.forces, p.candidate,
-                           p.count, p.worlds, detail::pack_vector(gravity), dt,
-                           p.failure, p.stream);
+  if (p.rows) {
+    detail::launch_joint_system(
+        p.properties, p.joints, p.rows, p.current, p.forces, p.count, p.worlds,
+        detail::pack_vector(gravity), dt, p.options, p.ws, p.stream);
+    check(cudaGetLastError(), "Assemble batched joint systems");
+    check(cusolverDnDsyevjBatched(p.solver, CUSOLVER_EIG_MODE_VECTOR,
+                                  CUBLAS_FILL_MODE_LOWER, p.rows, p.ws.matrix,
+                                  p.rows, p.ws.eigenvalues, p.solver_work,
+                                  p.solver_work_size, p.ws.info,
+                                  p.solver_params, static_cast<int>(p.worlds)),
+          "Solve batched joint systems");
+    detail::launch_joint_solution(p.properties, p.joints, p.rows, p.current,
+                                  p.forces, p.candidate, p.count, p.worlds,
+                                  detail::pack_vector(gravity), dt, p.options,
+                                  p.ws, p.failure, p.stream);
+  } else {
+    detail::launch_integrate(p.properties, p.current, p.forces, p.candidate,
+                             p.count, p.worlds, detail::pack_vector(gravity),
+                             dt, p.failure, p.stream);
+  }
   check(cudaGetLastError(), "Launch batched integration");
   int failed = 0;
   check(cudaMemcpyAsync(&failed, p.failure, sizeof(int), cudaMemcpyDeviceToHost,
@@ -188,9 +310,12 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
   check(cudaStreamSynchronize(p.stream), "Advance CUDA batch");
   if (failed) {
     throw std::runtime_error(
-        "Nonfinite CUDA state; batch step was not committed");
+        "CUDA integration or joint solve failed; batch step was not committed");
   }
   std::swap(p.current, p.candidate);
+  if (p.rows) {
+    std::swap(p.committed_reports, p.ws.reports);
+  }
   p.time += dt;
 }
 } // namespace rapide::gpu

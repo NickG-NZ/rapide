@@ -1,3 +1,4 @@
+#include "examples/models/four_bar.hpp"
 #include "rapide/gpu/backend.hpp"
 #include "rapide/simulator.hpp"
 #include "test/gpu_fixture.hpp"
@@ -105,4 +106,161 @@ TEST_CASE("CUDA adapter integrates with the existing Simulator interface") {
       std::invalid_argument);
   sim.set_state(model.initial_state);
   REQUIRE(sim.time() == .01);
+}
+
+TEST_CASE("CUDA batched four-bars match CPU Baumgarte with redundant rows") {
+  const Pose mount{{.2, -.3, .7}, rotation_increment(Vec3{.7, -.2, .3})};
+  const auto mechanism = examples::build_four_bar(.7, mount);
+  const auto &model = mechanism.model;
+  constexpr int worlds = 129;
+  gpu::JointSolverOptions config;
+  config.baumgarte_factor = .2;
+  gpu::BatchSimulator batch(model, worlds, 0, config);
+  SolverOptions options;
+  options.stabilization = ConstraintStabilization::Baumgarte;
+  options.baumgarte_joint_factor = config.baumgarte_factor;
+  std::vector<maximal::MaximalBackend> cpu(worlds);
+  std::vector<State> initial;
+  std::vector<Forces> forces(worlds, zero_forces(model));
+  for (int w = 0; w < worlds; ++w) {
+    cpu[w].setup(model, options);
+    // Different configurations and loads verify independence within the batch.
+    const auto variant = examples::build_four_bar(.5 + .003 * w, mount);
+    cpu[w].set_state(variant.model.initial_state);
+    initial.push_back(cpu[w].state());
+    forces[w][mechanism.crank].torque =
+        mount.orientation * Vec3{0, 0, .2 + .01 * w};
+  }
+  batch.set_states(initial);
+  batch.set_forces(forces);
+  for (int step = 0; step < 300; ++step) {
+    batch.step(.001);
+    for (int w = 0; w < worlds; ++w) {
+      cpu[w].advance(.001, forces[w], {0, 0, -9.81});
+    }
+  }
+  const auto actual = batch.states();
+  const auto reports = batch.joint_reports();
+  for (int w = 0; w < worlds; ++w) {
+    REQUIRE(reports[w].rank == 17);
+    REQUIRE(reports[w].stabilization_error <= config.velocity_tolerance);
+    const auto constraints = maximal::assemble_constraints(model, actual[w]);
+    REQUIRE(constraints.position_error() < 1e-3);
+    REQUIRE(constraints.orientation_error() < 1e-3);
+    for (std::size_t b = 0; b < model.bodies.size(); ++b) {
+      const auto &a = actual[w].bodies[b], &r = cpu[w].state().bodies[b];
+      REQUIRE((a.pose.position - r.pose.position).norm() < 1e-8);
+      REQUIRE(a.pose.orientation.angularDistance(r.pose.orientation) < 1e-8);
+      REQUIRE((a.omega - r.omega).norm() < 1e-8);
+      REQUIRE((a.velocity - r.velocity).norm() < 1e-8);
+    }
+  }
+}
+
+TEST_CASE("CUDA joint failure rolls back every world and its diagnostics") {
+  ModelBuilder builder;
+  const auto body = builder.add_body("body", 1, Mat3::Identity());
+  builder.add_joint(JointType::Fixed, 0, body);
+  builder.add_joint(JointType::Fixed, 0, body); // Six redundant rows.
+  const auto model = builder.build();
+  gpu::BatchSimulator batch(model, 3);
+  batch.step(.001);
+  REQUIRE(batch.joint_reports()[0].rank == 6);
+  auto initial = batch.states();
+  initial[2].bodies[body].velocity.x() = std::numeric_limits<double>::max();
+  batch.set_states(initial);
+  const auto before_reports = batch.joint_reports();
+  REQUIRE_THROWS_AS(batch.step(2), std::runtime_error);
+  REQUIRE(batch.time() == .001);
+  const auto after = batch.states();
+  for (int w = 0; w < 3; ++w) {
+    REQUIRE((after[w].bodies[body].pose.position -
+             initial[w].bodies[body].pose.position)
+                .norm() == 0);
+    REQUIRE((after[w].bodies[body].velocity - initial[w].bodies[body].velocity)
+                .norm() == 0);
+    REQUIRE(batch.joint_reports()[w].rank == before_reports[w].rank);
+  }
+  batch.set_states(std::vector<State>(3, model.initial_state));
+  REQUIRE_NOTHROW(batch.step(.001));
+}
+
+TEST_CASE(
+    "CUDA joint configuration rejects invalid options and oversized models") {
+  const auto mechanism = examples::build_four_bar();
+  gpu::JointSolverOptions options;
+  options.baumgarte_factor = -1;
+  REQUIRE_THROWS_AS(gpu::BatchSimulator(mechanism.model, 1, 0, options),
+                    std::invalid_argument);
+  auto model = mechanism.model;
+  model.joints.insert(model.joints.end(), mechanism.model.joints.begin(),
+                      mechanism.model.joints.end());
+  REQUIRE_THROWS_AS(gpu::BatchSimulator(model, 1), std::invalid_argument);
+}
+
+TEST_CASE("CUDA joint types match CPU with rotated offset attachment frames") {
+  for (auto type : {JointType::Ball, JointType::Fixed, JointType::Revolute,
+                    JointType::Prismatic}) {
+    ModelBuilder builder;
+    const Pose pose{{.4, -.2, .8}, rotation_increment(Vec3{.2, -.4, .7})};
+    Mat3 inertia;
+    inertia << 2, .1, .2, .1, 3, -.1, .2, -.1, 4;
+    const auto body = builder.add_body("body", 2, inertia, pose, {.1, -.2, .3});
+    builder.add_joint(type, 0, body, pose, {});
+    const auto model = builder.build();
+    SolverOptions options;
+    options.stabilization = ConstraintStabilization::Baumgarte;
+    Simulator gpu_sim(model, std::make_unique<gpu::CudaBackend>(), options);
+    Simulator cpu(model, options);
+    auto loads = zero_forces(model);
+    loads[body].force = {2, -1, 3};
+    loads[body].torque = {.2, .4, -.3};
+    for (int step = 0; step < 50; ++step) {
+      const auto report = gpu_sim.step(.002, loads);
+      cpu.step(.002, loads);
+      REQUIRE(report.stabilization_error <= options.velocity_tolerance);
+      REQUIRE(report.constraint_impulses.size() == report.constraint_rows);
+      REQUIRE(report.constraint_impulses.allFinite());
+      REQUIRE(report.projection_iterations == 0);
+      REQUIRE(report.rank == cpu.report().rank);
+      REQUIRE((gpu_sim.state().bodies[body].pose.position -
+               cpu.state().bodies[body].pose.position)
+                  .norm() < 1e-9);
+      REQUIRE(gpu_sim.state().bodies[body].pose.orientation.angularDistance(
+                  cpu.state().bodies[body].pose.orientation) < 1e-9);
+      REQUIRE(
+          (gpu_sim.state().bodies[body].omega - cpu.state().bodies[body].omega)
+              .norm() < 1e-9);
+      REQUIRE((gpu_sim.state().bodies[body].velocity -
+               cpu.state().bodies[body].velocity)
+                  .norm() < 1e-9);
+    }
+    auto displaced = gpu_sim.state();
+    displaced.bodies[body].pose.position.x() += .001;
+    gpu_sim.set_state(displaced);
+    REQUIRE(gpu_sim.report().position_error <= options.position_tolerance);
+    REQUIRE_THROWS_AS(Simulator(model, std::make_unique<gpu::CudaBackend>()),
+                      std::invalid_argument);
+  }
+}
+
+TEST_CASE(
+    "CUDA rank solve supports 32 rows and rejects incompatible equalities") {
+  ModelBuilder builder;
+  const auto body = builder.add_body("body", 1, Mat3::Identity());
+  for (int i = 0; i < 4; ++i) {
+    builder.add_joint(JointType::Fixed, 0, body);
+  }
+  builder.add_joint(JointType::Revolute, 0, body);
+  builder.add_joint(JointType::Ball, 0, body);
+  auto model = builder.build();
+  gpu::BatchSimulator batch(model, 2);
+  REQUIRE_NOTHROW(batch.step(.001));
+  REQUIRE(batch.joint_reports()[0].rank == 6);
+  model.joints.back().frame_a.position.x() = .1;
+  gpu::BatchSimulator incompatible(model, 2);
+  REQUIRE_THROWS_AS(incompatible.step(.001), std::runtime_error);
+  REQUIRE(incompatible.time() == 0);
+  REQUIRE(incompatible.joint_reports()[0].rank == 0);
+  REQUIRE(incompatible.states()[0].bodies[body].pose.position.norm() == 0);
 }

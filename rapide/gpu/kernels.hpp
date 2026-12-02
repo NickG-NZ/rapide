@@ -1,8 +1,28 @@
 #pragma once
-#include "rapide/gpu/math.hpp"
+#include "rapide/gpu/joints.hpp"
 #include <cuda_runtime_api.h>
 
 namespace rapide::gpu::detail {
+struct JointWorkspace {
+  RowValues *rows = nullptr;
+  double *matrix = nullptr, *eigenvalues = nullptr;
+  double *rhs = nullptr, *scale = nullptr, *impulses = nullptr;
+  int *info = nullptr;
+  JointSolveReport *reports = nullptr;
+};
+
+void launch_joint_system(const BodyProperties *bodies, const JointRow *joints,
+                         int rows, const double *state, const double *forces,
+                         std::size_t count, std::size_t worlds, Vector gravity,
+                         double dt, JointSolverOptions options,
+                         JointWorkspace workspace, cudaStream_t stream);
+void launch_joint_solution(const BodyProperties *bodies, const JointRow *joints,
+                           int rows, const double *state, const double *forces,
+                           double *next, std::size_t count, std::size_t worlds,
+                           Vector gravity, double dt,
+                           JointSolverOptions options, JointWorkspace workspace,
+                           int *failure, cudaStream_t stream);
+
 void launch_integrate(const BodyProperties *bodies, const double *state,
                       const double *forces, double *next, std::size_t count,
                       std::size_t worlds, Vector gravity, double dt,

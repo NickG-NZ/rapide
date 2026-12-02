@@ -26,7 +26,7 @@ if(RAPIDE_WITH_CUDA)
         rapide/gpu/batch.cpp
         rapide/gpu/backend.cpp
         rapide/gpu/kernels.cu)
-    target_link_libraries(rapide_cuda PUBLIC rapide PRIVATE CUDA::cudart)
+    target_link_libraries(rapide_cuda PUBLIC rapide PRIVATE CUDA::cudart CUDA::cusolver)
     set_target_properties(rapide_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
     add_executable(gpu_batch_rollout examples/gpu_batch_rollout.cpp)
     target_link_libraries(gpu_batch_rollout PRIVATE rapide_cuda)
