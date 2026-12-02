@@ -8,11 +8,15 @@
 #endif
 
 namespace rapide::gpu {
+enum class ImpulseReconstruction { ThreadPerWorld, WarpPerWorld };
+
 struct JointSolverOptions {
   double baumgarte_factor = .01;
   // Relative eigenvalue cutoff on the diagonally scaled joint system.
   double rank_threshold = 1e-10;
   double velocity_tolerance = 1e-8;
+  ImpulseReconstruction reconstruction = ImpulseReconstruction::WarpPerWorld;
+  bool profile = false;
 };
 
 struct JointSolveReport {

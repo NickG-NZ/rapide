@@ -69,6 +69,8 @@ struct BatchSimulator::Impl {
   double *solver_work = nullptr;
   cusolverDnHandle_t solver = nullptr;
   syevjInfo_t solver_params = nullptr;
+  cudaEvent_t events[6] = {};
+  StepTimings timings;
 
   Impl(Model input, std::size_t world_count, int device_id,
        JointSolverOptions config)
@@ -82,6 +84,10 @@ struct BatchSimulator::Impl {
         !std::isfinite(options.velocity_tolerance) ||
         options.velocity_tolerance <= 0) {
       throw std::invalid_argument("Invalid CUDA joint solver options");
+    }
+    if (options.reconstruction != ImpulseReconstruction::ThreadPerWorld &&
+        options.reconstruction != ImpulseReconstruction::WarpPerWorld) {
+      throw std::invalid_argument("Invalid CUDA impulse reconstruction mode");
     }
     const auto packed_joints = detail::pack_joints(model);
     rows = static_cast<int>(packed_joints.size());
@@ -100,6 +106,11 @@ struct BatchSimulator::Impl {
     try {
       check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
             "cudaStreamCreateWithFlags");
+      if (options.profile) {
+        for (auto &event : events) {
+          check(cudaEventCreate(&event), "Create profiling event");
+        }
+      }
       allocate(properties, model.bodies.size());
       allocate(current, count * detail::state_fields);
       allocate(candidate, count * detail::state_fields);
@@ -160,6 +171,12 @@ struct BatchSimulator::Impl {
     }
   }
 
+  void mark(int index) {
+    if (events[index]) {
+      check(cudaEventRecord(events[index], stream), "Record profiling event");
+    }
+  }
+
   ~Impl() { release(); }
 
   void release() noexcept {
@@ -168,6 +185,11 @@ struct BatchSimulator::Impl {
     cudaSetDevice(device);
     if (stream) {
       cudaStreamSynchronize(stream);
+    }
+    for (auto event : events) {
+      if (event) {
+        cudaEventDestroy(event);
+      }
     }
     if (solver) {
       cusolverDnDestroy(solver);
@@ -213,6 +235,8 @@ std::size_t BatchSimulator::world_count() const { return impl_->worlds; }
 
 double BatchSimulator::time() const { return impl_->time; }
 
+StepTimings BatchSimulator::timings() const { return impl_->timings; }
+
 void BatchSimulator::set_states(std::span<const State> states) {
   auto &p = *impl_;
   if (states.size() != p.worlds) {
@@ -230,6 +254,7 @@ void BatchSimulator::set_states(std::span<const State> states) {
           "Reset joint reports");
   }
   check(cudaStreamSynchronize(p.stream), "Finish state upload");
+  p.timings = {};
   std::swap(p.current, p.candidate);
 }
 
@@ -283,9 +308,13 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
   check(cudaMemsetAsync(p.failure, 0, sizeof(int), p.stream),
         "Clear failure flag");
   if (p.rows) {
-    detail::launch_joint_system(
-        p.properties, p.joints, p.rows, p.current, p.forces, p.count, p.worlds,
-        detail::pack_vector(gravity), dt, p.options, p.ws, p.stream);
+    p.mark(0);
+    check(detail::launch_joint_system(p.properties, p.joints, p.rows, p.current,
+                                      p.forces, p.count, p.worlds,
+                                      detail::pack_vector(gravity), dt,
+                                      p.options, p.ws, p.stream, p.events[1]),
+          "Record joint row timing");
+    p.mark(2);
     check(cudaGetLastError(), "Assemble batched joint systems");
     check(cusolverDnDsyevjBatched(p.solver, CUSOLVER_EIG_MODE_VECTOR,
                                   CUBLAS_FILL_MODE_LOWER, p.rows, p.ws.matrix,
@@ -293,15 +322,19 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
                                   p.solver_work_size, p.ws.info,
                                   p.solver_params, static_cast<int>(p.worlds)),
           "Solve batched joint systems");
-    detail::launch_joint_solution(p.properties, p.joints, p.rows, p.current,
-                                  p.forces, p.candidate, p.count, p.worlds,
-                                  detail::pack_vector(gravity), dt, p.options,
-                                  p.ws, p.failure, p.stream);
+    p.mark(3);
+    check(detail::launch_joint_solution(
+              p.properties, p.joints, p.rows, p.current, p.forces, p.candidate,
+              p.count, p.worlds, detail::pack_vector(gravity), dt, p.options,
+              p.ws, p.failure, p.stream, p.events[4]),
+          "Record impulse reconstruction timing");
   } else {
+    p.mark(4);
     detail::launch_integrate(p.properties, p.current, p.forces, p.candidate,
                              p.count, p.worlds, detail::pack_vector(gravity),
                              dt, p.failure, p.stream);
   }
+  p.mark(5);
   check(cudaGetLastError(), "Launch batched integration");
   int failed = 0;
   check(cudaMemcpyAsync(&failed, p.failure, sizeof(int), cudaMemcpyDeviceToHost,
@@ -312,6 +345,25 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
     throw std::runtime_error(
         "CUDA integration or joint solve failed; batch step was not committed");
   }
+  StepTimings timings;
+  if (p.options.profile) {
+    if (p.rows) {
+      check(cudaEventElapsedTime(&timings.rows_ms, p.events[0], p.events[1]),
+            "Read row timing");
+      check(cudaEventElapsedTime(&timings.matrix_ms, p.events[1], p.events[2]),
+            "Read matrix timing");
+      check(cudaEventElapsedTime(&timings.decomposition_ms, p.events[2],
+                                 p.events[3]),
+            "Read decomposition timing");
+      check(cudaEventElapsedTime(&timings.reconstruction_ms, p.events[3],
+                                 p.events[4]),
+            "Read reconstruction timing");
+    }
+    check(
+        cudaEventElapsedTime(&timings.integration_ms, p.events[4], p.events[5]),
+        "Read integration timing");
+  }
+  p.timings = timings;
   std::swap(p.current, p.candidate);
   if (p.rows) {
     std::swap(p.committed_reports, p.ws.reports);

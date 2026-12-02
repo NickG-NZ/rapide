@@ -6,6 +6,13 @@
 
 namespace rapide::gpu {
 
+/** Optional CUDA-event stage durations for the last successful step, in ms.
+ *  Event instrumentation adds overhead; use unprofiled steps for throughput. */
+struct StepTimings {
+  float rows_ms = 0, matrix_ms = 0, decomposition_ms = 0;
+  float reconstruction_ms = 0, integration_ms = 0;
+};
+
 /** Runtime probe; false if no usable CUDA device/driver is available. */
 bool cuda_available() noexcept;
 
@@ -29,6 +36,7 @@ public:
   const Model &model() const;
   std::size_t world_count() const;
   double time() const;
+  StepTimings timings() const;
   /** Explicit download of the last committed solve diagnostics, one per world.
    *  Zero before the first step and after state replacement. */
   std::vector<JointSolveReport> joint_reports() const;

@@ -4,6 +4,7 @@
 #include "test/gpu_fixture.hpp"
 #include <catch2/catch_session.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <iostream>
 #include <limits>
 
@@ -115,6 +116,8 @@ TEST_CASE("CUDA batched four-bars match CPU Baumgarte with redundant rows") {
   constexpr int worlds = 129;
   gpu::JointSolverOptions config;
   config.baumgarte_factor = .2;
+  config.reconstruction = GENERATE(gpu::ImpulseReconstruction::ThreadPerWorld,
+                                   gpu::ImpulseReconstruction::WarpPerWorld);
   gpu::BatchSimulator batch(model, worlds, 0, config);
   SolverOptions options;
   options.stabilization = ConstraintStabilization::Baumgarte;
@@ -163,7 +166,10 @@ TEST_CASE("CUDA joint failure rolls back every world and its diagnostics") {
   builder.add_joint(JointType::Fixed, 0, body);
   builder.add_joint(JointType::Fixed, 0, body); // Six redundant rows.
   const auto model = builder.build();
-  gpu::BatchSimulator batch(model, 3);
+  gpu::JointSolverOptions config;
+  config.reconstruction = GENERATE(gpu::ImpulseReconstruction::ThreadPerWorld,
+                                   gpu::ImpulseReconstruction::WarpPerWorld);
+  gpu::BatchSimulator batch(model, 3, 0, config);
   batch.step(.001);
   REQUIRE(batch.joint_reports()[0].rank == 6);
   auto initial = batch.states();
@@ -254,13 +260,72 @@ TEST_CASE(
   builder.add_joint(JointType::Revolute, 0, body);
   builder.add_joint(JointType::Ball, 0, body);
   auto model = builder.build();
-  gpu::BatchSimulator batch(model, 2);
+  gpu::JointSolverOptions config;
+  config.reconstruction = GENERATE(gpu::ImpulseReconstruction::ThreadPerWorld,
+                                   gpu::ImpulseReconstruction::WarpPerWorld);
+  gpu::BatchSimulator batch(model, 2, 0, config);
   REQUIRE_NOTHROW(batch.step(.001));
   REQUIRE(batch.joint_reports()[0].rank == 6);
   model.joints.back().frame_a.position.x() = .1;
-  gpu::BatchSimulator incompatible(model, 2);
+  gpu::BatchSimulator incompatible(model, 2, 0, config);
   REQUIRE_THROWS_AS(incompatible.step(.001), std::runtime_error);
   REQUIRE(incompatible.time() == 0);
   REQUIRE(incompatible.joint_reports()[0].rank == 0);
   REQUIRE(incompatible.states()[0].bodies[body].pose.position.norm() == 0);
+}
+
+TEST_CASE("CUDA warp reconstruction matches thread reconstruction for partial "
+          "warps") {
+  for (auto type : {JointType::Ball, JointType::Fixed, JointType::Revolute,
+                    JointType::Prismatic}) {
+    ModelBuilder builder;
+    const Pose pose{{.4, -.2, .8}, rotation_increment(Vec3{.2, -.4, .7})};
+    const auto body =
+        builder.add_body("body", 2, Mat3::Identity(), pose, {.1, -.2, .3});
+    builder.add_joint(type, 0, body, pose, {});
+    const auto model = builder.build();
+    gpu::JointSolverOptions options;
+    options.reconstruction = gpu::ImpulseReconstruction::ThreadPerWorld;
+    gpu::BatchSimulator baseline(model, 33, 0, options);
+    options.reconstruction = gpu::ImpulseReconstruction::WarpPerWorld;
+    options.profile = true;
+    gpu::BatchSimulator warp(model, 33, 0, options);
+    std::vector<Forces> forces(33, zero_forces(model));
+    for (int w = 0; w < 33; ++w) {
+      forces[w][body].torque = {.01 * w, .2, -.1};
+    }
+    baseline.set_forces(forces);
+    warp.set_forces(forces);
+    for (int step = 0; step < 20; ++step) {
+      baseline.step(.001);
+      warp.step(.001);
+    }
+    const auto actual = warp.states(), expected = baseline.states();
+    const auto reports = warp.joint_reports(),
+               reference = baseline.joint_reports();
+    for (int w = 0; w < 33; ++w) {
+      REQUIRE((actual[w].bodies[body].pose.position -
+               expected[w].bodies[body].pose.position)
+                  .norm() < 1e-10);
+      REQUIRE((actual[w].bodies[body].omega - expected[w].bodies[body].omega)
+                  .norm() < 1e-10);
+      REQUIRE(
+          (actual[w].bodies[body].velocity - expected[w].bodies[body].velocity)
+              .norm() < 1e-10);
+      REQUIRE(actual[w].bodies[body].pose.orientation.angularDistance(
+                  expected[w].bodies[body].pose.orientation) < 1e-10);
+      REQUIRE(reports[w].rank == reference[w].rank);
+      for (int i = 0; i < 32; ++i) {
+        REQUIRE(std::abs(reports[w].impulses[i] - reference[w].impulses[i]) <
+                1e-10);
+      }
+    }
+    const auto timing = warp.timings();
+    REQUIRE(timing.rows_ms >= 0);
+    REQUIRE(timing.matrix_ms >= 0);
+    REQUIRE(timing.decomposition_ms > 0);
+    REQUIRE(timing.reconstruction_ms > 0);
+    REQUIRE(timing.integration_ms > 0);
+    REQUIRE(baseline.timings().decomposition_ms == 0);
+  }
 }

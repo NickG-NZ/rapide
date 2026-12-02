@@ -130,6 +130,79 @@ __global__ void solve_joint_impulses(const BodyProperties *bodies,
   }
 }
 
+// Every active world owns a full warp. Inactive row lanes still participate in
+// all shuffles and votes; no shared memory or cross-warp synchronization
+// needed.
+__global__ void solve_joint_impulses_warp(const BodyProperties *bodies,
+                                          const JointRow *joints, int rows,
+                                          std::size_t worlds,
+                                          JointSolverOptions options,
+                                          JointWorkspace ws, int *failure) {
+  constexpr unsigned mask = 0xffffffffu;
+  const int lane = threadIdx.x % 32;
+  const std::size_t stride = std::size_t(blockDim.x / 32) * gridDim.x;
+  for (std::size_t w =
+           std::size_t(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
+       w < worlds; w += stride) {
+    const auto o = w * rows;
+    const auto *vectors = ws.matrix + w * rows * rows;
+    const double largest = ws.eigenvalues[o + rows - 1];
+    bool valid = ws.info[w] == 0 && finite(largest);
+    bool retained = false;
+    double coefficient = 0;
+    if (lane < rows) {
+      const double eigenvalue = ws.eigenvalues[o + lane];
+      valid = valid && finite(eigenvalue) &&
+              eigenvalue >= -options.rank_threshold * largest;
+      retained =
+          eigenvalue > options.rank_threshold * largest && eigenvalue > 0;
+      if (retained) {
+        for (int i = 0; i < rows; ++i) {
+          coefficient +=
+              vectors[i + lane * rows] * ws.scale[o + i] * ws.rhs[o + i];
+        }
+        coefficient /= eigenvalue;
+      }
+    }
+    double impulse = 0;
+    for (int k = 0; k < rows; ++k) {
+      const double c = __shfl_sync(mask, coefficient, k);
+      if (lane < rows) {
+        impulse += vectors[lane + k * rows] * c;
+      }
+    }
+    if (lane < rows) {
+      impulse *= ws.scale[o + lane];
+      ws.impulses[o + lane] = impulse;
+      valid = valid && finite(impulse);
+    }
+    ws.reports[w].impulses[lane] = impulse;
+    double residual = lane < rows ? -ws.rhs[o + lane] : 0;
+    for (int j = 0; j < rows; ++j) {
+      const double p = __shfl_sync(mask, impulse, j);
+      if (lane < rows) {
+        residual += delassus(joints[lane], ws.rows[o + lane], joints[j],
+                             ws.rows[o + j], bodies) *
+                    p;
+      }
+    }
+    valid = valid && finite(residual);
+    const bool all_valid = __all_sync(mask, valid);
+    const int rank = __popc(__ballot_sync(mask, retained));
+    double error = fabs(residual);
+    for (int offset = 16; offset > 0; offset /= 2) {
+      error = fmax(error, __shfl_down_sync(mask, error, offset));
+    }
+    if (lane == 0) {
+      ws.reports[w].rank = rank;
+      ws.reports[w].stabilization_error = error;
+      if (!all_valid || error > options.velocity_tolerance) {
+        atomicExch(failure, 1);
+      }
+    }
+  }
+}
+
 __global__ void apply_joint_impulses(const BodyProperties *bodies,
                                      const JointRow *joints, int rows,
                                      const double *state, const double *forces,
@@ -172,28 +245,51 @@ static unsigned blocks_for(std::size_t count) {
       std::min<std::size_t>((count + 127) / 128, 65535));
 }
 
-void launch_joint_system(const BodyProperties *bodies, const JointRow *joints,
-                         int rows, const double *state, const double *forces,
-                         std::size_t count, std::size_t worlds, Vector gravity,
-                         double dt, JointSolverOptions options,
-                         JointWorkspace ws, cudaStream_t stream) {
+cudaError_t launch_joint_system(const BodyProperties *bodies,
+                                const JointRow *joints, int rows,
+                                const double *state, const double *forces,
+                                std::size_t count, std::size_t worlds,
+                                Vector gravity, double dt,
+                                JointSolverOptions options, JointWorkspace ws,
+                                cudaStream_t stream, cudaEvent_t rows_done) {
   assemble_joint_rows<<<blocks_for(worlds * rows), 128, 0, stream>>>(
       bodies, joints, rows, state, forces, count, worlds, gravity, dt, options,
       ws);
+  if (rows_done) {
+    const auto status = cudaEventRecord(rows_done, stream);
+    if (status != cudaSuccess) {
+      return status;
+    }
+  }
   assemble_joint_matrix<<<blocks_for(worlds * rows * rows), 128, 0, stream>>>(
       bodies, joints, rows, worlds, ws);
+  return cudaSuccess;
 }
 
-void launch_joint_solution(const BodyProperties *bodies, const JointRow *joints,
-                           int rows, const double *state, const double *forces,
-                           double *next, std::size_t count, std::size_t worlds,
-                           Vector gravity, double dt,
-                           JointSolverOptions options, JointWorkspace ws,
-                           int *failure, cudaStream_t stream) {
-  solve_joint_impulses<<<blocks_for(worlds), 128, 0, stream>>>(
-      bodies, joints, rows, worlds, options, ws, failure);
+cudaError_t launch_joint_solution(const BodyProperties *bodies,
+                                  const JointRow *joints, int rows,
+                                  const double *state, const double *forces,
+                                  double *next, std::size_t count,
+                                  std::size_t worlds, Vector gravity, double dt,
+                                  JointSolverOptions options, JointWorkspace ws,
+                                  int *failure, cudaStream_t stream,
+                                  cudaEvent_t impulses_done) {
+  if (options.reconstruction == ImpulseReconstruction::WarpPerWorld) {
+    solve_joint_impulses_warp<<<blocks_for(worlds * 32), 128, 0, stream>>>(
+        bodies, joints, rows, worlds, options, ws, failure);
+  } else {
+    solve_joint_impulses<<<blocks_for(worlds), 128, 0, stream>>>(
+        bodies, joints, rows, worlds, options, ws, failure);
+  }
+  if (impulses_done) {
+    const auto status = cudaEventRecord(impulses_done, stream);
+    if (status != cudaSuccess) {
+      return status;
+    }
+  }
   apply_joint_impulses<<<blocks_for(count), 128, 0, stream>>>(
       bodies, joints, rows, state, forces, next, count, worlds, gravity, dt, ws,
       failure);
+  return cudaSuccess;
 }
 } // namespace rapide::gpu::detail

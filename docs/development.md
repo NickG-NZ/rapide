@@ -202,9 +202,12 @@ reconstruction storage. This is a backend limit, not a cuSOLVER API limit.
 Matrix storage scales quadratically
 with row count and linearly with world count. Workspaces persist on-device;
 factorizations are recomputed as joint geometry changes. Row/matrix assembly and
-body updates are parallel kernels; spectral reconstruction and residual checks
-currently use one thread per world. This is a correctness foundation, with no
-throughput advantage claimed yet.
+body updates are parallel kernels. Spectral reconstruction and residual checks
+support both `ImpulseReconstruction::ThreadPerWorld` and
+`ImpulseReconstruction::WarpPerWorld`; select one through
+`JointSolverOptions::reconstruction` (warp by default). The warp variant distributes rows and
+spectral coefficients across 32 lanes, using warp shuffles and votes to combine
+results. It uses no cross-warp synchronization.
 
 The CUDA tests compare 129 spatial four-bars (20 rows, rank 17) against independent
 CPU Baumgarte worlds over 300 steps, with different poses and loads, as well as
@@ -256,6 +259,58 @@ a prior deployment. Only the explicitly listed build inputs and source trees
 are copied into the image; local environments and repository metadata are not
 uploaded. The container needs network access during image construction to fetch
 Python, Conan dependencies, and build tools.
+
+## GPU joint benchmark
+
+Build `gpu_joint_benchmark` with CUDA enabled, or run the complete tests and
+benchmark remotely:
+
+```bash
+uv run --locked --group modal modal run tools/modal_cuda.py --benchmark --output-dir build/modal-benchmark-l4
+uv run --locked --group modal modal run tools/modal_cuda.py --benchmark --gpu A100 --output-dir build/modal-benchmark-a100
+```
+
+The benchmark uses spatial four-bars with 20 rows (rank 17), double precision,
+Baumgarte factor 0.2, and a 1 ms simulation timestep. It sweeps 1, 16, 128, 1,024,
+and 4,096 independent worlds, with varied initial poses and loads. Each mode
+warms up for 10 steps, then runs three trials of 50 steps from the same initial
+states. Construction, dependency loading, and initial CPU pose assembly are
+excluded. The CSV reports the median, minimum, and maximum trial times.
+
+CPU modes use the existing maximal backend with one or two workers. Two-worker
+runs include worker startup and joining; worlds are independent and results are
+checked against the one-worker run. The Modal function requests two CPU cores.
+The CPU backend computes full per-step pose/velocity diagnostics; the GPU batch
+path checks the physical biased velocity equation and reports rank/impulses,
+without computing those final pose diagnostics. This is a comparison of the
+available backend APIs, not an isolated comparison of identical solver kernels.
+
+GPU `wall_ms` includes the synchronous `step()` calls and their failure-flag
+readbacks, with profiling disabled. `transfer_ms` includes one full state/force
+upload and final state download per trial, including host packing, allocation,
+and validation. `roundtrip_ms` measures that whole trial; GPU throughput uses
+this time. Transfers are amortized over 50 steps, not performed every step.
+CPU throughput uses its stepping time with states already in host memory.
+All trial results and the profiled run must match CPU positions, orientations,
+and velocities within `1e-8`, and GPU joint reports must have rank 17 and meet
+the configured physical residual tolerance.
+
+A separate pass enables `JointSolverOptions::profile`. Its `timings()` values
+use CUDA events on the simulation stream to measure row assembly, matrix
+assembly, eigendecomposition, reconstruction/residual checks, and body updates.
+CSV stage times are means **per timestep**, in milliseconds; wall and transfer
+times cover **50 timesteps**. Event intervals can include stream idle time
+between host launches, and instrumentation adds overhead, so their sum is not
+an exact decomposition of the uninstrumented wall time. Profiling is off by
+default and allocates no CUDA events when disabled. Timings retain the last
+successful step on failure and reset on explicit state replacement.
+
+Modal downloads `benchmark.csv`, `gpu.txt`, and `cpu.txt` alongside the test
+logs. CPU hardware and cloud scheduling can vary between runs, so use the
+recorded hardware and trial spread when interpreting results.
+
+Recorded L4/A100 measurements and their limitations are in
+[the benchmark results](benchmarks/gpu-joints.md).
 
 ## Python tooling
 

@@ -11,17 +11,21 @@ struct JointWorkspace {
   JointSolveReport *reports = nullptr;
 };
 
-void launch_joint_system(const BodyProperties *bodies, const JointRow *joints,
-                         int rows, const double *state, const double *forces,
-                         std::size_t count, std::size_t worlds, Vector gravity,
-                         double dt, JointSolverOptions options,
-                         JointWorkspace workspace, cudaStream_t stream);
-void launch_joint_solution(const BodyProperties *bodies, const JointRow *joints,
-                           int rows, const double *state, const double *forces,
-                           double *next, std::size_t count, std::size_t worlds,
-                           Vector gravity, double dt,
-                           JointSolverOptions options, JointWorkspace workspace,
-                           int *failure, cudaStream_t stream);
+cudaError_t launch_joint_system(const BodyProperties *bodies,
+                                const JointRow *joints, int rows,
+                                const double *state, const double *forces,
+                                std::size_t count, std::size_t worlds,
+                                Vector gravity, double dt,
+                                JointSolverOptions options,
+                                JointWorkspace workspace, cudaStream_t stream,
+                                cudaEvent_t rows_done = nullptr);
+cudaError_t
+launch_joint_solution(const BodyProperties *bodies, const JointRow *joints,
+                      int rows, const double *state, const double *forces,
+                      double *next, std::size_t count, std::size_t worlds,
+                      Vector gravity, double dt, JointSolverOptions options,
+                      JointWorkspace workspace, int *failure,
+                      cudaStream_t stream, cudaEvent_t impulses_done = nullptr);
 
 void launch_integrate(const BodyProperties *bodies, const double *state,
                       const double *forces, double *next, std::size_t count,

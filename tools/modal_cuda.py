@@ -59,12 +59,12 @@ image = image.run_commands(
     "-DCMAKE_BUILD_TYPE=Release -DRAPIDE_WITH_CUDA=ON "
     "'-DCMAKE_CUDA_ARCHITECTURES=80;89'",
     f"{UV} cmake --build build/Release --parallel 2 "
-    "--target test_gpu_packing test_cuda gpu_batch_rollout",
+    "--target test_gpu_packing test_cuda gpu_batch_rollout gpu_joint_benchmark",
 )
 
 
-@app.function(image=image, gpu="L4", cpu=2, memory=8192, timeout=600)
-def validate() -> dict[str, str]:
+@app.function(image=image, gpu="L4", cpu=2, memory=8192, timeout=1200)
+def validate(benchmark: bool = False) -> dict[str, str]:
     """Run real-device tests and return logs plus the batched rollout CSV."""
     artifacts = {}
     commands = {
@@ -74,9 +74,16 @@ def validate() -> dict[str, str]:
         "cuda.txt": [f"{REMOTE}/build/Release/test_cuda"],
         "rollout.csv": [f"{REMOTE}/build/Release/gpu_batch_rollout"],
     }
+    if benchmark:
+        commands["cpu.txt"] = ["lscpu"]
+        commands["benchmark.csv"] = [f"{REMOTE}/build/Release/gpu_joint_benchmark"]
     for name, command in commands.items():
         result = subprocess.run(
-            command, cwd=REMOTE, capture_output=True, text=True, timeout=120
+            command,
+            cwd=REMOTE,
+            capture_output=True,
+            text=True,
+            timeout=900 if name == "benchmark.csv" else 120
         )
         if name != "rollout.csv" or result.returncode:
             print(result.stdout, end="", flush=True)
@@ -89,11 +96,11 @@ def validate() -> dict[str, str]:
 
 
 @app.local_entrypoint()
-def main(output_dir: str = "build/modal", gpu: str = "L4"):
+def main(output_dir: str = "build/modal", gpu: str = "L4", benchmark: bool = False):
     """Run validation on L4 (or A100) and download its artifacts."""
     if gpu not in ("L4", "A100"):
         raise ValueError("Supported GPU choices are L4 and A100")
-    artifacts = validate.with_options(gpu=gpu).remote()
+    artifacts = validate.with_options(gpu=gpu).remote(benchmark=benchmark)
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
     for name, content in artifacts.items():

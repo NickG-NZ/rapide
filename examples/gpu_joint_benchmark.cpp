@@ -1,0 +1,196 @@
+#include "examples/models/four_bar.hpp"
+#include "rapide/gpu/batch.hpp"
+#include "rapide/maximal/backend.hpp"
+#include <algorithm>
+#include <chrono>
+#include <future>
+#include <iomanip>
+#include <iostream>
+
+using namespace rapide;
+using Clock = std::chrono::steady_clock;
+constexpr int steps = 50, trials = 3, warmup = 10;
+constexpr double dt = .001;
+
+static double milliseconds(Clock::time_point start) {
+  return std::chrono::duration<double, std::milli>(Clock::now() - start)
+      .count();
+}
+
+static double median(std::vector<double> values) {
+  std::sort(values.begin(), values.end());
+  return values[values.size() / 2];
+}
+
+static double error(const std::vector<State> &a, const std::vector<State> &b) {
+  double maximum = 0;
+  for (std::size_t w = 0; w < a.size(); ++w) {
+    for (std::size_t body = 0; body < a[w].bodies.size(); ++body) {
+      const auto &x = a[w].bodies[body], &y = b[w].bodies[body];
+      for (double value :
+           {(x.pose.position - y.pose.position).norm(),
+            x.pose.orientation.angularDistance(y.pose.orientation),
+            (x.velocity - y.velocity).norm(), (x.omega - y.omega).norm()}) {
+        if (!std::isfinite(value)) {
+          throw std::runtime_error("Nonfinite benchmark state error");
+        }
+        maximum = std::max(maximum, value);
+      }
+    }
+  }
+  if (maximum > 1e-8) {
+    throw std::runtime_error("Benchmark CPU parity failed");
+  }
+  return maximum;
+}
+
+int main() try {
+  if (!gpu::cuda_available()) {
+    throw std::runtime_error("CUDA device required");
+  }
+  const Pose mount{{.2, -.3, .7}, rotation_increment(Vec3{.7, -.2, .3})};
+  const auto mechanism = examples::build_four_bar(.7, mount);
+  const auto &model = mechanism.model;
+  SolverOptions options;
+  options.stabilization = ConstraintStabilization::Baumgarte;
+  options.baumgarte_joint_factor = .2;
+  std::cout << std::setprecision(10);
+  std::cout
+      << "worlds,mode,steps,trials,wall_ms,min_wall_ms,max_wall_ms,transfer_ms,"
+         "roundtrip_ms,world_steps_per_second,rows_ms,matrix_ms,decomposition_"
+         "ms,reconstruction_ms,integration_ms,max_state_error\n";
+  for (int worlds : {1, 16, 128, 1024, 4096}) {
+    std::vector<State> initial;
+    std::vector<Forces> forces(worlds, zero_forces(model));
+    for (int w = 0; w < worlds; ++w) {
+      maximal::MaximalBackend reference;
+      reference.setup(model, options);
+      reference.set_state(examples::build_four_bar(.5 + .003 * (w % 129), mount)
+                              .model.initial_state);
+      initial.push_back(reference.state());
+      forces[w][mechanism.crank].torque =
+          mount.orientation * Vec3{0, 0, .2 + .01 * (w % 129)};
+    }
+    std::vector<State> expected;
+    // CPU setup/state projection is excluded, as is GPU construction below.
+    for (int workers : {1, 2}) {
+      std::vector<maximal::MaximalBackend> cpu(worlds);
+      for (int w = 0; w < worlds; ++w) {
+        cpu[w].setup(model, options);
+      }
+      const auto run = [&](int count) {
+        auto work = [&](int worker) {
+          for (int step = 0; step < count; ++step) {
+            for (int w = worker; w < worlds; w += workers) {
+              cpu[w].advance(dt, forces[w], {0, 0, -9.81});
+            }
+          }
+        };
+        if (workers == 1) {
+          work(0);
+        } else {
+          auto other = std::async(std::launch::async, work, 1);
+          work(0);
+          other.get();
+        }
+      };
+      run(warmup);
+      std::vector<double> wall;
+      for (int trial = 0; trial < trials; ++trial) {
+        for (int w = 0; w < worlds; ++w) {
+          cpu[w].set_state(initial[w]);
+        }
+        const auto start = Clock::now();
+        run(steps);
+        wall.push_back(milliseconds(start));
+      }
+      std::vector<State> actual;
+      for (const auto &sim : cpu) {
+        actual.push_back(sim.state());
+      }
+      if (workers == 1) {
+        expected = actual;
+      }
+      const double difference = error(actual, expected);
+      std::cout << worlds << ",cpu" << workers << ',' << steps << ',' << trials
+                << ',' << median(wall) << ','
+                << *std::min_element(wall.begin(), wall.end()) << ','
+                << *std::max_element(wall.begin(), wall.end()) << ",0,"
+                << median(wall) << ',' << worlds * steps * 1000. / median(wall)
+                << ",0,0,0,0,0," << difference << std::endl;
+    }
+    for (auto mode : {gpu::ImpulseReconstruction::ThreadPerWorld,
+                      gpu::ImpulseReconstruction::WarpPerWorld}) {
+      gpu::JointSolverOptions config;
+      config.baumgarte_factor = .2;
+      config.reconstruction = mode;
+      gpu::BatchSimulator batch(model, worlds, 0, config);
+      batch.set_states(initial);
+      batch.set_forces(forces);
+      for (int i = 0; i < warmup; ++i) {
+        batch.step(dt);
+      }
+      std::vector<double> wall, transfers, total;
+      double difference = 0;
+      for (int trial = 0; trial < trials; ++trial) {
+        const auto start = Clock::now();
+        batch.set_states(initial);
+        batch.set_forces(forces);
+        const auto start_steps = Clock::now();
+        for (int step = 0; step < steps; ++step) {
+          batch.step(dt);
+        }
+        const double elapsed = milliseconds(start_steps);
+        const auto actual = batch.states();
+        const double elapsed_total = milliseconds(start);
+        wall.push_back(elapsed);
+        total.push_back(elapsed_total);
+        transfers.push_back(elapsed_total - elapsed);
+        difference = std::max(difference, error(actual, expected));
+      }
+      // Separate instrumented pass; event recording is absent from wall
+      // timings.
+      config.profile = true;
+      gpu::BatchSimulator profiled(model, worlds, 0, config);
+      profiled.set_states(initial);
+      profiled.set_forces(forces);
+      for (int i = 0; i < warmup; ++i) {
+        profiled.step(dt);
+      }
+      profiled.set_states(initial);
+      double stage[5] = {};
+      for (int step = 0; step < steps; ++step) {
+        profiled.step(dt);
+        const auto t = profiled.timings();
+        stage[0] += t.rows_ms;
+        stage[1] += t.matrix_ms;
+        stage[2] += t.decomposition_ms;
+        stage[3] += t.reconstruction_ms;
+        stage[4] += t.integration_ms;
+      }
+      difference = std::max(difference, error(profiled.states(), expected));
+      const auto reports = batch.joint_reports();
+      for (const auto &r : reports) {
+        if (r.rank != 17 || r.stabilization_error > config.velocity_tolerance) {
+          throw std::runtime_error("Benchmark joint diagnostics failed");
+        }
+      }
+      std::cout << worlds << ','
+                << (mode == gpu::ImpulseReconstruction::ThreadPerWorld
+                        ? "gpu_thread"
+                        : "gpu_warp")
+                << ',' << steps << ',' << trials << ',' << median(wall) << ','
+                << *std::min_element(wall.begin(), wall.end()) << ','
+                << *std::max_element(wall.begin(), wall.end()) << ','
+                << median(transfers) << ',' << median(total) << ','
+                << worlds * steps * 1000. / median(total);
+      for (auto value : stage) {
+        std::cout << ',' << value / steps;
+      }
+      std::cout << ',' << difference << std::endl;
+    }
+  }
+} catch (const std::exception &e) {
+  std::cerr << e.what() << '\n';
+  return 1;
+}
