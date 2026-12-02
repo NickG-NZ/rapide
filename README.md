@@ -25,8 +25,7 @@ simulate motion, suspension response and tire dynamics, then replay the results 
 - **GPU accelerated batches.** Run many independent simulations of one model with an optional
   CUDA backend for free bodies and jointed mechanisms, including closed loops. Supports up to
   32 joint constraint rows per world, Baumgarte stabilization, and an optional PCG solver with
-  eigendecomposition fallback. GPU collision detection, contacts and friction are not yet supported;
-  see the [GPU API and current limits](docs/development.md#batched-gpu-api).
+  eigendecomposition fallback.
 - **Closed-loop mechanisms.** Ball, fixed, revolute and prismatic joints in arbitrary graphs,
   with support for redundant constraints and position/velocity projection to maintain joint closure.
 - **Rigid and compliant contact.** Frictional contact modelled with rigid constraints solved
