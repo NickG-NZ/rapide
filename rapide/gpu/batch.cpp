@@ -89,6 +89,12 @@ struct BatchSimulator::Impl {
         options.reconstruction != ImpulseReconstruction::WarpPerWorld) {
       throw std::invalid_argument("Invalid CUDA impulse reconstruction mode");
     }
+    if ((options.solver != JointSolver::Eigen &&
+         options.solver != JointSolver::PCG) ||
+        options.pcg_max_iterations < 1 || options.pcg_max_iterations > 10000) {
+      throw std::invalid_argument(
+          "Invalid CUDA joint solver selection or PCG limit");
+    }
     const auto packed_joints = detail::pack_joints(model);
     rows = static_cast<int>(packed_joints.size());
     if (rows && detail::checked_product(worlds, rows * rows) > INT_MAX) {
@@ -316,18 +322,45 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
           "Record joint row timing");
     p.mark(2);
     check(cudaGetLastError(), "Assemble batched joint systems");
-    check(cusolverDnDsyevjBatched(p.solver, CUSOLVER_EIG_MODE_VECTOR,
-                                  CUBLAS_FILL_MODE_LOWER, p.rows, p.ws.matrix,
-                                  p.rows, p.ws.eigenvalues, p.solver_work,
-                                  p.solver_work_size, p.ws.info,
-                                  p.solver_params, static_cast<int>(p.worlds)),
-          "Solve batched joint systems");
-    p.mark(3);
-    check(detail::launch_joint_solution(
-              p.properties, p.joints, p.rows, p.current, p.forces, p.candidate,
-              p.count, p.worlds, detail::pack_vector(gravity), dt, p.options,
-              p.ws, p.failure, p.stream, p.events[4]),
-          "Record impulse reconstruction timing");
+    bool eigen = p.options.solver == JointSolver::Eigen;
+    if (!eigen) {
+      detail::launch_joint_pcg(p.properties, p.joints, p.rows, p.worlds,
+                               p.options, p.ws, p.failure, p.stream);
+      check(cudaGetLastError(), "Launch PCG");
+      if (p.options.pcg_fallback) {
+        int failed = 0;
+        check(cudaMemcpyAsync(&failed, p.failure, sizeof(int),
+                              cudaMemcpyDeviceToHost, p.stream),
+              "Read PCG status");
+        check(cudaStreamSynchronize(p.stream), "Check PCG convergence");
+        eigen = failed != 0;
+        if (eigen) {
+          check(cudaMemsetAsync(p.failure, 0, sizeof(int), p.stream),
+                "Clear PCG status for fallback");
+        }
+      }
+    }
+    if (eigen) {
+      check(cusolverDnDsyevjBatched(
+                p.solver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER,
+                p.rows, p.ws.matrix, p.rows, p.ws.eigenvalues, p.solver_work,
+                p.solver_work_size, p.ws.info, p.solver_params,
+                static_cast<int>(p.worlds)),
+            "Solve batched joint systems");
+      p.mark(3);
+      check(detail::launch_joint_solution(
+                p.properties, p.joints, p.rows, p.current, p.forces,
+                p.candidate, p.count, p.worlds, detail::pack_vector(gravity),
+                dt, p.options, p.ws, p.failure, p.stream, p.events[4]),
+            "Record impulse reconstruction timing");
+    } else {
+      p.mark(3);
+      p.mark(4);
+      detail::launch_joint_apply(p.properties, p.joints, p.rows, p.current,
+                                 p.forces, p.candidate, p.count, p.worlds,
+                                 detail::pack_vector(gravity), dt, p.ws,
+                                 p.failure, p.stream);
+    }
   } else {
     p.mark(4);
     detail::launch_integrate(p.properties, p.current, p.forces, p.candidate,

@@ -1,0 +1,36 @@
+{
+  "l4": {
+    "run": "https://modal.com/apps/nick-3/main/ap-UXLq7HdkT3shQMIpe4UX8Y",
+    "gpu_info": "Wed Dec  2 03:11:52 2026       \n+-----------------------------------------------------------------------------------------+\n| NVIDIA-SMI 620.70.06              KMD Version: 620.70.06     CUDA UMD Version: 13.5     |\n+-----------------------------------------+------------------------+----------------------+\n| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |\n| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |\n|                                         |                        |               MIG M. |\n|=========================================+========================+======================|\n|   0  NVIDIA L4                      On  |   00000000:00:04.0 Off |                    0 |\n| N/A   54C    P0             21W /   72W |       4MiB /  23034MiB |      0%      Default |\n|                                         |                        |                  N/A |\n+-----------------------------------------+------------------------+----------------------+\n\n+-----------------------------------------------------------------------------------------+\n| Processes:                                                                              |\n|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |\n|        ID   ID                                                               Usage      |\n|=========================================================================================|\n|  No running processes found                                                             |\n+-----------------------------------------------------------------------------------------+\n",
+    "cpu_info": "Architecture:        x86_64\nCPU op-mode(s):      32-bit, 64-bit\nAddress sizes:       46 bits physical, 48 bits virtual\nByte Order:          Little Endian\nCPU(s):              18\nOn-line CPU(s) list: 0-17\nVendor ID:           GenuineIntel\nModel name:          unknown\nCPU family:          6\nModel:               85\nThread(s) per core:  1\nCore(s) per socket:  18\nSocket(s):           1\nStepping:            unknown\nBogoMIPS:            2200.23\nFlags:               fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch fsgsbase tsc_adjust bmi1 hle avx2 smep bmi2 erms invpcid rtm mpx avx512f avx512dq rdseed adx smap clwb avx512cd avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves avx512_vnni md_clear arch_capabilities\nHypervisor vendor:   KVM\nVirtualization type: full\nNUMA node(s):        1\nNUMA node0 CPU(s):   0-17\n",
+    "cuda_tests": "Randomness seeded to: 935593304\n===============================================================================\nAll tests passed (19387 assertions in 12 test cases)\n\n",
+    "image": "im-uNTLE6rLmG0zh8pVhP6H6u",
+    "cpu_request": 2,
+    "cuda_toolkit": "12.8.1",
+    "gcc": "13.3.0",
+    "build_type": "Release",
+    "steps": 50,
+    "trials": 3,
+    "warmup_steps": 10,
+    "pcg_max_iterations": 128,
+    "velocity_tolerance": 1e-08,
+    "baumgarte_factor": 0.2
+  },
+  "a100": {
+    "run": "https://modal.com/apps/nick-3/main/ap-KSkmb5cuzRJvCIMXBJoaxE",
+    "gpu_info": "Wed Dec  2 03:12:31 2026       \n+-----------------------------------------------------------------------------------------+\n| NVIDIA-SMI 620.70.06              KMD Version: 620.70.06     CUDA UMD Version: 13.5     |\n+-----------------------------------------+------------------------+----------------------+\n| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |\n| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |\n|                                         |                        |               MIG M. |\n|=========================================+========================+======================|\n|   0  NVIDIA A100-SXM4-40GB          On  |   00000000:20:1D.0 Off |                    0 |\n| N/A   34C    P0             69W /  400W |       4MiB /  40960MiB |      0%      Default |\n|                                         |                        |             Disabled |\n+-----------------------------------------+------------------------+----------------------+\n\n+-----------------------------------------------------------------------------------------+\n| Processes:                                                                              |\n|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |\n|        ID   ID                                                               Usage      |\n|=========================================================================================|\n|  No running processes found                                                             |\n+-----------------------------------------------------------------------------------------+\n",
+    "cpu_info": "Architecture:        x86_64\nCPU op-mode(s):      32-bit, 64-bit\nAddress sizes:       46 bits physical, 48 bits virtual\nByte Order:          Little Endian\nCPU(s):              18\nOn-line CPU(s) list: 0-17\nVendor ID:           GenuineIntel\nModel name:          unknown\nCPU family:          6\nModel:               85\nThread(s) per core:  1\nCore(s) per socket:  18\nSocket(s):           1\nStepping:            unknown\nBogoMIPS:            3599.50\nFlags:               fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm pni pclmulqdq monitor ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid mpx avx512f avx512dq rdseed adx smap clwb avx512cd avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves pku ospke\nHypervisor vendor:   KVM\nVirtualization type: full\nNUMA node(s):        1\nNUMA node0 CPU(s):   0-17\n",
+    "cuda_tests": "Randomness seeded to: 1212696947\n===============================================================================\nAll tests passed (19387 assertions in 12 test cases)\n\n",
+    "image": "im-uNTLE6rLmG0zh8pVhP6H6u",
+    "cpu_request": 2,
+    "cuda_toolkit": "12.8.1",
+    "gcc": "13.3.0",
+    "build_type": "Release",
+    "steps": 50,
+    "trials": 3,
+    "warmup_steps": 10,
+    "pcg_max_iterations": 128,
+    "velocity_tolerance": 1e-08,
+    "baumgarte_factor": 0.2
+  }
+}

@@ -214,6 +214,51 @@ CPU Baumgarte worlds over 300 steps, with different poses and loads, as well as
 all joint types with rotated frames and COM offsets. They also exercise the
 32-row limit, redundant constraints, incompatible equalities, and batch rollback.
 
+### Optional PCG joint solver
+
+Eigendecomposition remains the default. Select the experimental iterative path
+on `BatchSimulator` with:
+
+```cpp
+rapide::gpu::JointSolverOptions options;
+options.solver = rapide::gpu::JointSolver::PCG;
+options.pcg_max_iterations = 128;
+options.pcg_fallback = true;
+rapide::gpu::BatchSimulator batch(model, 129, 0, options);
+```
+
+PCG uses the same assembled dense `W = J M^-1 J^T`, with its diagonal Jacobi
+preconditioner implemented by solving `S W S x = S b`, then returning `p = S x`.
+One warp handles each world. It starts from zero every timestep, adds no
+regularization, and can solve consistent positive-semidefinite systems with
+redundant rows. A fresh matrix residual drives stopping, and acceptance requires
+the original physical `max(abs(W p - b))` to meet `velocity_tolerance`. Every
+32 iterations it restarts from the recomputed residual to limit roundoff drift.
+
+PCG is not rank revealing. Successful PCG reports have `rank = -1` and include
+an iteration count. It does not apply `rank_threshold` or reproduce the spectral
+truncation of the eigen solver; near-singular systems can therefore yield
+different solutions even when both satisfy their residual checks.
+
+With fallback enabled, any PCG failure reruns the **whole batch** through the
+eigen solver before integration. This adds a scalar status read and stream
+synchronization to every PCG step. Fallback reports have `used_fallback = true`,
+the eigen rank, and zero PCG iterations (the unsuccessful iteration count is not
+retained). If the fallback also fails, the existing whole-batch rollback applies.
+Set `pcg_fallback = false` for strict PCG: failed convergence, breakdown, or
+incompatible equalities reject the step directly. The `reconstruction` option
+only affects eigen solves, including fallback.
+
+For PCG, the existing profiling field `decomposition_ms` measures the iterative
+solve and fallback decision (plus eigendecomposition when fallback occurs).
+Physical residual checking is included in this stage. The separate
+`reconstruction_ms` interval is empty except for event overhead on successful
+PCG solves. Workspaces for the eigen reference/fallback are still allocated;
+this first implementation optimizes solve time rather than memory consumption.
+
+Measured L4/A100 performance and accuracy are recorded in
+[the PCG comparison](benchmarks/gpu-pcg.md).
+
 ## CUDA validation on Modal
 
 `tools/modal_cuda.py` builds and runs the CUDA backend on a remote NVIDIA GPU
@@ -275,7 +320,9 @@ Baumgarte factor 0.2, and a 1 ms simulation timestep. It sweeps 1, 16, 128, 1,02
 and 4,096 independent worlds, with varied initial poses and loads. Each mode
 warms up for 10 steps, then runs three trials of 50 steps from the same initial
 states. Construction, dependency loading, and initial CPU pose assembly are
-excluded. The CSV reports the median, minimum, and maximum trial times.
+excluded. The CSV reports the median, minimum, and maximum trial times. GPU modes include
+eigen thread/warp reconstruction, PCG with fallback (`gpu_pcg`), and PCG without
+fallback (`gpu_pcg_strict`). Strict-PCG benchmark success cannot hide fallback.
 
 CPU modes use the existing maximal backend with one or two workers. Two-worker
 runs include worker startup and joining; worlds are independent and results are
@@ -292,7 +339,7 @@ and validation. `roundtrip_ms` measures that whole trial; GPU throughput uses
 this time. Transfers are amortized over 50 steps, not performed every step.
 CPU throughput uses its stepping time with states already in host memory.
 All trial results and the profiled run must match CPU positions, orientations,
-and velocities within `1e-8`, and GPU joint reports must have rank 17 and meet
+and velocities within `1e-8`, and eigen joint reports must have rank 17 (PCG reports rank unknown) and meet
 the configured physical residual tolerance.
 
 A separate pass enables `JointSolverOptions::profile`. Its `timings()` values

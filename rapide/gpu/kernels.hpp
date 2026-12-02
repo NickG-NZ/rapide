@@ -27,6 +27,16 @@ launch_joint_solution(const BodyProperties *bodies, const JointRow *joints,
                       JointWorkspace workspace, int *failure,
                       cudaStream_t stream, cudaEvent_t impulses_done = nullptr);
 
+void launch_joint_pcg(const BodyProperties *bodies, const JointRow *joints,
+                      int rows, std::size_t worlds, JointSolverOptions options,
+                      JointWorkspace workspace, int *failure,
+                      cudaStream_t stream);
+void launch_joint_apply(const BodyProperties *bodies, const JointRow *joints,
+                        int rows, const double *state, const double *forces,
+                        double *next, std::size_t count, std::size_t worlds,
+                        Vector gravity, double dt, JointWorkspace workspace,
+                        int *failure, cudaStream_t stream);
+
 void launch_integrate(const BodyProperties *bodies, const double *state,
                       const double *forces, double *next, std::size_t count,
                       std::size_t worlds, Vector gravity, double dt,

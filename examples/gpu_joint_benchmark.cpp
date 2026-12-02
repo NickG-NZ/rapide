@@ -119,11 +119,15 @@ int main() try {
                 << median(wall) << ',' << worlds * steps * 1000. / median(wall)
                 << ",0,0,0,0,0," << difference << std::endl;
     }
-    for (auto mode : {gpu::ImpulseReconstruction::ThreadPerWorld,
-                      gpu::ImpulseReconstruction::WarpPerWorld}) {
+    for (int variant : {0, 1, 2, 3}) {
       gpu::JointSolverOptions config;
       config.baumgarte_factor = .2;
-      config.reconstruction = mode;
+      config.reconstruction = variant == 0
+                                  ? gpu::ImpulseReconstruction::ThreadPerWorld
+                                  : gpu::ImpulseReconstruction::WarpPerWorld;
+      config.solver =
+          variant >= 2 ? gpu::JointSolver::PCG : gpu::JointSolver::Eigen;
+      config.pcg_fallback = variant != 3;
       gpu::BatchSimulator batch(model, worlds, 0, config);
       batch.set_states(initial);
       batch.set_forces(forces);
@@ -171,14 +175,16 @@ int main() try {
       difference = std::max(difference, error(profiled.states(), expected));
       const auto reports = batch.joint_reports();
       for (const auto &r : reports) {
-        if (r.rank != 17 || r.stabilization_error > config.velocity_tolerance) {
+        if ((r.rank != 17 && !(variant >= 2 && r.rank == -1)) ||
+            r.stabilization_error > config.velocity_tolerance) {
           throw std::runtime_error("Benchmark joint diagnostics failed");
         }
       }
       std::cout << worlds << ','
-                << (mode == gpu::ImpulseReconstruction::ThreadPerWorld
-                        ? "gpu_thread"
-                        : "gpu_warp")
+                << (variant == 0   ? "gpu_thread"
+                    : variant == 1 ? "gpu_warp"
+                    : variant == 2 ? "gpu_pcg"
+                                   : "gpu_pcg_strict")
                 << ',' << steps << ',' << trials << ',' << median(wall) << ','
                 << *std::min_element(wall.begin(), wall.end()) << ','
                 << *std::max_element(wall.begin(), wall.end()) << ','

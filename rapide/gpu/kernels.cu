@@ -88,6 +88,7 @@ __global__ void solve_joint_impulses(const BodyProperties *bodies,
     const double largest = ws.eigenvalues[o + rows - 1];
     double coefficients[max_joint_rows] = {};
     JointSolveReport report{};
+    report.used_fallback = options.solver == JointSolver::PCG;
     bool valid = ws.info[w] == 0 && finite(largest);
     for (int k = 0; k < rows; ++k) {
       const double eigenvalue = ws.eigenvalues[o + k];
@@ -195,8 +196,121 @@ __global__ void solve_joint_impulses_warp(const BodyProperties *bodies,
     }
     if (lane == 0) {
       ws.reports[w].rank = rank;
+      ws.reports[w].iterations = 0;
+      ws.reports[w].used_fallback = options.solver == JointSolver::PCG;
       ws.reports[w].stabilization_error = error;
       if (!all_valid || error > options.velocity_tolerance) {
+        atomicExch(failure, 1);
+      }
+    }
+  }
+}
+
+__device__ double warp_sum(double value) {
+  for (int offset = 16; offset > 0; offset /= 2) {
+    value += __shfl_down_sync(0xffffffffu, value, offset);
+  }
+  return __shfl_sync(0xffffffffu, value, 0);
+}
+
+__device__ double warp_max(double value) {
+  for (int offset = 16; offset > 0; offset /= 2) {
+    value = fmax(value, __shfl_down_sync(0xffffffffu, value, offset));
+  }
+  return __shfl_sync(0xffffffffu, value, 0);
+}
+
+// Jacobi-preconditioned CG is ordinary CG on A = S W S. Zero start, no
+// regularization: a consistent PSD system can be solved despite redundant rows.
+// A true physical residual, not a recursive residual alone, gates acceptance.
+__global__ void solve_joint_pcg(const BodyProperties *bodies,
+                                const JointRow *joints, int rows,
+                                std::size_t worlds, JointSolverOptions options,
+                                JointWorkspace ws, int *failure) {
+  constexpr unsigned mask = 0xffffffffu;
+  const int lane = threadIdx.x % 32;
+  const std::size_t stride = std::size_t(blockDim.x / 32) * gridDim.x;
+  for (std::size_t w =
+           std::size_t(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
+       w < worlds; w += stride) {
+    const auto o = w * rows;
+    const auto *a = ws.matrix + w * rows * rows;
+    const double scale = lane < rows ? ws.scale[o + lane] : 1;
+    const double b = lane < rows ? ws.rhs[o + lane] * scale : 0;
+    double x = 0, r = b, direction = r;
+    double rr = warp_sum(r * r);
+    bool valid =
+        __all_sync(mask, finite(b) && finite(scale) && scale > 0) && finite(rr);
+    int iterations = 0;
+    for (; valid && iterations < options.pcg_max_iterations;) {
+      // Recompute A*x for a reliable physical stopping condition.
+      double exact = b;
+      for (int j = 0; j < rows; ++j) {
+        const double xj = __shfl_sync(mask, x, j);
+        if (lane < rows) {
+          exact -= a[lane + j * rows] * xj;
+        }
+      }
+      if (warp_max(fabs(exact / scale)) <= .1 * options.velocity_tolerance) {
+        break;
+      }
+      double ad = 0;
+      for (int j = 0; j < rows; ++j) {
+        const double dj = __shfl_sync(mask, direction, j);
+        if (lane < rows) {
+          ad += a[lane + j * rows] * dj;
+        }
+      }
+      const double curvature = warp_sum(direction * ad);
+      if (!finite(curvature) || curvature <= 0 || rr <= 0) {
+        valid = false;
+        break;
+      }
+      const double alpha = rr / curvature;
+      x += alpha * direction;
+      r -= alpha * ad;
+      ++iterations;
+      const double next_rr = warp_sum(r * r);
+      valid = __all_sync(mask, finite(x) && finite(r)) && finite(next_rr);
+      const double beta = next_rr / rr;
+      direction = r + beta * direction;
+      rr = next_rr;
+      // Restart periodically with the true residual to control roundoff drift.
+      if (iterations % 32 == 0) {
+        r = b;
+        for (int j = 0; j < rows; ++j) {
+          const double xj = __shfl_sync(mask, x, j);
+          if (lane < rows) {
+            r -= a[lane + j * rows] * xj;
+          }
+        }
+        direction = r;
+        rr = warp_sum(r * r);
+        valid = valid && finite(rr);
+      }
+    }
+    const double impulse = lane < rows ? x * scale : 0;
+    if (lane < rows) {
+      ws.impulses[o + lane] = impulse;
+    }
+    ws.reports[w].impulses[lane] = impulse;
+    double residual = lane < rows ? -ws.rhs[o + lane] : 0;
+    for (int j = 0; j < rows; ++j) {
+      const double pj = __shfl_sync(mask, impulse, j);
+      if (lane < rows) {
+        residual += delassus(joints[lane], ws.rows[o + lane], joints[j],
+                             ws.rows[o + j], bodies) *
+                    pj;
+      }
+    }
+    valid = __all_sync(mask, valid && finite(impulse) && finite(residual));
+    const double error = warp_max(fabs(residual));
+    if (lane == 0) {
+      ws.reports[w].rank = -1;
+      ws.reports[w].iterations = iterations;
+      ws.reports[w].used_fallback = false;
+      ws.reports[w].stabilization_error = error;
+      if (!valid || error > options.velocity_tolerance) {
         atomicExch(failure, 1);
       }
     }
@@ -243,6 +357,23 @@ __global__ void apply_joint_impulses(const BodyProperties *bodies,
 static unsigned blocks_for(std::size_t count) {
   return static_cast<unsigned>(
       std::min<std::size_t>((count + 127) / 128, 65535));
+}
+
+void launch_joint_pcg(const BodyProperties *bodies, const JointRow *joints,
+                      int rows, std::size_t worlds, JointSolverOptions options,
+                      JointWorkspace ws, int *failure, cudaStream_t stream) {
+  solve_joint_pcg<<<blocks_for(worlds * 32), 128, 0, stream>>>(
+      bodies, joints, rows, worlds, options, ws, failure);
+}
+
+void launch_joint_apply(const BodyProperties *bodies, const JointRow *joints,
+                        int rows, const double *state, const double *forces,
+                        double *next, std::size_t count, std::size_t worlds,
+                        Vector gravity, double dt, JointWorkspace ws,
+                        int *failure, cudaStream_t stream) {
+  apply_joint_impulses<<<blocks_for(count), 128, 0, stream>>>(
+      bodies, joints, rows, state, forces, next, count, worlds, gravity, dt, ws,
+      failure);
 }
 
 cudaError_t launch_joint_system(const BodyProperties *bodies,

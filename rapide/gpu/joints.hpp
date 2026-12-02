@@ -10,6 +10,8 @@
 namespace rapide::gpu {
 enum class ImpulseReconstruction { ThreadPerWorld, WarpPerWorld };
 
+enum class JointSolver { Eigen, PCG };
+
 struct JointSolverOptions {
   double baumgarte_factor = .01;
   // Relative eigenvalue cutoff on the diagonally scaled joint system.
@@ -17,10 +19,16 @@ struct JointSolverOptions {
   double velocity_tolerance = 1e-8;
   ImpulseReconstruction reconstruction = ImpulseReconstruction::WarpPerWorld;
   bool profile = false;
+  JointSolver solver = JointSolver::Eigen;
+  int pcg_max_iterations = 128;
+  bool pcg_fallback = true;
 };
 
 struct JointSolveReport {
+  // PCG does not estimate rank: -1 on a successful PCG solve.
   int rank = 0;
+  int iterations = 0;
+  bool used_fallback = false;
   double stabilization_error = 0;
   // Model joint order, linear rows followed by angular rows; unused tail is
   // zero.

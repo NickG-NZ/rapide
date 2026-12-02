@@ -55,3 +55,6 @@ See [benchmark methodology and commands](../development.md#gpu-joint-benchmark)
 for reproduction. Raw results: [L4 CSV](gpu-joints-l4.csv),
 [A100 CSV](gpu-joints-a100.csv), and
 [hardware/build metadata and Modal run links](gpu-joints-hardware.json).
+
+A subsequent [PCG comparison](gpu-pcg.md) evaluates an optional iterative
+alternative to the eigendecomposition bottleneck identified here.

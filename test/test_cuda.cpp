@@ -263,9 +263,12 @@ TEST_CASE(
   gpu::JointSolverOptions config;
   config.reconstruction = GENERATE(gpu::ImpulseReconstruction::ThreadPerWorld,
                                    gpu::ImpulseReconstruction::WarpPerWorld);
+  config.solver = GENERATE(gpu::JointSolver::Eigen, gpu::JointSolver::PCG);
+  config.pcg_fallback = false;
   gpu::BatchSimulator batch(model, 2, 0, config);
   REQUIRE_NOTHROW(batch.step(.001));
-  REQUIRE(batch.joint_reports()[0].rank == 6);
+  REQUIRE(batch.joint_reports()[0].rank ==
+          (config.solver == gpu::JointSolver::PCG ? -1 : 6));
   model.joints.back().frame_a.position.x() = .1;
   gpu::BatchSimulator incompatible(model, 2, 0, config);
   REQUIRE_THROWS_AS(incompatible.step(.001), std::runtime_error);
@@ -327,5 +330,129 @@ TEST_CASE("CUDA warp reconstruction matches thread reconstruction for partial "
     REQUIRE(timing.reconstruction_ms > 0);
     REQUIRE(timing.integration_ms > 0);
     REQUIRE(baseline.timings().decomposition_ms == 0);
+  }
+}
+
+TEST_CASE("CUDA PCG agrees with eigen solves across redundant and "
+          "near-singular four-bars") {
+  for (double angle : {.7, .01, 1e-4}) {
+    const auto mechanism = examples::build_four_bar(angle);
+    const auto &model = mechanism.model;
+    gpu::JointSolverOptions config;
+    config.baumgarte_factor = .2;
+    gpu::BatchSimulator reference(model, 33, 0, config);
+    config.solver = gpu::JointSolver::PCG;
+    config.pcg_fallback = false;
+    gpu::BatchSimulator pcg(model, 33, 0, config);
+    std::vector<Forces> forces(33, zero_forces(model));
+    for (int w = 0; w < 33; ++w) {
+      forces[w][mechanism.crank].torque = {0, 0, .1 + .01 * w};
+    }
+    reference.set_forces(forces);
+    pcg.set_forces(forces);
+    for (int step = 0; step < 50; ++step) {
+      reference.step(.001);
+      pcg.step(.001);
+    }
+    const auto a = pcg.states(), b = reference.states();
+    for (int w = 0; w < 33; ++w) {
+      for (std::size_t i = 0; i < model.bodies.size(); ++i) {
+        REQUIRE((a[w].bodies[i].pose.position - b[w].bodies[i].pose.position)
+                    .norm() < 1e-8);
+        REQUIRE((a[w].bodies[i].velocity - b[w].bodies[i].velocity).norm() <
+                1e-8);
+        REQUIRE((a[w].bodies[i].omega - b[w].bodies[i].omega).norm() < 1e-8);
+        REQUIRE(a[w].bodies[i].pose.orientation.angularDistance(
+                    b[w].bodies[i].pose.orientation) < 1e-8);
+      }
+      const auto report = pcg.joint_reports()[w];
+      REQUIRE(report.rank == -1);
+      REQUIRE_FALSE(report.used_fallback);
+      REQUIRE(report.stabilization_error <= config.velocity_tolerance);
+    }
+  }
+}
+
+TEST_CASE("CUDA PCG iteration exhaustion falls back or rolls back explicitly") {
+  const auto mechanism = examples::build_four_bar(.7);
+  const auto &model = mechanism.model;
+  gpu::JointSolverOptions config;
+  config.solver = gpu::JointSolver::PCG;
+  config.pcg_max_iterations = 1;
+  gpu::BatchSimulator fallback(model, 3, 0, config);
+  std::vector<Forces> forces(3, zero_forces(model));
+  forces[2][mechanism.crank].torque = {.1, .3, .7};
+  fallback.set_forces(forces);
+  REQUIRE_NOTHROW(fallback.step(.001));
+  REQUIRE(fallback.joint_reports()[2].used_fallback);
+  REQUIRE(fallback.joint_reports()[2].rank == 17);
+  config.pcg_fallback = false;
+  gpu::BatchSimulator strict(model, 3, 0, config);
+  strict.set_forces(forces);
+  REQUIRE_THROWS_AS(strict.step(.001), std::runtime_error);
+  REQUIRE(strict.time() == 0);
+  for (const auto &state : strict.states()) {
+    REQUIRE((state.bodies[mechanism.crank].pose.position -
+             model.initial_state.bodies[mechanism.crank].pose.position)
+                .norm() == 0);
+  }
+}
+
+TEST_CASE(
+    "CUDA PCG rejects inconsistent redundant equalities even with fallback") {
+  ModelBuilder builder;
+  const auto body = builder.add_body("body", 1, Mat3::Identity());
+  builder.add_joint(JointType::Fixed, 0, body);
+  builder.add_joint(JointType::Fixed, 0, body, {{.1, 0, 0}}, {});
+  const auto model = builder.build();
+  for (bool fallback : {false, true}) {
+    gpu::JointSolverOptions options;
+    options.solver = gpu::JointSolver::PCG;
+    options.pcg_fallback = fallback;
+    gpu::BatchSimulator batch(model, 2, 0, options);
+    REQUIRE_THROWS_AS(batch.step(.001), std::runtime_error);
+    REQUIRE(batch.time() == 0);
+    REQUIRE(batch.states()[0].bodies[body].pose.position.norm() == 0);
+  }
+}
+
+TEST_CASE("CUDA PCG handles zero RHS and every joint row layout") {
+  for (auto type : {JointType::Ball, JointType::Fixed, JointType::Revolute,
+                    JointType::Prismatic}) {
+    ModelBuilder builder;
+    const Pose pose{{.3, .2, .5}, rotation_increment(Vec3{.2, -.1, .4})};
+    const auto body = builder.add_body("body", 2, Vec3{1, 2, 3}.asDiagonal(),
+                                       pose, {.1, -.2, .3});
+    builder.add_joint(type, 0, body, pose, {});
+    const auto model = builder.build();
+    gpu::JointSolverOptions config;
+    gpu::BatchSimulator eigen(model, 3, 0, config);
+    config.solver = gpu::JointSolver::PCG;
+    config.pcg_fallback = false;
+    gpu::BatchSimulator pcg(model, 3, 0, config);
+    pcg.step(.001, Vec3::Zero());
+    REQUIRE(pcg.joint_reports()[0].iterations == 0);
+    std::vector<Forces> loads(3, zero_forces(model));
+    loads[1][body].torque = {.1, .3, .2};
+    loads[2][body].force = {.2, .1, -.3};
+    pcg.set_states(std::vector<State>(3, model.initial_state));
+    pcg.set_forces(loads);
+    eigen.set_forces(loads);
+    for (int i = 0; i < 30; ++i) {
+      pcg.step(.001);
+      eigen.step(.001);
+    }
+    const auto a = pcg.states(), b = eigen.states();
+    for (int w = 0; w < 3; ++w) {
+      REQUIRE((a[w].bodies[body].velocity - b[w].bodies[body].velocity).norm() <
+              1e-8);
+      REQUIRE((a[w].bodies[body].omega - b[w].bodies[body].omega).norm() <
+              1e-8);
+      REQUIRE(
+          (a[w].bodies[body].pose.position - b[w].bodies[body].pose.position)
+              .norm() < 1e-8);
+      REQUIRE(a[w].bodies[body].pose.orientation.angularDistance(
+                  b[w].bodies[body].pose.orientation) < 1e-8);
+    }
   }
 }
