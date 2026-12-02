@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Multibody simulation for robots, linkages and suspension systems.</strong>
+  <strong>GPU accelerated multibody simulation for robots, linkages and suspension systems.</strong>
 </p>
 
 <p align="center">
@@ -22,6 +22,11 @@ simulate motion, suspension response and tire dynamics, then replay the results 
 
 ### Features
 
+- **GPU accelerated batches.** Run many independent simulations of one model with an optional
+  CUDA backend for free bodies and jointed mechanisms, including closed loops. Supports up to
+  32 joint constraint rows per world, Baumgarte stabilization, and an optional PCG solver with
+  eigendecomposition fallback. GPU collision detection, contacts and friction are not yet supported;
+  see the [GPU API and current limits](docs/development.md#batched-gpu-api).
 - **Closed-loop mechanisms.** Ball, fixed, revolute and prismatic joints in arbitrary graphs,
   with support for redundant constraints and position/velocity projection to maintain joint closure.
 - **Rigid and compliant contact.** Frictional contact modelled with rigid constraints solved
@@ -90,7 +95,7 @@ Bodies are independent of joints: add all bodies, then connect any pair. A close
 [four-bar linkage](docs/examples.md#four-bar-linkage-closed-loop), is just one more
 `add_joint`.
 
-[`docs/design.md`](docs/design.md) covers the model conventions, the two backends, the solver and
+[`docs/design.md`](docs/design.md) covers the model conventions, the CPU backends, the solver and
 collision.
 
 ## Getting started
@@ -113,6 +118,19 @@ uv run --locked ctest --preset conan-release --output-on-failure
 
 The first `uv run --locked conan install` can take several minutes. Debug builds, build options and lockfile
 updates are covered in [`docs/development.md`](docs/development.md).
+
+**Run on an NVIDIA GPU.** Use [Modal](https://modal.com/) to build and run the CUDA tests and
+batched rollout remotely, including from a Mac:
+
+```bash
+uv run --locked --group modal modal setup  # Authenticate once.
+uv run --locked --group modal modal run tools/modal_cuda.py
+```
+
+Results download to `build/modal/`. Add `--benchmark --gpu A100` to compare GPU and CPU
+throughput. For local CUDA builds and deployment details, see
+[GPU development](docs/development.md#optional-cuda-backend); measured performance and accuracy
+are in the [PCG benchmark results](docs/benchmarks/gpu-pcg.md).
 
 **Run a rollout and watch it.** Drop a two-wheel bike with rear suspension onto the ground, then
 open the recording in the browser:
