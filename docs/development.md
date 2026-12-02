@@ -257,7 +257,7 @@ PCG solves. Workspaces for the eigen reference/fallback are still allocated;
 this first implementation optimizes solve time rather than memory consumption.
 
 Measured L4/A100 performance and accuracy are recorded in
-[the PCG comparison](benchmarks/gpu-pcg.md).
+[the PCG comparison](../.notes/benchmarks/gpu-pcg.md).
 
 ## CUDA validation on Modal
 
@@ -357,7 +357,7 @@ logs. CPU hardware and cloud scheduling can vary between runs, so use the
 recorded hardware and trial spread when interpreting results.
 
 Recorded L4/A100 measurements and their limitations are in
-[the benchmark results](benchmarks/gpu-joints.md).
+[the benchmark results](../.notes/benchmarks/gpu-joints.md).
 
 ## Python tooling
 

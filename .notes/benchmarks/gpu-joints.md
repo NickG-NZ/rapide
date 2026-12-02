@@ -51,7 +51,7 @@ For example, the A100 thread run at 1,024 worlds ranged from 68.7 to 88.1 ms;
 use the raw spread rather than treating every speedup as a stable hardware ratio.
 No warm-start, graph capture, contact solve, or per-step state transfer is used.
 
-See [benchmark methodology and commands](../development.md#gpu-joint-benchmark)
+See [benchmark methodology and commands](../../docs/development.md#gpu-joint-benchmark)
 for reproduction. Raw results: [L4 CSV](gpu-joints-l4.csv),
 [A100 CSV](gpu-joints-a100.csv), and
 [hardware/build metadata and Modal run links](gpu-joints-hardware.json).

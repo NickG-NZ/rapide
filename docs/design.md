@@ -383,7 +383,7 @@ energy, and separation. Box-box contacts still use Coal's ordinary output.
 Position correction preserves each body's linear and total angular momentum,
 including compensation for orbital momentum when translating the COM. Rotational
 integration still introduces some error in the angled T drop. See
-[the angular-momentum investigation](yaw-drift.md) for measurements and the
+[the angular-momentum investigation](../.notes/yaw-drift.md) for measurements and the
 correction policy. Frictionless contacts do not damp yaw;
 frictional contacts can resist it through tangential impulses. These regression
 tests do not establish full Push-T validation with a moving pusher.

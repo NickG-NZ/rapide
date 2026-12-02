@@ -10,7 +10,6 @@
   <img alt="C++20" src="https://img.shields.io/badge/C%2B%2B-20-blue.svg">
   <img alt="CMake 3.23+" src="https://img.shields.io/badge/CMake-3.23%2B-blue.svg">
   <img alt="Conan 2" src="https://img.shields.io/badge/deps-Conan%202-blue.svg">
-  <img alt="Status: early development" src="https://img.shields.io/badge/status-early%20development-orange.svg">
 </p>
 
 ## Overview
@@ -22,10 +21,9 @@ simulate motion.
 
 ### Features
 
-- **GPU accelerated batches.** Run many independent simulations of one model with an optional
-  CUDA backend for free bodies and jointed mechanisms, including closed loops. Supports up to
-  32 joint constraint rows per world, Baumgarte stabilization, and an optional PCG solver with
-  eigendecomposition fallback.
+- **GPU accelerated batches.** Simulate many independent worlds with a CUDA backend for rigid
+  bodies and jointed mechanisms, including closed loops. Combine Baumgarte stabilization with
+  batched eigen or PCG joint solves; see the [GPU API](docs/development.md#batched-gpu-api).
 - **Closed-loop mechanisms.** Ball, fixed, revolute and prismatic joints in arbitrary graphs,
   with support for redundant constraints and position/velocity projection to maintain joint closure.
 - **Rigid and compliant contact.** Frictional contact modelled with rigid constraints solved
@@ -34,7 +32,7 @@ simulate motion.
 - **Springs and actuation.** Point spring-dampers, joint springs, applied forces and joint torques
   for suspension, passive mechanisms and driven motion.
 - **Tire dynamics.** Compliant elliptic-torus tires with independent longitudinal and lateral
-  slip responses, limited by a shared friction circle, plus an experimental 3D cross-section
+  slip responses, limited by a shared friction circle, plus a 3D cross-section
   loop model with lateral deformation and sidewall bulging; see [model and examples](docs/loop-tire.md).
 - **Simulation diagnostics.** Joint and contact impulses, constraint residuals and numerical rank
   for inspecting loads, joint closure and redundant constraints.
@@ -128,8 +126,7 @@ uv run --locked --group modal modal run tools/modal_cuda.py
 
 Results download to `build/modal/`. Add `--benchmark --gpu A100` to compare GPU and CPU
 throughput. For local CUDA builds and deployment details, see
-[GPU development](docs/development.md#optional-cuda-backend); measured performance and accuracy
-are in the [PCG benchmark results](docs/benchmarks/gpu-pcg.md).
+[GPU development](docs/development.md#optional-cuda-backend).
 
 **Run a rollout and watch it.** Drop a two-wheel bike with rear suspension onto the ground, then
 open the recording in the browser:
