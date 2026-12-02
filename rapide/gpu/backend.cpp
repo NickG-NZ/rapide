@@ -8,6 +8,7 @@ void CudaBackend::setup(const Model &model, const SolverOptions &options) {
   report_ = {};
   batch_ = std::move(batch);
 }
+
 void CudaBackend::set_state(State state) {
   if (!batch_) {
     throw std::logic_error("CUDA backend is not initialized");
@@ -16,6 +17,7 @@ void CudaBackend::set_state(State state) {
   state_ = std::move(state);
   report_ = {};
 }
+
 StepReport CudaBackend::advance(double dt, const Forces &forces,
                                 const Vec3 &gravity) {
   if (!batch_) {

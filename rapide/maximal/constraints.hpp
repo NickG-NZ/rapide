@@ -44,6 +44,7 @@ struct Constraints {
   std::vector<bool> angular;
 
   double position_error() const { return error(false); }
+
   double orientation_error() const { return error(true); }
 
 private:

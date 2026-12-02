@@ -10,9 +10,13 @@ namespace rapide::gpu {
 class CudaBackend final : public SimulationBackend {
 public:
   explicit CudaBackend(int device = 0) : device_(device) {}
+
   void setup(const Model &model, const SolverOptions &options) override;
+
   const State &state() const override { return state_; }
+
   const StepReport &report() const override { return report_; }
+
   void set_state(State state) override;
   StepReport advance(double dt, const Forces &forces,
                      const Vec3 &gravity) override;

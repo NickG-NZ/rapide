@@ -18,9 +18,11 @@ int main(int argc, char **argv) try {
   Simulator sim(bike.model);
   LoopTire tire;
   collision::LoopTerrain terrain;
+
   struct Box {
     Vec3 center, size;
   };
+
   std::vector<Box> boxes{{{-2, 0, -.5}, {6, 2, 1}}};
   for (int i = 0; i < 6; ++i) {
     boxes.push_back(

@@ -91,6 +91,7 @@ public:
     check_body(b);
     excluded_.insert(ordered(a, b));
   }
+
   void include(BodyId a, BodyId b) {
     check_body(a);
     check_body(b);
@@ -164,6 +165,7 @@ private:
     std::vector<Contact> result;
     double margin;
     bool manifolds;
+
     Callback(const World &w, const rapide::State &s, double m, bool patches)
         : world(w), state(s), margin(m), manifolds(patches) {}
 
@@ -228,6 +230,7 @@ private:
   static std::pair<int, int> ordered(int a, int b) {
     return {std::min(a, b), std::max(a, b)};
   }
+
   void check_body(BodyId body) const {
     if (body < 0 || body >= static_cast<int>(model_.bodies.size())) {
       throw std::invalid_argument("Invalid collider body ID");

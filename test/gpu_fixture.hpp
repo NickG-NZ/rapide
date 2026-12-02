@@ -15,6 +15,7 @@ inline Model model() {
   builder.add_body("second", 3, Vec3{1, 2, 3}.asDiagonal(), {{-1, 0, 2}});
   return builder.build();
 }
+
 inline std::vector<State> states(const Model &m, std::size_t worlds) {
   std::vector<State> out(worlds, m.initial_state);
   for (std::size_t w = 0; w < worlds; ++w) {
@@ -33,6 +34,7 @@ inline std::vector<State> states(const Model &m, std::size_t worlds) {
   }
   return out;
 }
+
 inline std::vector<Forces> forces(const Model &m, std::size_t worlds) {
   std::vector<Forces> out(worlds, zero_forces(m));
   for (std::size_t w = 0; w < worlds; ++w) {

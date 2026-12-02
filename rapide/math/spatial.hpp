@@ -16,14 +16,17 @@ template <typename S> struct Twist {
   Twist operator+(const Twist &o) const {
     return {angular + o.angular, linear + o.linear};
   }
+
   Twist operator-(const Twist &o) const {
     return {angular - o.angular, linear - o.linear};
   }
+
   Twist &operator+=(const Twist &o) {
     angular += o.angular;
     linear += o.linear;
     return *this;
   }
+
   Twist operator*(S s) const { return {angular * s, linear * s}; }
 
   // Spatial cross product for motion × motion:  [this × m]
@@ -47,14 +50,17 @@ template <typename S> struct Wrench {
   Wrench operator+(const Wrench &o) const {
     return {torque + o.torque, force + o.force};
   }
+
   Wrench operator-(const Wrench &o) const {
     return {torque - o.torque, force - o.force};
   }
+
   Wrench &operator+=(const Wrench &o) {
     torque += o.torque;
     force += o.force;
     return *this;
   }
+
   Wrench operator*(S s) const { return {torque * s, force * s}; }
 
   S dot(const Twist<S> &m) const {
@@ -125,6 +131,7 @@ template <typename S> struct ArticulatedInertia {
   ArticulatedInertia operator+(const ArticulatedInertia &o) const {
     return {M + o.M};
   }
+
   ArticulatedInertia &operator+=(const ArticulatedInertia &o) {
     M += o.M;
     return *this;

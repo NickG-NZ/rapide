@@ -20,6 +20,7 @@ __global__ void integrate_batch(const BodyProperties *bodies,
     store_state(next, count, i, result);
   }
 }
+
 void launch_integrate(const BodyProperties *bodies, const double *state,
                       const double *forces, double *next, std::size_t count,
                       std::size_t worlds, Vector gravity, double dt,

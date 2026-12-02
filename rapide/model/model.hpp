@@ -6,6 +6,7 @@
 
 namespace rapide {
 using JointId = int;
+
 struct Model {
   std::vector<Body> bodies;
   std::vector<Joint> joints;

@@ -53,6 +53,7 @@ template <typename S> struct RevoluteJoint {
   Twist<S> S_times_v(S dq) const {
     return {axis * dq, Eigen::Matrix<S, 3, 1>::Zero()};
   }
+
   Twist<S> vJ(S dq) const { return S_times_v(dq); }
 
   // S^T * f = axis · f.torque
@@ -76,6 +77,7 @@ template <typename S> struct PrismaticJoint {
   Twist<S> S_times_v(S dq) const {
     return {Eigen::Matrix<S, 3, 1>::Zero(), axis * dq};
   }
+
   Twist<S> vJ(S dq) const { return S_times_v(dq); }
 
   // S^T * f = axis · f.force   (translational — NOT torque)
@@ -112,6 +114,7 @@ template <typename S> struct FixedJoint {
   static constexpr JointType type = JointType::Fixed;
   static constexpr int NQ = 0;
   static constexpr int NV = 0;
+
   SE3<S> X_J() const { return SE3<S>::Identity(); }
 };
 

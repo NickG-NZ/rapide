@@ -26,6 +26,7 @@ public:
   }
 
   const State &state() const override { return state_; }
+
   const StepReport &report() const override { return report_; }
 
   /** Locally project supplied poses and velocities onto the bilateral joints.
@@ -152,6 +153,7 @@ private:
     ContactConstraints contacts;
     Eigen::MatrixXd jacobian;
     Eigen::VectorXd residual;
+
     int joint_rows() const { return static_cast<int>(joints.residual.size()); }
   };
 

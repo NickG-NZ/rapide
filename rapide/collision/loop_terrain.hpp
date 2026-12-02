@@ -11,6 +11,7 @@ struct LoopSurfaceQuery {
   std::vector<LoopTireContact> contacts;
   double minimum_clearance = std::numeric_limits<double>::infinity();
 };
+
 struct LoopTerrainResult {
   LoopTireResponse tire;
   std::vector<LoopTireContact> contacts;
@@ -275,6 +276,7 @@ public:
 
 private:
   std::vector<std::shared_ptr<coal::CollisionObject>> objects_;
+
   void validate() const {
     for (double x :
          {skin, margin, query_padding, search_tolerance, shape_tolerance}) {

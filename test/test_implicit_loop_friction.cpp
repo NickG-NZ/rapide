@@ -13,6 +13,7 @@ Body wheel_body() {
   body.inverse_inertia = body.inertia.inverse();
   return body;
 }
+
 LoopTireResponse patch(int count, Vec3 point, double load) {
   LoopTireResponse result;
   result.points.assign(count, point);

@@ -11,6 +11,7 @@ inline std::size_t checked_product(std::size_t a, std::size_t b) {
   }
   return a * b;
 }
+
 inline std::size_t batch_entries(const Model &model, std::size_t worlds) {
   if (!worlds) {
     throw std::invalid_argument("GPU batch must contain at least one world");
@@ -19,8 +20,11 @@ inline std::size_t batch_entries(const Model &model, std::size_t worlds) {
   checked_product(checked_product(count, state_fields), sizeof(double));
   return count;
 }
+
 inline Vector pack_vector(const Vec3 &v) { return {v.x(), v.y(), v.z()}; }
+
 inline Vec3 unpack_vector(Vector v) { return {v.x, v.y, v.z}; }
+
 inline PackedBodyState pack_body(const BodyState &s) {
   return {pack_vector(s.pose.position),
           {s.pose.orientation.w(), s.pose.orientation.x(),
@@ -28,6 +32,7 @@ inline PackedBodyState pack_body(const BodyState &s) {
           pack_vector(s.omega),
           pack_vector(s.velocity)};
 }
+
 inline BodyState unpack_body(const PackedBodyState &s) {
   return {{unpack_vector(s.position),
            Eigen::Quaterniond{s.orientation.w, s.orientation.x, s.orientation.y,
@@ -35,6 +40,7 @@ inline BodyState unpack_body(const PackedBodyState &s) {
           unpack_vector(s.omega),
           unpack_vector(s.velocity)};
 }
+
 inline std::vector<BodyProperties> pack_model(const Model &model) {
   model.validate();
   if (!model.joints.empty()) {
@@ -58,6 +64,7 @@ inline std::vector<BodyProperties> pack_model(const Model &model) {
   }
   return out;
 }
+
 inline std::vector<double> pack_states(const Model &model,
                                        std::span<const State> states) {
   const auto count = batch_entries(model, states.size());
@@ -71,6 +78,7 @@ inline std::vector<double> pack_states(const Model &model,
   }
   return out;
 }
+
 inline std::vector<State> unpack_states(const Model &model, std::size_t worlds,
                                         std::span<const double> data) {
   const auto count = batch_entries(model, worlds);
@@ -87,6 +95,7 @@ inline std::vector<State> unpack_states(const Model &model, std::size_t worlds,
   }
   return states;
 }
+
 inline std::vector<double> pack_forces(const Model &model,
                                        std::span<const Forces> forces) {
   const auto count = batch_entries(model, forces.size());

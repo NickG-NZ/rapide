@@ -12,6 +12,7 @@ void check(cudaError_t error, const char *operation) {
                              cudaGetErrorString(error));
   }
 }
+
 class DeviceScope {
 public:
   explicit DeviceScope(int device) {
@@ -20,13 +21,16 @@ public:
       check(cudaSetDevice(device), "cudaSetDevice");
     }
   }
+
   ~DeviceScope() { cudaSetDevice(previous_); }
+
   DeviceScope(const DeviceScope &) = delete;
   DeviceScope &operator=(const DeviceScope &) = delete;
 
 private:
   int previous_ = 0;
 };
+
 template <typename T> void allocate(T *&out, std::size_t count) {
   check(cudaMalloc(reinterpret_cast<void **>(&out),
                    detail::checked_product(count, sizeof(T))),
@@ -88,7 +92,9 @@ struct BatchSimulator::Impl {
       throw;
     }
   }
+
   ~Impl() { release(); }
+
   void release() noexcept {
     int previous = -1;
     cudaGetDevice(&previous);
@@ -112,9 +118,13 @@ struct BatchSimulator::Impl {
 
 BatchSimulator::BatchSimulator(Model model, std::size_t worlds, int device)
     : impl_(std::make_unique<Impl>(std::move(model), worlds, device)) {}
+
 BatchSimulator::~BatchSimulator() = default;
+
 const Model &BatchSimulator::model() const { return impl_->model; }
+
 std::size_t BatchSimulator::world_count() const { return impl_->worlds; }
+
 double BatchSimulator::time() const { return impl_->time; }
 
 void BatchSimulator::set_states(std::span<const State> states) {
@@ -131,6 +141,7 @@ void BatchSimulator::set_states(std::span<const State> states) {
   check(cudaStreamSynchronize(p.stream), "Finish state upload");
   std::swap(p.current, p.candidate);
 }
+
 std::vector<State> BatchSimulator::states() const {
   const auto &p = *impl_;
   std::vector<double> packed(p.count * detail::state_fields);
@@ -142,6 +153,7 @@ std::vector<State> BatchSimulator::states() const {
   check(cudaStreamSynchronize(p.stream), "Finish state download");
   return detail::unpack_states(p.model, p.worlds, packed);
 }
+
 void BatchSimulator::set_forces(std::span<const Forces> forces) {
   auto &p = *impl_;
   if (forces.size() != p.worlds) {
@@ -154,6 +166,7 @@ void BatchSimulator::set_forces(std::span<const Forces> forces) {
         "Upload forces");
   check(cudaStreamSynchronize(p.stream), "Finish force upload");
 }
+
 void BatchSimulator::step(double dt, const Vec3 &gravity) {
   auto &p = *impl_;
   if (!std::isfinite(dt) || dt <= 0 || !gravity.allFinite() ||

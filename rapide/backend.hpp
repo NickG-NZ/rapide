@@ -89,12 +89,14 @@ public:
   virtual const State &state() const = 0;
   virtual const StepReport &report() const = 0;
   virtual void set_state(State state) = 0;
+
   virtual void set_contact_callback(ContactCallback callback) {
     if (callback) {
       throw std::invalid_argument(
           "This backend does not support hard contacts");
     }
   }
+
   virtual StepReport advance(double dt, const Forces &forces,
                              const Vec3 &gravity) = 0;
 };

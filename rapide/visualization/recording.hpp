@@ -169,15 +169,18 @@ private:
     }
     output_ << '"';
   }
+
   void vector(const rapide::Vec3 &v) {
     output_ << '[' << v.x() << ',' << v.y() << ',' << v.z() << ']';
   }
+
   void pose(const rapide::Pose &p) {
     output_ << '[' << p.position.x() << ',' << p.position.y() << ','
             << p.position.z() << ',' << p.orientation.x() << ','
             << p.orientation.y() << ',' << p.orientation.z() << ','
             << p.orientation.w() << ']';
   }
+
   std::ofstream output_;
   size_t body_count_;
   bool first_ = true, finished_ = false;

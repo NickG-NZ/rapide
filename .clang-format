@@ -1,6 +1,7 @@
 ---
 BasedOnStyle: LLVM
 NamespaceIndentation: None
+SeparateDefinitionBlocks: Always
 InsertBraces: true
 AllowShortIfStatementsOnASingleLine: Never
 AllowShortLoopsOnASingleLine: false

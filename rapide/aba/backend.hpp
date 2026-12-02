@@ -150,6 +150,7 @@ public:
   }
 
   const rapide::State &state() const override { return state_; }
+
   const StepReport &report() const override { return report_; }
 
   /** Extract joint configuration and velocity from relative body transforms
@@ -248,11 +249,13 @@ private:
   static SE3<double> transform(const Pose &pose) {
     return {pose.orientation.toRotationMatrix(), pose.position};
   }
+
   SE3<double> authored_pose(const rapide::State &state, int body) const {
     const auto &s = state.bodies[body];
     const Mat3 rotation = s.pose.orientation.toRotationMatrix();
     return {rotation, s.pose.position - rotation * model_.bodies[body].com};
   }
+
   /** Map forward kinematics in internal attachment frames back to COM poses,
    *  body-frame angular velocities, and world-frame COM linear velocities.
    *  Static bodies retain their authored state. */

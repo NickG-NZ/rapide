@@ -14,56 +14,71 @@ namespace rapide::gpu::detail {
 // kernels.
 struct Vector {
   double x = 0, y = 0, z = 0;
+
   RAPIDE_GPU_HD Vector operator+(Vector b) const {
     return {x + b.x, y + b.y, z + b.z};
   }
+
   RAPIDE_GPU_HD Vector operator-(Vector b) const {
     return {x - b.x, y - b.y, z - b.z};
   }
+
   RAPIDE_GPU_HD Vector operator*(double s) const {
     return {x * s, y * s, z * s};
   }
+
   RAPIDE_GPU_HD Vector cross(Vector b) const {
     return {y * b.z - z * b.y, z * b.x - x * b.z, x * b.y - y * b.x};
   }
+
   RAPIDE_GPU_HD double squared_norm() const { return x * x + y * y + z * z; }
 };
+
 struct Quaternion {
   double w = 1, x = 0, y = 0, z = 0;
+
   RAPIDE_GPU_HD Quaternion conjugate() const { return {w, -x, -y, -z}; }
+
   RAPIDE_GPU_HD Quaternion operator*(Quaternion b) const {
     return {w * b.w - x * b.x - y * b.y - z * b.z,
             w * b.x + x * b.w + y * b.z - z * b.y,
             w * b.y - x * b.z + y * b.w + z * b.x,
             w * b.z + x * b.y - y * b.x + z * b.w};
   }
+
   RAPIDE_GPU_HD Quaternion normalized() const {
     const double n = ::sqrt(w * w + x * x + y * y + z * z);
     return {w / n, x / n, y / n, z / n};
   }
+
   RAPIDE_GPU_HD Vector rotate(Vector v) const {
     const Vector q{x, y, z};
     const Vector t = q.cross(v) * 2;
     return v + t * w + q.cross(t);
   }
 };
+
 struct Matrix {
   double values[9] = {}; // row-major, body-frame COM inertia
+
   RAPIDE_GPU_HD Vector operator*(Vector v) const {
     return {values[0] * v.x + values[1] * v.y + values[2] * v.z,
             values[3] * v.x + values[4] * v.y + values[5] * v.z,
             values[6] * v.x + values[7] * v.y + values[8] * v.z};
   }
 };
+
 struct BodyProperties {
   double inverse_mass = 0; // zero denotes a static body
   Matrix inertia, inverse_inertia;
 };
+
 struct PackedBodyState {
   Vector position;
   Quaternion orientation;
   Vector omega, velocity;
 };
+
 struct Wrench {
   Vector force, torque; // world force and world torque about the COM
 };
@@ -75,14 +90,17 @@ RAPIDE_GPU_HD inline bool finite(double x) {
   return std::isfinite(x);
 #endif
 }
+
 RAPIDE_GPU_HD inline bool finite(Vector v) {
   return finite(v.x) && finite(v.y) && finite(v.z);
 }
+
 RAPIDE_GPU_HD inline bool finite(const PackedBodyState &s) {
   return finite(s.position) && finite(s.omega) && finite(s.velocity) &&
          finite(s.orientation.w) && finite(s.orientation.x) &&
          finite(s.orientation.y) && finite(s.orientation.z);
 }
+
 RAPIDE_GPU_HD inline Quaternion rotation_increment(Vector angle) {
   const double squared = angle.squared_norm();
   if (squared < 1e-20) {
@@ -120,6 +138,7 @@ RAPIDE_GPU_HD inline PackedBodyState integrate(const BodyProperties &body,
 // Neighboring threads advance the same body across independent worlds.
 inline constexpr std::size_t state_fields = 13;
 inline constexpr std::size_t force_fields = 6;
+
 RAPIDE_GPU_HD inline PackedBodyState
 load_state(const double *data, std::size_t count, std::size_t i) {
   return {{data[i], data[count + i], data[2 * count + i]},
@@ -128,6 +147,7 @@ load_state(const double *data, std::size_t count, std::size_t i) {
           {data[7 * count + i], data[8 * count + i], data[9 * count + i]},
           {data[10 * count + i], data[11 * count + i], data[12 * count + i]}};
 }
+
 RAPIDE_GPU_HD inline void store_state(double *data, std::size_t count,
                                       std::size_t i, const PackedBodyState &s) {
   const double fields[state_fields] = {
@@ -139,10 +159,12 @@ RAPIDE_GPU_HD inline void store_state(double *data, std::size_t count,
     data[field * count + i] = fields[field];
   }
 }
+
 RAPIDE_GPU_HD inline Wrench load_force(const double *data, std::size_t count,
                                        std::size_t i) {
   return {{data[i], data[count + i], data[2 * count + i]},
           {data[3 * count + i], data[4 * count + i], data[5 * count + i]}};
 }
 } // namespace rapide::gpu::detail
+
 #undef RAPIDE_GPU_HD

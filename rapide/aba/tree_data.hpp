@@ -57,6 +57,7 @@ template <typename S> struct TreeData {
   int nv = 0;
 
   int num_joints() const { return static_cast<int>(joints.size()); }
+
   int num_bodies() const { return static_cast<int>(bodies.size()); }
 
   // Slice of q (generalized co-ords) for joint i.

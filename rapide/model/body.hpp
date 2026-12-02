@@ -4,6 +4,7 @@
 
 namespace rapide {
 using BodyId = int;
+
 struct Body {
   std::string name;
   double mass = 0;
@@ -11,6 +12,7 @@ struct Body {
   Mat3 inverse_inertia = Mat3::Zero();
   Vec3 com = Vec3::Zero();
   int velocity_offset = -1;
+
   bool dynamic() const { return velocity_offset >= 0; }
 };
 

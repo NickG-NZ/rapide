@@ -54,7 +54,9 @@ struct LoopTire {
   int max_iterations = 10000;
 
   int node_count() const { return circumference_nodes * section_nodes; }
+
   int dof_count() const { return circumference_nodes * (section_nodes - 1); }
+
   bool pinned(int node) const {
     return node % section_nodes == section_nodes / 2;
   }
@@ -255,6 +257,7 @@ private:
     Eigen::SparseMatrix<double> k, c;
     Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> factor;
   };
+
   mutable std::shared_ptr<const System> system_;
 
   const System &prepared_system(double dt) const {
@@ -364,6 +367,7 @@ private:
       }
     }
   }
+
   void validate_state(const LoopTireState &state) const {
     if (!state.compression.size()) {
       return;

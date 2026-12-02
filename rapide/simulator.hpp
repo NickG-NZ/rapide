@@ -33,12 +33,17 @@ public:
   }
 
   const Model &model() const { return model_; }
+
   const State &state() const { return backend_->state(); }
+
   const StepReport &report() const { return backend_->report(); }
+
   double time() const { return time_; }
+
   /** Replace body state using the backend's initialization policy. Simulation
    *  time is unchanged; failed assignments preserve the current state. */
   void set_state(State state) { backend_->set_state(std::move(state)); }
+
   void set_force_callback(ForceCallback callback) {
     callback_ = std::move(callback);
   }
@@ -113,10 +118,12 @@ private:
     }
     throw std::invalid_argument("Unknown backend");
   }
+
   struct JointSpring {
     JointId joint;
     double stiffness, damping, rest;
   };
+
   std::vector<JointSpring> springs_;
   std::vector<double> efforts_;
   Model model_;
