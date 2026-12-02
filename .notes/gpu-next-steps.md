@@ -16,6 +16,8 @@ public product documentation.
 
 ## Next steps
 
+- Follow the [GPU contact research](gpu-contact-research.md) for collision-library
+  options, source examples, and the proposed contact implementation sequence.
 - Extend PCG validation to longer trajectories, more mechanisms, and changing
   conditioning; track iteration counts and fallback frequency.
 - Add frictionless contact with batched ADMM, then friction-cone projection.
