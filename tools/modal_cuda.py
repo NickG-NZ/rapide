@@ -1,0 +1,96 @@
+"""Build and validate the CUDA backend on Modal; see docs/development.md."""
+
+import json
+from pathlib import Path
+import subprocess
+
+import modal
+
+
+ROOT = Path(__file__).resolve().parents[1]
+REMOTE = "/workspace/rapide"
+UV = "uv run --locked --only-group build"
+
+app = modal.App("rapide-cuda")
+image = (
+    modal.Image.from_registry(
+        "nvidia/cuda:12.8.1-devel-ubuntu24.04", add_python="3.12"
+    )
+    .entrypoint([])
+    .apt_install("g++", "git", "ca-certificates")
+    .uv_pip_install("uv==0.9.7")
+    .workdir(REMOTE)
+)
+
+# Cache Python and native dependencies independently of simulation source changes.
+# Explicit inputs keep local environments, build outputs and credentials out.
+for name in ("pyproject.toml", "uv.lock", ".python-version"):
+    image = image.add_local_file(ROOT / name, f"{REMOTE}/{name}", copy=True)
+image = image.run_commands("uv sync --locked --only-group build")
+for name in ("conanfile.py", "conan.lock"):
+    image = image.add_local_file(ROOT / name, f"{REMOTE}/{name}", copy=True)
+image = image.add_local_dir(
+    ROOT / "conan/profiles", f"{REMOTE}/conan/profiles", copy=True
+).run_commands(
+    f"{UV} conan profile detect --force",
+    f"{UV} conan install . -pr:h=conan/profiles/release -pr:b=default "
+    "-o '&:with_coal=False' -o '&:with_tests=True' --build=missing",
+)
+image = image.add_local_file(
+    ROOT / "CMakeLists.txt", f"{REMOTE}/CMakeLists.txt", copy=True
+)
+for directory in ("rapide", "examples", "test"):
+    image = image.add_local_dir(
+        ROOT / directory,
+        f"{REMOTE}/{directory}",
+        copy=True,
+        ignore=["__pycache__", "*.pyc"],
+    )
+image = image.run_commands(
+    f"{UV} cmake --preset conan-release -DRAPIDE_WITH_CUDA=ON "
+    "'-DCMAKE_CUDA_ARCHITECTURES=80;89'",
+    f"{UV} cmake --build --preset conan-release --parallel 2 "
+    "--target test_gpu_packing test_cuda gpu_batch_rollout",
+)
+
+
+@app.function(image=image, gpu="L4", cpu=2, memory=8192, timeout=600)
+def validate() -> dict[str, str]:
+    """Run real-device tests and return logs plus the batched rollout CSV."""
+    artifacts = {}
+    commands = {
+        "gpu.txt": ["nvidia-smi"],
+        "packing.txt": [f"{REMOTE}/build/Release/test_gpu_packing"],
+        # Invoke directly: CTest considers exit 77 a skip, but we require a GPU.
+        "cuda.txt": [f"{REMOTE}/build/Release/test_cuda"],
+        "rollout.csv": [f"{REMOTE}/build/Release/gpu_batch_rollout"],
+    }
+    for name, command in commands.items():
+        result = subprocess.run(
+            command, cwd=REMOTE, capture_output=True, text=True, timeout=120
+        )
+        if name != "rollout.csv" or result.returncode:
+            print(result.stdout, end="", flush=True)
+        if result.stderr:
+            print(result.stderr, end="", flush=True)
+        # Includes the no-device skip code: absence of CUDA is a failed run.
+        result.check_returncode()
+        artifacts[name] = result.stdout
+    return artifacts
+
+
+@app.local_entrypoint()
+def main(output_dir: str = "build/modal", gpu: str = "L4"):
+    """Run validation on L4 (or A100) and download its artifacts."""
+    if gpu not in ("L4", "A100"):
+        raise ValueError("Supported GPU choices are L4 and A100")
+    artifacts = validate.with_options(gpu=gpu).remote()
+    destination = Path(output_dir)
+    destination.mkdir(parents=True, exist_ok=True)
+    for name, content in artifacts.items():
+        (destination / name).write_text(content)
+    (destination / "result.json").write_text(
+        json.dumps({"status": "passed", "gpu": gpu, "artifacts": list(artifacts)}, indent=2)
+        + "\n"
+    )
+    print(f"CUDA validation passed. Results saved to {destination.resolve()}")

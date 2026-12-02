@@ -153,6 +153,52 @@ explicit transfer control. Since there are no constraints in this initial
 backend, the adapter's constraint diagnostics are zero/empty and solver tuning
 options have no effect beyond validation.
 
+## CUDA validation on Modal
+
+`tools/modal_cuda.py` builds and runs the CUDA backend on a remote NVIDIA GPU
+from any host, including an Apple Silicon Mac. Install the optional launcher
+and authenticate once:
+
+```bash
+uv sync --locked --group modal
+uv run --locked --group modal modal setup
+```
+
+Run the packing tests, CUDA parity/rollback tests, and 1,024-world example:
+
+```bash
+uv run --locked --group modal modal run tools/modal_cuda.py
+# Use an A100 for subsequent double-precision performance investigations:
+uv run --locked --group modal modal run tools/modal_cuda.py --gpu A100
+```
+
+The default GPU is an L4. The script uses an NVIDIA CUDA 12.8.1 development
+image, installs the locked build dependencies, and compiles the selected C++
+targets during image construction, before allocating the execution GPU. Modal
+caches those image layers; source changes rebuild the C++ layer. The binaries
+include architectures 80 and 89 for A100 and L4. Coal is disabled because the
+current CUDA backend supports free bodies only.
+
+Successful runs download device information, test logs, and `rollout.csv` into
+`build/modal/`; `result.json` records success. Use `--output-dir PATH` to change
+the destination. A missing GPU, failed test, or failed rollout fails the command;
+the CUDA test's no-device skip code is deliberately treated as failure. Failed
+commands print their output in the Modal logs. This is correctness validation,
+not a performance benchmark. Runs incur Modal compute charges.
+
+For a reusable deployment of the same `validate` function:
+
+```bash
+uv run --locked --group modal modal deploy tools/modal_cuda.py
+```
+
+Deployment registers the function and builds its image; it does not execute the
+tests. `modal run` executes the current local source snapshot without requiring
+a prior deployment. Only the explicitly listed build inputs and source trees
+are copied into the image; local environments and repository metadata are not
+uploaded. The container needs network access during image construction to fetch
+Python, Conan dependencies, and build tools.
+
 ## Python tooling
 
 Run viewer scripts with `uv run --locked --group viewer python ...`; no environment
