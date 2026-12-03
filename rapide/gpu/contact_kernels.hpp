@@ -1,0 +1,23 @@
+#pragma once
+#include "rapide/gpu/contacts.hpp"
+#include "rapide/gpu/kernels.hpp"
+
+namespace rapide::gpu::detail {
+struct ContactWorkspace {
+  int stride = 0;
+  JointRow *ids = nullptr;
+  RowValues *rows = nullptr;
+  double *matrix = nullptr, *factor = nullptr, *rhs = nullptr;
+  double *scale = nullptr, *impulses = nullptr;
+  ContactSolveReport *reports = nullptr;
+};
+
+void launch_contact_step(const BodyProperties *bodies, int body_count,
+                         const JointRow *joints, int joint_rows,
+                         const double *state, const double *forces,
+                         double *next, std::size_t worlds, Vector gravity,
+                         double dt, DeviceContactBatch contacts,
+                         ContactSolverOptions options, ContactWorkspace ws,
+                         JointSolveReport *joint_reports, int *failure,
+                         cudaStream_t stream);
+} // namespace rapide::gpu::detail

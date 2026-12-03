@@ -1,4 +1,5 @@
 #pragma once
+#include "rapide/gpu/contacts.hpp"
 #include <cstdint>
 #include <cuda_runtime_api.h>
 #include <span>
@@ -39,4 +40,12 @@ void newton_complex_contacts(int pairs, const NewtonMesh &a,
                              const double *poses, double margin, int capacity,
                              int *counts, int *status, double *contacts,
                              cudaStream_t stream = nullptr);
+
+// Convert the query output to Rapide's solver format on the same stream.
+// counts/status remain those of the Newton query. Synchronize this stream
+// before handing the buffers to BatchSimulator::step_with_contacts.
+void pack_newton_contacts(int worlds, int capacity, int body_a, int body_b,
+                          double friction, const int *counts,
+                          const double *geometry, DeviceContact *contacts,
+                          cudaStream_t stream = nullptr);
 } // namespace rapide::gpu::experimental

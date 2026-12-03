@@ -1,8 +1,10 @@
 #include "rapide/gpu/batch.hpp"
+#include "rapide/gpu/contact_kernels.hpp"
 #include "rapide/gpu/kernels.hpp"
 #include "rapide/gpu/packing.hpp"
 #include <climits>
 #include <cusolverDn.h>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -45,6 +47,31 @@ template <typename T> void allocate(T *&out, std::size_t count) {
                    detail::checked_product(count, sizeof(T))),
         "cudaMalloc");
 }
+
+void release_contacts(detail::ContactWorkspace &ws) {
+  cudaFree(ws.ids);
+  cudaFree(ws.rows);
+  cudaFree(ws.matrix);
+  cudaFree(ws.factor);
+  cudaFree(ws.rhs);
+  cudaFree(ws.scale);
+  cudaFree(ws.impulses);
+  cudaFree(ws.reports);
+  ws = {};
+}
+
+void check_device_pointer(const void *pointer, int device) {
+  if (!pointer) {
+    throw std::invalid_argument("Null contact device buffer");
+  }
+  cudaPointerAttributes attributes{};
+  check(cudaPointerGetAttributes(&attributes, pointer),
+        "Inspect contact device buffer");
+  if (attributes.type != cudaMemoryTypeDevice || attributes.device != device) {
+    throw std::invalid_argument(
+        "Contact buffers must be on the simulator CUDA device");
+  }
+}
 } // namespace
 
 bool cuda_available() noexcept {
@@ -71,6 +98,8 @@ struct BatchSimulator::Impl {
   syevjInfo_t solver_params = nullptr;
   cudaEvent_t events[6] = {};
   StepTimings timings;
+  detail::ContactWorkspace contact_ws;
+  ContactSolveReport *committed_contact_reports = nullptr;
 
   Impl(Model input, std::size_t world_count, int device_id,
        JointSolverOptions config)
@@ -183,6 +212,37 @@ struct BatchSimulator::Impl {
     }
   }
 
+  void reserve_contacts(int stride) {
+    if (contact_ws.stride >= stride) {
+      return;
+    }
+    detail::ContactWorkspace next;
+    next.stride = stride;
+    try {
+      const auto entries = detail::checked_product(worlds, stride);
+      const auto matrix_entries = detail::checked_product(entries, stride);
+      allocate(next.ids, entries);
+      allocate(next.rows, entries);
+      allocate(next.matrix, matrix_entries);
+      allocate(next.factor, matrix_entries);
+      allocate(next.rhs, entries);
+      allocate(next.scale, entries);
+      allocate(next.impulses, entries);
+      allocate(next.reports, worlds);
+      if (!committed_contact_reports) {
+        allocate(committed_contact_reports, worlds);
+        check(cudaMemset(committed_contact_reports, 0,
+                         worlds * sizeof(ContactSolveReport)),
+              "Initialize contact reports");
+      }
+    } catch (...) {
+      release_contacts(next);
+      throw;
+    }
+    release_contacts(contact_ws);
+    contact_ws = next;
+  }
+
   ~Impl() { release(); }
 
   void release() noexcept {
@@ -204,6 +264,8 @@ struct BatchSimulator::Impl {
       cusolverDnDestroySyevjInfo(solver_params);
     }
     cudaFree(solver_work);
+    release_contacts(contact_ws);
+    cudaFree(committed_contact_reports);
     cudaFree(committed_reports);
     cudaFree(ws.reports);
     cudaFree(ws.info);
@@ -258,6 +320,11 @@ void BatchSimulator::set_states(std::span<const State> states) {
     check(cudaMemsetAsync(p.committed_reports, 0,
                           p.worlds * sizeof(JointSolveReport), p.stream),
           "Reset joint reports");
+  }
+  if (p.committed_contact_reports) {
+    check(cudaMemsetAsync(p.committed_contact_reports, 0,
+                          p.worlds * sizeof(ContactSolveReport), p.stream),
+          "Reset contact reports");
   }
   check(cudaStreamSynchronize(p.stream), "Finish state upload");
   p.timings = {};
@@ -315,6 +382,99 @@ std::vector<JointSolveReport> BatchSimulator::joint_reports() const {
     check(cudaStreamSynchronize(p.stream), "Finish joint report download");
   }
   return reports;
+}
+
+std::vector<ContactSolveReport> BatchSimulator::contact_reports() const {
+  const auto &p = *impl_;
+  std::vector<ContactSolveReport> reports(p.worlds);
+  if (p.committed_contact_reports) {
+    DeviceScope scope(p.device);
+    check(cudaMemcpyAsync(reports.data(), p.committed_contact_reports,
+                          reports.size() * sizeof(ContactSolveReport),
+                          cudaMemcpyDeviceToHost, p.stream),
+          "Download contact reports");
+    check(cudaStreamSynchronize(p.stream), "Finish contact report download");
+  }
+  return reports;
+}
+
+void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
+                                        ContactSolverOptions options,
+                                        const Vec3 &gravity) {
+  auto &p = *impl_;
+  if (!std::isfinite(dt) || dt <= 0 || !gravity.allFinite() ||
+      !std::isfinite(p.time + dt) || contacts.capacity < 0 ||
+      contacts.capacity > (max_contact_solver_rows - p.rows) / 3 ||
+      p.worlds > static_cast<std::size_t>(INT_MAX)) {
+    throw std::invalid_argument("Invalid contact timestep or batch capacity");
+  }
+  for (double beta : {options.joint_baumgarte, options.contact_baumgarte}) {
+    if (!std::isfinite(beta) || beta < 0 || beta > 1) {
+      throw std::invalid_argument("Invalid contact Baumgarte factor");
+    }
+  }
+  for (double tolerance : {options.tolerance, options.impulse_tolerance}) {
+    if (!std::isfinite(tolerance) || tolerance <= 0) {
+      throw std::invalid_argument("Invalid contact tolerance");
+    }
+  }
+  if (!std::isfinite(options.penalty) || options.penalty < 1e-8 ||
+      options.penalty > 1e8 || !std::isfinite(options.position_slop) ||
+      options.position_slop < 0 || options.max_iterations < 1 ||
+      options.max_iterations > 1000000 ||
+      (options.friction_model != ContactFrictionModel::Coulomb &&
+       options.friction_model != ContactFrictionModel::ConvexCone)) {
+    throw std::invalid_argument("Invalid contact ADMM options");
+  }
+  DeviceScope scope(p.device);
+  check_device_pointer(contacts.counts, p.device);
+  check_device_pointer(contacts.status, p.device);
+  if (contacts.capacity) {
+    check_device_pointer(contacts.contacts, p.device);
+  }
+  p.reserve_contacts(std::max(1, p.rows + 3 * contacts.capacity));
+  check(cudaMemsetAsync(p.failure, 0, sizeof(int), p.stream),
+        "Clear contact failure flag");
+  detail::launch_contact_step(
+      p.properties, static_cast<int>(p.model.bodies.size()), p.joints, p.rows,
+      p.current, p.forces, p.candidate, p.worlds, detail::pack_vector(gravity),
+      dt, contacts, options, p.contact_ws, p.rows ? p.ws.reports : nullptr,
+      p.failure, p.stream);
+  check(cudaGetLastError(), "Launch GPU contact ADMM");
+  int failed = 0;
+  check(cudaMemcpyAsync(&failed, p.failure, sizeof(int), cudaMemcpyDeviceToHost,
+                        p.stream),
+        "Read contact convergence status");
+  check(cudaStreamSynchronize(p.stream), "Finish GPU contact step");
+  if (failed) {
+    std::vector<ContactSolveReport> reports(p.worlds);
+    check(cudaMemcpy(reports.data(), p.contact_ws.reports,
+                     reports.size() * sizeof(ContactSolveReport),
+                     cudaMemcpyDeviceToHost),
+          "Read failed contact solve diagnostics");
+    std::ostringstream message;
+    message << "CUDA contact step was not committed";
+    for (std::size_t w = 0; w < reports.size(); ++w) {
+      const auto &r = reports[w];
+      if (r.status) {
+        message << ": world=" << w << ", status=" << r.status
+                << ", iterations=" << r.iterations
+                << ", primal=" << r.primal_error << ", dual=" << r.dual_error
+                << ", feasibility=" << r.feasibility_error
+                << ", complementarity=" << r.complementarity_error
+                << ", friction=" << r.friction_error;
+        break;
+      }
+    }
+    throw std::runtime_error(message.str());
+  }
+  std::swap(p.current, p.candidate);
+  std::swap(p.committed_contact_reports, p.contact_ws.reports);
+  if (p.rows) {
+    std::swap(p.committed_reports, p.ws.reports);
+  }
+  p.time += dt;
+  p.timings = {};
 }
 
 void BatchSimulator::set_forces(std::span<const Forces> forces) {

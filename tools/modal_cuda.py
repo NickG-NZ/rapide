@@ -72,7 +72,7 @@ newton_image = newton_image.add_local_dir(
     "-DRAPIDE_WITH_NEWTON_CONTACTS=ON "
     f"-DPython3_EXECUTABLE={REMOTE}/.venv/bin/python",
     "uv run --locked --group newton-prototype cmake --build build/Release "
-    "--parallel 2 --target test_newton_contacts test_newton_complex",
+    "--parallel 2 --target test_newton_contacts test_newton_complex test_newton_admm",
 )
 
 
@@ -88,6 +88,7 @@ def validate_newton() -> dict[str, str]:
         "complex-dependencies.txt": ["ldd", binary.replace("test_newton_contacts", "test_newton_complex")],
         "complex.txt": [binary.replace("test_newton_contacts", "test_newton_complex")],
         "cuda.txt": [f"{REMOTE}/build/Release/test_cuda"],
+        "admm.txt": [binary.replace("test_newton_contacts", "test_newton_admm")],
     }.items():
         result = subprocess.run(command, capture_output=True, text=True, timeout=120)
         print(result.stdout, end="", flush=True)

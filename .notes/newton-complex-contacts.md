@@ -118,8 +118,8 @@ dynamics; the remaining items below still apply.
   triangles currently emit their own manifolds and can duplicate seam contacts.
 - Validate edge/vertex and grazing cases, thin/degenerate meshes, and more general
   rotations/mesh assets before calling this a general-purpose collider.
-- Assemble GPU contact rows and solve them with Rapide's ADMM/Coulomb formulation.
-  The collision prototype does not apply impulses or advance contact dynamics.
+- The [GPU ADMM extension](gpu-admm.md) now assembles contact rows and applies
+  impulses, with a separate Newton-driven drop/rest integration fixture.
 
 ## Connection to Rapide batch states
 

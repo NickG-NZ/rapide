@@ -1,0 +1,47 @@
+#pragma once
+#include "rapide/gpu/math.hpp"
+
+namespace rapide::gpu {
+inline constexpr int max_contact_solver_rows = 128;
+
+// Plain device data. Point is world-space, normal is A to B, gap < 0
+// penetrates. A and B are body indices within the same world; tangential
+// impulses use a deterministic orthonormal frame constructed from the normal.
+struct DeviceContact {
+  int a = 0, b = 0;
+  detail::Vector point{}, normal{};
+  double gap = 0, friction = 0;
+};
+
+struct DeviceContactBatch {
+  const DeviceContact *contacts = nullptr; // world-major, capacity slots/world
+  const int *counts = nullptr;             // world_count entries
+  const int *status = nullptr; // required: nonzero invalidates world
+  int capacity = 0;
+};
+
+enum class ContactFrictionModel { Coulomb, ConvexCone };
+
+struct ContactSolverOptions {
+  double joint_baumgarte = .01;
+  double contact_baumgarte = .01;
+  double position_slop = 1e-8;
+  double tolerance = 1e-8; // physical residual, dual change, complementarity
+  double impulse_tolerance = 1e-8; // physical x/z consensus
+  double penalty = 1;
+  int max_iterations = 2000;
+  ContactFrictionModel friction_model = ContactFrictionModel::Coulomb;
+};
+
+struct ContactSolveReport {
+  // 0 converged; scratch failure diagnostics: 1 input, 2 factor, 3 ADMM, 4
+  // integration.
+  int status = 0;
+  int rows = 0, contacts = 0, iterations = 0;
+  bool cones = false;
+  double primal_error = 0, dual_error = 0, feasibility_error = 0;
+  double complementarity_error = 0, friction_error = 0, penalty = 0;
+  // Joint rows first, then normal-only rows if all mu=0, otherwise n,t1,t2.
+  double impulses[max_contact_solver_rows] = {};
+};
+} // namespace rapide::gpu

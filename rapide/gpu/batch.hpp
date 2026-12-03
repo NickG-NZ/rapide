@@ -1,4 +1,5 @@
 #pragma once
+#include "rapide/gpu/contacts.hpp"
 #include "rapide/gpu/joints.hpp"
 #include "rapide/model/forces.hpp"
 #include <memory>
@@ -21,8 +22,8 @@ bool cuda_available() noexcept;
  * CUDA device. Host transfers are explicit, except a scalar failure flag read
  * per step. Calls are synchronous and an instance is not safe for concurrent
  * use. Up to 32 bilateral joint rows; velocity-level Baumgarte stabilization.
- *  Uploads do not project poses or velocities. Contacts and device force
- *  callbacks are not implemented. */
+ *  Uploads do not project poses or velocities. step_with_contacts accepts
+ *  device contact buffers for a coupled ADMM solve with Baumgarte correction. */
 class BatchSimulator {
 public:
   BatchSimulator(Model model, std::size_t worlds, int device = 0,
@@ -60,6 +61,20 @@ public:
    *  Numerical failure in any world leaves the entire batch and time unchanged.
    */
   void step(double dt, const Vec3 &gravity = Vec3{0, 0, -9.81});
+  /** Coupled joint/contact ADMM velocity solve, then pose integration with no
+   *  position projection. Contacts must describe current committed poses.
+   *  All contact buffers must be complete/idle on this simulator's CUDA device.
+   *  Worst-case joint rows + 3*capacity <= max_contact_solver_rows. Nonzero
+   *  input status, malformed contacts, nonconvergence, or integration failure
+   *  rolls back the whole batch, time, and committed reports. First use/growth
+   *  allocates workspace; subsequent calls reuse it. */
+  void step_with_contacts(double dt, DeviceContactBatch contacts,
+                          ContactSolverOptions options = {},
+                          const Vec3 &gravity = Vec3{0, 0, -9.81});
+  /** Download diagnostics of the last successful contact step. Zero after
+   *  construction/set_states; ordinary step() does not overwrite this history.
+   */
+  std::vector<ContactSolveReport> contact_reports() const;
 
 private:
   struct Impl;

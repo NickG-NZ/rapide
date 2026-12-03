@@ -29,6 +29,7 @@ if(RAPIDE_WITH_CUDA)
     add_library(rapide_cuda STATIC
         rapide/gpu/batch.cpp
         rapide/gpu/backend.cpp
+        rapide/gpu/contact_kernels.cu
         rapide/gpu/kernels.cu)
     target_link_libraries(rapide_cuda PUBLIC rapide PRIVATE CUDA::cudart CUDA::cusolver)
     set_target_properties(rapide_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
@@ -95,11 +96,13 @@ if(BUILD_TESTING)
         if(RAPIDE_WITH_NEWTON_CONTACTS)
             add_test(NAME newton_contacts COMMAND test_newton_contacts)
             add_test(NAME newton_complex COMMAND test_newton_complex)
+            add_test(NAME newton_admm COMMAND test_newton_admm)
             set_tests_properties(newton_contacts PROPERTIES LABELS "cuda;newton")
             set_tests_properties(newton_complex PROPERTIES LABELS "cuda;newton")
+            set_tests_properties(newton_admm PROPERTIES LABELS "cuda;newton")
         endif()
-        add_executable(test_cuda test/test_cuda.cpp)
-        target_link_libraries(test_cuda PRIVATE rapide_cuda Catch2::Catch2)
+        add_executable(test_cuda test/test_cuda.cpp test/test_cuda_contacts.cpp)
+        target_link_libraries(test_cuda PRIVATE rapide_cuda Catch2::Catch2 CUDA::cudart)
         add_test(NAME cuda COMMAND test_cuda)
         set_tests_properties(cuda PROPERTIES LABELS "cuda" SKIP_RETURN_CODE 77)
     endif()
