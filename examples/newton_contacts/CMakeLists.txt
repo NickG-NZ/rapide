@@ -42,3 +42,6 @@ add_executable(test_newton_complex test_complex.cpp)
 target_link_libraries(test_newton_complex PRIVATE rapide_newton_complex rapide_cuda)
 add_executable(test_newton_admm test_admm.cpp)
 target_link_libraries(test_newton_admm PRIVATE rapide_newton_complex rapide_cuda)
+
+add_executable(gpu_contact_benchmark benchmark.cpp)
+target_link_libraries(gpu_contact_benchmark PRIVATE rapide_newton_complex rapide_cuda)

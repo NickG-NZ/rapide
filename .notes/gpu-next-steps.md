@@ -1,6 +1,6 @@
 # GPU backend working notes
 
-Updated 2026-12-02. These are implementation status and planning notes, not
+Updated 2026-12-03. These are implementation status and planning notes, not
 public product documentation.
 
 ## Current baseline
@@ -25,6 +25,7 @@ public product documentation.
 - Extend PCG validation to longer trajectories, more mechanisms, and changing
   conditioning; track iteration counts and fallback frequency.
 - Extend contact trajectory validation to larger mechanisms and general mesh assets.
-- Profile the resulting mixed joint/contact workload before choosing further
-  kernel, memory-layout, or synchronization optimizations.
+- The [end-to-end contact benchmark](benchmarks/gpu-contacts.md) now measures
+  up to 4096 worlds on L4. ADMM/integration dominates; profile its kernels, then
+  evaluate warm starts and manifold reduction before changing the linear solver.
 - Revisit the row limit and dense matrix storage as larger models are added.

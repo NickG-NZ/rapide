@@ -1,0 +1,16 @@
+{
+  "status": "passed",
+  "gpu": "L4",
+  "newton": true,
+  "benchmark": true,
+  "artifacts": [
+    "gpu.txt",
+    "native-dependencies.txt",
+    "newton.txt",
+    "complex-dependencies.txt",
+    "complex.txt",
+    "cuda.txt",
+    "admm.txt",
+    "contact-benchmark.csv"
+  ]
+}
