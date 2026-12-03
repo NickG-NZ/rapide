@@ -1,0 +1,15 @@
+scale,triangle_mesh,tetrahedron,queries,max_gap_error
+0.01,0,0,129,6.50401e-08
+0.01,0,1,129,5.54719e-08
+0.01,1,0,129,6.28984e-08
+0.01,1,1,129,9.40001e-08
+1,0,0,129,7.50721e-07
+1,0,1,129,1.22212e-06
+1,1,0,129,1.33144e-06
+1,1,1,129,3.74567e-06
+100,0,0,129,7.50721e-05
+100,0,1,129,0.000117705
+100,1,0,129,0.000130563
+100,1,1,129,0.000374567
+PASS: 67 Rapide GPU worlds, 10 pose exports/contact queries during free fall; no host pose round-trip.
+PASS: convex hulls, mesh BVH queries, asymmetric tetrahedra, rotated manifolds, large world offsets, graph replay, overflow reporting, and stale-contact clearing.

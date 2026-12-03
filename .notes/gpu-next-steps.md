@@ -12,7 +12,8 @@ public product documentation.
 - The batch integrator has no GPU collision detection, contact constraints,
   friction, or ADMM yet.
 - A separate [native Newton narrow-phase prototype](newton-contact-prototype.md)
-  evaluates geometry reuse; it is not connected to the batch integrator.
+  evaluates geometry reuse. The [convex/mesh extension](newton-complex-contacts.md)
+  can query exported GPU batch poses; contact response is not part of the integrator yet.
 - [PCG measurements](benchmarks/gpu-pcg.md) and
   [reconstruction measurements](benchmarks/gpu-joints.md) record the tested
   workloads, hardware, accuracy, and performance limitations.

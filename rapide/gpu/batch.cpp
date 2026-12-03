@@ -276,6 +276,33 @@ std::vector<State> BatchSimulator::states() const {
   return detail::unpack_states(p.model, p.worlds, packed);
 }
 
+void BatchSimulator::copy_pair_poses_to_device(
+    BodyId a, BodyId b, double *destination,
+    std::size_t destination_entries) const {
+  const auto &p = *impl_;
+  if (a < 0 || b < 0 || std::size_t(a) >= p.model.bodies.size() ||
+      std::size_t(b) >= p.model.bodies.size()) {
+    throw std::invalid_argument("Invalid body ID for GPU pose export");
+  }
+  if (!destination ||
+      destination_entries != detail::checked_product(p.worlds, 14)) {
+    throw std::invalid_argument("Invalid GPU pose export buffer size");
+  }
+  DeviceScope scope(p.device);
+  cudaPointerAttributes attributes{};
+  check(cudaPointerGetAttributes(&attributes, destination),
+        "Inspect pose export buffer");
+  if (attributes.type != cudaMemoryTypeDevice ||
+      attributes.device != p.device) {
+    throw std::invalid_argument(
+        "Pose export requires memory on the simulator CUDA device");
+  }
+  detail::launch_copy_pair_poses(p.current, p.count, p.worlds, a, b,
+                                 destination, p.stream);
+  check(cudaGetLastError(), "Export GPU body poses");
+  check(cudaStreamSynchronize(p.stream), "Finish GPU pose export");
+}
+
 std::vector<JointSolveReport> BatchSimulator::joint_reports() const {
   const auto &p = *impl_;
   std::vector<JointSolveReport> reports(p.worlds);

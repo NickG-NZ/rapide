@@ -44,6 +44,16 @@ public:
   void set_states(std::span<const State> states);
   /** Download a full batch; step() does not download body states. */
   std::vector<State> states() const;
+  /** Copy two body poses per world directly into caller-owned CUDA memory.
+   *  destination_entries must equal 14 * world_count(). Layout per world:
+   *  A position xyz, quaternion xyzw, then B position xyz, quaternion xyzw.
+   *  Copies committed state without a host state transfer. Synchronous on the
+   *  simulator stream; the destination must be idle, on this simulator's
+   * device, and large enough. Poses are body frames (no shape-local transform
+   * applied).
+   */
+  void copy_pair_poses_to_device(BodyId a, BodyId b, double *destination,
+                                 std::size_t destination_entries) const;
   /** Persistent world forces and COM torques; initially zero. */
   void set_forces(std::span<const Forces> forces);
   /** Advance all worlds with a shared timestep and world gravity.

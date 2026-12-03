@@ -1,5 +1,7 @@
 # Native Newton contact prototype
 
+Follow-up: [convex/mesh queries and GPU batch pose connection](newton-complex-contacts.md).
+
 2026-12-02. The prototype is in `examples/newton_contacts/` and is opt-in through
 `RAPIDE_WITH_NEWTON_CONTACTS=ON` (also requires `RAPIDE_WITH_CUDA=ON`).
 

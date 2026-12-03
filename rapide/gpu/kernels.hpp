@@ -3,6 +3,10 @@
 #include <cuda_runtime_api.h>
 
 namespace rapide::gpu::detail {
+void launch_copy_pair_poses(const double *state, std::size_t count,
+                            std::size_t worlds, int a, int b,
+                            double *destination, cudaStream_t stream);
+
 struct JointWorkspace {
   RowValues *rows = nullptr;
   double *matrix = nullptr, *eigenvalues = nullptr;

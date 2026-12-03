@@ -50,7 +50,8 @@ for directory in ("rapide", "examples", "test"):
         ROOT / directory,
         f"{REMOTE}/{directory}",
         copy=True,
-        ignore=["__pycache__", "*.pyc"],
+        ignore=lambda p: "__pycache__" in p.parts or p.suffix == ".pyc"
+        or "newton_contacts" in p.parts,
     )
 image = image.run_commands(
     # Conan runs before CMakeLists.txt is copied, so no root preset is generated.
@@ -62,13 +63,16 @@ image = image.run_commands(
     "--target test_gpu_packing test_cuda gpu_batch_rollout gpu_joint_benchmark",
 )
 
-newton_image = image.run_commands(
-    "uv sync --locked --group newton-prototype",
+newton_image = image.run_commands("uv sync --locked --group newton-prototype")
+newton_image = newton_image.add_local_dir(
+    ROOT / "examples/newton_contacts", f"{REMOTE}/examples/newton_contacts",
+    copy=True, ignore=["__pycache__", "*.pyc"],
+).run_commands(
     "uv run --locked --group newton-prototype cmake -S . -B build/Release "
     "-DRAPIDE_WITH_NEWTON_CONTACTS=ON "
     f"-DPython3_EXECUTABLE={REMOTE}/.venv/bin/python",
     "uv run --locked --group newton-prototype cmake --build build/Release "
-    "--parallel 2 --target test_newton_contacts",
+    "--parallel 2 --target test_newton_contacts test_newton_complex",
 )
 
 
@@ -81,6 +85,9 @@ def validate_newton() -> dict[str, str]:
         "gpu.txt": ["nvidia-smi"],
         "native-dependencies.txt": ["ldd", binary],
         "newton.txt": [binary],
+        "complex-dependencies.txt": ["ldd", binary.replace("test_newton_contacts", "test_newton_complex")],
+        "complex.txt": [binary.replace("test_newton_contacts", "test_newton_complex")],
+        "cuda.txt": [f"{REMOTE}/build/Release/test_cuda"],
     }.items():
         result = subprocess.run(command, capture_output=True, text=True, timeout=120)
         print(result.stdout, end="", flush=True)
