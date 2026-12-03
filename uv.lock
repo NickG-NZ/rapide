@@ -1101,6 +1101,14 @@ wheels = [
 ]
 
 [[package]]
+name = "newton"
+version = "1.9.0.dev0"
+source = { git = "https://github.com/newton-physics/newton.git?rev=31c3d9bbfee3068c5315f74d7f3b11084db5fd22#31c3d9bbfee3068c5315f74d7f3b11084db5fd22" }
+dependencies = [
+    { name = "warp-lang" },
+]
+
+[[package]]
 name = "ninja"
 version = "1.13.2"
 source = { registry = "https://pypi.org/simple" }
@@ -1651,6 +1659,10 @@ build = [
 modal = [
     { name = "modal" },
 ]
+newton-prototype = [
+    { name = "newton" },
+    { name = "warp-lang" },
+]
 viewer = [
     { name = "meshcat" },
     { name = "numpy" },
@@ -1666,6 +1678,10 @@ build = [
     { name = "ninja", specifier = "==1.13.2" },
 ]
 modal = [{ name = "modal", specifier = ">=1.7.0" }]
+newton-prototype = [
+    { name = "newton", git = "https://github.com/newton-physics/newton.git?rev=31c3d9bbfee3068c5315f74d7f3b11084db5fd22" },
+    { name = "warp-lang", specifier = "==1.20.0" },
+]
 viewer = [
     { name = "meshcat", specifier = "==0.3.2" },
     { name = "numpy", specifier = ">=1.24,<3" },
@@ -1846,6 +1862,21 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/e3/05/b17359e1cefb4f909b5e40b1b90a496d987258916dbbf88e842c729f510e/urllib3-2.8.0.tar.gz", hash = "sha256:63bf2ead4c879426ebf22ef2a781eeb4aa3b4ae798a0435506f8687fd5bb9b63", size = 458972, upload-time = "2026-09-15T19:29:36.253Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/92/9d/c4e665119135114480843e7ab388fa94d8480650450e6f8e26b70d323a4c/urllib3-2.8.0-py3-none-any.whl", hash = "sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3", size = 135717, upload-time = "2026-09-15T19:29:34.577Z" },
+]
+
+[[package]]
+name = "warp-lang"
+version = "1.20.0"
+source = { registry = "https://pypi.nvidia.com/" }
+dependencies = [
+    { name = "numpy" },
+]
+wheels = [
+    { url = "https://pypi.nvidia.com/warp-lang/warp_lang-1.20.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:6401f923629b5a68fbccb1ef291489aa33ccd69b374efc8f91faf94eadc9a737" },
+    { url = "https://pypi.nvidia.com/warp-lang/warp_lang-1.20.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:18ac0c593fbb9f2686639daf7919f5fbbdb267800799193a279b760c3cba2ef0" },
+    { url = "https://pypi.nvidia.com/warp-lang/warp_lang-1.20.0-py3-none-manylinux_2_34_aarch64.whl", hash = "sha256:2bda124b117b4d3757cde20eb02443adc59cc614e1ff44f60c322d14f937442c" },
+    { url = "https://pypi.nvidia.com/warp-lang/warp_lang-1.20.0-py3-none-win_amd64.whl", hash = "sha256:2c4dbffd10bf90e3cfb7e2bf5d32f41447baec97de70d323abb5d8e53f573439" },
+    { url = "https://pypi.nvidia.com/warp-lang/warp_lang-1.20.0-py3-none-win_arm64.whl", hash = "sha256:1739d8b7d347f0328afb06353fd9ff46d4d1c8d1ba1508b7800afe7036e90f72" },
 ]
 
 [[package]]

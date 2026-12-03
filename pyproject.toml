@@ -13,6 +13,10 @@ build = [
 modal = [
     "modal>=1.7.0",
 ]
+newton-prototype = [
+    "newton",
+    "warp-lang==1.20.0",
+]
 viewer = [
     "meshcat==0.3.2",
     "numpy>=1.24,<3",
@@ -22,3 +26,6 @@ viewer = [
 [tool.uv]
 package = false
 default-groups = ["build"]
+
+[tool.uv.sources]
+newton = { git = "https://github.com/newton-physics/newton.git", rev = "31c3d9bbfee3068c5315f74d7f3b11084db5fd22" }

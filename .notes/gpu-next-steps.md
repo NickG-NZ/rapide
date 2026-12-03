@@ -9,7 +9,10 @@ public product documentation.
 - The dense joint path currently has a 32-row implementation limit.
 - Eigendecomposition is the default. Optional PCG has physical residual checks,
   explicit unknown rank, and whole-batch eigen fallback.
-- GPU collision detection, contact constraints, friction, and ADMM remain unimplemented.
+- The batch integrator has no GPU collision detection, contact constraints,
+  friction, or ADMM yet.
+- A separate [native Newton narrow-phase prototype](newton-contact-prototype.md)
+  evaluates geometry reuse; it is not connected to the batch integrator.
 - [PCG measurements](benchmarks/gpu-pcg.md) and
   [reconstruction measurements](benchmarks/gpu-joints.md) record the tested
   workloads, hardware, accuracy, and performance limitations.

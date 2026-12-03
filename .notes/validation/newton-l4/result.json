@@ -1,0 +1,10 @@
+{
+  "status": "passed",
+  "gpu": "L4",
+  "newton": true,
+  "artifacts": [
+    "gpu.txt",
+    "native-dependencies.txt",
+    "newton.txt"
+  ]
+}

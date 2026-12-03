@@ -1,0 +1,14 @@
+This prototype imports and compiles collision routines from Newton:
+https://github.com/newton-physics/newton
+Copyright (c) 2025 The Newton Developers
+Licensed under Apache-2.0.
+
+Generated kernels use NVIDIA Warp headers and code generation:
+https://github.com/NVIDIA/warp
+Copyright (c) NVIDIA CORPORATION & AFFILIATES.
+Licensed under Apache-2.0.
+
+The Rapide wrapper adapts inputs and outputs; it does not modify the upstream
+collision routines. Dependency versions are pinned in pyproject.toml and uv.lock.
+The Apache-2.0 license is reproduced in LICENSE-THIRD-PARTY.txt. Preserve upstream
+notices when distributing generated sources or binaries.

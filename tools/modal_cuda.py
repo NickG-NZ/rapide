@@ -62,6 +62,34 @@ image = image.run_commands(
     "--target test_gpu_packing test_cuda gpu_batch_rollout gpu_joint_benchmark",
 )
 
+newton_image = image.run_commands(
+    "uv sync --locked --group newton-prototype",
+    "uv run --locked --group newton-prototype cmake -S . -B build/Release "
+    "-DRAPIDE_WITH_NEWTON_CONTACTS=ON "
+    f"-DPython3_EXECUTABLE={REMOTE}/.venv/bin/python",
+    "uv run --locked --group newton-prototype cmake --build build/Release "
+    "--parallel 2 --target test_newton_contacts",
+)
+
+
+@app.function(image=newton_image, gpu="L4", cpu=2, memory=8192, timeout=600)
+def validate_newton() -> dict[str, str]:
+    """Exercise Newton-generated kernels from a native executable on a real GPU."""
+    artifacts = {}
+    binary = f"{REMOTE}/build/Release/examples/newton_contacts/test_newton_contacts"
+    for name, command in {
+        "gpu.txt": ["nvidia-smi"],
+        "native-dependencies.txt": ["ldd", binary],
+        "newton.txt": [binary],
+    }.items():
+        result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+        print(result.stdout, end="", flush=True)
+        if result.stderr:
+            print(result.stderr, end="", flush=True)
+        result.check_returncode()
+        artifacts[name] = result.stdout
+    return artifacts
+
 
 @app.function(image=image, gpu="L4", cpu=2, memory=8192, timeout=1200)
 def validate(benchmark: bool = False) -> dict[str, str]:
@@ -96,17 +124,22 @@ def validate(benchmark: bool = False) -> dict[str, str]:
 
 
 @app.local_entrypoint()
-def main(output_dir: str = "build/modal", gpu: str = "L4", benchmark: bool = False):
+def main(output_dir: str = "build/modal", gpu: str = "L4", benchmark: bool = False,
+         newton: bool = False):
     """Run validation on L4 (or A100) and download its artifacts."""
     if gpu not in ("L4", "A100"):
         raise ValueError("Supported GPU choices are L4 and A100")
-    artifacts = validate.with_options(gpu=gpu).remote(benchmark=benchmark)
+    if newton and benchmark:
+        raise ValueError("Choose either the Newton prototype or the joint benchmark")
+    artifacts = (validate_newton.with_options(gpu=gpu).remote() if newton else
+                 validate.with_options(gpu=gpu).remote(benchmark=benchmark))
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
     for name, content in artifacts.items():
         (destination / name).write_text(content)
     (destination / "result.json").write_text(
-        json.dumps({"status": "passed", "gpu": gpu, "artifacts": list(artifacts)}, indent=2)
+        json.dumps({"status": "passed", "gpu": gpu, "newton": newton,
+                    "artifacts": list(artifacts)}, indent=2)
         + "\n"
     )
     print(f"CUDA validation passed. Results saved to {destination.resolve()}")
