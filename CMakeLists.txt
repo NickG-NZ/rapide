@@ -82,11 +82,15 @@ add_executable(bike_rollout examples/bike_rollout.cpp)
 target_link_libraries(bike_rollout PRIVATE rapide)
 target_compile_options(bike_rollout PRIVATE -Wall -Wextra)
 
+add_executable(robot_bike_rollout examples/robot_bike_rollout.cpp)
+target_link_libraries(robot_bike_rollout PRIVATE rapide)
+target_compile_options(robot_bike_rollout PRIVATE -Wall -Wextra)
+
 # Tests
 include(CTest)
 if(BUILD_TESTING)
     find_package(Catch2 3 REQUIRED CONFIG)
-    foreach(test se3 spatial aba tire maximal planar_tire loop_tire implicit_loop_friction bike suspension_bike integration backends hard_contact friction baumgarte gpu_packing)
+    foreach(test robot_bike se3 spatial aba tire maximal planar_tire loop_tire implicit_loop_friction bike suspension_bike integration backends hard_contact friction baumgarte gpu_packing)
         add_executable(test_${test} test/test_${test}.cpp)
         target_link_libraries(test_${test} PRIVATE rapide Catch2::Catch2WithMain)
         target_compile_options(test_${test} PRIVATE -Wall -Wextra -O2)

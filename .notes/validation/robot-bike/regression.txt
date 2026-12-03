@@ -1,0 +1,15 @@
+Test project /Users/nick/Documents/rapide/build/Release
+    Start  1: robot_bike
+1/5 Test  #1: robot_bike .......................   Passed    0.03 sec
+    Start  4: aba
+2/5 Test  #4: aba ..............................   Passed    0.03 sec
+    Start 12: integration
+3/5 Test #12: integration ......................   Passed    0.02 sec
+    Start 13: backends
+4/5 Test #13: backends .........................   Passed    0.02 sec
+    Start 17: gpu_packing
+5/5 Test #17: gpu_packing ......................   Passed    0.01 sec
+
+100% tests passed out of 5
+
+Total Test time (real) =   0.11 sec
