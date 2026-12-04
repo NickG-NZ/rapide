@@ -1,6 +1,6 @@
 #include "examples/models/robot_bike.hpp"
-#include "rapide/gpu/packing.hpp"
 #include "rapide/simulator.hpp"
+#include <Eigen/SVD>
 #include <catch2/catch_test_macros.hpp>
 
 using namespace rapide;
@@ -10,40 +10,44 @@ TEST_CASE(
     "Robot bicycle geometry, inertia and joints match the authored design") {
   const auto b = build_robot_bike();
   const auto &s = b.model.initial_state;
-  REQUIRE(b.model.bodies.size() == 8);
-  REQUIRE(b.model.joints.size() == 6);
+  REQUIRE(b.model.bodies.size() == 9);
+  REQUIRE(b.model.joints.size() == 8);
   REQUIRE(std::abs(b.tire.radius - .254) < 1e-12);
   REQUIRE(std::abs(
               (s.bodies[b.front].pose.position - s.bodies[b.rear].pose.position)
                   .norm() -
               1.05) < 1e-12);
-  REQUIRE(std::abs(b.lower_tip.x() - b.lower_tip.z()) < 1e-12);
-  REQUIRE(std::abs(b.upper_tip.x() + b.upper_tip.z()) < 1e-12);
-  REQUIRE(std::abs(b.lower_tip.dot(b.upper_tip)) < 1e-12);
+  REQUIRE(b.lower_tip.x() < 0);
   const auto tip = world_point(b.model, s, b.upper, b.upper_tip);
   const auto mount = world_point(b.model, s, b.frame, b.mount);
-  REQUIRE(std::abs(tip.x() - mount.x()) < 1e-12);
-  REQUIRE(std::abs(tip.z() - mount.z() - .4 * std::sqrt(2.)) < 1e-12);
+  REQUIRE(tip.x() < mount.x());
+  const auto axis = s.bodies[b.upper].pose.orientation * Vec3::UnitX();
+  REQUIRE(std::abs(std::atan2(axis.z(), axis.x()) -
+                   20 * std::numbers::pi / 180) < 1e-12);
   const auto c = maximal::assemble_constraints(b.model, s);
   REQUIRE(c.residual.norm() < 1e-12);
   REQUIRE((c.jacobian * maximal::velocities(b.model, s)).norm() < 1e-12);
-  REQUIRE(c.residual.size() == 30);
-  REQUIRE(gpu::detail::pack_joints(b.model).size() == 30);
+  REQUIRE(c.residual.size() == 40);
+  Eigen::JacobiSVD<Eigen::MatrixXd> svd(c.jacobian);
+  svd.setThreshold(1e-9);
+  REQUIRE(svd.rank() ==
+          37); // 48 velocities - 37 = floating 6 + 5 internal DOFs.
   REQUIRE(std::abs(b.model.bodies[b.upper].mass - 47) < 1e-12);
-  const Vec3 com = (2 * b.upper_tip / 2 + 45 * b.upper_tip) / 47;
+  const Vec3 com =
+      (Vec3{-b.parameters.coupler_length, 0, 0} + 45 * b.upper_tip) / 47;
   REQUIRE((b.model.bodies[b.upper].com - com).norm() < 1e-12);
   double mass = 0;
   for (const auto &body : b.model.bodies) {
     mass += body.mass;
   }
-  REQUIRE(std::abs(mass - 68) < 1e-12);
+  REQUIRE(std::abs(mass - 69.5) < 1e-12);
   double support = 0;
   for (auto w : {b.rear, b.front}) {
     const auto t = b.tire.compute(s.bodies[w]);
     REQUIRE(std::abs(t.longitudinal_slip) < 1e-12);
     support += t.wrench.force.z();
   }
-  REQUIRE(std::abs(support - 68 * 9.81) < 1e-9);
+  REQUIRE(std::abs(support - 69.5 * 9.81) < 1e-9);
 }
 
 TEST_CASE("Robot actuator torques saturate and are internal equal-opposite "
@@ -53,7 +57,7 @@ TEST_CASE("Robot actuator torques saturate and are internal equal-opposite "
   for (std::size_t i = 1; i < s.bodies.size(); ++i) {
     s.bodies[i].pose.position.z() += 2;
   }
-  const auto f = robot_bike_forces(b, s, {1000, 1000, 1000, 1000, 1000});
+  const auto f = robot_bike_forces(b, s, {1000, 1000, 1000, 1000});
   Vec3 force = Vec3::Zero(), moment = Vec3::Zero();
   for (std::size_t i = 1; i < f.size(); ++i) {
     force += f[i].force;
@@ -61,24 +65,23 @@ TEST_CASE("Robot actuator torques saturate and are internal equal-opposite "
   }
   REQUIRE(force.norm() < 1e-10);
   REQUIRE(moment.norm() < 1e-10);
-  const auto g = robot_bike_forces(b, s, {35, 25, 180, 220, 180});
+  const auto g = robot_bike_forces(b, s, {35, 25, 180, 400});
   for (std::size_t i = 0; i < f.size(); ++i) {
     REQUIRE((f[i].torque - g[i].torque).norm() < 1e-12);
   }
-  const auto efforts = robot_bike_control(b, s, {.2, .2, .2, .2});
-  for (int i = 0; i < 5; ++i) {
+  const auto efforts = robot_bike_control(b, s, {.2, .2, .2});
+  for (int i = 0; i < 4; ++i) {
     REQUIRE(std::abs(efforts[i]) <= b.actuators[i].torque_limit);
   }
 }
 
-TEST_CASE("Robot bicycle neutral and weight transfer run through articulated "
+TEST_CASE("Robot bicycle neutral and weight transfer run through closed-loop "
           "dynamics") {
   for (double target : {0., .12}) {
     const auto b = build_robot_bike();
-    Simulator sim(b.model, Backend::ABA);
+    Simulator sim(b.model, Backend::Maximal);
     sim.set_force_callback([&](const Model &, const State &s) {
-      return robot_bike_forces(
-          b, s, robot_bike_control(b, s, {0, 0, target, -target}));
+      return robot_bike_forces(b, s, robot_bike_control(b, s, {0, 0, target}));
     });
     for (int i = 0; i < 2000; ++i) {
       sim.step(.0005);
@@ -91,14 +94,13 @@ TEST_CASE("Robot bicycle neutral and weight transfer run through articulated "
     REQUIRE(std::abs(s.bodies[b.frame].pose.position.y()) < 1e-6);
     REQUIRE(std::abs(joint_position(b.model, s, b.actuators[3].joint) -
                      target) < .025);
-    REQUIRE(std::abs(joint_position(b.model, s, b.actuators[4].joint) +
-                     target) < .025);
     const Vec3 offset = s.bodies[b.frame].pose.orientation.conjugate() *
                         (world_point(b.model, s, b.upper, b.upper_tip) -
                          world_point(b.model, s, b.frame, b.mount));
-    if (target > 0) {
-      REQUIRE(offset.x() > .02);
-    }
+    const auto expected = robot_linkage_pose(b, target);
+    const Vec3 expected_tip =
+        expected.input_tip + expected.torso_orientation * b.upper_tip;
+    REQUIRE((offset - expected_tip).norm() < .025);
     REQUIRE(b.tire.compute(s.bodies[b.front]).wrench.force.z() > 0);
     REQUIRE(b.tire.compute(s.bodies[b.rear]).wrench.force.z() > 0);
   }
@@ -120,10 +122,10 @@ TEST_CASE("Robot arm roll transfers angular momentum to the free bicycle") {
     b.model.initial_state.bodies[i].velocity.setZero();
     b.model.initial_state.bodies[i].omega.setZero();
   }
-  Simulator sim(b.model, Backend::ABA);
+  Simulator sim(b.model, Backend::Maximal);
   sim.gravity.setZero();
   for (int i = 0; i < 1000; ++i) {
-    sim.step(.00002, robot_bike_forces(b, sim.state(), {0, 0, 10, 0, 0}));
+    sim.step(.00002, robot_bike_forces(b, sim.state(), {0, 0, 10, 0}));
   }
   REQUIRE(joint_position(b.model, sim.state(), b.actuators[2].joint) > 1e-4);
   REQUIRE(sim.state().bodies[b.frame].omega.x() < 0);
@@ -138,4 +140,42 @@ TEST_CASE("Robot arm roll transfers angular momentum to the free bicycle") {
   }
   REQUIRE(linear.norm() < 2e-4);
   REQUIRE(angular.norm() < 2e-4);
+}
+
+TEST_CASE(
+    "Rearward four-bar raises and rotates the torso with one planar DOF") {
+  const auto b = build_robot_bike();
+  double previous_height = -1, previous_tilt = -1;
+  for (int i = 0; i <= 100; ++i) {
+    const double q = b.actuators[3].upper * i / 100;
+    const auto k = robot_linkage_pose(b, q);
+    auto s = b.model.initial_state;
+    const Vec3 base = world_point(b.model, s, b.carrier, Vec3::Zero());
+    const auto input_q = rotation_increment(Vec3{0, q, 0});
+    const auto follower_q = Eigen::Quaterniond::FromTwoVectors(
+        b.follower_tip, k.follower_tip - b.follower_base);
+    s.bodies[b.lower].pose = {base + input_q * b.model.bodies[b.lower].com,
+                              input_q};
+    s.bodies[b.follower].pose = {
+        base + b.follower_base + follower_q * b.model.bodies[b.follower].com,
+        follower_q};
+    s.bodies[b.upper].pose = {
+        base + k.input_tip + k.torso_orientation * b.model.bodies[b.upper].com,
+        k.torso_orientation};
+    const auto rows = maximal::assemble_constraints(b.model, s);
+    REQUIRE(rows.residual.norm() < 1e-10);
+    Eigen::JacobiSVD<Eigen::MatrixXd> svd(rows.jacobian);
+    svd.setThreshold(1e-9);
+    REQUIRE(svd.rank() == 37);
+    const Vec3 axis = k.torso_orientation * Vec3::UnitX();
+    const double tilt = std::atan2(axis.z(), axis.x());
+    const Vec3 torso = k.input_tip + k.torso_orientation * b.upper_tip;
+    REQUIRE(k.input_tip.x() < 0);
+    REQUIRE(tilt > previous_tilt);
+    REQUIRE(torso.z() > previous_height);
+    previous_tilt = tilt;
+    previous_height = torso.z();
+  }
+  REQUIRE(std::abs(previous_tilt - 75 * std::numbers::pi / 180) < 1e-10);
+  REQUIRE(previous_height > .51);
 }

@@ -21,7 +21,7 @@ int main(int argc, char **argv) try {
     }
   }
   const auto bike = build_robot_bike();
-  Simulator sim(bike.model, Backend::ABA);
+  Simulator sim(bike.model, Backend::Maximal);
   std::unique_ptr<visualization::Recording> recording;
   if (!path.empty()) {
     std::vector<visualization::TireVisual> tires;
@@ -35,17 +35,16 @@ int main(int argc, char **argv) try {
     recording->frame(0, sim.state());
   }
   sim.set_force_callback([&](const Model &, const State &state) {
-    std::array<double, 4> targets{};
+    std::array<double, 3> targets{};
     if (!neutral && sim.time() > .5 && sim.time() < 3.5) {
       const double wave =
           .5 * (1 - std::cos(2 * std::numbers::pi * (sim.time() - .5) / 3));
-      targets[2] = .22 * wave;
-      targets[3] = -.10 * wave;
+      targets[2] = bike.actuators[3].upper * wave;
     }
     return robot_bike_forces(bike, state,
                              robot_bike_control(bike, state, targets));
   });
-  std::cout << "time,x,lean,steering,hip_roll,hip_pitch,elbow_pitch,torso_x_"
+  std::cout << "time,x,lean,steering,hip_roll,opening,torso_tilt,torso_x_"
                "relative,torso_z_relative,rear_load,front_load\n";
   for (int step = 1; step <= 8000; ++step) {
     sim.step(.0005);
@@ -68,11 +67,15 @@ int main(int argc, char **argv) try {
          world_point(bike.model, sim.state(), bike.frame, bike.mount));
     std::cout << std::setprecision(10) << sim.time() << ','
               << frame.pose.position.x() << ',' << lean;
-    for (int i : {0, 2, 3, 4}) {
+    for (int i : {0, 2, 3}) {
       std::cout << ','
                 << joint_position(bike.model, sim.state(),
                                   bike.actuators[i].joint);
     }
+    const Vec3 torso_axis = frame.pose.orientation.conjugate() *
+                            sim.state().bodies[bike.upper].pose.orientation *
+                            Vec3::UnitX();
+    std::cout << ',' << std::atan2(torso_axis.z(), torso_axis.x());
     std::cout
         << ',' << torso.x() << ',' << torso.z() << ','
         << bike.tire.compute(sim.state().bodies[bike.rear]).wrench.force.z()

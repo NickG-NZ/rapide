@@ -16,9 +16,11 @@ def rotation(pose):
     ])
 
 
-def render(recording, output):
+def render(recording, output, frame=0):
     scene = json.loads(recording.read_text())
-    poses = scene['frames'][0]['poses']
+    poses = scene['frames'][frame]['poses']
+    frame_body = next(i for i,b in enumerate(scene['bodies']) if b['name']=='rigid_frame')
+    offset_x = poses[frame_body][0]
     faces = []
 
     def transform(body, points):
@@ -70,13 +72,13 @@ def render(recording, output):
         except OSError:
             return ImageFont.load_default(size=size)
     draw.text((60,35),'ROBOT BICYCLE',font=font(36),fill='#20374a')
-    draw.text((60,86),'20-inch wheels  /  rigid frame and fork  /  three-axis torso arm',font=font(22),fill='#587082')
+    draw.text((60,86),'20-inch wheels  /  rearward four-bar torso linkage  /  lateral base roll',font=font(22),fill='#587082')
     for center, view, label in [(400, np.array([0.,-1.,0.]), 'SIDE VIEW'),
                                 (1170, np.array([1.4,-3.,1.0]), 'THREE-QUARTER VIEW')]:
         view /= np.linalg.norm(view)
         right = np.cross([0,0,1],view); right /= np.linalg.norm(right)
         up = np.cross(view,right)
-        target = np.array([0,0,.78])
+        target = np.array([offset_x,0,.78])
         def project(points):
             d = points-target
             return list(zip(center+390*d@right, 530-390*d@up))
@@ -88,8 +90,8 @@ def render(recording, output):
             draw.polygon(project(points),fill=tuple(int(c*shade) for c in color))
         draw.text((center-100,825),label,font=font(20),fill='#587082')
     draw.line((800,165,800,855),fill='#d3dfe7',width=2)
-    draw.text((60,915),'Neutral arm: two 0.40 m links, each 45° from vertical; 90° elbow bend.',font=font(22),fill='#20374a')
-    draw.text((60,950),'45 kg torso payload  |  68 kg total mass  |  1.05 m wheelbase',font=font(20),fill='#587082')
+    draw.text((60,915),'One planar DOF: torso rises and rotates from 20° folded to 75° upright.',font=font(22),fill='#20374a')
+    draw.text((60,950),'45 kg torso payload  |  69.5 kg total mass  |  1.05 m wheelbase',font=font(20),fill='#587082')
     output.parent.mkdir(parents=True,exist_ok=True)
     image.save(output)
 
@@ -98,5 +100,6 @@ if __name__ == '__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('recording',type=Path)
     parser.add_argument('--output',required=True,type=Path)
+    parser.add_argument('--frame',type=int,default=0)
     args=parser.parse_args()
-    render(args.recording,args.output)
+    render(args.recording,args.output,args.frame)

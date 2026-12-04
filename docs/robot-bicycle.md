@@ -1,59 +1,68 @@
-# Robot bicycle with an articulated torso
+# Robot bicycle with a four-bar torso
 
-The robot bicycle combines a rigid frame and fork, 20-inch wheels, steerable
-front assembly, rear-wheel drive, and an actuated torso above the saddle.
+The robot bicycle has a rigid frame and fork, 20-inch wheels, steerable front
+assembly, rear-wheel drive, and a torso supported by a rearward four-bar linkage.
 Forward is +X, left is +Y, and up is +Z.
 
-## Geometry and mass
+## Linkage motion
+
+The four-bar has **one planar degree of freedom**. Its input and follower links
+reach backward from a carrier above the saddle. The torso is rigidly attached to
+the short coupler, whose changing angle gives the torso its human-like rising
+motion. A separate base-roll joint supplies left/right weight transfer.
 
 | Parameter | Default |
 | --- | ---: |
-| Tire outer radius | 0.254 m |
-| Wheelbase | 1.05 m |
+| Tire outer radius / wheelbase | 0.254 / 1.05 m |
 | Steering axis | 20 degrees backward from vertical |
-| Lower / upper arm length | 0.40 / 0.40 m |
-| Neutral lower link | 45 degrees forward from vertical |
-| Neutral upper link | 45 degrees backward from vertical |
-| Neutral elbow bend | 90 degrees |
-| Frame / fork mass | 12 / 2 kg |
-| Each wheel | 1.5 kg |
-| Roll carrier / lower link / upper link | 1 / 3 / 2 kg |
+| Input link | 0.400 m |
+| Follower link | Approximately 0.382 m |
+| Coupler between moving pivots | 0.120 m |
+| Input-link angle, folded → raised | 160 → 120 degrees from forward horizontal |
+| Torso long-axis angle, folded → raised | 20 → 75 degrees above forward horizontal |
+| Torso center above mount, folded → raised | Approximately 0.198 → 0.520 m |
 | Torso mass | 45 kg |
-| Total mass | 68 kg |
+| Total mass | 69.5 kg |
 
-The wheel radius is the modeled tire outer radius, rather than a rim bead-seat
-measurement. `RobotBikeParameters` exposes wheel radius, wheelbase, link lengths,
-body masses, and initial forward speed. Equal arm lengths place the torso center
-directly above the mount in the neutral pose, approximately 0.566 m above it.
+The follower pivot is approximately 0.196 m behind and 0.150 m below the input
+pivot. This offset and the unequal link lengths make the torso rotate as it
+rises; a parallelogram would preserve its orientation. The selected assembly
+branch stays away from toggle positions throughout the commanded travel.
 
-The torso is bolted to the upper link. Their combined body uses the mass-weighted
-center of mass and parallel-axis inertia of both components. This gives seven
-moving bodies and six revolute joints, with no suspension joints. The front
-wheel rotates freely.
+`RobotBikeParameters` exposes wheel radius, wheelbase, input/coupler lengths,
+body masses and initial speed. The builder synthesizes the follower pivot and
+length from the desired folded/raised poses and checks the assembly branch.
+The wheel radius denotes the modeled tire outer radius, not a rim bead-seat size.
+
+The eight moving bodies are the frame, fork, two wheels, roll carrier, input
+link, follower, and combined coupler/torso. The latter uses a mass-weighted COM
+and full parallel-axis inertia. Eight revolute joints close the mechanism;
+the front wheel spins freely. There are no suspension joints.
 
 ## Actuation
 
-`RobotBike::actuators` uses the following order. Angular positions are deviations
-from the neutral authored pose, in radians; efforts are in N m.
+`RobotBike::actuators` has four entries. Joint positions are deviations from the
+folded pose in radians; efforts are in N m.
 
 | Index | Joint | Travel | Motor torque limit |
 | ---: | --- | --- | ---: |
 | 0 | Steering | -0.65 to +0.65 | 35 |
 | 1 | Rear-wheel drive | Continuous | 25 |
 | 2 | Base roll | -0.55 to +0.55 | 180 |
-| 3 | Base pitch | -0.60 to +0.60 | 220 |
-| 4 | Elbow pitch | -0.65 to +0.85 | 180 |
+| 3 | Four-bar input/opening | 0 to +0.6981 (40 degrees) | 400 |
+
+Only the four-bar input is actuated in the sagittal plane. The other three
+hinges are passive: their closure constraints determine torso pitch and height.
 
 `robot_bike_forces(bike, state, efforts)` applies saturated motor torques,
-compliant joint end stops, and the two compliant-tire wrenches. End stops are
-spring/damper forces beyond the travel endpoints; they are not hard kinematic
-limits. Joint torques act equally and oppositely on their two connected bodies.
+compliant joint end stops, and tire wrenches. End stops are spring/damper forces,
+not hard kinematic limits. Each motor applies equal-and-opposite joint torques.
 
-`robot_bike_control(bike, state, targets, speed)` is a reference servo. The four
-position targets are steering, roll, pitch, and elbow; speed is in m/s. The arm
-servos include gravitational compensation. The default ground is a horizontal
-plane under standard 9.81 m/s² gravity. Moving the torso changes wheel loads and
-produces reaction torques through the articulated dynamics.
+`robot_bike_control(bike, state, targets, speed)` provides position servos for
+steering, lateral roll and opening, plus a drive-speed servo. Its three position
+targets use that order. Gravity compensation for opening differentiates the
+closed linkage's potential energy, accounting for input, follower and torso
+motion together. The default ground is horizontal with 9.81 m/s² gravity.
 
 ## Run and inspect
 
@@ -62,23 +71,21 @@ After configuring the repository's CMake build:
 ```sh
 uv run --locked cmake --build build/Release --target robot_bike_rollout test_robot_bike
 build/Release/test_robot_bike
-mkdir -p build/robot-bike
-build/Release/robot_bike_rollout --record build/robot-bike/weight-transfer.json > build/robot-bike/weight-transfer.csv
-uv run --locked --group viewer python tools/viewer/view_recording.py --recording build/robot-bike/weight-transfer.json --html build/robot-bike/robot-bike.html --export-only
+mkdir -p build/robot-bike-fourbar
+build/Release/robot_bike_rollout --record build/robot-bike-fourbar/opening.json > build/robot-bike-fourbar/opening.csv
+uv run --locked --group viewer python tools/viewer/view_recording.py --recording build/robot-bike-fourbar/opening.json --html build/robot-bike-fourbar/robot-bike.html --export-only
 ```
 
-Open the generated HTML and use the animation controls to play or scrub the
-four-second maneuver. Add `--neutral` to the rollout command to hold the arm's
-neutral targets instead. CSV output includes arm angles, torso displacement
-relative to its mount, and front/rear vertical tire forces.
+Open the HTML and use the animation controls to play or scrub. The four-second
+maneuver starts at 2 m/s, opens smoothly between 0.5 and 2 seconds, then folds
+back by 3.5 seconds. Add `--neutral` to hold the folded configuration. Steering
+and lateral roll targets remain zero. The closed loop uses the maximal backend
+at a 0.5 ms timestep.
 
-The demonstration starts at 2 m/s. Between 0.5 and 3.5 seconds it smoothly
-commands base pitch up to +0.22 rad and elbow pitch down to -0.10 rad, then
-returns to neutral. Steering and roll targets remain zero. Integration uses the
-articulated-body backend at a 0.5 ms timestep.
-
-Generate the neutral geometry preview from the same recording:
+CSV output includes opening angle, torso tilt, torso displacement relative to
+the mount, and front/rear tire loads. Render the folded and raised poses with:
 
 ```sh
-uv run --locked --group viewer python tools/viewer/render_robot_bike.py build/robot-bike/weight-transfer.json --output build/robot-bike/preview.png
+uv run --locked --group viewer python tools/viewer/render_robot_bike.py build/robot-bike-fourbar/opening.json --output build/robot-bike-fourbar/folded.png
+uv run --locked --group viewer python tools/viewer/render_robot_bike.py build/robot-bike-fourbar/opening.json --frame 100 --output build/robot-bike-fourbar/raised.png
 ```

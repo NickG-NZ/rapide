@@ -1,5 +1,7 @@
 # Robot bicycle implementation and validation
 
+Historical serial-arm baseline; superseded by the [rearward four-bar revision](robot-bicycle-fourbar.md).
+
 2026-12-03. Implements the agreed rigid 20-inch bicycle with a torso mass supported
 above the saddle by a three-axis arm. Both 0.4 m links are 45 degrees from vertical
 in neutral, with a 90-degree bend and the elbow forward. Default geometry and
