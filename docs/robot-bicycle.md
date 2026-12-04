@@ -91,3 +91,22 @@ the mount, and front/rear tire loads. Render the folded and raised poses with:
 uv run --locked --group viewer python tools/viewer/render_robot_bike.py build/robot-bike-fourbar/opening.json --output build/robot-bike-fourbar/folded.png
 uv run --locked --group viewer python tools/viewer/render_robot_bike.py build/robot-bike-fourbar/opening.json --frame 100 --output build/robot-bike-fourbar/raised.png
 ```
+
+## Rolling jump video
+
+Use `--jump` for a rapid actuator-driven extension after one second of rolling.
+The opening servo targets 0.62 rad with gains of 6000 N m/rad and
+150 N m s/rad, while retaining the 400 N m motor limit. The rollout checks that
+both wheels become airborne with zero ground force and subsequently land.
+
+```sh
+mkdir -p build/robot-bike-jump
+build/Release/robot_bike_rollout --jump --record build/robot-bike-jump/jump.json > build/robot-bike-jump/jump.csv
+uv run --locked --group viewer python tools/viewer/render_robot_jump.py build/robot-bike-jump/jump.json --telemetry build/robot-bike-jump/jump.csv --output build/robot-bike-jump/robot-bike-jump.mp4
+```
+
+The renderer requires `ffmpeg` on PATH. It produces an eight-second MP4 at half
+speed, with side and three-quarter views, a ground grid, and actuator/clearance
+readouts. It also saves a PNG at peak simultaneous wheel clearance. Geometry
+comes from the recorded simulation poses. `--dt .00025` repeats the dynamics
+with half the default timestep; recording remains at 50 samples per second.

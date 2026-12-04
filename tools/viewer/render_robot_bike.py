@@ -16,8 +16,8 @@ def rotation(pose):
     ])
 
 
-def render(recording, output, frame=0):
-    scene = json.loads(recording.read_text())
+def render(recording, output=None, frame=0, telemetry=None):
+    scene = recording if isinstance(recording, dict) else json.loads(recording.read_text())
     poses = scene['frames'][frame]['poses']
     frame_body = next(i for i,b in enumerate(scene['bodies']) if b['name']=='rigid_frame')
     offset_x = poses[frame_body][0]
@@ -71,8 +71,8 @@ def render(recording, output, frame=0):
             return ImageFont.truetype('/System/Library/Fonts/Supplemental/Arial.ttf',size)
         except OSError:
             return ImageFont.load_default(size=size)
-    draw.text((60,35),'ROBOT BICYCLE',font=font(36),fill='#20374a')
-    draw.text((60,86),'20-inch wheels  /  rearward four-bar torso linkage  /  lateral base roll',font=font(22),fill='#587082')
+    draw.text((60,35),'ROBOT BICYCLE' if telemetry is None else 'ROBOT BICYCLE  /  ACTUATED JUMP',font=font(36),fill='#20374a')
+    draw.text((60,86),'20-inch wheels  /  rearward four-bar torso linkage  /  lateral base roll' if telemetry is None else 'Simulated joint torque and tire contact  /  0.5x playback  /  tracking camera',font=font(22),fill='#587082')
     for center, view, label in [(400, np.array([0.,-1.,0.]), 'SIDE VIEW'),
                                 (1170, np.array([1.4,-3.,1.0]), 'THREE-QUARTER VIEW')]:
         view /= np.linalg.norm(view)
@@ -82,18 +82,41 @@ def render(recording, output, frame=0):
         def project(points):
             d = points-target
             return list(zip(center+390*d@right, 530-390*d@up))
+        if telemetry is not None:
+            lo,hi=offset_x-.9,offset_x+.9
+            ground=project(np.array([[lo,-.4,0],[hi,-.4,0],[hi,.4,0],[lo,.4,0]]))
+            draw.polygon(ground,fill='#e0e8ed')
+            draw.line(project(np.array([[lo,0,0],[hi,0,0]])),fill='#8da1ae',width=2)
+            for x in np.arange(np.ceil(lo*2)/2,hi,.5):
+                draw.line(project(np.array([[x,-.35,0],[x,.35,0]])),fill='#acbcc7',width=2)
+            # Exact lowest points for the planar wheel motion in this demo.
+            for tire in scene['tires']:
+                center3=np.array(poses[tire['body']][:3]); bottom=center3-np.array([0,0,tire['radius']])
+                if bottom[2]>.001:
+                    draw.line(project(np.array([bottom,[bottom[0],bottom[1],0]])),fill='#24a58b',width=4)
         for points,color in sorted(faces,key=lambda f:np.mean(f[0]@view)):
             normal=np.cross(points[1]-points[0],points[2]-points[0])
             length=np.linalg.norm(normal)
             if length<1e-12: continue
             shade=.60+.40*abs(np.dot(normal/length,np.array([-.3,-.5,.8124])))
             draw.polygon(project(points),fill=tuple(int(c*shade) for c in color))
-        draw.text((center-100,825),label,font=font(20),fill='#587082')
+        draw.text((center-100,825 if telemetry is None else 865),label,font=font(20),fill='#587082')
     draw.line((800,165,800,855),fill='#d3dfe7',width=2)
-    draw.text((60,915),'One planar DOF: torso rises and rotates from 20° folded to 75° upright.',font=font(22),fill='#20374a')
-    draw.text((60,950),'45 kg torso payload  |  69.5 kg total mass  |  1.05 m wheelbase',font=font(20),fill='#587082')
-    output.parent.mkdir(parents=True,exist_ok=True)
-    image.save(output)
+    if telemetry is None:
+        draw.text((60,915),'One planar DOF: torso rises and rotates from 20° folded to 75° upright.',font=font(22),fill='#20374a')
+        draw.text((60,950),'45 kg torso payload  |  69.5 kg total mass  |  1.05 m wheelbase',font=font(20),fill='#587082')
+    else:
+        t=scene['frames'][frame]['time']
+        clearance=min(telemetry['rear_clearance'],telemetry['front_clearance'])
+        phase='ROLLING' if t<1 else ('BOTH WHEELS AIRBORNE' if clearance>.001 else ('EXTENDING / PUSH-OFF' if t<1.38 else 'LANDING / ROLLING'))
+        draw.text((60,145),f"{t:4.2f} s   {phase}",font=font(25),fill='#127c69' if clearance>.001 else '#20374a')
+        draw.text((60,915),f"Actuator: {telemetry['opening_torque']:+.0f} N m (400 N m limit)     Opening: {np.degrees(telemetry['opening']):.1f}°",font=font(23),fill='#20374a')
+        draw.text((60,953),f"Wheel clearance — rear: {max(0,telemetry['rear_clearance'])*100:.1f} cm   front: {max(0,telemetry['front_clearance'])*100:.1f} cm",font=font(22),fill='#587082')
+    if output is not None:
+        output.parent.mkdir(parents=True,exist_ok=True)
+        image.save(output)
+    return image
+
 
 
 if __name__ == '__main__':
