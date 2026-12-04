@@ -10,8 +10,8 @@ struct RobotBikeParameters {
   double wheel_radius = .254, wheelbase = 1.05;
   double lower_length = .4, coupler_length = .12;
   double follower_mass = 1.5;
-  double frame_mass = 12, fork_mass = 2, wheel_mass = 1.5;
-  double carrier_mass = 1, lower_mass = 3, upper_mass = 2, torso_mass = 45;
+  double frame_mass = 3, fork_mass = 2, wheel_mass = 1.5;
+  double carrier_mass = 1, lower_mass = 3, upper_mass = 2, torso_mass = 25;
   double forward_speed = 2;
 };
 

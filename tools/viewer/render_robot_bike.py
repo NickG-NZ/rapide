@@ -104,7 +104,7 @@ def render(recording, output=None, frame=0, telemetry=None):
     draw.line((800,165,800,855),fill='#d3dfe7',width=2)
     if telemetry is None:
         draw.text((60,915),'One planar DOF: torso rises and rotates from 20° folded to 75° upright.',font=font(22),fill='#20374a')
-        draw.text((60,950),'45 kg torso payload  |  69.5 kg total mass  |  1.05 m wheelbase',font=font(20),fill='#587082')
+        draw.text((60,950),'25 kg torso payload  |  40.5 kg total mass  |  1.05 m wheelbase',font=font(20),fill='#587082')
     else:
         t=scene['frames'][frame]['time']
         clearance=min(telemetry['rear_clearance'],telemetry['front_clearance'])

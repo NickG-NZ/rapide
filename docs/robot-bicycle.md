@@ -23,8 +23,10 @@ motion. A separate base-roll joint supplies left/right weight transfer.
 | Input-link angle, folded → raised | 160 → 120 degrees from forward horizontal |
 | Torso long-axis angle, folded → raised | 20 → 75 degrees above forward horizontal |
 | Torso center above mount, folded → raised | Approximately 0.198 → 0.520 m |
-| Torso mass | 45 kg |
-| Total mass | 69.5 kg |
+| Carbon-frame mass | 3 kg |
+| Bike and linkage, excluding torso | 15.5 kg |
+| Torso mass | 25 kg |
+| Total mass | 40.5 kg |
 
 The follower pivot is approximately 0.196 m behind and 0.150 m below the input
 pivot. This offset and the unequal link lengths make the torso rotate as it

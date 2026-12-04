@@ -32,22 +32,22 @@ TEST_CASE(
   svd.setThreshold(1e-9);
   REQUIRE(svd.rank() ==
           37); // 48 velocities - 37 = floating 6 + 5 internal DOFs.
-  REQUIRE(std::abs(b.model.bodies[b.upper].mass - 47) < 1e-12);
+  REQUIRE(std::abs(b.model.bodies[b.upper].mass - 27) < 1e-12);
   const Vec3 com =
-      (Vec3{-b.parameters.coupler_length, 0, 0} + 45 * b.upper_tip) / 47;
+      (Vec3{-b.parameters.coupler_length, 0, 0} + 25 * b.upper_tip) / 27;
   REQUIRE((b.model.bodies[b.upper].com - com).norm() < 1e-12);
   double mass = 0;
   for (const auto &body : b.model.bodies) {
     mass += body.mass;
   }
-  REQUIRE(std::abs(mass - 69.5) < 1e-12);
+  REQUIRE(std::abs(mass - 40.5) < 1e-12);
   double support = 0;
   for (auto w : {b.rear, b.front}) {
     const auto t = b.tire.compute(s.bodies[w]);
     REQUIRE(std::abs(t.longitudinal_slip) < 1e-12);
     support += t.wrench.force.z();
   }
-  REQUIRE(std::abs(support - 69.5 * 9.81) < 1e-9);
+  REQUIRE(std::abs(support - 40.5 * 9.81) < 1e-9);
 }
 
 TEST_CASE("Robot actuator torques saturate and are internal equal-opposite "
