@@ -113,8 +113,8 @@ inline RobotBike build_robot_bike(RobotBikeParameters p = {}) {
         "Robot bicycle tire preload exceeds tire depth");
   }
   const Vec3 origin{0, 0, height + .24};
-  bike.mount = {-.10, 0, .30};
-  bike.head = {p.wheelbase / 2 - .175, 0, .18};
+  bike.mount = {.22, 0, .24};
+  bike.head = {p.wheelbase / 2 - .175, 0, .06};
   bike.rear_axle = {-p.wheelbase / 2, 0, -.24};
   bike.front_axle = {p.wheelbase / 2, 0, -.24};
   const auto direction = [](double degrees) {
@@ -328,14 +328,15 @@ robot_bike_visuals(const RobotBike &b) {
                     Eigen::Quaterniond::FromTwoVectors(Vec3::UnitX(), c - a)},
                    color});
   };
-  const Vec3 bottom{-.12, 0, -.18}, seat = b.mount - Vec3{0, 0, .06};
+  const Vec3 bottom{-.12, 0, -.18}, seat{-.12, 0, .02};
   for (const auto &edge :
        std::vector<std::pair<Vec3, Vec3>>{{b.rear_axle, seat},
                                           {b.rear_axle, bottom},
                                           {seat, bottom},
                                           {seat, b.head},
                                           {bottom, b.head},
-                                          {seat, b.mount}}) {
+                                          {bottom, b.mount},
+                                          {b.head, b.mount}}) {
     bar(b.frame, edge.first, edge.second, 0xE68A32);
   }
   for (double y : {-.06, .06}) {

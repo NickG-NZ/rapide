@@ -7,7 +7,7 @@ Forward is +X, left is +Y, and up is +Z.
 ## Linkage motion
 
 The four-bar has **one planar degree of freedom**. Its input and follower links
-reach backward from a carrier above the saddle. The torso is rigidly attached to
+reach backward from a braced carrier near the steering head, above a low top tube. The torso is rigidly attached to
 the short coupler, whose changing angle gives the torso its human-like rising
 motion. A separate base-roll joint supplies left/right weight transfer.
 
@@ -15,6 +15,8 @@ motion. A separate base-roll joint supplies left/right weight transfer.
 | --- | ---: |
 | Tire outer radius / wheelbase | 0.254 / 1.05 m |
 | Steering axis | 20 degrees backward from vertical |
+| Main linkage pivot | 0.22 m ahead of wheelbase midpoint, 0.48 m above axles |
+| Top tube height above axles, rear → front | 0.26 → 0.30 m |
 | Input link | 0.400 m |
 | Follower link | Approximately 0.382 m |
 | Coupler between moving pivots | 0.120 m |
