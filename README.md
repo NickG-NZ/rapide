@@ -14,121 +14,100 @@
 
 ## Overview
 
-**rapide** is a C++20 rigid multibody simulator for robots and mechanical systems. Build mechanisms
-by connecting bodies with joints, including closed loops linkages. Combine joints, springs, actuators, rigid and compliant contacts to
-simulate motion.
+**rapide** is a C++20 rigid multibody simulator for robots and mechanical systems.
+Connect bodies with joints—including closed loops—and combine springs, actuators,
+rigid and compliant contacts to simulate motion.
 
 ### Features
 
-- **GPU accelerated batches.** Simulate many independent worlds with a CUDA backend for rigid
-  bodies and jointed mechanisms, including closed loops. Combine Baumgarte stabilization with
-  batched eigen or PCG joint solves; see the [GPU API](docs/development.md#batched-gpu-api).
+- **GPU accelerated batches.** Independent CUDA worlds with jointed bodies and closed loops,
+  Baumgarte stabilization, eigen/PCG joint solves and contact ADMM; see the [GPU API](docs/development.md#batched-gpu-api).
 - **Closed-loop mechanisms.** Ball, fixed, revolute and prismatic joints in arbitrary graphs,
-  with support for redundant constraints and position/velocity projection to maintain joint closure.
-- **Rigid and compliant contact.** Frictional contact modelled with rigid constraints solved
-  alongside joints or compliant spring-damper forces, with collision detection and filtering
-  built on [Coal](https://github.com/coal-library/coal).
+  with redundant constraints and position/velocity projection for joint closure.
+- **Rigid and compliant contact.** Frictional constraints solved alongside joints or
+  spring-damper contact, with collision detection and filtering from
+  [Coal on CPU](https://github.com/coal-library/coal) and
+  [Newton on GPU](https://github.com/newton-physics/newton).
 - **Springs and actuation.** Point spring-dampers, joint springs, applied forces and joint torques
   for suspension, passive mechanisms and driven motion.
-- **Tire dynamics.** Compliant elliptic-torus tires with independent longitudinal and lateral
-  slip responses, limited by a shared friction circle, plus a 3D cross-section
-  loop model with lateral deformation and sidewall bulging; see [model and examples](docs/loop-tire.md).
-- **Simulation diagnostics.** Joint and contact impulses, constraint residuals and numerical rank
-  for inspecting loads, joint closure and redundant constraints.
-- **Record and replay.** Export simulations for browser playback, including tire deformation,
-  using [Meshcat](https://github.com/meshcat-dev/meshcat).
+- **Tire dynamics.** Compliant elliptic-torus tires with independent longitudinal/lateral slip and a shared friction
+  circle, plus a 3D loop model with lateral deformation and sidewall bulging;
+  see [model and examples](docs/loop-tire.md).
+- **Simulation diagnostics.** Joint/contact impulses, residuals and numerical rank
+  for inspecting loads, closure and redundancy.
+- **Record and replay.** Browser playback with tire deformation using
+  [Meshcat](https://github.com/meshcat-dev/meshcat).
 
 ## Quick look
 
-A bike with a sprung rear rocker, on deformable tires, dropped 15 cm onto the ground (condensed from [`examples/models/bike.hpp`](examples/models/bike.hpp)):
+Drop a moving bike 15 cm onto compliant tires and let its rear suspension settle.
+The [bike model](examples/models/bike.hpp) defines the bodies, joints, tires and shock:
 
 ```cpp
-#include "rapide/contact/compliant_tire.hpp"
+#include "examples/models/bike.hpp"
 #include "rapide/simulator.hpp"
 #include <iostream>
-#include <numbers>
 
-using namespace rapide;
+int main() {
+  using namespace rapide;
+  const auto bike = examples::build_bike(2.0, 0.0, 0.15); // Forward/lateral speed, drop height.
+  Simulator sim(bike.model);
+  sim.set_force_callback([&](const Model &model, const State &state) {
+    return examples::bike_forces(bike, model, state); // Tire and shock forces.
+  });
 
-ModelBuilder builder;  // Body 0 is the static world.
-const auto axle = rotation_increment(Vec3{-std::numbers::pi / 2, 0, 0});  // Hinges spin about Y.
-
-auto frame  = builder.add_body("frame",  30, Vec3{1, 4, 4}.asDiagonal(),        {{0, 0, .80}});
-auto rocker = builder.add_body("rocker",  2, Vec3{.03, .15, .15}.asDiagonal(),  {{-.2, 0, .63}});
-auto rear   = builder.add_body("rear",    3, Vec3{.09, .18, .09}.asDiagonal(),  {{-.65, 0, .48}});
-auto front  = builder.add_body("front",   3, Vec3{.09, .18, .09}.asDiagonal(),  {{.65, 0, .48}});
-
-// Rear suspension: frame -> rocker -> wheel. The front wheel sits on a rigid fork.
-auto pivot = builder.add_joint(JointType::Revolute, frame,  rocker, {{-.2, 0, -.17}, axle}, {Vec3::Zero(), axle});
-builder.add_joint(JointType::Revolute, rocker, rear,  {{-.45, 0, -.15}, axle}, {Vec3::Zero(), axle});
-builder.add_joint(JointType::Revolute, frame,  front, {{.65, 0, -.32}, axle},  {Vec3::Zero(), axle});
-
-// Coil-over between a frame bracket and the rocker's spring arm (5 kN/m, 150 N s/m).
-LinearSpring shock{frame, rocker, {.05, 0, -.42}, {.25, 0, .3}, 5000, 150, .61};
-Tire tire;  // Elliptic torus: normal spring-damper, slip stiffness, friction circle.
-tire.stiffness = 10000;
-tire.damping = 200;
-
-Simulator sim(builder.build());  // Backend::Maximal by default; gravity is -Z.
-sim.set_force_callback([&](const Model &model, const State &state) {
-  auto forces = zero_forces(model);
-  for (auto wheel : {rear, front}) {
-    forces[wheel] = tire.compute(state.bodies[wheel]).wrench;
+  for (int step = 0; step < 3000; ++step) {
+    sim.step(0.001);
   }
-  add_spring(model, state, forces, shock);
-  return forces;
-});
-
-while (sim.time() < 3.0) {
-  sim.step(1e-3);  // Returns a report: constraint rank, residuals, impulses.
+  std::cout << "Frame height: "
+            << sim.state().bodies[bike.chassis].pose.position.z() << " m\n";
 }
-// Lands, compresses the shock, bounces, and settles ~15 cm lower.
-std::cout << "frame height " << sim.state().bodies[frame].pose.position.z()
-          << " m, rocker angle " << joint_position(sim.model(), sim.state(), pivot) << " rad\n";
 ```
 
-Bodies are independent of joints: add all bodies, then connect any pair. A closed loop, like the
-[four-bar linkage](docs/examples.md#four-bar-linkage-closed-loop), is just one more
-`add_joint`.
+Bodies and joints are separate: create bodies with `ModelBuilder::add_body`, then
+connect any pair with `add_joint`. Closing a [four-bar linkage](docs/examples.md#four-bar-linkage-closed-loop)
+is one more joint.
 
-[`docs/design.md`](docs/design.md) covers the model conventions, the CPU backends, the solver and
-collision.
+See the [design guide](docs/design.md) for model conventions and backends, and the
+[maximal solver documentation](rapide/maximal/README.md) for constraint assembly,
+ADMM, friction and stabilization.
 
 ## Getting started
 
-**Prerequisites:** a C++20 compiler and [uv](https://docs.astral.sh/uv/getting-started/installation/). Native dependencies
-(Eigen 3.4, Coal 3.0, Catch2 3.8) are pinned in `conan.lock` and installed by Conan 2.
+### 🧰 1. Prerequisites
+
+Install a C++20 compiler and [uv](https://docs.astral.sh/uv/getting-started/installation/).
+Conan 2 installs the native dependencies (Eigen, Coal and Catch2), pinned in `conan.lock`.
+
+### 📥 2. Get the source and tools
 
 ```bash
 git clone git@github.com:NickG-NZ/rapide.git
 cd rapide
-
 uv sync --locked
 uv run --locked conan profile detect
+```
 
+### 🔨 3. Install dependencies and build
+
+```bash
 uv run --locked conan install . -pr:h=conan/profiles/release -pr:b=default --build=missing
 uv run --locked cmake --preset conan-release
 uv run --locked cmake --build --preset conan-release -j 2
+```
+
+The first dependency install can take several minutes. See the
+[development guide](docs/development.md) for Debug builds, build options and lockfile updates.
+
+### ✅ 4. Run the tests
+
+```bash
 uv run --locked ctest --preset conan-release --output-on-failure
 ```
 
-The first `uv run --locked conan install` can take several minutes. Debug builds, build options and lockfile
-updates are covered in [`docs/development.md`](docs/development.md).
+### 🚲 5. Run and watch a simulation
 
-**Run on an NVIDIA GPU.** Use [Modal](https://modal.com/) to build and run the CUDA tests and
-batched rollout remotely, including from a Mac:
-
-```bash
-uv run --locked --group modal modal setup  # Authenticate once.
-uv run --locked --group modal modal run tools/modal_cuda.py
-```
-
-Results download to `build/modal/`. Add `--benchmark --gpu A100` to compare GPU and CPU
-throughput. For local CUDA builds and deployment details, see
-[GPU development](docs/development.md#optional-cuda-backend).
-
-**Run a rollout and watch it.** Drop a two-wheel bike with rear suspension onto the ground, then
-open the recording in the browser:
+Record the bike drop and open it in your browser:
 
 ```bash
 ./build/Release/bike_rollout --record /tmp/bike.json > /tmp/bike.csv
@@ -136,9 +115,23 @@ uv run --locked --group viewer python tools/viewer/view_recording.py \
   --recording /tmp/bike.json --html /tmp/bike.html --open
 ```
 
-`four_bar_rollout` and `wheel_rollout` record the same way; `motorcycle_rollout` (ABA backend)
-writes CSV only. See [`docs/examples.md`](docs/examples.md) for what each one demonstrates and what its CSV
-contains.
+`four_bar_rollout` and `wheel_rollout` record the same way; `motorcycle_rollout`
+writes CSV. See [examples](docs/examples.md) for scenarios and output fields.
+
+### ⚡ 6. Run on an NVIDIA GPU
+
+Use [Modal](https://modal.com/) to build and run CUDA tests and batched simulations,
+including from a Mac:
+
+```bash
+uv run --locked --group modal modal setup  # Authenticate once.
+uv run --locked --group modal modal run tools/modal_cuda.py
+```
+
+Results download to `build/modal/`. Add `--newton` for GPU collision/contact tests,
+`--newton --benchmark` for the complete contact-pipeline benchmark, or
+`--benchmark --gpu A100` for the joint-solver GPU/CPU comparison. See
+[GPU development](docs/development.md#optional-cuda-backend) for local CUDA builds and deployment.
 
 ## Development
 
