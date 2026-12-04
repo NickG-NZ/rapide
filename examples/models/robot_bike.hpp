@@ -342,8 +342,6 @@ robot_bike_visuals(const RobotBike &b) {
   for (double y : {-.06, .06}) {
     bar(b.fork, {0, y, 0}, b.front_axle - b.head + Vec3{0, y, 0}, 0x23364A);
   }
-  bar(b.fork, {0, 0, 0}, {-.04, 0, .16}, 0x23364A);
-  bar(b.fork, {-.04, -.28, .16}, {-.04, .28, .16}, 0x23364A);
   bar(b.carrier, Vec3::Zero(), b.follower_base, 0x335577, .055);
   out.push_back({b.carrier, {.12, .16, .10}, {}, 0x335577});
   bar(b.lower, Vec3::Zero(), b.lower_tip, 0x38B5C8, .06);
