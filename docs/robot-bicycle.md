@@ -95,8 +95,9 @@ uv run --locked --group viewer python tools/viewer/render_robot_bike.py build/ro
 ## Rolling jump video
 
 Use `--jump` for a rapid actuator-driven extension after one second of rolling.
-The opening servo targets 0.62 rad with gains of 6000 N m/rad and
-150 N m s/rad, while retaining the 400 N m motor limit. The rollout checks that
+The opening servo targets 0.63 rad with gains of 12000 N m/rad and
+300 N m s/rad. This jump demonstration raises the opening motor limit to
+450 N m; ordinary rollouts retain the 400 N m default. The rollout checks that
 both wheels become airborne with zero ground force and subsequently land.
 
 ```sh

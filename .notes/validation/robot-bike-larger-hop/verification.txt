@@ -1,0 +1,1 @@
+Verified jump: airborne=0.2235 s, peak simultaneous wheel clearance=0.064234 m; landed on both wheels.

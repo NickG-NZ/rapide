@@ -110,7 +110,7 @@ def render(recording, output=None, frame=0, telemetry=None):
         clearance=min(telemetry['rear_clearance'],telemetry['front_clearance'])
         phase='ROLLING' if t<1 else ('BOTH WHEELS AIRBORNE' if clearance>.001 else ('EXTENDING / PUSH-OFF' if t<1.38 else 'LANDING / ROLLING'))
         draw.text((60,145),f"{t:4.2f} s   {phase}",font=font(25),fill='#127c69' if clearance>.001 else '#20374a')
-        draw.text((60,915),f"Actuator: {telemetry['opening_torque']:+.0f} N m (400 N m limit)     Opening: {np.degrees(telemetry['opening']):.1f}°",font=font(23),fill='#20374a')
+        draw.text((60,915),f"Actuator: {telemetry['opening_torque']:+.0f} N m ({telemetry.get('opening_torque_limit',400):.0f} N m limit)     Opening: {np.degrees(telemetry['opening']):.1f}°",font=font(23),fill='#20374a')
         draw.text((60,953),f"Wheel clearance — rear: {max(0,telemetry['rear_clearance'])*100:.1f} cm   front: {max(0,telemetry['front_clearance'])*100:.1f} cm",font=font(22),fill='#587082')
     if output is not None:
         output.parent.mkdir(parents=True,exist_ok=True)

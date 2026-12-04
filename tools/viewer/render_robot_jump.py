@@ -26,6 +26,7 @@ def main():
     if not any(min(r['rear_clearance'],r['front_clearance'])>.001 for r in rows):
         raise ValueError('No two-wheel lift-off in the supplied simulation')
     initial={k: 0. for k in rows[0]}
+    initial['opening_torque_limit']=rows[0].get('opening_torque_limit',400)
     for tire, key in zip(scene['tires'], ('rear_clearance','front_clearance')):
         initial[key]=scene['frames'][0]['poses'][tire['body']][2]-tire['radius']
     rows.insert(0, initial)

@@ -9,7 +9,7 @@ int main(int argc, char **argv) try {
   using namespace rapide::examples;
   std::string path;
   bool neutral = false, jump = false;
-  constexpr double jump_target = .62;
+  constexpr double jump_target = .63;
   double dt = .0005;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -35,8 +35,9 @@ int main(int argc, char **argv) try {
   const int samples = static_cast<int>(std::round(.02 / dt));
   auto bike = build_robot_bike();
   if (jump) {
-    bike.actuators[3].stiffness = 6000;
-    bike.actuators[3].damping = 150;
+    bike.actuators[3].stiffness = 12000;
+    bike.actuators[3].damping = 300;
+    bike.actuators[3].torque_limit = 450;
   }
   Simulator sim(bike.model, Backend::Maximal);
   std::unique_ptr<visualization::Recording> recording;
@@ -66,7 +67,8 @@ int main(int argc, char **argv) try {
   });
   std::cout << "time,x,lean,steering,hip_roll,opening,torso_tilt,torso_x_"
                "relative,torso_z_relative,rear_load,front_load,rear_clearance,"
-               "front_clearance,com_z,com_vz,opening_rate,opening_torque\n";
+               "front_clearance,com_z,com_vz,opening_rate,opening_torque,"
+               "opening_torque_limit\n";
   bool airborne = false, landed = false;
   double air_time = 0, max_clearance = 0;
   for (int step = 1; step <= 200 * samples; ++step) {
@@ -139,7 +141,8 @@ int main(int argc, char **argv) try {
     std::cout << ',' << com_z / mass << ',' << com_vz / mass << ','
               << joint_velocity(bike.model, sim.state(),
                                 bike.actuators[3].joint)
-              << ',' << applied[3] << '\n';
+              << ',' << applied[3] << ',' << bike.actuators[3].torque_limit
+              << '\n';
   }
   if (jump) {
     if (!airborne || !landed) {
