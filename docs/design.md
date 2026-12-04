@@ -303,7 +303,7 @@ examples/
 
 test/                      Catch2 unit tests (one file per module)
 tools/viewer/              Meshcat playback of recorded rollouts
-experiments/collision/     Coal vs. Bullet collision benchmark
+.notes/collision/     Coal vs. Bullet collision benchmark
 ```
 
 ### Internal ABA tree convention
@@ -358,9 +358,9 @@ shapes, self-collision filtering, contact conventions, and contact response.
 Rigid geometry can use hard contacts with Coulomb friction or compliant penalty
 forces. Specialized tire models compute their own compliant contact response.
 
-The [collision experiment](../experiments/collision/README.txt) compares Coal and
+The [collision experiment](../.notes/collision/README.txt) compares Coal and
 Bullet using Panda and A1 collision models, analytic contact checks, and scenes
-with up to 704 shapes. See the [results and decision](../experiments/collision/REPORT.txt).
+with up to 704 shapes. See the [results and decision](../.notes/collision/REPORT.txt).
 
 ## Performance characteristics
 

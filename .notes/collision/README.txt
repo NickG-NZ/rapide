@@ -12,11 +12,11 @@ Run
 Create a separate environment with uv, install requirements.txt, then run:
 
     uv venv /tmp/rapide-collision-venv
-    uv pip install --python /tmp/rapide-collision-venv/bin/python -r experiments/collision/requirements.txt
-    /tmp/rapide-collision-venv/bin/python experiments/collision/compare.py --frames 300
-    /tmp/rapide-collision-venv/bin/python experiments/collision/render_models.py
+    uv pip install --python /tmp/rapide-collision-venv/bin/python -r .notes/collision/requirements.txt
+    /tmp/rapide-collision-venv/bin/python .notes/collision/compare.py --frames 300
+    /tmp/rapide-collision-venv/bin/python .notes/collision/render_models.py
 
-Results are written to experiments/collision/results.json. Timings include the
+Results are written to .notes/collision/results.json. Timings include the
 Python API costs indicated below; they are not a native C++ throughput ranking.
 The run prints the number of disagreements and missed broad-phase candidates.
 
