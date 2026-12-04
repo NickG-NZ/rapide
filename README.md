@@ -22,7 +22,7 @@ rigid and compliant contacts to simulate motion.
 
 - **GPU accelerated batches.** Independent CUDA worlds with jointed bodies and closed loops,
   Baumgarte stabilization, eigen/PCG joint solves and contact ADMM; see the [GPU API](docs/development.md#batched-gpu-api).
-- **Closed-loop mechanisms.** Ball, fixed, revolute and prismatic joints in arbitrary graphs,
+- **[Closed-loop mechanisms](rapide/maximal/README.md).** Ball, fixed, revolute and prismatic joints in arbitrary graphs,
   with redundant constraints and position/velocity projection for joint closure.
 - **Rigid and compliant contact.** Frictional constraints solved alongside joints or
   spring-damper contact, with collision detection and filtering from
