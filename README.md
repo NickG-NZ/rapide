@@ -33,11 +33,21 @@ rigid and compliant contacts to simulate motion.
 - **Tire dynamics.** Compliant elliptic-torus tires with independent longitudinal/lateral slip and a shared friction
   circle, plus a 3D loop model with lateral deformation and sidewall bulging;
   see [model and examples](docs/loop-tire.md).
-- **Cloth and thin shells.** Implicit membrane and bending model with intersection-free self-contact, solved by Newton or GPU-oriented block descent. See [docs/deformable-shells.md](docs/deformable-shells.md).
+- **Deformable objects.** Cloth and thin shells with membrane and bending elasticity and
+  intersection-free self-contact, solved implicitly by Newton or GPU-oriented block descent;
+  see [model and algorithms](docs/deformable-shells.md).
 - **Simulation diagnostics.** Joint/contact impulses, residuals and numerical rank
   for inspecting loads, closure and redundancy.
 - **Record and replay.** Browser playback with tire deformation using
   [Meshcat](https://github.com/meshcat-dev/meshcat).
+
+<p align="center">
+  <a href="docs/media/cloth-hammock-drop.mp4">
+    <img width="480" alt="A cloth sheet dropped upright onto a hammock pinned at four corners buckles, folds and settles without passing through itself" src="docs/media/cloth-hammock-drop.gif">
+  </a>
+  <br>
+  <em>A cloth sheet dropped onto a hammock folds and settles without passing through itself.</em>
+</p>
 
 ## Quick look
 
