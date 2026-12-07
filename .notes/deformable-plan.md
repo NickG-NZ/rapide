@@ -1,0 +1,130 @@
+# Deformable simulation plan
+
+Started 2026-12-06. Working plan, not public documentation.
+
+## Goal
+
+Realistic cloth, cables and soft volumes that run fast on the GPU and couple
+with rapide's articulated rigid bodies in one implicit solve:
+
+- Physics: implicit Euler written as minimization of an incremental potential,
+  converged to a tolerance (stiffness does not depend on iteration count).
+- Contact: augmented-Lagrangian contact with exact Coulomb cones (reuse the
+  ADMM cone projection and de Saxce correction) and intersection-free updates.
+- Solver: many small block solves on a colored graph (vertex 3x3 blocks,
+  articulations as exact dense blocks), not a global dense matrix and not one
+  CUDA block per world.
+
+Context: [Newton](https://github.com/newton-physics/newton) 1.8 (Nov 2026) uses
+VBD/AVBD with penalty contact and conservative displacement bounds for
+deformables, still largely experimental. Skild's Steel is rigid-only (reduced
+coordinates + matrix-free PGS) and delegates deformables to VBD. The gap we
+target: accurate friction and penetration-free self-contact at near-VBD speed,
+jointly solved with articulated robots.
+
+## Models
+
+| Component | Model |
+|---|---|
+| Cloth membrane | Constant-strain triangle, St. Venant-Kirchhoff (isotropic now, orthotropic warp/weft later), per-element PSD projection |
+| Bending | Discrete-shell hinge energy `D (theta - theta0)^2 |e|^2 / (2 (A1 + A2))` |
+| Strain limiting | Inequality constraints on triangle principal stretch via ALM (milestone 3) |
+| Cables | Discrete elastic rods / Cosserat rods (stretch, shear, bend, twist) |
+| Volumes | Stable neo-Hookean tetrahedra |
+| Contact | ALM normal + Coulomb cone friction; vertex-triangle and edge-edge; conservative displacement bounds or CCD-filtered steps |
+
+Bending normalization (measured numerically on equilateral meshes with
+vertices on the exact surface): `sum theta^2 |e|^2/(A1+A2)` approaches `k^2`
+per unit area for a cylinder and `(4/3) k^2` for a sphere. A first-order
+centroid-normal argument predicts half the cylinder value; it misses the tilt
+of each triangle from the sagitta of its opposite vertex, which is the same
+order. The coefficient `D/2` therefore reproduces Kirchhoff cylindrical bending
+`D/2 k^2` exactly; doubly curved shapes behave like a plate with `nu = -1/3`.
+This is acceptable for cloth, where Gaussian curvature is dominated by
+membrane cost. Right-triangle grids are anisotropic under this energy; prefer
+equilateral meshes for validation.
+
+## Milestones
+
+1. **CPU reference (in progress).** `rapide/deformable/`: shell mesh, StVK
+   membrane, hinge bending, pinned/kinematic vertices, implicit Euler with
+   Newton + sparse LDLT + backtracking line search. Validation: derivative
+   checks, rigid invariance, analytic stretch, cylinder bending vs plate theory,
+   free-fall momentum, static drape convergence.
+2. **Block-descent solver.** VBD-style colored per-vertex 3x3 Newton on the same
+   energy (CPU prototype first, then CUDA). Measure error vs the reference as a
+   function of iterations and time; Chebyshev acceleration; warm starts.
+3. **Contact and constraints.** ALM Coulomb contact against rigid shapes, then
+   GPU self-collision (hash grid/BVH, margin-based reuse), intersection-free
+   bounds, strain limiting.
+4. **Rigid coupling.** Articulations as exact blocks in the sweep (reuse dense
+   per-articulation factorization). Redesign GPU layout beyond the 128-row,
+   one-block-per-world limit. Fallback: Newton + PCG (MAS preconditioner) on
+   stalled coupled regions.
+5. **Rods and volumes.** Discrete elastic rods; stable neo-Hookean tetrahedra.
+6. **Benchmarks.** Speed vs Newton VBD/AVBD; accuracy vs an IPC reference and
+   CPU Newton. Scenes: cloth grasp, cable insertion, garment fold, Cusick drape.
+
+## Status
+
+- 2026-12-06: plan written. Milestone 1 implemented on CPU, with a CPU
+  block-descent prototype as milestone 2 groundwork.
+
+### Implemented (milestone 1)
+
+- `rapide/deformable/mesh.hpp`: triangle mesh, hinge extraction (rejects
+  non-manifold or inconsistently oriented meshes), rectangle and equilateral
+  sheet generators.
+- `rapide/deformable/elements.hpp`: allocation-free fixed-size element
+  routines (device-portable): StVK membrane energy/gradient/exact Hessian,
+  per-vertex membrane blocks, dihedral angle and gradient, hinge energy with
+  Gauss-Newton Hessian, PSD projection.
+- `rapide/deformable/shell.hpp`: `ShellMaterial` (including `plate(E, nu, t,
+  rho)`), compiled `Shell` with lumped masses, assembly, vertex incidence and
+  greedy vertex coloring over triangle and hinge stencils.
+- `rapide/deformable/simulator.hpp`: `ShellSimulator` with implicit Euler
+  incremental potential, kinematic pins, `solve_static()`, Newton (sparse
+  LDLT, Armijo) and block descent (colored per-vertex 3x3 Newton with local
+  backtracking). Existing rigid solvers are untouched.
+- `test/test_deformable.cpp` (13 cases) and `examples/cloth_hang.cpp`.
+
+### Findings
+
+- Projection on demand matters. Always clamping membrane element Hessians to
+  PSD discards the negative curvature of compressed (wrinkling) triangles and
+  makes Newton converge linearly (ratio ~0.84, 50+ iterations). Using the
+  exact Hessian whenever the full system with inertia is positive definite,
+  and projecting only otherwise, cut the hanging-cloth worst case from 50 to
+  17 iterations and the mean from 9.7 to 6.1. An abs-eigenvalue projection
+  was worse (mean 13). The exact hinge Hessian made no difference there.
+- The Armijo test must be skipped when the predicted decrease is below the
+  potential's rounding error, otherwise Newton stagnates near 1e-8 m/s.
+- Clamped wide plate under gravity: deflection converges to `q L^4 / (8 D)`
+  at first order in spacing (19%, 9%, 4% at 10, 5, 2.5 mm against a one-row
+  clamp) and is within 0.2% with the clamp line at half a row.
+- Block descent without a line search diverged or overshot on strained
+  sheets; per-vertex backtracking on the local potential makes it monotone.
+  Badly posed comparisons (corner pins, compression, inertia negligible
+  relative to stiffness) have many buckled minima; solver agreement is tested
+  on a sheet in tension, where block descent reaches the Newton solution to
+  2e-9 m.
+- Block descent convergence is the milestone-2 problem. Cloth (0.15 kg/m^2,
+  mu 2000 N/m) at 4 cm spacing, dt 1/60: Newton averages 7.3 iterations per
+  step (23 ms on one Apple CPU core, 210 vertices). Block descent needs ~800
+  sweeps (worst 1405) for 1e-4 m/s; with a 200-sweep budget the residual is
+  0.11 N, i.e. visibly too soft. Trajectory distance between solvers is not
+  a useful metric for hanging cloth (bifurcations); compare per-step
+  residual and energy instead.
+
+### Next steps
+
+1. Milestone 2 on CPU: Chebyshev acceleration, VBD's adaptive initial guess,
+   and a residual-based stopping criterion; measure sweeps-to-tolerance
+   against stiffness ratio and resolution. Consider AVBD-style ALM for the
+   stiff membrane (treat stretch as a stiff constraint) and a multilevel or
+   Newton-PCG fallback.
+2. Exact hinge Hessian (for strongly folded states) and orthotropic StVK.
+3. Plane/rigid-shape contact with ALM Coulomb friction, reusing
+   `maximal::project_friction_cone`.
+4. CUDA port of `elements.hpp` and the colored sweep; needs a GPU host
+   (Modal), so run only with approval for the cost.
