@@ -14,8 +14,28 @@ from PIL import Image, ImageDraw, ImageFont
 
 PANEL = 640
 HEADER = 96
-FRONT = np.array([214, 92, 70], dtype=float)
-BACK = np.array([238, 196, 120], dtype=float)
+# Front and back colors for each connected component of the mesh.
+COLORS = [(np.array([214, 92, 70], dtype=float),
+           np.array([238, 196, 120], dtype=float)),
+          (np.array([60, 110, 190], dtype=float),
+           np.array([150, 200, 225], dtype=float))]
+
+
+def components(triangles, vertex_count):
+    """Connected-component index of each triangle (union-find on vertices)."""
+    parent = list(range(vertex_count))
+
+    def find(v):
+        while parent[v] != v:
+            parent[v] = parent[parent[v]]
+            v = parent[v]
+        return v
+    for a, b, c in triangles:
+        parent[find(b)] = find(a)
+        parent[find(c)] = find(a)
+    roots = {}
+    return np.array([roots.setdefault(find(t[0]), len(roots))
+                     for t in triangles])
 
 
 def load(path):
@@ -23,6 +43,8 @@ def load(path):
     if scene.get('version') != 1:
         raise ValueError(f'{path}: unsupported recording version')
     scene['triangles'] = np.asarray(scene['triangles'], dtype=int)
+    count = len(scene['frames'][0]['x']) // 3
+    scene['component'] = components(scene['triangles'], count)
     for frame in scene['frames']:
         frame['x'] = np.asarray(frame['x'], dtype=float).reshape(-1, 3)
         if not np.isfinite(frame['x']).all():
@@ -92,7 +114,8 @@ def draw_panel(scene, index, eye, basis, focal, fonts):
     shade = np.abs(normals @ light)
     order = np.argsort(-depth[tris].mean(axis=1))
     for t in order:
-        base = FRONT if facing[t] else BACK
+        front, back = COLORS[scene['component'][t] % len(COLORS)]
+        base = front if facing[t] else back
         color = tuple(int(v) for v in base * (.35 + .65 * shade[t]))
         draw.polygon([tuple(screen[v]) for v in tris[t]], fill=color,
                      outline=color)
@@ -133,7 +156,10 @@ def main():
     ffmpeg = shutil.which('ffmpeg')
     if not ffmpeg:
         raise RuntimeError('ffmpeg is required')
-    eye, basis = camera(np.array([1.25, -1.45, .45]), np.array([0, .1, -.3]))
+    view = scenes[0].get('camera', {'eye': [1.25, -1.45, .45],
+                                     'target': [0, .1, -.3]})
+    eye, basis = camera(np.array(view['eye'], dtype=float),
+                        np.array(view['target'], dtype=float))
     focal = 1000
     fonts = (font(22), font(16))
     title_height = 44 if args.title else 0

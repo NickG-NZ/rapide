@@ -140,6 +140,28 @@ milestone 2.
   broad-phase rebuild per potential evaluation dominate). Without contact
   the same scene tangles permanently.
 
+Contact stress scenes (`cloth_record drop|twist`), Newton with and without
+self-contact:
+
+- drop: an upright 0.36 m sheet (1.5 cm edges, 725 vertices) released 3 cm
+  above a 0.6 m hammock pinned at four corners (504 vertices). With contact
+  it buckles at the base, folds over, and settles as a layered pile about
+  4.4 cm tall; mean 11 Newton iterations, ~1.7 s/step on one core, with
+  impact steps up to ~10 s. Without contact it falls through the hammock.
+- twist: a 0.6 x 0.3 m sheet (2 cm edges, 558 vertices) with both short
+  edges clamped, one turned two revolutions over 3 s while moving 18 cm
+  inward. With contact it wrings into a rope (up to ~3000 active pairs);
+  mean 20 iterations, ~1.5 s/step. Without contact it passes through itself.
+- Membrane locking: with the falling sheet at 3 cm edges, the crumpled sheet
+  froze as a 16 cm tall pile holding ~7 mJ of elastic energy. Refining to
+  1.5 cm (4.4 cm pile) or softening stretch tenfold (flat) removes it, so
+  this is constant-strain triangles locking under a stiff membrane, not
+  contact. Coarse cloth needs either finer meshes or a locking-free
+  membrane (e.g. treat stretch as a constraint with ALM, or nonconforming /
+  higher-order elements).
+- The painter's-sort renderer shows speckles where layers are 3 mm apart;
+  this is rendering only.
+
 Chebyshev acceleration (milestone 2 start): on the tensioned hanging sheet,
 sweeps to 1e-8 m/s fell from 4268 (plain) to 1861/844/458/124 at rho
 0.9/0.98/0.995/0.999 (restarts on potential increase make large rho safe;
@@ -158,7 +180,10 @@ three digits in the circle scene.
    stiffness ratio and resolution. Consider AVBD-style ALM for the
    stiff membrane (treat stretch as a stiff constraint) and a multilevel or
    Newton-PCG fallback.
-3. Exact hinge Hessian (for strongly folded states) and orthotropic StVK.
+3. Exact hinge Hessian (for strongly folded states), orthotropic StVK, and
+   a remedy for membrane locking on coarse meshes (see drop scene).
+   Contact cost: Jet Hessians and broad-phase rebuilds dominate the
+   1-10 s/step on contact-heavy scenes.
 4. Plane/rigid-shape contact with Coulomb friction, reusing
    `maximal::project_friction_cone`.
 5. CUDA port of `elements.hpp` and the colored sweep; needs a GPU host
