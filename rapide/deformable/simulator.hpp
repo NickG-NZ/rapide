@@ -17,15 +17,37 @@ namespace rapide::deformable {
  *  updates on the same incremental potential (vertex block descent), with
  *  optional Chebyshev acceleration across sweeps. Both stop on the same
  *  stationarity criterion. */
-enum class ShellSolver { Newton, BlockDescent };
+/** Newton: sparse direct LDL^T solve per iteration (reference).
+ *  NewtonCG: the same Newton iteration with the linear system solved by
+ *  block-Jacobi preconditioned conjugate gradients on the exact Hessian,
+ *  stopped early on negative curvature (truncated Newton). Factorization-free:
+ *  every operation is a sparse product, a dot product or a 3x3 block solve.
+ *  BlockDescent: per-vertex 3x3 Newton updates in parallel color groups. */
+enum class ShellSolver { Newton, BlockDescent, NewtonCG };
+
+/** Starting point of each timestep's solve. With an exact solve the result
+ *  does not depend on it; with a truncated solve (a fixed block-descent
+ *  sweep budget) the leftover error does:
+ *  - Inertial: x_n + h v_n. Leftover error behaves like explicit Euler and
+ *    can inject energy.
+ *  - Previous: x_n. Leftover error lags the motion and dissipates.
+ *  - Adaptive: x_n + h v_n + h^2 a, with a the part of the previous step's
+ *    acceleration along gravity, clamped to [0, |g|] (Vertex Block Descent,
+ *    Chen et al. 2024). */
+enum class InitialGuess { Inertial, Previous, Adaptive };
 
 struct ShellOptions {
   ShellSolver solver = ShellSolver::Newton;
+  InitialGuess initial_guess = InitialGuess::Inertial;
   /** Converged when the largest vertex update divided by dt is below this
    *  (m/s). Static solves use it as a displacement tolerance (m). */
   double velocity_tolerance = 1e-6;
   int max_newton_iterations = 100;
   int max_block_iterations = 20000;
+  /** NewtonCG: CG stops when the preconditioned residual norm falls below
+   *  this fraction of its initial value, or after max_cg_iterations. */
+  double cg_relative_tolerance = 1e-3;
+  int max_cg_iterations = 2000;
   /** Estimated spectral radius of one block-descent sweep for Chebyshev
    *  acceleration (Wang 2015); 0 disables it. Accelerated sweeps that raise
    *  the potential are discarded and the recurrence restarts. */
@@ -45,11 +67,19 @@ struct ShellOptions {
   bool require_convergence = true;
 
   void validate() const {
-    if (solver != ShellSolver::Newton && solver != ShellSolver::BlockDescent) {
+    if (solver != ShellSolver::Newton && solver != ShellSolver::BlockDescent &&
+        solver != ShellSolver::NewtonCG) {
       throw std::invalid_argument("Invalid shell solver");
+    }
+    if (initial_guess != InitialGuess::Inertial &&
+        initial_guess != InitialGuess::Previous &&
+        initial_guess != InitialGuess::Adaptive) {
+      throw std::invalid_argument("Invalid initial guess");
     }
     if (!std::isfinite(velocity_tolerance) || velocity_tolerance <= 0 ||
         max_newton_iterations < 1 || max_block_iterations < 1 ||
+        !(cg_relative_tolerance > 0 && cg_relative_tolerance < 1) ||
+        max_cg_iterations < 1 ||
         !(chebyshev_rho >= 0 && chebyshev_rho < 1) || chebyshev_delay < 1 ||
         !std::isfinite(contact_distance) || contact_distance < 0 ||
         !std::isfinite(contact_stiffness) || contact_stiffness <= 0) {
@@ -64,6 +94,10 @@ struct ShellStepReport {
   int projected_iterations = 0;
   /** Block-descent Chebyshev restarts after a rejected accelerated sweep. */
   int chebyshev_restarts = 0;
+  /** NewtonCG: conjugate-gradient iterations summed over Newton iterations,
+   *  and Newton iterations whose CG stopped on negative curvature. */
+  int cg_iterations = 0;
+  int negative_curvature = 0;
   /** Final largest vertex update (divided by dt for dynamic steps). */
   double update_norm = 0;
   /** Largest free-vertex residual force (N) of the incremental potential. */
@@ -88,7 +122,8 @@ public:
   ShellSimulator(Shell shell, Eigen::Matrix3Xd positions,
                  ShellOptions options = {})
       : shell_(std::move(shell)), x_(std::move(positions)),
-        v_(Eigen::Matrix3Xd::Zero(3, x_.cols())), options_(options) {
+        v_(Eigen::Matrix3Xd::Zero(3, x_.cols())),
+        a_(Eigen::Matrix3Xd::Zero(3, x_.cols())), options_(options) {
     options_.validate();
     if (x_.cols() != shell_.vertex_count() || !x_.allFinite()) {
       throw std::invalid_argument("Invalid initial shell positions");
@@ -96,7 +131,7 @@ public:
     pinned_.assign(shell_.vertex_count(), 0);
     targets_ = x_;
     if (options_.contact_distance > 0) {
-      if (options_.solver != ShellSolver::Newton) {
+      if (options_.solver == ShellSolver::BlockDescent) {
         throw std::invalid_argument(
             "Self-contact currently requires the Newton solver");
       }
@@ -119,6 +154,7 @@ public:
       throw std::invalid_argument("Invalid shell velocities");
     }
     v_ = std::move(velocities);
+    a_.setZero();
   }
 
   /** Pin a vertex at its current position. */
@@ -145,7 +181,7 @@ public:
     }
     inertia_ = 1 / (dt * dt);
     xhat_ = x_ + dt * v_;
-    Eigen::Matrix3Xd y = xhat_;
+    Eigen::Matrix3Xd y = initial_guess(dt);
     for (int i = 0; i < x_.cols(); ++i) {
       if (pinned_[i]) {
         y.col(i) = targets_.col(i);
@@ -166,6 +202,7 @@ public:
       y = start + max_step(start, y - start) * (y - start);
     }
     solve(y, dt);
+    a_ = ((y - x_) / dt - v_) / dt;
     v_ = (y - x_) / dt;
     x_ = std::move(y);
     return report_;
@@ -184,6 +221,7 @@ public:
     solve(y, 1.);
     x_ = std::move(y);
     v_.setZero();
+    a_.setZero();
     return report_;
   }
 
@@ -207,6 +245,28 @@ private:
       throw std::out_of_range("Shell vertex index out of range");
     }
     return vertex;
+  }
+
+  Eigen::Matrix3Xd initial_guess(double dt) const {
+    switch (options_.initial_guess) {
+    case InitialGuess::Previous:
+      return x_;
+    case InitialGuess::Adaptive: {
+      const double g = gravity.norm();
+      if (g == 0) {
+        return xhat_;
+      }
+      const Vec3 down = gravity / g;
+      Eigen::Matrix3Xd y = xhat_;
+      for (int i = 0; i < y.cols(); ++i) {
+        const double along = std::clamp(a_.col(i).dot(down), 0., g);
+        y.col(i) += dt * dt * along * down;
+      }
+      return y;
+    }
+    default:
+      return xhat_;
+    }
   }
 
   /** Squared activation distance and energy scale of the barrier. */
@@ -310,7 +370,7 @@ private:
 
   void solve(Eigen::Matrix3Xd &y, double scale) {
     report_ = {};
-    if (options_.solver == ShellSolver::Newton) {
+    if (options_.solver != ShellSolver::BlockDescent) {
       newton(y, scale);
     } else {
       block_descent(y, scale);
@@ -396,6 +456,9 @@ private:
           }
         }
         hessian.setFromTriplets(reduced.begin(), reduced.end());
+        if (options_.solver == ShellSolver::NewtonCG) {
+          break; // exact Hessian; CG handles indefiniteness
+        }
         // Contact pairs change the sparsity pattern between iterations.
         if (!ldlt_.analyzed || contact_) {
           ldlt_.analyzePattern(hessian);
@@ -412,7 +475,9 @@ private:
         }
         ++report_.projected_iterations;
       }
-      const Eigen::VectorXd direction = ldlt_.solve(rhs);
+      const Eigen::VectorXd direction =
+          options_.solver == ShellSolver::NewtonCG ? conjugate_gradient(hessian, rhs)
+                                                   : Eigen::VectorXd(ldlt_.solve(rhs));
       Eigen::Matrix3Xd step = Eigen::Matrix3Xd::Zero(3, x_.cols());
       for (int i = 0; i < x_.cols(); ++i) {
         if (dof_[i] >= 0) {
@@ -445,6 +510,61 @@ private:
       }
       y = std::move(trial);
     }
+  }
+
+  /** Block-Jacobi preconditioned CG for H d = b from d = 0. Stops at the
+   *  relative tolerance, the iteration limit, or on a direction of
+   *  nonpositive curvature (Steihaug): then it returns the iterate so far,
+   *  which is a descent direction, or the preconditioned gradient if no
+   *  iteration completed. */
+  Eigen::VectorXd conjugate_gradient(const Eigen::SparseMatrix<double> &h,
+                                     const Eigen::VectorXd &b) {
+    const int blocks = static_cast<int>(b.size() / 3);
+    // Inverse of each 3x3 diagonal block with eigenvalues replaced by their
+    // magnitudes, so the preconditioner is positive definite.
+    std::vector<Mat3> inverse(blocks);
+    for (int i = 0; i < blocks; ++i) {
+      Mat3 block;
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+          block(r, c) = h.coeff(3 * i + r, 3 * i + c);
+        }
+      }
+      Eigen::SelfAdjointEigenSolver<Mat3> eigen(block);
+      Vec3 values = eigen.eigenvalues().cwiseAbs();
+      values = values.cwiseMax(1e-12 * std::max(1e-300, values.maxCoeff()));
+      inverse[i] = eigen.eigenvectors() * values.cwiseInverse().asDiagonal() *
+                   eigen.eigenvectors().transpose();
+    }
+    const auto precondition = [&](const Eigen::VectorXd &r) {
+      Eigen::VectorXd z(r.size());
+      for (int i = 0; i < blocks; ++i) {
+        z.segment<3>(3 * i) = inverse[i] * r.segment<3>(3 * i);
+      }
+      return z;
+    };
+    Eigen::VectorXd x = Eigen::VectorXd::Zero(b.size()), r = b;
+    Eigen::VectorXd z = precondition(r), p = z;
+    double rz = r.dot(z);
+    const double stop =
+        options_.cg_relative_tolerance * options_.cg_relative_tolerance * rz;
+    for (int k = 0; k < options_.max_cg_iterations && rz > stop; ++k) {
+      const Eigen::VectorXd hp = h * p;
+      const double curvature = p.dot(hp);
+      ++report_.cg_iterations;
+      if (!(curvature > 0)) {
+        ++report_.negative_curvature;
+        return k == 0 ? z : x;
+      }
+      const double alpha = rz / curvature;
+      x += alpha * p;
+      r -= alpha * hp;
+      z = precondition(r);
+      const double next = r.dot(z);
+      p = z + (next / rz) * p;
+      rz = next;
+    }
+    return x;
   }
 
   void block_descent(Eigen::Matrix3Xd &y, double scale) {
@@ -542,7 +662,7 @@ private:
 
   Shell shell_;
   std::optional<SelfContact> contact_;
-  Eigen::Matrix3Xd x_, v_, xhat_, targets_;
+  Eigen::Matrix3Xd x_, v_, a_, xhat_, targets_;
   std::vector<char> pinned_;
   ShellOptions options_;
   ShellStepReport report_;

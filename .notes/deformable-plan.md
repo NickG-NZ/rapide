@@ -170,6 +170,49 @@ descent injects energy (cloth flips above the pins, residual ~0.3 N), while
 Chebyshev stays within ~1e-2 N and tracks Newton's elastic-energy peaks to
 three digits in the circle scene.
 
+### Block descent stability (2026-12-07)
+
+Block descent looked unstable in the videos. Measurements with
+`examples/cloth_stability.cpp` (sheet released flat from two fixed corners,
+so the exact implicit Euler energy can only fall; 504 vertices, dt 1/60) and
+`examples/cloth_convergence.cpp` (residual against sweeps from one state on
+the Newton trajectory):
+
+- Cause: slow convergence, not a bug. Near-inextensible cloth (membrane
+  2000 N/m vs m/h^2 about 0.4 N/m per vertex) has soft modes that need many
+  vertices to move together; a single-vertex update always stretches edges.
+  From a Newton state at dt 1/60, plain sweeps reach 5e-2 N after 100 and
+  4e-3 N after 3000; Chebyshev rho 0.999 reaches 1.8e-2 / 1.3e-3 / 9e-6 N
+  after 100 / 300 / 1000. Newton needs 11 iterations to 2e-9 N.
+- The leftover error depends on the starting guess (new
+  `ShellOptions::initial_guess`). Inertial (x_n + h v_n) injects energy at
+  100 sweeps (0.88 J plain, 0.03 J Chebyshev, against ~0.14 J in the
+  system); Previous (x_n) never injects but overdamps (slow-motion fall);
+  VBD's adaptive guess behaves like inertial here. Chebyshev rho 0.999 at
+  300 sweeps injected nothing over 2 s (residual <= 3e-2 N, 0.21 m from the
+  Newton trajectory).
+- Substepping (Macklin 2019) does not help at equal sweeps: 10 substeps of
+  1/600 need ~100 Chebyshev sweeps each for 1e-5 N, the same 1000 sweeps
+  per frame as one step at 1/60.
+- New `ShellSolver::NewtonCG` (truncated Newton, block-Jacobi PCG on the
+  exact Hessian, Steihaug stop on negative curvature): converges fully in
+  ~1000-1600 CG iterations at dt 1/60 (~130-220 at 1/600). On fixed budgets
+  it is worse than Chebyshev block descent (3-9 N residual) and, started from
+  x_hat, blows up (1e8 J): lowering Phi below Phi(x_hat) does not bound
+  energy when x_hat is badly stretched. Started from x_n it stays bounded,
+  since Phi(y) <= Phi(x_n) bounds E_{n+1} by the previous total energy.
+- Residuals must be read against the weight of one vertex (~1.2e-3 N at
+  3 cm spacing). Re-recorded hang/shake scenes at 300 Chebyshev sweeps
+  (residual ~3-5e-3 N, i.e. several vertex weights) no longer flip or jitter
+  but still diverge visibly from Newton within the first second (the sheet
+  falls and folds differently). Tracking Newton needs ~1e-5 N, i.e. ~1000+
+  sweeps per step at this resolution.
+- Iteration counts of both local methods grow with resolution and stiffness
+  ratio. A resolution-independent GPU solver needs a multilevel method:
+  smoothed-aggregation multigrid preconditioned CG (Tamstorf et al. 2015) or
+  block descent as the smoother of a geometric multigrid; or a GPU sparse
+  direct factorization (cuDSS) for exact Newton.
+
 ### Next steps
 
 1. Contact friction (smoothed Coulomb, lagged), the edge-edge mollifier,

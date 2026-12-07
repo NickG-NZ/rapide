@@ -90,6 +90,14 @@ add_executable(cloth_record examples/cloth_record.cpp)
 target_link_libraries(cloth_record PRIVATE rapide)
 target_compile_options(cloth_record PRIVATE -Wall -Wextra -O2)
 
+add_executable(cloth_stability examples/cloth_stability.cpp)
+target_link_libraries(cloth_stability PRIVATE rapide)
+target_compile_options(cloth_stability PRIVATE -Wall -Wextra -O2)
+
+add_executable(cloth_convergence examples/cloth_convergence.cpp)
+target_link_libraries(cloth_convergence PRIVATE rapide)
+target_compile_options(cloth_convergence PRIVATE -Wall -Wextra -O2)
+
 add_executable(robot_bike_rollout examples/robot_bike_rollout.cpp)
 target_link_libraries(robot_bike_rollout PRIVATE rapide)
 target_compile_options(robot_bike_rollout PRIVATE -Wall -Wextra)
