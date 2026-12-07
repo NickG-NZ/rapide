@@ -98,6 +98,14 @@ add_executable(cloth_convergence examples/cloth_convergence.cpp)
 target_link_libraries(cloth_convergence PRIVATE rapide)
 target_compile_options(cloth_convergence PRIVATE -Wall -Wextra -O2)
 
+add_executable(cloth_patches examples/cloth_patches.cpp)
+target_link_libraries(cloth_patches PRIVATE rapide)
+target_compile_options(cloth_patches PRIVATE -Wall -Wextra -O2)
+
+add_executable(cloth_multigrid examples/cloth_multigrid.cpp)
+target_link_libraries(cloth_multigrid PRIVATE rapide)
+target_compile_options(cloth_multigrid PRIVATE -Wall -Wextra -O2)
+
 add_executable(robot_bike_rollout examples/robot_bike_rollout.cpp)
 target_link_libraries(robot_bike_rollout PRIVATE rapide)
 target_compile_options(robot_bike_rollout PRIVATE -Wall -Wextra)

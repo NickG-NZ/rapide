@@ -102,6 +102,83 @@ public:
   /** Vertex groups whose members share no element; each group can be
    *  updated in parallel by block descent. */
   const std::vector<std::vector<int>> &colors() const { return colors_; }
+  /** Triangles and hinges containing a vertex, with its local index. */
+  const std::vector<Incidence> &triangle_incidence(int vertex) const {
+    return triangle_incidence_[vertex];
+  }
+  const std::vector<Incidence> &hinge_incidence(int vertex) const {
+    return hinge_incidence_[vertex];
+  }
+
+  /** Elastic energy of a subset of elements. */
+  double element_energy(const Eigen::Matrix3Xd &x,
+                        const std::vector<int> &triangles,
+                        const std::vector<int> &hinges) const {
+    double sum = 0;
+    for (int t : triangles) {
+      const auto &v = triangles_[t];
+      sum += deformable::membrane_energy(membrane_, triangle_rest_[t],
+                                         x.col(v[0]), x.col(v[1]),
+                                         x.col(v[2]));
+    }
+    for (int h : hinges) {
+      const auto &v = hinges_[h];
+      sum += hinge_energy(hinge_rest_[h], x.col(v[0]), x.col(v[1]),
+                          x.col(v[2]), x.col(v[3]));
+    }
+    return sum;
+  }
+
+  /** Gradient and dense Hessian of a subset of elements with respect to the
+   *  vertices that `local` maps to an index (local[v] >= 0; others held
+   *  fixed). Adds into `gradient` (3k), `hessian` (exact membrane) and
+   *  `projected` (membrane clamped to PSD per element); bending uses the
+   *  Gauss-Newton Hessian in both. */
+  void element_system(const Eigen::Matrix3Xd &x,
+                      const std::vector<int> &triangles,
+                      const std::vector<int> &hinges,
+                      const std::vector<int> &local,
+                      Eigen::VectorXd &gradient, Eigen::MatrixXd &hessian,
+                      Eigen::MatrixXd &projected) const {
+    const auto scatter = [&](const auto &g, const auto &h, const auto &p,
+                             const auto &v, int count) {
+      for (int a = 0; a < count; ++a) {
+        const int la = local[v[a]];
+        if (la < 0) {
+          continue;
+        }
+        gradient.segment<3>(3 * la) += g.template segment<3>(3 * a);
+        for (int b = 0; b < count; ++b) {
+          const int lb = local[v[b]];
+          if (lb < 0) {
+            continue;
+          }
+          hessian.block<3, 3>(3 * la, 3 * lb) +=
+              h.template block<3, 3>(3 * a, 3 * b);
+          projected.block<3, 3>(3 * la, 3 * lb) +=
+              p.template block<3, 3>(3 * a, 3 * b);
+        }
+      }
+    };
+    for (int t : triangles) {
+      const auto &v = triangles_[t];
+      const auto &r = triangle_rest_[t];
+      const Mat9 h =
+          membrane_hessian(membrane_, r, x.col(v[0]), x.col(v[1]), x.col(v[2]));
+      scatter(membrane_gradient(membrane_, r, x.col(v[0]), x.col(v[1]),
+                                x.col(v[2])),
+              h, project_psd<9>(h), v, 3);
+    }
+    for (int e : hinges) {
+      const auto &v = hinges_[e];
+      const auto &r = hinge_rest_[e];
+      const Mat12 h = hinge_hessian(r, x.col(v[0]), x.col(v[1]), x.col(v[2]),
+                                    x.col(v[3]));
+      scatter(hinge_gradient(r, x.col(v[0]), x.col(v[1]), x.col(v[2]),
+                             x.col(v[3])),
+              h, h, v, 4);
+    }
+  }
 
   double membrane_energy(const Eigen::Matrix3Xd &x) const {
     double sum = 0;

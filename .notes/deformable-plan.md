@@ -213,6 +213,58 @@ the Newton trajectory):
   block descent as the smoother of a geometric multigrid; or a GPU sparse
   direct factorization (cuDSS) for exact Newton.
 
+### Patch block descent and multigrid (2026-12-07)
+
+Implemented both remedies for the slow convergence above.
+
+- `rapide/deformable/patches.hpp`: greedy graph aggregation (radius-r hop
+  balls, leftovers attached by BFS), optional overlap rings, and a patch
+  coloring with no shared element per color. `ShellOptions::patch_radius`,
+  `patch_overlap`, `patch_newton_iterations` turn block descent into a
+  nonlinear multiplicative Schwarz method (dense patch Newton step, exact
+  Hessian or per-element projected fallback, local backtracking).
+  `force_tolerance` stops on the residual force.
+- `rapide/deformable/multigrid.hpp`: smoothed-aggregation AMG (rigid-body
+  near-nullspace per aggregate, Jacobi-smoothed prolongator with
+  w = 4/(3 rho(D^-1 A)), Galerkin coarse matrices, dense coarsest solve) as
+  the preconditioner of `ShellSolver::NewtonCG` (`ShellOptions::multigrid`).
+  The hierarchy is built from the PSD-projected Hessian; CG runs on the
+  exact Hessian with its negative-curvature stop. Fine-level smoother: damped
+  block Jacobi, or the overlapping patches (multiplicative Schwarz over
+  colors, forward pre / backward post, so the V-cycle stays symmetric).
+- Patch sweeps to 1e-5 N from a Newton state (hanging sheet, dt 1/60,
+  Chebyshev rho 0.99; `examples/cloth_patches.cpp`):
+
+  | patch (radius, overlap) | 504 verts | 1927 verts |
+  |---|---|---|
+  | vertex | 2550 | >3000 (4e-4 N) |
+  | r1 o1 | 192 | 822 |
+  | r2 o0 | 697 | 2381 |
+  | r2 o1 | 141 | 494 |
+  | r2 o2 | 76 | 249 |
+  | r4 o1 | 91 | 345 |
+  | r4 o2 | 66 | 170 |
+
+  Overlap is essential (non-overlapping patches barely help: the stiff
+  membrane across patch boundaries carries the error). Without Chebyshev,
+  sweeps are 4-7x higher. Counts still grow ~2.5-3x per 4x vertices, as
+  one-level Schwarz theory predicts.
+- Newton-CG CG iterations per Newton iteration (tolerance 1e-3, same state;
+  `examples/cloth_multigrid.cpp`); all reach the direct solution
+  (~1e-11 N, 11-12 Newton iterations):
+
+  | verts | block Jacobi | multigrid | multigrid + patches (r2 o1) |
+  |---|---|---|---|
+  | 504 | 146 | 7 | 3 |
+  | 1927 | 303 | 6 | 3 |
+  | 7533 | 603 | 6 | 4 |
+
+  Multigrid is resolution-independent. Wall time on CPU is currently
+  dominated by assembling two Hessians and rebuilding the hierarchy every
+  Newton iteration (7533 verts: direct 10 s, multigrid 5.7 s, Jacobi 5.5 s
+  per step); reusing aggregates and prolongators across iterations and
+  steps (Tamstorf) and GPU kernels are next.
+
 ### Next steps
 
 1. Contact friction (smoothed Coulomb, lagged), the edge-edge mollifier,

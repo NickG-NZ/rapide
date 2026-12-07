@@ -1,5 +1,7 @@
 #pragma once
 #include "rapide/deformable/contact.hpp"
+#include "rapide/deformable/multigrid.hpp"
+#include "rapide/deformable/patches.hpp"
 #include "rapide/deformable/shell.hpp"
 #include <Eigen/SparseCholesky>
 #include <limits>
@@ -48,12 +50,28 @@ struct ShellOptions {
    *  this fraction of its initial value, or after max_cg_iterations. */
   double cg_relative_tolerance = 1e-3;
   int max_cg_iterations = 2000;
+  /** NewtonCG: precondition CG with a smoothed-aggregation multigrid V-cycle
+   *  built from the PSD-projected Hessian, instead of block Jacobi. With
+   *  `multigrid_options.patch_smoother`, the fine level smooths with the
+   *  patches given by patch_radius and patch_overlap. */
+  bool multigrid = false;
+  MultigridOptions multigrid_options;
   /** Estimated spectral radius of one block-descent sweep for Chebyshev
    *  acceleration (Wang 2015); 0 disables it. Accelerated sweeps that raise
    *  the potential are discarded and the recurrence restarts. */
   double chebyshev_rho = 0;
   /** Plain sweeps before Chebyshev acceleration starts. */
   int chebyshev_delay = 10;
+  /** Block descent over patches instead of single vertices: aggregates of
+   *  this graph radius (hops), grown by `patch_overlap` rings, each solved by
+   *  `patch_newton_iterations` dense Newton steps with line search per sweep.
+   *  0 keeps per-vertex blocks. */
+  int patch_radius = 0;
+  int patch_overlap = 0;
+  int patch_newton_iterations = 1;
+  /** Block descent also stops once the largest residual force (N) is below
+   *  this; 0 disables the check (it costs one gradient evaluation a sweep). */
+  double force_tolerance = 0;
   /** Self-contact activation distance (m); 0 disables self-contact. With
    *  self-contact the Newton solver keeps the mesh intersection-free: an IPC
    *  log barrier acts on point-triangle and edge-edge pairs closer than this,
@@ -81,6 +99,8 @@ struct ShellOptions {
         !(cg_relative_tolerance > 0 && cg_relative_tolerance < 1) ||
         max_cg_iterations < 1 ||
         !(chebyshev_rho >= 0 && chebyshev_rho < 1) || chebyshev_delay < 1 ||
+        patch_radius < 0 || patch_overlap < 0 || patch_newton_iterations < 1 ||
+        !(force_tolerance >= 0) ||
         !std::isfinite(contact_distance) || contact_distance < 0 ||
         !std::isfinite(contact_stiffness) || contact_stiffness <= 0) {
       throw std::invalid_argument("Invalid shell solver options");
@@ -130,6 +150,13 @@ public:
     }
     pinned_.assign(shell_.vertex_count(), 0);
     targets_ = x_;
+    if ((options_.solver == ShellSolver::BlockDescent ||
+         (options_.multigrid && options_.multigrid_options.patch_smoother)) &&
+        options_.patch_radius > 0) {
+      patches_ = make_patches(shell_, options_.patch_radius,
+                              options_.patch_overlap);
+      local_.assign(x_.cols(), -1);
+    }
     if (options_.contact_distance > 0) {
       if (options_.solver == ShellSolver::BlockDescent) {
         throw std::invalid_argument(
@@ -411,6 +438,7 @@ private:
     }
     free_count_ = free;
     pattern_ready_ = true;
+    free_graph_.clear();
     ldlt_.analyzed = false;
   }
 
@@ -422,7 +450,8 @@ private:
     }
     const auto &m = shell_.masses();
     std::vector<Eigen::Triplet<double>> full, reduced;
-    Eigen::SparseMatrix<double> hessian(3 * free_count_, 3 * free_count_);
+    Eigen::SparseMatrix<double> hessian(3 * free_count_, 3 * free_count_),
+        exact;
     for (int iteration = 1; iteration <= options_.max_newton_iterations;
          ++iteration) {
       const Eigen::Matrix3Xd g = potential_gradient(y);
@@ -457,7 +486,13 @@ private:
         }
         hessian.setFromTriplets(reduced.begin(), reduced.end());
         if (options_.solver == ShellSolver::NewtonCG) {
-          break; // exact Hessian; CG handles indefiniteness
+          // CG uses the exact Hessian and handles indefiniteness; multigrid
+          // is built from the projected one, assembled on the second pass.
+          if (!project && options_.multigrid) {
+            exact = hessian;
+            continue;
+          }
+          break;
         }
         // Contact pairs change the sparsity pattern between iterations.
         if (!ldlt_.analyzed || contact_) {
@@ -475,9 +510,15 @@ private:
         }
         ++report_.projected_iterations;
       }
-      const Eigen::VectorXd direction =
-          options_.solver == ShellSolver::NewtonCG ? conjugate_gradient(hessian, rhs)
-                                                   : Eigen::VectorXd(ldlt_.solve(rhs));
+      Eigen::VectorXd direction;
+      if (options_.solver != ShellSolver::NewtonCG) {
+        direction = ldlt_.solve(rhs);
+      } else if (options_.multigrid) {
+        build_multigrid(y, hessian);
+        direction = conjugate_gradient(exact, rhs, &multigrid_);
+      } else {
+        direction = conjugate_gradient(hessian, rhs);
+      }
       Eigen::Matrix3Xd step = Eigen::Matrix3Xd::Zero(3, x_.cols());
       for (int i = 0; i < x_.cols(); ++i) {
         if (dof_[i] >= 0) {
@@ -517,13 +558,59 @@ private:
    *  nonpositive curvature (Steihaug): then it returns the iterate so far,
    *  which is a descent direction, or the preconditioned gradient if no
    *  iteration completed. */
+  /** Multigrid preconditioner over the free vertices at positions y. */
+  void build_multigrid(const Eigen::Matrix3Xd &y,
+                       const Eigen::SparseMatrix<double> &projected) {
+    if (free_graph_.empty()) {
+      const auto neighbors = vertex_neighbors(shell_.triangles(), x_.cols());
+      free_graph_.assign(free_count_, {});
+      for (int i = 0; i < x_.cols(); ++i) {
+        if (dof_[i] < 0) {
+          continue;
+        }
+        for (int j : neighbors[i]) {
+          if (dof_[j] >= 0) {
+            free_graph_[dof_[i]].push_back(dof_[j]);
+          }
+        }
+      }
+      if (patches_) {
+        free_patches_.clear();
+        for (const auto &patch : patches_->patches) {
+          std::vector<int> local;
+          for (int v : patch.vertices) {
+            if (dof_[v] >= 0) {
+              local.push_back(dof_[v]);
+            }
+          }
+          free_patches_.push_back(std::move(local));
+        }
+      }
+    }
+    Eigen::Matrix3Xd positions(3, free_count_);
+    for (int i = 0; i < x_.cols(); ++i) {
+      if (dof_[i] >= 0) {
+        positions.col(dof_[i]) = y.col(i);
+      }
+    }
+    const bool patches = options_.multigrid_options.patch_smoother;
+    if (patches && !patches_) {
+      throw std::invalid_argument("Patch smoother needs patch_radius > 0");
+    }
+    multigrid_.build(projected, positions, free_graph_,
+                     options_.multigrid_options,
+                     patches ? &free_patches_ : nullptr,
+                     patches ? &patches_->colors : nullptr);
+  }
+
   Eigen::VectorXd conjugate_gradient(const Eigen::SparseMatrix<double> &h,
-                                     const Eigen::VectorXd &b) {
+                                     const Eigen::VectorXd &b,
+                                     const Multigrid *multigrid = nullptr) {
     const int blocks = static_cast<int>(b.size() / 3);
     // Inverse of each 3x3 diagonal block with eigenvalues replaced by their
     // magnitudes, so the preconditioner is positive definite.
-    std::vector<Mat3> inverse(blocks);
-    for (int i = 0; i < blocks; ++i) {
+    std::vector<Mat3> inverse(multigrid ? 0 : blocks);
+    for (int i = 0; i < blocks && !multigrid; ++i) {
       Mat3 block;
       for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) {
@@ -537,6 +624,9 @@ private:
                    eigen.eigenvectors().transpose();
     }
     const auto precondition = [&](const Eigen::VectorXd &r) {
+      if (multigrid) {
+        return multigrid->apply(r);
+      }
       Eigen::VectorXd z(r.size());
       for (int i = 0; i < blocks; ++i) {
         z.segment<3>(3 * i) = inverse[i] * r.segment<3>(3 * i);
@@ -567,6 +657,82 @@ private:
     return x;
   }
 
+  /** Newton steps on one patch's free vertices with everything else held
+   *  fixed: dense exact Hessian, or the per-element projected one when the
+   *  exact one is not positive definite, and backtracking on the patch's
+   *  part of the potential. Returns the largest vertex displacement. */
+  double solve_patch(Eigen::Matrix3Xd &y, const Patch &patch) {
+    const auto &m = shell_.masses();
+    std::vector<int> free;
+    for (int v : patch.vertices) {
+      if (!pinned_[v]) {
+        local_[v] = static_cast<int>(free.size());
+        free.push_back(v);
+      }
+    }
+    const int k = static_cast<int>(free.size());
+    double largest = 0;
+    const auto local_potential = [&](const Eigen::Matrix3Xd &z) {
+      double value = shell_.element_energy(z, patch.triangles, patch.hinges);
+      for (int v : free) {
+        value -= m(v) * gravity.dot(z.col(v));
+        if (inertia_ > 0) {
+          value += .5 * inertia_ * m(v) * (z.col(v) - xhat_.col(v)).squaredNorm();
+        }
+      }
+      return value;
+    };
+    for (int iteration = 0; k > 0 && iteration < options_.patch_newton_iterations;
+         ++iteration) {
+      Eigen::VectorXd g = Eigen::VectorXd::Zero(3 * k);
+      Eigen::MatrixXd h = Eigen::MatrixXd::Zero(3 * k, 3 * k);
+      Eigen::MatrixXd projected = h;
+      shell_.element_system(y, patch.triangles, patch.hinges, local_, g, h,
+                            projected);
+      for (int a = 0; a < k; ++a) {
+        const int v = free[a];
+        if (inertia_ > 0) {
+          g.segment<3>(3 * a) += inertia_ * m(v) * (y.col(v) - xhat_.col(v));
+        }
+        g.segment<3>(3 * a) -= m(v) * gravity;
+        h.diagonal().segment<3>(3 * a).array() += inertia_ * m(v);
+        projected.diagonal().segment<3>(3 * a).array() += inertia_ * m(v);
+      }
+      Eigen::LLT<Eigen::MatrixXd> factor(h);
+      if (factor.info() != Eigen::Success) {
+        factor.compute(projected);
+        if (factor.info() != Eigen::Success) {
+          break;
+        }
+      }
+      Eigen::VectorXd delta = -factor.solve(g);
+      const double current = local_potential(y);
+      const double slope = g.dot(delta);
+      Eigen::Matrix3Xd start(3, k);
+      for (int a = 0; a < k; ++a) {
+        start.col(a) = y.col(free[a]);
+      }
+      double alpha = 1;
+      for (int tries = 0; tries < 20; ++tries) {
+        for (int a = 0; a < k; ++a) {
+          y.col(free[a]) = start.col(a) + alpha * delta.segment<3>(3 * a);
+        }
+        if (local_potential(y) <= current + 1e-4 * alpha * slope) {
+          break;
+        }
+        alpha *= .5;
+      }
+      largest = std::max(largest, alpha * delta.reshaped(3, k)
+                                              .colwise()
+                                              .norm()
+                                              .maxCoeff());
+    }
+    for (int v : free) {
+      local_[v] = -1;
+    }
+    return largest;
+  }
+
   void block_descent(Eigen::Matrix3Xd &y, double scale) {
     const auto &m = shell_.masses();
     const double rho = options_.chebyshev_rho;
@@ -582,6 +748,14 @@ private:
         previous = y;
       }
       double largest = 0;
+      if (patches_) {
+        // Patches of one color share no element: this loop is parallel.
+        for (const auto &color : patches_->colors) {
+          for (int p : color) {
+            largest = std::max(largest, solve_patch(y, patches_->patches[p]));
+          }
+        }
+      } else
       for (const auto &color : shell_.colors()) {
         // Vertices in one color share no element: this loop is parallel.
         for (int i : color) {
@@ -631,7 +805,10 @@ private:
       }
       report_.iterations = iteration;
       report_.update_norm = largest / scale;
-      if (report_.update_norm <= options_.velocity_tolerance) {
+      if (report_.update_norm <= options_.velocity_tolerance ||
+          (options_.force_tolerance > 0 &&
+           potential_gradient(y).colwise().norm().maxCoeff() <=
+               options_.force_tolerance)) {
         report_.converged = true;
         return;
       }
@@ -662,6 +839,10 @@ private:
 
   Shell shell_;
   std::optional<SelfContact> contact_;
+  std::optional<PatchSet> patches_;
+  std::vector<int> local_; // patch-local vertex index scratch (-1 outside)
+  Multigrid multigrid_;
+  std::vector<std::vector<int>> free_graph_, free_patches_;
   Eigen::Matrix3Xd x_, v_, a_, xhat_, targets_;
   std::vector<char> pinned_;
   ShellOptions options_;

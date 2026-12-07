@@ -226,7 +226,7 @@ TEST_CASE("Free fall preserves linear momentum under internal forces") {
   }
 }
 
-TEST_CASE("Block descent and Newton-CG reach the Newton solution") {
+TEST_CASE("Block descent, patches, Newton-CG and multigrid reach the Newton solution") {
   // A sheet hanging from its top edge with a sideways gust stays in tension,
   // so the step has a unique nearby minimizer for both solvers to find.
   const auto mesh = equilateral_sheet(.3, .3, .05);
@@ -237,15 +237,25 @@ TEST_CASE("Block descent and Newton-CG reach the Newton solution") {
   }
   Eigen::Matrix3Xd gust = Eigen::Matrix3Xd::Zero(3, x0.cols());
   gust.row(1).setConstant(.5);
-  Eigen::Matrix3Xd result[4];
-  int sweeps[4] = {};
-  for (int index = 0; index < 4; ++index) {
+  // 0 Newton; 1, 2 vertex block descent (plain, Chebyshev); 3 Newton-CG;
+  // 4, 5 Newton-CG with multigrid (vertex, patch smoother); 6 overlapping
+  // patch block descent with Chebyshev.
+  constexpr int count = 7;
+  Eigen::Matrix3Xd result[count];
+  int sweeps[count] = {};
+  int cg[count] = {};
+  for (int index = 0; index < count; ++index) {
     ShellOptions options;
-    options.solver = index == 3   ? ShellSolver::NewtonCG
-                     : index != 0 ? ShellSolver::BlockDescent
-                                  : ShellSolver::Newton;
+    options.solver = index >= 3 && index <= 5 ? ShellSolver::NewtonCG
+                     : index != 0             ? ShellSolver::BlockDescent
+                                              : ShellSolver::Newton;
     options.cg_relative_tolerance = 1e-6;
-    options.chebyshev_rho = index == 2 ? .999 : 0;
+    options.multigrid = index == 4 || index == 5;
+    options.multigrid_options.coarse_size = 30;
+    options.multigrid_options.patch_smoother = index == 5;
+    options.patch_radius = index >= 5 ? 2 : 0;
+    options.patch_overlap = index >= 5 ? 1 : 0;
+    options.chebyshev_rho = index == 2 ? .999 : index == 6 ? .99 : 0;
     options.velocity_tolerance = 1e-10;
     ShellSimulator sim(Shell(mesh, cloth()), x0, options);
     for (int i = 0; i < x0.cols(); ++i) {
@@ -259,12 +269,96 @@ TEST_CASE("Block descent and Newton-CG reach the Newton solution") {
     REQUIRE(report.force_residual < 1e-7);
     result[index] = sim.positions();
     sweeps[index] = report.iterations;
+    cg[index] = report.cg_iterations;
   }
   REQUIRE((result[0] - result[1]).cwiseAbs().maxCoeff() < 1e-8);
   REQUIRE((result[0] - result[2]).cwiseAbs().maxCoeff() < 1e-8);
-  REQUIRE((result[0] - result[3]).cwiseAbs().maxCoeff() < 1e-8);
+  for (int index = 3; index < count; ++index) {
+    REQUIRE((result[0] - result[index]).cwiseAbs().maxCoeff() < 1e-8);
+  }
+  // Multigrid needs far fewer CG iterations than block Jacobi, and patches
+  // far fewer sweeps than single vertices.
+  REQUIRE(cg[4] * 4 < cg[3]);
+  REQUIRE(cg[5] <= cg[4]);
+  REQUIRE(sweeps[6] * 3 < sweeps[2]);
   // Chebyshev acceleration (with restarts) needs far fewer sweeps.
   REQUIRE(sweeps[2] * 5 < sweeps[1]);
+}
+
+TEST_CASE("Patches cover the mesh and same-colored patches share no element") {
+  const auto mesh = equilateral_sheet(.5, .4, .04);
+  const Shell shell(mesh, cloth());
+  for (int overlap : {0, 1, 2}) {
+    const auto set = make_patches(shell, 2, overlap);
+    std::vector<int> covered(shell.vertex_count(), 0);
+    for (const auto &p : set.patches) {
+      for (int v : p.vertices) {
+        ++covered[v];
+      }
+    }
+    for (int c : covered) {
+      REQUIRE(c >= 1);
+      if (overlap == 0) {
+        REQUIRE(c == 1);
+      }
+    }
+    int listed = 0;
+    for (const auto &color : set.colors) {
+      std::vector<int> owner(shell.triangles().size(), -1);
+      for (int p : color) {
+        ++listed;
+        for (int t : set.patches[p].triangles) {
+          REQUIRE(owner[t] < 0);
+          owner[t] = p;
+        }
+      }
+    }
+    REQUIRE(listed == static_cast<int>(set.patches.size()));
+  }
+}
+
+TEST_CASE("Multigrid V-cycle is symmetric positive definite") {
+  const auto mesh = equilateral_sheet(.5, .4, .04);
+  const Shell shell(mesh, cloth());
+  // A deformed state, so the Hessian is not just the rest stiffness.
+  Eigen::Matrix3Xd x = mesh.vertices;
+  for (int i = 0; i < x.cols(); ++i) {
+    x(2, i) = .05 * std::sin(7 * x(0, i)) * std::cos(5 * x(1, i));
+  }
+  std::vector<Eigen::Triplet<double>> triplets;
+  shell.hessian_triplets(x, triplets, true);
+  for (int i = 0; i < 3 * shell.vertex_count(); ++i) {
+    triplets.emplace_back(i, i, 3600 * shell.masses()(i / 3));
+  }
+  Eigen::SparseMatrix<double> a(3 * shell.vertex_count(),
+                                3 * shell.vertex_count());
+  a.setFromTriplets(triplets.begin(), triplets.end());
+  const auto graph = vertex_neighbors(shell.triangles(), shell.vertex_count());
+  const auto set = make_patches(shell, 2, 1);
+  std::vector<std::vector<int>> patches;
+  for (const auto &p : set.patches) {
+    patches.push_back(p.vertices);
+  }
+  std::mt19937 rng(3);
+  std::normal_distribution<double> normal;
+  for (bool patch : {false, true}) {
+    MultigridOptions options;
+    options.coarse_size = 40;
+    options.patch_smoother = patch;
+    Multigrid mg;
+    mg.build(a, x, graph, options, &patches, &set.colors);
+    REQUIRE(mg.level_count() >= 2);
+    for (int trial = 0; trial < 5; ++trial) {
+      Eigen::VectorXd u(a.rows()), v(a.rows());
+      for (int i = 0; i < a.rows(); ++i) {
+        u(i) = normal(rng);
+        v(i) = normal(rng);
+      }
+      const double uv = u.dot(mg.apply(v)), vu = v.dot(mg.apply(u));
+      REQUIRE(uv == Approx(vu).epsilon(1e-8));
+      REQUIRE(u.dot(mg.apply(u)) > 0);
+    }
+  }
 }
 
 TEST_CASE("Vertex coloring separates every element stencil") {
