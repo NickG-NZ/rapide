@@ -1,0 +1,420 @@
+# Cloth and thin shells
+
+`rapide/deformable/` simulates cloth and other thin sheets as triangle meshes.
+Every timestep is posed as one minimization problem; two interchangeable
+solvers find the minimum:
+
+- **Newton**: a sparse direct solve of the whole system. It is the accurate
+  reference and the solver that supports intersection-free self-contact.
+- **Block descent**: one vertex at a time, in parallel color groups. This is
+  the form that maps onto a GPU.
+
+This page explains the model and both algorithms from the ground up, in the
+order the code uses them. The headers are short and match the equations
+here: `mesh.hpp` (meshes, hinges), `elements.hpp` (per-element energies and
+derivatives), `shell.hpp` (assembly), `contact.hpp` (distances, barrier, CCD,
+broad phase) and `simulator.hpp` (timestep and solvers).
+
+| Drop onto a hammock | Wringing | Folding |
+|---|---|---|
+| [![drop](media/cloth-drop.png)](media/cloth-drop.mp4) | [![twist](media/cloth-twist.png)](media/cloth-twist.mp4) | [![fold](media/cloth-fold.png)](media/cloth-fold.mp4) |
+
+Each video compares the same scene with and without self-contact (click a
+still to play it). They are recorded with `examples/cloth_record.cpp` and
+drawn with `tools/viewer/render_cloth.py`.
+
+## 1. A timestep is a minimization
+
+Let $x$ stack the 3D positions of all vertices, $v$ their velocities, $M$ the
+lumped vertex masses and $h$ the timestep. Backward (implicit) Euler is
+
+$$
+x_{n+1} = x_n + h\,v_{n+1}, \qquad
+M\,\frac{v_{n+1} - v_n}{h} = -\nabla E(x_{n+1}) + M g .
+$$
+
+Eliminating $v_{n+1}$ shows that $x_{n+1}$ is a stationary point of the
+**incremental potential**
+
+$$
+\Phi(x) = \sum_i \frac{m_i}{2h^2}\,\lVert x_i - \hat x_i \rVert^2
+\;+\; E(x) \;-\; \sum_i m_i\, g\cdot x_i,
+\qquad \hat x = x_n + h\,v_n ,
+$$
+
+and we take the **minimizer**. $\hat x$ is where each vertex would go if no
+force acted; the first term is a spring of stiffness $m_i/h^2$ pulling it back
+toward that prediction, and $E$ is the stored elastic (and contact) energy.
+
+![Contours of the incremental potential for one particle on a spring](assets/deformable/timestep.svg)
+
+Afterwards the velocity is simply $v_{n+1} = (x_{n+1} - x_n)/h$.
+
+Why pose it this way:
+
+- **Stability.** Any decrease of $\Phi$ is progress, so a solver can use line
+  search and never blow up, even with very stiff cloth and large steps.
+- **One framework for everything.** Membrane, bending and contact are each
+  just another energy term; adding one means providing its value, gradient
+  and Hessian.
+- **Damping.** Implicit Euler dissipates a little energy each step, mostly in
+  high-frequency wrinkles. That is acceptable for cloth and keeps the result
+  free of jitter.
+
+Pinned vertices are removed from the unknowns and placed at their targets
+before each solve, so scripted motion (a hand moving a corner) enters as a
+boundary condition.
+
+## 2. Stretching: the membrane energy
+
+Each triangle stores its rest shape in its own plane: the 2×2 matrix $D_m$
+whose columns are two rest edges. In the current configuration the same two
+edges form a 3×2 matrix $D_s$. The **deformation gradient**
+
+$$
+F = D_s D_m^{-1} \qquad (3\times 2)
+$$
+
+maps rest-plane directions to their deformed 3D directions. It is constant
+over the triangle (a "constant-strain" element).
+
+![Rest triangle and deformed triangle related by F](assets/deformable/membrane.svg)
+
+Rigid motion does not change $F^\mathsf{T}F$, so strain is measured by the
+**Green strain**
+
+$$
+\varepsilon = \tfrac12\left(F^\mathsf{T} F - I\right) \qquad (2\times 2),
+$$
+
+and the St. Venant–Kirchhoff energy of a triangle with rest area $A$ is
+
+$$
+E_\text{membrane} = A\left(\mu\,\lVert\varepsilon\rVert_F^2
++ \tfrac{\lambda}{2}\,(\operatorname{tr}\varepsilon)^2\right).
+$$
+
+$\mu$ and $\lambda$ are thickness-integrated Lamé parameters in N/m.
+`ShellMaterial::plate(E, nu, t, rho)` derives them from a Young's modulus,
+Poisson ratio and thickness:
+
+$$
+\mu = \frac{E\,t}{2(1+\nu)}, \quad
+\lambda = \frac{E\,t\,\nu}{1-\nu^2}.
+$$
+
+The second $\lambda$ is the plane-stress value appropriate for a thin sheet.
+Cloth is usually specified directly, e.g. `{0.15 kg/m², μ = 2000 N/m,
+λ = 500 N/m, D = 2e-5 N·m}`.
+
+The gradient comes from the first Piola–Kirchhoff stress
+$P = F(2\mu\varepsilon + \lambda\operatorname{tr}(\varepsilon) I)$:
+$\partial E/\partial D_s = A\,P\,D_m^{-\mathsf T}$, distributed to the three
+vertices. `membrane_hessian` is the exact 9×9 second derivative.
+
+> **Membrane locking.** Cloth barely stretches, so $\mu$ is large compared
+> with bending. A coarse mesh of constant-strain triangles cannot crumple
+> without stretching some triangle, so it acts like stiff paper. In the drop
+> scene a 3 cm mesh froze as a 16 cm pile; at 1.5 cm it collapsed to 4 cm as
+> expected. Use edge lengths that are small compared with the folds you want.
+
+## 3. Bending: the hinge energy
+
+Bending lives on interior edges. Each edge $e$ with its two adjacent
+triangles forms a **hinge** stencil $(v_0, v_1, v_2, v_3)$: the edge is
+$v_0 v_1$, and $v_2$ and $v_3$ are the opposite vertices.
+
+![A hinge: two triangles sharing an edge, folded by the dihedral angle](assets/deformable/hinge.svg)
+
+The fold is measured by the signed dihedral angle $\theta$ between the
+triangle normals, computed robustly with `atan2`. The energy is
+
+$$
+E_\text{bend} = \frac{D}{2}\,(\theta - \theta_0)^2\,\frac{\lvert e\rvert^2}{A_1 + A_2},
+$$
+
+where $D$ is the bending stiffness (N·m; $D = E t^3 / 12(1-\nu^2)$ for a
+plate) and $\theta_0$ the rest angle, so curved rest shapes are supported.
+The factor $\lvert e\rvert^2/(A_1+A_2)$ makes the energy independent of mesh
+resolution.
+
+**Calibration.** The coefficient $D/2$ was fixed by measurement, not by the
+usual first-order argument. Bending equilateral meshes onto an exact cylinder
+of curvature $\kappa$ gives $\sum \theta^2 \lvert e\rvert^2/(A_1+A_2) \to
+\kappa^2$ per unit area, so the hinge energy reproduces Kirchhoff plate
+bending $\tfrac{D}{2}\kappa^2$ exactly. A first-order derivation predicts half
+of that because it ignores how each triangle tilts with its opposite vertex's
+sagitta. On spheres the sum is $\tfrac43\kappa^2$, which behaves like a plate
+with $\nu = -\tfrac13$. For cloth this is harmless, because doubly curved
+shapes are dominated by membrane cost. Right-triangle grids are anisotropic
+under this energy, so use `equilateral_sheet` when measuring.
+
+The gradient uses the standard closed form for $\partial\theta/\partial x$.
+Writing the energy as $k(\theta-\theta_0)^2$ with
+$k = D\lvert e\rvert^2 / 2(A_1+A_2)$, the Hessian is the Gauss–Newton term
+$2k\,\nabla\theta\,\nabla\theta^\mathsf{T}$, which is always positive
+semidefinite.
+
+## 4. Newton's method (reference solver)
+
+Newton minimizes $\Phi$ by repeatedly solving the linear system
+
+$$
+\left(\frac{M}{h^2} + \nabla^2 E(x)\right)\Delta x = -\nabla\Phi(x)
+$$
+
+with a sparse $LDL^\mathsf{T}$ factorization, then stepping $x \leftarrow x
++ \alpha\,\Delta x$. Three details make it robust and fast.
+
+**Projection on demand.** $\Delta x$ only points downhill if the matrix is
+positive definite. The StVK Hessian is indefinite under compression, which is
+exactly what cloth does when it wrinkles. A common fix is to always replace
+each element's Hessian with its nearest positive semidefinite matrix
+(clamping negative eigenvalues). That is safe but discards curvature
+information, and Newton then converges only linearly. Here each iteration
+first factors the **exact** Hessian and checks that every pivot of $D$ is
+positive. Only if one is not does it retry with per-element projection. On
+the hanging-cloth benchmark this cut the worst step from 50 iterations to 17
+and the mean from 9.7 to 6.1. Clamping eigenvalues to their absolute value
+instead was worse, with a mean of 13.
+
+**Line search.** Armijo backtracking halves $\alpha$ until
+
+$$
+\Phi(x + \alpha\Delta x) \le \Phi(x) + 10^{-4}\,\alpha\,\nabla\Phi^\mathsf{T}\Delta x .
+$$
+
+Near convergence the predicted decrease falls below the rounding error of
+$\Phi$ itself, and the comparison becomes noise. If the predicted decrease is
+smaller than $10^3\,\epsilon\,(1+\lvert\Phi\rvert)$, the step is taken
+without the test.
+
+**Stopping.** The solve ends when the largest vertex update, divided by $h$,
+falls below `velocity_tolerance` (m/s). The tolerance is in velocity units
+because positions are $h\,v$.
+
+## 5. Block descent (GPU-oriented solver)
+
+Newton needs a global sparse factorization each iteration, which is hard to
+parallelize. Block descent instead minimizes $\Phi$ **one vertex at a time**,
+holding the others fixed. Each vertex update is a tiny 3×3 Newton step:
+
+$$
+H_i\,\delta_i = -g_i, \qquad
+H_i = \frac{m_i}{h^2} I + \nabla^2_{x_i x_i} E, \qquad
+g_i = \frac{m_i}{h^2}(x_i - \hat x_i) + \nabla_{x_i}E - m_i g .
+$$
+
+Only the triangles and hinges touching vertex $i$ contribute to $H_i$ and
+$g_i$. `Shell::vertex_block` returns both the exact block and its projected
+version. The update uses a Cholesky factorization of the exact block when it
+is positive definite and the projected block otherwise. It then backtracks on
+the vertex's local potential, so every update lowers the global $\Phi$ and
+the method cannot diverge. Without this backtracking, stiff membranes made it
+overshoot and blow up.
+
+**Coloring makes it parallel.** Two vertices can be updated at the same time
+if no energy term involves both. A greedy graph coloring over all triangle
+and hinge stencils assigns colors so that vertices of one color never share
+an element. One **sweep** updates each color in turn, and every vertex within
+a color in parallel; on a GPU that is one kernel launch per color.
+
+![Greedy coloring of a sheet: no two vertices of one color share a triangle or hinge](assets/deformable/coloring.svg)
+
+**Chebyshev acceleration.** Plain block descent removes local error quickly
+but needs thousands of sweeps to remove smooth, sheet-wide error (about 4,300
+per step on a tensioned hanging sheet). Chebyshev semi-iterative acceleration
+(Wang 2015) extrapolates over the last two iterates. After a short delay of
+plain sweeps,
+
+$$
+\omega_1 = \frac{2}{2-\rho^2}, \qquad
+\omega_{k+1} = \frac{4}{4 - \rho^2\,\omega_k}, \qquad
+x^{(k+1)} \leftarrow \omega_{k+1}\left(\tilde x^{(k+1)} - x^{(k-1)}\right) + x^{(k-1)},
+$$
+
+where $\tilde x^{(k+1)}$ is the result of the plain sweep and $\rho$ is an
+estimate of the sweep's convergence rate. If an extrapolated iterate raises
+$\Phi$, it is discarded in favor of the plain sweep and the recurrence
+restarts. This keeps aggressive values of $\rho$ safe.
+
+![Sweeps to convergence against the Chebyshev rho](assets/deformable/chebyshev.svg)
+
+With $\rho = 0.999$ the sweep count drops 34-fold, to 124. At a fixed budget
+of 100 sweeps per step, plain block descent leaves enough error to inject
+energy: the cloth flips above its pins. The Chebyshev version stays close to
+the Newton reference.
+
+## 6. Intersection-free self-contact
+
+Self-contact keeps every point of the sheet away from every other triangle,
+and every edge away from every other edge, at all times. This follows
+Incremental Potential Contact (IPC, Li et al. 2020) and has three parts: a
+barrier energy, exact distances, and steps that are never allowed to cross.
+
+### 6.1 Barrier energy
+
+For each nearby pair with distance $d$, the potential gains
+
+$$
+E_\text{contact} = \frac{\kappa}{\hat d^{\,2}} \sum_\text{pairs} b(d^2),
+\qquad
+b(s) = -(s - \hat s)^2 \ln\frac{s}{\hat s}, \quad \hat s = \hat d^{\,2}.
+$$
+
+The pair term is zero for $d \ge \hat d$, so distant geometry costs nothing.
+Below $\hat d$ it grows smoothly, with continuous first and second
+derivatives at $\hat d$, and it reaches infinity at $d = 0$. A minimizer of
+$\Phi$ can therefore never have touching geometry, as long as the solver
+never jumps across the barrier (6.3). In the code, $\hat d$ is
+`contact_distance` (for example 3 mm) and $\kappa$ is `contact_stiffness`.
+Working with squared distance avoids square roots and keeps the derivatives
+polynomial.
+
+![The barrier energy grows without bound as distance goes to zero](assets/deformable/barrier.svg)
+
+### 6.2 Distances between primitives
+
+Two kinds of pairs cover every way two triangle meshes can meet:
+**point–triangle** (a vertex against a triangle that does not contain it) and
+**edge–edge** (two edges that share no vertex).
+
+The closest point can lie on different features, and each needs a different
+formula. For point–triangle, project the point into the triangle's plane and
+check which region it falls in:
+
+![Closest-feature regions of a point against a triangle](assets/deformable/regions.svg)
+
+| Region | Distance used |
+|---|---|
+| face | point to plane |
+| edge | point to the edge's line |
+| vertex | point to point |
+
+Edge–edge is classified the same way, from the closest parameters on the two
+segments: interior–interior is line–line distance, and the other cases fall
+back to point–line or point–point. Nearly parallel edges use their endpoint
+distances.
+
+Each formula is a smooth function of at most 12 coordinates. Its exact
+gradient and Hessian come from forward-mode automatic differentiation:
+`Jet` carries a value, a 12-vector gradient and a 12×12 Hessian through
+ordinary arithmetic. The pair's contribution to $\Phi$ is then
+
+$$
+\nabla b = b'(s)\,\nabla s, \qquad
+\nabla^2 b = b''(s)\,\nabla s\,\nabla s^\mathsf{T} + b'(s)\,\nabla^2 s ,
+$$
+
+and the 12×12 Hessian is projected to positive semidefinite before assembly.
+
+### 6.3 Never step through: continuous collision detection
+
+A Newton step $\Delta x$ is a straight-line motion. If it is long enough, a
+vertex could jump over a triangle in a single step, landing on the far side
+where the barrier is finite again. To prevent this, every step is limited to
+the largest fraction $\alpha \in (0, 1]$ that is proven collision-free.
+
+**Additive CCD** (Li et al. 2021) computes this fraction conservatively for
+each pair. First subtract the pair's common motion and bound the remaining
+relative displacement by $L$. Then advance in increments of $0.9\,d/L$, where
+$d$ is the current distance. An increment of that size cannot close the gap,
+because no point of the pair moves farther than $d$ relative to the other.
+Stop when the distance would fall below 10% of the starting gap.
+
+![Additive CCD advances safely toward a triangle and stops short](assets/deformable/ccd.svg)
+
+The step fraction for the whole mesh is the minimum over all pairs whose
+swept boxes overlap. The Armijo line search then starts from that fraction,
+not from 1.
+
+### 6.4 Finding nearby pairs
+
+A uniform hash grid holds the bounding boxes of triangles and edges, inflated
+by $\hat d$. Its cell size is the mean edge length plus margin. Querying each
+vertex box against triangle boxes, and each edge box against edge boxes,
+gives candidate pairs. Pairs that share a vertex are skipped: they are
+neighbors in the mesh, not contacts. For CCD the boxes cover the whole swept
+motion from $x$ to $x + \Delta x$.
+
+### 6.5 The timestep with contact
+
+```text
+step(h):
+    x̂ ← x_n + h v_n
+    move pinned vertices to their targets            (fail if this alone collides)
+    y ← start + CCD-limited fraction of (x̂ − start)   (a safe initial guess)
+    repeat
+        assemble ∇Φ and Hessian, including barrier pairs within d̂
+        factor exact Hessian; if not positive definite, refactor projected
+        Δ ← −H⁻¹ ∇Φ
+        if max |Δᵢ| / h ≤ tol: y ← y + CCD(y, Δ)·Δ; stop
+        α ← CCD(y, Δ)                                 (largest safe fraction)
+        while Φ(y + αΔ) > Φ(y) + 1e-4 α ∇Φ·Δ: α ← α/2
+        y ← y + αΔ
+    v_{n+1} ← (y − x_n)/h;  x_{n+1} ← y
+```
+
+The simulation starts intersection-free, and the constructor checks this.
+Every accepted step is then CCD-limited, so the mesh stays intersection-free
+throughout. The tests check this with an exact segment–triangle crossing
+count (`count_self_intersections`) after every step.
+
+## 7. Validation
+
+`test/test_deformable.cpp` and `test/test_deformable_contact.cpp` check:
+
+- **Derivatives:** every element gradient and Hessian against finite
+  differences, and distance jets in every closest-feature region.
+- **Physics:**
+  - uniform stretch against the analytic StVK energy;
+  - invariance to rigid motion;
+  - cylinder bending against plate theory;
+  - a clamped plate against cantilever theory, with first-order convergence
+    under refinement;
+  - free fall conserving momentum.
+- **Solvers:** Newton and block descent (plain and Chebyshev) reach the same
+  equilibrium to $10^{-8}$; a hanging cloth converges in fewer than 25 Newton
+  iterations.
+- **Contact:**
+  - distances match brute-force sampling;
+  - the barrier's derivatives are correct;
+  - CCD stops before impact and does not block separating motion;
+  - the broad phase finds every pair within the margin;
+  - a folding scene that tangles without contact stays intersection-free
+    with it.
+
+## Usage
+
+```cpp
+#include "rapide/deformable/simulator.hpp"
+using namespace rapide::deformable;
+
+auto mesh = equilateral_sheet(0.6, 0.6, 0.02);        // width, height, edge
+ShellMaterial cloth{0.15, 2000, 500, 2e-5};           // kg/m², μ, λ, D
+ShellOptions options;
+options.contact_distance = 3e-3;                      // enable self-contact
+ShellSimulator sim(Shell(mesh, cloth), mesh.vertices, options);
+sim.pin(corner);                                      // hold a vertex
+for (int k = 0; k < 240; ++k) {
+  sim.pin(corner, target(k));                         // move it (optional)
+  const auto& report = sim.step(1.0 / 60);            // iterations, residual, contacts
+}
+```
+
+To use block descent, set `options.solver = ShellSolver::BlockDescent`,
+`options.max_block_iterations` (the sweep budget) and
+`options.chebyshev_rho` (e.g. 0.999). To regenerate this page's figures, run
+`uv run --with matplotlib --with numpy python tools/docs/deformable_figures.py`.
+
+## References
+
+- Baraff and Witkin, *Large Steps in Cloth Simulation*, SIGGRAPH 1998.
+- Grinspun et al., *Discrete Shells*, SCA 2003.
+- Bridson et al., *Simulation of Clothing with Folds and Wrinkles*, SCA 2003.
+- Wang, *A Chebyshev Semi-Iterative Approach for Accelerating Projective and
+  Position-Based Dynamics*, SIGGRAPH Asia 2015.
+- Li et al., *Incremental Potential Contact*, SIGGRAPH 2020.
+- Li et al., *Codimensional Incremental Potential Contact* (additive CCD),
+  SIGGRAPH 2021.
+- Chen et al., *Vertex Block Descent*, SIGGRAPH 2024.
