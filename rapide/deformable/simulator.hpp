@@ -1,7 +1,9 @@
 #pragma once
+#include "rapide/deformable/contact.hpp"
 #include "rapide/deformable/shell.hpp"
 #include <Eigen/SparseCholesky>
 #include <limits>
+#include <optional>
 #include <sstream>
 
 namespace rapide::deformable {
@@ -10,9 +12,11 @@ namespace rapide::deformable {
  *  uses the exact membrane Hessian when the system (with inertia) is positive
  *  definite and falls back to per-element PSD projection otherwise; always
  *  projecting discards the negative curvature of compressed (wrinkling)
- *  triangles and degrades Newton to slow linear convergence. BlockDescent is the GPU-oriented solver:
- *  colored per-vertex 3x3 Newton updates on the same incremental potential
- *  (vertex block descent). Both stop on the same stationarity criterion. */
+ *  triangles and degrades Newton to slow linear convergence.
+ *  BlockDescent is the GPU-oriented solver: colored per-vertex 3x3 Newton
+ *  updates on the same incremental potential (vertex block descent), with
+ *  optional Chebyshev acceleration across sweeps. Both stop on the same
+ *  stationarity criterion. */
 enum class ShellSolver { Newton, BlockDescent };
 
 struct ShellOptions {
@@ -22,6 +26,21 @@ struct ShellOptions {
   double velocity_tolerance = 1e-6;
   int max_newton_iterations = 100;
   int max_block_iterations = 20000;
+  /** Estimated spectral radius of one block-descent sweep for Chebyshev
+   *  acceleration (Wang 2015); 0 disables it. Accelerated sweeps that raise
+   *  the potential are discarded and the recurrence restarts. */
+  double chebyshev_rho = 0;
+  /** Plain sweeps before Chebyshev acceleration starts. */
+  int chebyshev_delay = 10;
+  /** Self-contact activation distance (m); 0 disables self-contact. With
+   *  self-contact the Newton solver keeps the mesh intersection-free: an IPC
+   *  log barrier acts on point-triangle and edge-edge pairs closer than this,
+   *  and every step is limited by continuous collision detection. */
+  double contact_distance = 0;
+  /** Barrier scale (N/m): the barrier energy is
+   *  contact_stiffness / contact_distance^2 * b(d^2), with b the IPC
+   *  barrier on squared distance. */
+  double contact_stiffness = 100;
   /** Throw when the iteration limit is reached; otherwise report it. */
   bool require_convergence = true;
 
@@ -30,7 +49,10 @@ struct ShellOptions {
       throw std::invalid_argument("Invalid shell solver");
     }
     if (!std::isfinite(velocity_tolerance) || velocity_tolerance <= 0 ||
-        max_newton_iterations < 1 || max_block_iterations < 1) {
+        max_newton_iterations < 1 || max_block_iterations < 1 ||
+        !(chebyshev_rho >= 0 && chebyshev_rho < 1) || chebyshev_delay < 1 ||
+        !std::isfinite(contact_distance) || contact_distance < 0 ||
+        !std::isfinite(contact_stiffness) || contact_stiffness <= 0) {
       throw std::invalid_argument("Invalid shell solver options");
     }
   }
@@ -40,11 +62,18 @@ struct ShellStepReport {
   int iterations = 0;
   /** Newton iterations that fell back to the PSD-projected Hessian. */
   int projected_iterations = 0;
+  /** Block-descent Chebyshev restarts after a rejected accelerated sweep. */
+  int chebyshev_restarts = 0;
   /** Final largest vertex update (divided by dt for dynamic steps). */
   double update_norm = 0;
   /** Largest free-vertex residual force (N) of the incremental potential. */
   double force_residual = 0;
   double elastic_energy = 0;
+  /** Self-contact pairs inside the barrier at the solution, and the
+   *  smallest distance among broad-phase candidate pairs (infinite without
+   *  self-contact or candidates). */
+  int contact_pairs = 0;
+  double min_distance = std::numeric_limits<double>::infinity();
   bool converged = false;
 };
 
@@ -66,6 +95,16 @@ public:
     }
     pinned_.assign(shell_.vertex_count(), 0);
     targets_ = x_;
+    if (options_.contact_distance > 0) {
+      if (options_.solver != ShellSolver::Newton) {
+        throw std::invalid_argument(
+            "Self-contact currently requires the Newton solver");
+      }
+      contact_.emplace(shell_.triangles());
+      if (count_self_intersections(x_, shell_.triangles()) != 0) {
+        throw std::invalid_argument("Initial shell intersects itself");
+      }
+    }
   }
 
   const Shell &shell() const { return shell_; }
@@ -112,6 +151,20 @@ public:
         y.col(i) = targets_.col(i);
       }
     }
+    if (contact_) {
+      // Start from an intersection-free point: move pins first, then advance
+      // free vertices toward the inertial prediction as far as CCD allows.
+      Eigen::Matrix3Xd start = x_;
+      for (int i = 0; i < x_.cols(); ++i) {
+        if (pinned_[i]) {
+          start.col(i) = targets_.col(i);
+        }
+      }
+      if (max_step(x_, start - x_) < 1) {
+        throw std::runtime_error("Pin motion would cause self-intersection");
+      }
+      y = start + max_step(start, y - start) * (y - start);
+    }
     solve(y, dt);
     v_ = (y - x_) / dt;
     x_ = std::move(y);
@@ -134,9 +187,10 @@ public:
     return report_;
   }
 
-  /** Incremental potential of the current step (or static potential). */
+  /** Incremental potential of the current step (or static potential),
+   *  including the self-contact barrier. */
   double potential(const Eigen::Matrix3Xd &y) const {
-    double value = shell_.energy(y);
+    double value = shell_.energy(y) + contact_energy(y);
     const auto &m = shell_.masses();
     for (int i = 0; i < y.cols(); ++i) {
       if (inertia_ > 0) {
@@ -155,8 +209,91 @@ private:
     return vertex;
   }
 
+  /** Squared activation distance and energy scale of the barrier. */
+  double contact_scale() const {
+    return options_.contact_stiffness /
+           (options_.contact_distance * options_.contact_distance);
+  }
+
+  std::vector<ContactPair> active_pairs(const Eigen::Matrix3Xd &y) const {
+    return contact_->candidates(y, y, options_.contact_distance);
+  }
+
+  double contact_energy(const Eigen::Matrix3Xd &y) const {
+    if (!contact_) {
+      return 0;
+    }
+    const double s_hat = options_.contact_distance * options_.contact_distance;
+    double sum = 0;
+    for (const auto &pair : active_pairs(y)) {
+      sum += barrier(squared_distance(pair.kind, SelfContact::gather(y, pair)),
+                     s_hat)
+                 .value;
+    }
+    return contact_scale() * sum;
+  }
+
+  /** Add barrier gradient (and optionally PSD Hessian triplets). */
+  void add_contact(const Eigen::Matrix3Xd &y, Eigen::Matrix3Xd &gradient,
+                   std::vector<Eigen::Triplet<double>> *hessian) const {
+    if (!contact_) {
+      return;
+    }
+    const double s_hat = options_.contact_distance * options_.contact_distance;
+    const double scale = contact_scale();
+    for (const auto &pair : active_pairs(y)) {
+      const auto x = SelfContact::gather(y, pair);
+      const double s = squared_distance(pair.kind, x);
+      if (s >= s_hat) {
+        continue;
+      }
+      const Jet d = squared_distance_jet(pair.kind, x);
+      const Barrier b = barrier(d.v, s_hat);
+      const Vec12 g = scale * b.first * d.g;
+      for (int k = 0; k < 4; ++k) {
+        gradient.col(pair.vertices[k]) += g.segment<3>(3 * k);
+      }
+      if (hessian) {
+        const Mat12 h = project_psd<12>(
+            scale * (b.second * d.g * d.g.transpose() + b.first * d.h));
+        for (int a = 0; a < 4; ++a) {
+          for (int c = 0; c < 4; ++c) {
+            for (int i = 0; i < 3; ++i) {
+              for (int j = 0; j < 3; ++j) {
+                hessian->emplace_back(3 * pair.vertices[a] + i,
+                                      3 * pair.vertices[c] + j,
+                                      h(3 * a + i, 3 * c + j));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /** Largest step fraction in [0, 1] along dx that CCD proves
+   *  intersection-free (1 without self-contact). */
+  double max_step(const Eigen::Matrix3Xd &y, const Eigen::Matrix3Xd &dx) const {
+    if (!contact_) {
+      return 1;
+    }
+    double alpha = 1;
+    const Eigen::Matrix3Xd end = y + dx;
+    for (const auto &pair : contact_->candidates(y, end, 0)) {
+      std::array<Vec3, 4> d;
+      for (int k = 0; k < 4; ++k) {
+        d[k] = dx.col(pair.vertices[k]);
+      }
+      alpha = std::min(alpha, additive_ccd(pair.kind,
+                                           SelfContact::gather(y, pair), d,
+                                           alpha));
+    }
+    return alpha;
+  }
+
   Eigen::Matrix3Xd potential_gradient(const Eigen::Matrix3Xd &y) const {
     Eigen::Matrix3Xd g = shell_.gradient(y);
+    add_contact(y, g, nullptr);
     const auto &m = shell_.masses();
     for (int i = 0; i < y.cols(); ++i) {
       if (pinned_[i]) {
@@ -181,6 +318,14 @@ private:
     report_.force_residual =
         potential_gradient(y).colwise().norm().maxCoeff();
     report_.elastic_energy = shell_.energy(y);
+    if (contact_) {
+      for (const auto &pair : active_pairs(y)) {
+        const double d =
+            std::sqrt(squared_distance(pair.kind, SelfContact::gather(y, pair)));
+        report_.min_distance = std::min(report_.min_distance, d);
+        report_.contact_pairs += d < options_.contact_distance;
+      }
+    }
     if (!y.allFinite()) {
       throw std::runtime_error("Nonfinite shell solve");
     }
@@ -230,6 +375,10 @@ private:
       for (bool project : {false, true}) {
         full.clear();
         shell_.hessian_triplets(y, full, project);
+        if (contact_) {
+          Eigen::Matrix3Xd unused = Eigen::Matrix3Xd::Zero(3, y.cols());
+          add_contact(y, unused, &full);
+        }
         reduced.clear();
         for (const auto &t : full) {
           const int a = dof_[t.row() / 3], b = dof_[t.col() / 3];
@@ -247,7 +396,8 @@ private:
           }
         }
         hessian.setFromTriplets(reduced.begin(), reduced.end());
-        if (!ldlt_.analyzed) {
+        // Contact pairs change the sparsity pattern between iterations.
+        if (!ldlt_.analyzed || contact_) {
           ldlt_.analyzePattern(hessian);
           ldlt_.analyzed = true;
         }
@@ -272,7 +422,7 @@ private:
       report_.iterations = iteration;
       report_.update_norm = step.colwise().norm().maxCoeff() / scale;
       if (report_.update_norm <= options_.velocity_tolerance) {
-        y += step;
+        y += max_step(y, step) * step;
         report_.converged = true;
         return;
       }
@@ -281,10 +431,12 @@ private:
       // meaningless and the full step is taken.
       const double slope = -direction.dot(rhs);
       const double current = potential(y);
-      Eigen::Matrix3Xd trial = y + step;
+      // Never step past a proven-safe fraction of the Newton step.
+      const double safe = max_step(y, step);
+      Eigen::Matrix3Xd trial = y + safe * step;
       if (-slope > 1e3 * std::numeric_limits<double>::epsilon() *
                        (1 + std::abs(current))) {
-        double alpha = 1;
+        double alpha = safe;
         for (int k = 0;
              k < 40 && potential(trial) > current + 1e-4 * alpha * slope; ++k) {
           alpha *= .5;
@@ -297,8 +449,18 @@ private:
 
   void block_descent(Eigen::Matrix3Xd &y, double scale) {
     const auto &m = shell_.masses();
+    const double rho = options_.chebyshev_rho;
+    // Chebyshev state: iterates k-1 and k, the recurrence weight, and the
+    // number of plain sweeps since the last (re)start.
+    Eigen::Matrix3Xd previous = y, older = y;
+    double omega = 1, accepted = rho > 0 ? potential(y) : 0;
+    int plain = 0;
     for (int iteration = 1; iteration <= options_.max_block_iterations;
          ++iteration) {
+      if (rho > 0) {
+        older = previous;
+        previous = y;
+      }
       double largest = 0;
       for (const auto &color : shell_.colors()) {
         // Vertices in one color share no element: this loop is parallel.
@@ -353,10 +515,33 @@ private:
         report_.converged = true;
         return;
       }
+      if (rho > 0) {
+        if (++plain < options_.chebyshev_delay) {
+          accepted = potential(y);
+          continue;
+        }
+        omega = plain == options_.chebyshev_delay
+                    ? 2 / (2 - rho * rho)
+                    : 4 / (4 - rho * rho * omega);
+        // Pinned columns are equal in all iterates, so they stay fixed.
+        const Eigen::Matrix3Xd swept = y;
+        y = omega * (swept - older) + older;
+        const double value = potential(y);
+        if (value > accepted) {
+          y = swept;
+          accepted = potential(y);
+          plain = 0;
+          omega = 1;
+          ++report_.chebyshev_restarts;
+        } else {
+          accepted = value;
+        }
+      }
     }
   }
 
   Shell shell_;
+  std::optional<SelfContact> contact_;
   Eigen::Matrix3Xd x_, v_, xhat_, targets_;
   std::vector<char> pinned_;
   ShellOptions options_;

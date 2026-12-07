@@ -226,7 +226,7 @@ TEST_CASE("Free fall preserves linear momentum under internal forces") {
   }
 }
 
-TEST_CASE("Block descent reaches the Newton step solution") {
+TEST_CASE("Block descent, plain and Chebyshev, reaches the Newton solution") {
   // A sheet hanging from its top edge with a sideways gust stays in tension,
   // so the step has a unique nearby minimizer for both solvers to find.
   const auto mesh = equilateral_sheet(.3, .3, .05);
@@ -237,11 +237,12 @@ TEST_CASE("Block descent reaches the Newton step solution") {
   }
   Eigen::Matrix3Xd gust = Eigen::Matrix3Xd::Zero(3, x0.cols());
   gust.row(1).setConstant(.5);
-  Eigen::Matrix3Xd result[2];
-  int index = 0;
-  for (auto solver : {ShellSolver::Newton, ShellSolver::BlockDescent}) {
+  Eigen::Matrix3Xd result[3];
+  int sweeps[3] = {};
+  for (int index = 0; index < 3; ++index) {
     ShellOptions options;
-    options.solver = solver;
+    options.solver = index ? ShellSolver::BlockDescent : ShellSolver::Newton;
+    options.chebyshev_rho = index == 2 ? .999 : 0;
     options.velocity_tolerance = 1e-10;
     ShellSimulator sim(Shell(mesh, cloth()), x0, options);
     for (int i = 0; i < x0.cols(); ++i) {
@@ -253,9 +254,13 @@ TEST_CASE("Block descent reaches the Newton step solution") {
     const auto report = sim.step(1. / 60);
     REQUIRE(report.converged);
     REQUIRE(report.force_residual < 1e-7);
-    result[index++] = sim.positions();
+    result[index] = sim.positions();
+    sweeps[index] = report.iterations;
   }
   REQUIRE((result[0] - result[1]).cwiseAbs().maxCoeff() < 1e-8);
+  REQUIRE((result[0] - result[2]).cwiseAbs().maxCoeff() < 1e-8);
+  // Chebyshev acceleration (with restarts) needs far fewer sweeps.
+  REQUIRE(sweeps[2] * 5 < sweeps[1]);
 }
 
 TEST_CASE("Vertex coloring separates every element stencil") {

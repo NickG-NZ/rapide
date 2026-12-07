@@ -116,15 +116,50 @@ equilateral meshes for validation.
   a useful metric for hanging cloth (bifurcations); compare per-step
   residual and energy instead.
 
+### Self-contact (2026-12-07, ahead of the rest of milestone 3)
+
+Rendered comparisons (`examples/cloth_record.cpp`,
+`tools/viewer/render_cloth.py`) showed the Newton reference passing through
+itself and staying tangled, so self-contact moved ahead of the rest of
+milestone 2.
+
+- `rapide/deformable/contact.hpp`: point-triangle and edge-edge squared
+  distances with closest-feature classification, exact gradients and
+  Hessians from a small second-order forward-mode type (`Jet`), the IPC log
+  barrier on squared distance, additive CCD (Li et al. 2021), a hash-grid
+  broad phase, and an exact self-intersection counter for validation.
+- `ShellOptions::contact_distance` (barrier activation, e.g. 3 mm) and
+  `contact_stiffness` enable it for the Newton solver: barrier gradient and
+  PSD-projected pair Hessians are added, every step is limited by CCD, and
+  each timestep starts from an intersection-free point (pins moved first,
+  then CCD toward the inertial prediction). Frictionless for now; nearly
+  parallel edge-edge pairs use endpoint distances (no IPC mollifier yet).
+  Block descent rejects self-contact until it gets per-vertex CCD bounds.
+- Corners-together scene (504 vertices, dt 1/60): no intersections over 4 s,
+  mean 10 Newton iterations, ~300 ms/step on one core (Jet Hessians and a
+  broad-phase rebuild per potential evaluation dominate). Without contact
+  the same scene tangles permanently.
+
+Chebyshev acceleration (milestone 2 start): on the tensioned hanging sheet,
+sweeps to 1e-8 m/s fell from 4268 (plain) to 1861/844/458/124 at rho
+0.9/0.98/0.995/0.999 (restarts on potential increase make large rho safe;
+0.9995 regressed to 217). At a fixed 100-sweep budget per step, plain block
+descent injects energy (cloth flips above the pins, residual ~0.3 N), while
+Chebyshev stays within ~1e-2 N and tracks Newton's elastic-energy peaks to
+three digits in the circle scene.
+
 ### Next steps
 
-1. Milestone 2 on CPU: Chebyshev acceleration, VBD's adaptive initial guess,
-   and a residual-based stopping criterion; measure sweeps-to-tolerance
-   against stiffness ratio and resolution. Consider AVBD-style ALM for the
+1. Contact friction (smoothed Coulomb, lagged), the edge-edge mollifier,
+   and per-vertex conservative CCD bounds so block descent supports
+   self-contact.
+2. Milestone 2 on CPU: adaptive rho, VBD's adaptive initial guess, and a
+   residual-based stopping criterion; measure sweeps-to-tolerance against
+   stiffness ratio and resolution. Consider AVBD-style ALM for the
    stiff membrane (treat stretch as a stiff constraint) and a multilevel or
    Newton-PCG fallback.
-2. Exact hinge Hessian (for strongly folded states) and orthotropic StVK.
-3. Plane/rigid-shape contact with ALM Coulomb friction, reusing
+3. Exact hinge Hessian (for strongly folded states) and orthotropic StVK.
+4. Plane/rigid-shape contact with Coulomb friction, reusing
    `maximal::project_friction_cone`.
-4. CUDA port of `elements.hpp` and the colored sweep; needs a GPU host
+5. CUDA port of `elements.hpp` and the colored sweep; needs a GPU host
    (Modal), so run only with approval for the cost.
