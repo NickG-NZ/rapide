@@ -34,7 +34,8 @@ rigid and compliant contacts to simulate motion.
   circle, plus a 3D loop model with lateral deformation and sidewall bulging;
   see [model and examples](docs/loop-tire.md).
 - **Deformable objects.** Cloth and thin shells with membrane and bending elasticity and
-  intersection-free self-contact, solved implicitly by Newton or GPU-oriented block descent;
+  intersection-free self-contact, built on [Incremental Potential Contact (IPC)](https://ipc-sim.github.io/)
+  and solved implicitly by Newton or GPU-oriented block descent;
   see [model and algorithms](docs/deformable-shells.md).
 - **Simulation diagnostics.** Joint/contact impulses, residuals and numerical rank
   for inspecting loads, closure and redundancy.
