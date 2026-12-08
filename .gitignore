@@ -4,3 +4,7 @@
 /CMakeUserPresets.json
 __pycache__/
 *.pyc
+
+# Local agent instructions (CLAUDE.md is a symlink to AGENTS.md)
+AGENTS.md
+CLAUDE.md
