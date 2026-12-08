@@ -24,6 +24,13 @@ struct MultigridOptions {
    *  patch colors, forward before and backward after the coarse
    *  correction) instead of block Jacobi. */
   bool patch_smoother = false;
+  /** Keep the aggregates and prolongators across Newton iterations and
+   *  timesteps, refreshing only the Galerkin operators, smoother factors and
+   *  coarse factorization for each new matrix (Multigrid::update). The
+   *  simulator rebuilds them when the free vertices change or a CG solve
+   *  needs more than `rebuild_cg_iterations`. */
+  bool reuse_prolongators = true;
+  int rebuild_cg_iterations = 20;
 };
 
 /** Smoothed-aggregation algebraic multigrid (Vanek et al. 1996; for cloth,
@@ -36,10 +43,11 @@ class Multigrid {
 public:
   using Sparse = Eigen::SparseMatrix<double>;
 
-  /** `a`: 3k x 3k SPD matrix; `positions`: the k vertices (3 x k);
-   *  `graph`: vertex neighbors (local indices); `patches`: fine-level patch
-   *  vertex lists (local indices) and their colors, required with the patch
-   *  smoother. */
+  /** Full setup: aggregates, smoothed prolongators, then the numeric
+   *  refresh of `update`. `a`: 3k x 3k SPD matrix; `positions`: the k
+   *  vertices (3 x k); `graph`: vertex neighbors (local indices); `patches`:
+   *  fine-level patch vertex lists (local indices) and their colors,
+   *  required with the patch smoother. */
   void build(const Sparse &a, const Eigen::Matrix3Xd &positions,
              const std::vector<std::vector<int>> &graph,
              const MultigridOptions &options,
@@ -76,7 +84,17 @@ public:
         if (!patches || !patch_colors) {
           throw std::invalid_argument("Patch smoother needs patches");
         }
-        setup_patches(level, *patches, *patch_colors);
+        level.patch_colors = *patch_colors;
+        for (const auto &vertices : *patches) {
+          std::vector<int> dofs;
+          for (int v : vertices) {
+            for (int k = 0; k < 3; ++k) {
+              dofs.push_back(3 * v + k);
+            }
+          }
+          std::sort(dofs.begin(), dofs.end());
+          level.patch_dofs.push_back(std::move(dofs));
+        }
       }
       const int nodes = static_cast<int>(offsets.size()) - 1;
       if (current.rows() <= options.coarse_size || depth >= 12) {
@@ -134,8 +152,7 @@ public:
       p.prune(1e-14, 1);
       level.p = p;
       level.pt = Sparse(p.transpose());
-      Sparse coarse = level.pt * (current * p);
-      coarse = .5 * (coarse + Sparse(coarse.transpose()));
+      const Sparse coarse = galerkin(level, current);
       // Coarse graph: aggregates adjacent through any fine edge.
       std::vector<std::vector<int>> coarse_graph(count);
       for (int v = 0; v < nodes; ++v) {
@@ -160,8 +177,34 @@ public:
       nodes_graph = std::move(coarse_graph);
       modes = std::move(coarse_modes);
     }
+    update(a);
+  }
+
+  /** Numeric refresh for a new matrix with the prolongators kept: Galerkin
+   *  coarse operators, smoother blocks and patch factors, and the coarsest
+   *  factorization. The V-cycle stays symmetric positive definite for any
+   *  SPD `a`; it only loses efficiency as `a` drifts from the matrix the
+   *  prolongators were smoothed with. */
+  void update(const Sparse &a) {
+    if (levels_.empty() || a.rows() != levels_.front().a.rows()) {
+      throw std::invalid_argument("Multigrid update before a matching build");
+    }
+    levels_.front().a = a;
+    for (size_t l = 0; l < levels_.size(); ++l) {
+      Level &level = levels_[l];
+      level.inverse = block_inverses(level.a, level.offsets);
+      level.patch_factors.clear();
+      for (const auto &dofs : level.patch_dofs) {
+        level.patch_factors.emplace_back(submatrix(level.a, dofs));
+      }
+      if (l + 1 < levels_.size()) {
+        levels_[l + 1].a = galerkin(level, level.a);
+      }
+    }
     coarse_.compute(Eigen::MatrixXd(levels_.back().a));
   }
+
+  bool built() const { return !levels_.empty(); }
 
   /** One V-cycle for A z = r from z = 0. */
   Eigen::VectorXd apply(const Eigen::VectorXd &r) const { return cycle(0, r); }
@@ -185,12 +228,7 @@ private:
     std::vector<Eigen::MatrixXd> inverse(nodes);
     for (int v = 0; v < nodes; ++v) {
       const int s = offsets[v], n = offsets[v + 1] - s;
-      Eigen::MatrixXd block(n, n);
-      for (int i = 0; i < n; ++i) {
-        for (int j = 0; j < n; ++j) {
-          block(i, j) = a.coeff(s + i, s + j);
-        }
-      }
+      const Eigen::MatrixXd block = a.block(s, s, n, n).toDense();
       const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eigen(block);
       Eigen::VectorXd values = eigen.eigenvalues().cwiseAbs();
       const double floor = 1e-12 * std::max(1e-300, values.maxCoeff());
@@ -229,27 +267,29 @@ private:
     return 1.05 * rho;
   }
 
-  static void setup_patches(Level &level,
-                            const std::vector<std::vector<int>> &patches,
-                            const std::vector<std::vector<int>> &colors) {
-    level.patch_colors = colors;
-    for (const auto &vertices : patches) {
-      std::vector<int> dofs;
-      for (int v : vertices) {
-        for (int k = 0; k < 3; ++k) {
-          dofs.push_back(3 * v + k);
+  static Sparse galerkin(const Level &level, const Sparse &a) {
+    Sparse coarse = level.pt * (a * level.p);
+    return .5 * (coarse + Sparse(coarse.transpose()));
+  }
+
+  /** Dense principal submatrix of `a` on sorted indices `dofs`. */
+  static Eigen::MatrixXd submatrix(const Sparse &a,
+                                   const std::vector<int> &dofs) {
+    const int n = static_cast<int>(dofs.size());
+    Eigen::MatrixXd local = Eigen::MatrixXd::Zero(n, n);
+    for (int j = 0; j < n; ++j) {
+      auto row = dofs.begin();
+      for (Sparse::InnerIterator it(a, dofs[j]); it; ++it) {
+        row = std::lower_bound(row, dofs.end(), static_cast<int>(it.row()));
+        if (row == dofs.end()) {
+          break;
+        }
+        if (*row == it.row()) {
+          local(row - dofs.begin(), j) = it.value();
         }
       }
-      const int n = static_cast<int>(dofs.size());
-      Eigen::MatrixXd local(n, n);
-      for (int i = 0; i < n; ++i) {
-        for (int j = 0; j < n; ++j) {
-          local(i, j) = level.a.coeff(dofs[i], dofs[j]);
-        }
-      }
-      level.patch_factors.emplace_back(local);
-      level.patch_dofs.push_back(std::move(dofs));
     }
+    return local;
   }
 
   void smooth(const Level &level, const Eigen::VectorXd &b,

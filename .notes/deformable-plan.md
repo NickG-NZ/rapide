@@ -265,6 +265,46 @@ Implemented both remedies for the slow convergence above.
   per step); reusing aggregates and prolongators across iterations and
   steps (Tamstorf) and GPU kernels are next.
 
+### Multigrid hierarchy reuse (2026-12-08)
+
+- `Multigrid::build` now does the setup (aggregates, smoothed prolongators)
+  and `Multigrid::update(a)` the numeric refresh with the prolongators kept
+  (Galerkin coarse matrices, smoother blocks and patch factors, coarsest
+  factorization). The V-cycle stays SPD for any SPD `a`.
+- Simulator policy (`MultigridOptions::reuse_prolongators`, default on):
+  full build when there is no hierarchy, when pins change, or after a CG
+  solve took more than `rebuild_cg_iterations` (20); otherwise refresh.
+  `ShellStepReport::multigrid_builds` counts the full builds.
+- The projected Hessian is no longer assembled separately: bending is
+  Gauss-Newton in both, so projected = exact + the correction from the
+  triangles whose membrane block is indefinite
+  (`Shell::projection_correction_triplets`).
+- 10 steps from the hanging-sheet state (`examples/cloth_multigrid.cpp ...
+  10 [reuse]`, `CLOTH_STATE_CACHE` caches the slow warm-up), CG tolerance
+  1e-3, all at max residual <= 1.4e-8 N:
+
+  | 7533 verts | Newton its | CG/Newton | builds | total | per Newton |
+  |---|---|---|---|---|---|
+  | direct LDLT | 181 | - | - | 237 s | 1307 ms |
+  | block Jacobi CG | 153 | 518 | - | 69 s | 449 ms |
+  | MG, rebuild every iteration | 125 | 12.0 | 125 | 74 s | 593 ms |
+  | MG, reuse | 111 | 14.6 | 25 | **49 s** | 441 ms |
+  | MG + patches, rebuild | 128 | 8.1 | 128 | 94 s | 732 ms |
+  | MG + patches, reuse | 133 | 11.2 | 2 | 76 s | 568 ms |
+
+  At 1927 verts: direct 16.9 s, Jacobi 10.9 s, MG reuse 15.8 s vs rebuild
+  21.1 s, MG + patches reuse 16.8 s vs rebuild 22.8 s.
+- Reuse costs 20-40% more CG iterations and saves 25-35% wall time. MG
+  with reuse is 4.8x faster than direct at 7533 verts and beats Jacobi
+  there; at 1927 Jacobi still wins on CPU. Patch smoothing halves CG
+  iterations but its LLT refresh costs more than it saves on CPU.
+- Remaining per-Newton cost at 7533 (MG reuse): ~160-200 ms assembly
+  (setFromTriplets of ~4M triplets), ~150 ms refresh (sparse Galerkin
+  products), ~90 ms CG. Next: fixed-pattern assembly (scatter element
+  blocks straight into the value array via a cached index map) and
+  Galerkin products with a cached symbolic structure; both also map
+  directly to GPU kernels.
+
 ### Next steps
 
 1. Contact friction (smoothed Coulomb, lagged), the edge-edge mollifier,

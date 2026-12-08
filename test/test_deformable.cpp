@@ -361,6 +361,107 @@ TEST_CASE("Multigrid V-cycle is symmetric positive definite") {
   }
 }
 
+TEST_CASE("Projection correction turns the exact Hessian into the projected one") {
+  const auto mesh = equilateral_sheet(.3, .3, .05);
+  const Shell shell(mesh, cloth());
+  // Compressed and bent, so some membrane blocks are indefinite.
+  Eigen::Matrix3Xd x = .9 * mesh.vertices;
+  for (int i = 0; i < x.cols(); ++i) {
+    x(2, i) = .03 * std::sin(9 * x(0, i)) * std::cos(6 * x(1, i));
+  }
+  const int n = 3 * shell.vertex_count();
+  const auto assemble = [&](auto &&add) {
+    std::vector<Eigen::Triplet<double>> triplets;
+    add(triplets);
+    Eigen::SparseMatrix<double> m(n, n);
+    m.setFromTriplets(triplets.begin(), triplets.end());
+    return Eigen::MatrixXd(m);
+  };
+  const auto exact = assemble([&](auto &t) { shell.hessian_triplets(x, t, false); });
+  const auto projected =
+      assemble([&](auto &t) { shell.hessian_triplets(x, t, true); });
+  const auto correction = assemble(
+      [&](auto &t) { shell.projection_correction_triplets(x, t); });
+  REQUIRE(correction.cwiseAbs().maxCoeff() > 0);
+  REQUIRE((exact + correction - projected).cwiseAbs().maxCoeff() <
+          1e-9 * projected.cwiseAbs().maxCoeff());
+}
+
+TEST_CASE("Multigrid refresh with kept prolongators") {
+  const auto mesh = equilateral_sheet(.5, .4, .04);
+  const Shell shell(mesh, cloth());
+  const auto system = [&](double amplitude, Eigen::Matrix3Xd &x) {
+    x = mesh.vertices;
+    for (int i = 0; i < x.cols(); ++i) {
+      x(2, i) = amplitude * std::sin(7 * x(0, i)) * std::cos(5 * x(1, i));
+    }
+    std::vector<Eigen::Triplet<double>> triplets;
+    shell.hessian_triplets(x, triplets, true);
+    for (int i = 0; i < 3 * shell.vertex_count(); ++i) {
+      triplets.emplace_back(i, i, 3600 * shell.masses()(i / 3));
+    }
+    Eigen::SparseMatrix<double> a(3 * shell.vertex_count(),
+                                  3 * shell.vertex_count());
+    a.setFromTriplets(triplets.begin(), triplets.end());
+    return a;
+  };
+  Eigen::Matrix3Xd x0, x1;
+  const auto a0 = system(.02, x0), a1 = system(.06, x1);
+  const auto graph = vertex_neighbors(shell.triangles(), shell.vertex_count());
+  const auto set = make_patches(shell, 2, 1);
+  std::vector<std::vector<int>> patches;
+  for (const auto &p : set.patches) {
+    patches.push_back(p.vertices);
+  }
+  std::mt19937 rng(5);
+  std::normal_distribution<double> normal;
+  for (bool patch : {false, true}) {
+    MultigridOptions options;
+    options.coarse_size = 40;
+    options.patch_smoother = patch;
+    Multigrid fresh, kept;
+    fresh.build(a0, x0, graph, options, &patches, &set.colors);
+    kept.build(a1, x1, graph, options, &patches, &set.colors);
+    Eigen::VectorXd u(a0.rows()), v(a0.rows());
+    for (int i = 0; i < a0.rows(); ++i) {
+      u(i) = normal(rng);
+      v(i) = normal(rng);
+    }
+    // Refreshing a hierarchy for a new matrix keeps the V-cycle symmetric
+    // positive definite.
+    kept.update(a0);
+    REQUIRE(u.dot(kept.apply(v)) == Approx(v.dot(kept.apply(u))).epsilon(1e-8));
+    REQUIRE(u.dot(kept.apply(u)) > 0);
+    // Refreshing with the build matrix reproduces the build.
+    fresh.update(a0);
+    Multigrid again;
+    again.build(a0, x0, graph, options, &patches, &set.colors);
+    REQUIRE((fresh.apply(u) - again.apply(u)).norm() <
+            1e-10 * again.apply(u).norm());
+    // Preconditioned CG on a0 still converges quickly with prolongators
+    // built for a1.
+    const auto pcg = [&](const Multigrid &mg) {
+      Eigen::VectorXd x = Eigen::VectorXd::Zero(u.size()), r = u;
+      Eigen::VectorXd z = mg.apply(r), p = z;
+      double rz = r.dot(z);
+      const double stop = 1e-12 * rz;
+      int k = 0;
+      for (; k < 200 && rz > stop; ++k) {
+        const Eigen::VectorXd ap = a0 * p;
+        const double alpha = rz / p.dot(ap);
+        x += alpha * p;
+        r -= alpha * ap;
+        z = mg.apply(r);
+        const double next = r.dot(z);
+        p = z + (next / rz) * p;
+        rz = next;
+      }
+      return k;
+    };
+    REQUIRE(pcg(kept) <= 2 * pcg(again) + 2);
+  }
+}
+
 TEST_CASE("Vertex coloring separates every element stencil") {
   const auto mesh = equilateral_sheet(.5, .4, .05);
   const Shell shell(mesh, cloth());

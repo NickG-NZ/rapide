@@ -101,6 +101,11 @@ struct ShellOptions {
         !(chebyshev_rho >= 0 && chebyshev_rho < 1) || chebyshev_delay < 1 ||
         patch_radius < 0 || patch_overlap < 0 || patch_newton_iterations < 1 ||
         !(force_tolerance >= 0) ||
+        multigrid_options.aggregate_radius < 1 ||
+        multigrid_options.coarse_size < 1 ||
+        multigrid_options.smoothing_steps < 1 ||
+        !(multigrid_options.jacobi_weight > 0) ||
+        multigrid_options.rebuild_cg_iterations < 0 ||
         !std::isfinite(contact_distance) || contact_distance < 0 ||
         !std::isfinite(contact_stiffness) || contact_stiffness <= 0) {
       throw std::invalid_argument("Invalid shell solver options");
@@ -118,6 +123,9 @@ struct ShellStepReport {
    *  and Newton iterations whose CG stopped on negative curvature. */
   int cg_iterations = 0;
   int negative_curvature = 0;
+  /** NewtonCG with multigrid: full hierarchy setups (aggregation and
+   *  prolongator smoothing); other Newton iterations only refresh it. */
+  int multigrid_builds = 0;
   /** Final largest vertex update (divided by dt for dynamic steps). */
   double update_norm = 0;
   /** Largest free-vertex residual force (N) of the incremental potential. */
@@ -439,6 +447,7 @@ private:
     free_count_ = free;
     pattern_ready_ = true;
     free_graph_.clear();
+    multigrid_stale_ = true;
     ldlt_.analyzed = false;
   }
 
@@ -487,10 +496,24 @@ private:
         hessian.setFromTriplets(reduced.begin(), reduced.end());
         if (options_.solver == ShellSolver::NewtonCG) {
           // CG uses the exact Hessian and handles indefiniteness; multigrid
-          // is built from the projected one, assembled on the second pass.
-          if (!project && options_.multigrid) {
+          // needs the projected one, which differs only on triangles with
+          // an indefinite membrane block: add just their correction.
+          if (options_.multigrid) {
             exact = hessian;
-            continue;
+            full.clear();
+            shell_.projection_correction_triplets(y, full);
+            reduced.clear();
+            for (const auto &t : full) {
+              const int a = dof_[t.row() / 3], b = dof_[t.col() / 3];
+              if (a >= 0 && b >= 0) {
+                reduced.emplace_back(3 * a + t.row() % 3, 3 * b + t.col() % 3,
+                                     t.value());
+              }
+            }
+            Eigen::SparseMatrix<double> correction(hessian.rows(),
+                                                   hessian.cols());
+            correction.setFromTriplets(reduced.begin(), reduced.end());
+            hessian = exact + correction;
           }
           break;
         }
@@ -514,8 +537,20 @@ private:
       if (options_.solver != ShellSolver::NewtonCG) {
         direction = ldlt_.solve(rhs);
       } else if (options_.multigrid) {
-        build_multigrid(y, hessian);
+        const auto &mg = options_.multigrid_options;
+        if (multigrid_stale_ || !mg.reuse_prolongators) {
+          build_multigrid(y, hessian);
+          multigrid_stale_ = false;
+          ++report_.multigrid_builds;
+        } else {
+          multigrid_.update(hessian);
+        }
+        const int before = report_.cg_iterations;
         direction = conjugate_gradient(exact, rhs, &multigrid_);
+        // A slow solve means the kept prolongators no longer fit the
+        // Hessian: rebuild them for the next iteration.
+        multigrid_stale_ =
+            report_.cg_iterations - before > mg.rebuild_cg_iterations;
       } else {
         direction = conjugate_gradient(hessian, rhs);
       }
@@ -842,6 +877,7 @@ private:
   std::optional<PatchSet> patches_;
   std::vector<int> local_; // patch-local vertex index scratch (-1 outside)
   Multigrid multigrid_;
+  bool multigrid_stale_ = true;
   std::vector<std::vector<int>> free_graph_, free_patches_;
   Eigen::Matrix3Xd x_, v_, a_, xhat_, targets_;
   std::vector<char> pinned_;

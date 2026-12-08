@@ -263,6 +263,35 @@ public:
     }
   }
 
+  /** Triplets of the projected minus the exact elastic Hessian: nonzero
+   *  only for triangles whose membrane block is indefinite, since bending
+   *  is Gauss-Newton (PSD) in both. Adding them to the exact Hessian gives
+   *  `hessian_triplets(x, out, true)` without assembling the hinges twice. */
+  void projection_correction_triplets(
+      const Eigen::Matrix3Xd &x,
+      std::vector<Eigen::Triplet<double>> &out) const {
+    check(x);
+    for (size_t t = 0; t < triangles_.size(); ++t) {
+      const auto &v = triangles_[t];
+      const Mat9 h = membrane_hessian(membrane_, triangle_rest_[t],
+                                      x.col(v[0]), x.col(v[1]), x.col(v[2]));
+      const Mat9 d = project_psd<9>(h) - h;
+      if (d.cwiseAbs().maxCoeff() <= 1e-14 * h.cwiseAbs().maxCoeff()) {
+        continue;
+      }
+      for (int a = 0; a < 3; ++a) {
+        for (int b = 0; b < 3; ++b) {
+          for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+              out.emplace_back(3 * v[a] + i, 3 * v[b] + j,
+                               d(3 * a + i, 3 * b + j));
+            }
+          }
+        }
+      }
+    }
+  }
+
   /** Elastic gradient and Hessian block of one vertex, holding all other
    *  vertices fixed: `hessian` is exact for the membrane, `projected` clamps
    *  each membrane contribution to PSD. Bending uses Gauss-Newton in both. */
