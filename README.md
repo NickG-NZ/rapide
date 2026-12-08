@@ -15,32 +15,24 @@
 ## Overview
 
 **rapide** is a C++20 multibody simulator for robots and mechanical systems.
-Connect bodies with joints—including closed loop linkages-and combine actuators, springs,
-rigid and compliant contacts to simulate motion.
+Connect bodies with joints, including closed loops, and add springs, actuators and
+contact to simulate motion.
 
 ### Features
 
-- **GPU accelerated batches.** Independent CUDA worlds with jointed bodies and closed loops,
-  Baumgarte stabilization, eigen/PCG joint solves and contact ADMM; see the [GPU API](docs/development.md#batched-gpu-api).
-- **[Closed-loop mechanisms](rapide/maximal/README.md).** Ball, fixed, revolute and prismatic joints in arbitrary graphs,
-  with redundant constraints and position/velocity projection for joint closure.
-- **Rigid and compliant contact.** Frictional constraints solved alongside joints or
-  spring-damper contact, with collision detection and filtering from
-  [Coal on CPU](https://github.com/coal-library/coal) and
-  [Newton on GPU](https://github.com/newton-physics/newton).
-- **Springs and actuation.** Point spring-dampers, joint springs, applied forces and joint torques
-  for suspension, passive mechanisms and driven motion.
-- **Tire dynamics.** Compliant elliptic-torus tires with independent longitudinal/lateral slip and a shared friction
-  circle, plus a 3D loop model with lateral deformation and sidewall bulging;
-  see [model and examples](docs/loop-tire.md).
-- **Deformable objects.** Cloth and thin shells with membrane and bending elasticity and
-  intersection-free self-contact, built on [Incremental Potential Contact (IPC)](https://ipc-sim.github.io/)
-  and solved implicitly by Newton or GPU-oriented block descent;
+- **GPU-accelerated batches.** Many independent CUDA worlds with joints, closed loops
+  and contact; see the [GPU API](docs/development.md#batched-gpu-api).
+- **[Closed-loop mechanisms](rapide/maximal/README.md).** Ball, fixed, revolute and
+  prismatic joints in any graph, including redundant constraints.
+- **Rigid and compliant contact.** Frictional contact solved together with the joints,
+  with collision detection from [Coal](https://github.com/coal-library/coal) on CPU and
+  [Newton](https://github.com/newton-physics/newton) on GPU.
+- **Tire dynamics.** Compliant tires with combined longitudinal and lateral slip, and a
+  3D model with sidewall deformation; see [model and examples](docs/loop-tire.md).
+- **Deformable objects.** Cloth and thin shells that stretch, bend and never pass through
+  themselves, built on [Incremental Potential Contact (IPC)](https://ipc-sim.github.io/)
+  and solved implicitly by Newton's method with a direct or multigrid solver;
   see [model and algorithms](docs/deformable-shells.md).
-- **Simulation diagnostics.** Joint/contact impulses, residuals and numerical rank
-  for inspecting loads, closure and redundancy.
-- **Record and replay.** Browser playback with tire deformation using
-  [Meshcat](https://github.com/meshcat-dev/meshcat).
 
 <p align="center">
   <a href="docs/media/cloth-hammock-drop.mp4">
