@@ -22,8 +22,8 @@ contact to simulate motion.
 
 - **GPU-accelerated batches.** Many independent CUDA worlds with joints, closed loops
   and contact; see the [GPU API](docs/development.md#batched-gpu-api).
-- **[Closed-loop mechanisms](rapide/maximal/README.md).** Ball, fixed, revolute and
-  prismatic joints in any graph, including redundant constraints.
+- **Closed-loop mechanisms.** Ball, fixed, revolute and prismatic joints in any graph,
+  including redundant constraints, using a [maximal coordinate solver](rapide/maximal/README.md).
 - **Rigid and compliant contact.** Frictional contact solved together with the joints,
   with collision detection from [Coal](https://github.com/coal-library/coal) on CPU and
   [Newton](https://github.com/newton-physics/newton) on GPU.
