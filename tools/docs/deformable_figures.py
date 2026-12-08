@@ -1,4 +1,5 @@
-"""Generate the SVG figures for docs/deformable-shells.md.
+"""Generate the SVG figures for docs/deformable-shells.md and
+docs/deformable-solvers.md.
 
 Usage: uv run --with matplotlib --with numpy python tools/docs/deformable_figures.py
 Writes docs/assets/deformable/*.svg.
@@ -10,7 +11,8 @@ import matplotlib
 matplotlib.use('svg')
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
-from matplotlib.patches import FancyArrowPatch, Polygon  # noqa: E402
+from matplotlib.patches import (FancyArrowPatch, FancyBboxPatch,  # noqa: E402
+                                Polygon)
 
 OUT = Path(__file__).resolve().parents[2] / 'docs' / 'assets' / 'deformable'
 TEXT = '#191919'
@@ -26,6 +28,7 @@ FILL2 = '#fde2d3'
 
 plt.rcParams.update({
     'svg.fonttype': 'path',  # math glyphs render without fonts
+    'svg.hashsalt': 'rapide',  # stable element ids between runs
     'font.family': 'sans-serif',
     'font.size': 11,
     'text.color': TEXT,
@@ -50,7 +53,7 @@ def bare(ax):
 def save(fig, name):
     OUT.mkdir(parents=True, exist_ok=True)
     fig.savefig(OUT / name, bbox_inches='tight', pad_inches=.08,
-                facecolor='white')
+                facecolor='white', metadata={'Date': None})
     plt.close(fig)
 
 
@@ -371,9 +374,233 @@ def chebyshev():
     save(fig, 'chebyshev.svg')
 
 
+def box(ax, center, width, height, text, fc='#f4f4f4', ec='#c8c8c8',
+        size=10, weight='normal'):
+    x, y = center
+    ax.add_patch(FancyBboxPatch((x - width / 2, y - height / 2), width, height,
+                                boxstyle='round,pad=0.02,rounding_size=0.12',
+                                fc=fc, ec=ec, lw=1))
+    ax.text(x, y, text, ha='center', va='center', fontsize=size,
+            weight=weight, color=TEXT, linespacing=1.5)
+
+
+def solver_steps():
+    """One timestep: the Newton loop with its two linear solvers."""
+    fig, ax = plt.subplots(figsize=(9.2, 10.6))
+    ax.set_xlim(0, 10.9)
+    ax.set_ylim(-.4, 13.4)
+    bare(ax)
+    mid, w = 5, 6.4
+    box(ax, (mid, 12.7), w, .8,
+        r'Predict  $\hat x = x_n + h v_n + h^2 g$,  start from guess $y$')
+    box(ax, (mid, 11.5), w, .8,
+        r'Gradient  $\nabla\Phi(y) = \frac{M}{h^2}(y-\hat x) + \nabla E(y)$')
+    box(ax, (mid, 10.1), w, 1.2,
+        'Assemble $H = M/h^2 + \\nabla^2 E(y)$ into the fixed pattern\n'
+        'element pass (own slots)  $\\rightarrow$  gather pass (per nonzero)')
+    arrow(ax, (mid, 12.3), (mid, 11.9))
+    arrow(ax, (mid, 11.1), (mid, 10.7))
+    # Two linear solvers.
+    left, right, top, bottom = 2.55, 7.45, 8.9, 5.3
+    ax.text(left, top + .05, 'A. Direct', ha='center', va='bottom',
+            fontsize=11, weight='bold', color=BLUE)
+    ax.text(right, top + .05, 'B. Multigrid-preconditioned CG', ha='center',
+            va='bottom', fontsize=11, weight='bold', color=ORANGE)
+    box(ax, (left, 7.1), 4.5, 3.2,
+        'symbolic $LDL^T$ (once per pin set)\n'
+        'numeric $LDL^T$ of the exact $H$\n'
+        'all pivots $D_{ii} > 0$?\n'
+        'no: refactor projected $H$\n'
+        r'$\Delta y = -H^{-1}\nabla\Phi$', fc=FILL, ec=BLUE)
+    box(ax, (right, 7.1), 4.5, 3.2,
+        'hierarchy stale?  rebuild $P$\n'
+        'else refresh $A_{\\ell+1} = P^T\\!A_\\ell P$\n'
+        'CG on exact $H$, one V-cycle\n'
+        'per iteration as preconditioner\n'
+        r'stop: $\|r\| \leq 10^{-3}\|r_0\|$ or $p^T\!Hp \leq 0$',
+        fc=FILL2, ec=ORANGE)
+    arrow(ax, (mid, 9.5), (left, top + .45))
+    arrow(ax, (mid, 9.5), (right, top + .45))
+    arrow(ax, (left, 5.5), (mid, 4.95))
+    arrow(ax, (right, 5.5), (mid, 4.95))
+    box(ax, (mid, 4.55), w, .8,
+        r'Safe fraction $\alpha_{\max}$ from CCD (self-contact only)')
+    box(ax, (mid, 3.35), w, .8,
+        r'Armijo backtracking:  $\Phi(y+\alpha\Delta y) \leq'
+        r' \Phi(y) + 10^{-4}\alpha\nabla\Phi^T\Delta y$')
+    box(ax, (mid, 2.15), w, .8,
+        r'Converged?  $\max_i \|\Delta y_i\| / h \leq$ tolerance')
+    box(ax, (mid, .75), w, .8,
+        r'$x_{n+1} = y$,   $v_{n+1} = (y - x_n)/h$')
+    arrow(ax, (mid, 4.15), (mid, 3.75))
+    arrow(ax, (mid, 2.95), (mid, 2.55))
+    arrow(ax, (mid, 1.75), (mid, 1.15))
+    ax.text(mid + .12, 1.45, 'yes', fontsize=9, color=MUTED, va='center')
+    # Loop back to the gradient.
+    edge = mid + w / 2
+    loop = 10.25
+    ax.plot([edge, loop, loop], [2.15, 2.15, 11.5], color=MUTED, lw=1.3)
+    arrow(ax, (loop, 11.5), (edge, 11.5), color=MUTED, lw=1.3)
+    ax.text(loop + .12, 6.9, 'no: next Newton iteration', rotation=90,
+            fontsize=9, color=MUTED, ha='left', va='center')
+    save(fig, 'solver-steps.svg')
+
+
+def smoothing():
+    """Weighted Jacobi on a 1D Laplacian damps rough error, not smooth."""
+    n = 127
+    t = np.linspace(0, 1, n + 2)[1:-1]
+    error = (np.sin(np.pi * t) + .35 * np.sin(23 * np.pi * t)
+             + .25 * np.sin(57 * np.pi * t))
+    a = 2 * np.eye(n) - np.eye(n, k=1) - np.eye(n, k=-1)
+    sweep = np.eye(n) - (2 / 3) * a / 2
+
+    fig, ax = plt.subplots(figsize=(6.4, 3.3))
+    curves = [(0, 'initial error'), (3, 'after 3 sweeps'),
+              (30, 'after 30 sweeps')]
+    for color, (k, label) in zip(SERIES, curves):
+        e = np.linalg.matrix_power(sweep, k) @ error
+        ax.plot(t, e, color=color, lw=2, label=label)
+    ax.axhline(0, color=GRID, lw=.8, zorder=0)
+    ax.set_xlabel('position along the mesh')
+    ax.set_ylabel('error')
+    ax.set_title('Jacobi removes rough error fast and smooth error slowly',
+                 fontsize=11)
+    ax.legend(frameon=False, fontsize=9, loc='upper right')
+    ax.set_yticks([])
+    for side in ('top', 'right', 'left'):
+        ax.spines[side].set_visible(False)
+    save(fig, 'smoothing.svg')
+
+
+def aggregates():
+    """Radius-1 aggregation of a sheet, as in aggregate_vertices()."""
+    x, tris = sheet(1.0, .75, .125)
+    n = len(x)
+    neighbors = [set() for _ in range(n)]
+    for t in tris:
+        for i in t:
+            neighbors[i].update(j for j in t if j != i)
+    owner, count, seeds = [-1] * n, 0, []
+    for seed in range(n):
+        if owner[seed] >= 0:
+            continue
+        ball = {seed} | neighbors[seed]
+        if all(owner[v] < 0 for v in ball):
+            for v in ball:
+                owner[v] = count
+            seeds.append(seed)
+            count += 1
+    queue = [v for v in range(n) if owner[v] >= 0]
+    while queue:
+        v = queue.pop(0)
+        for u in sorted(neighbors[v]):
+            if owner[u] < 0:
+                owner[u] = owner[v]
+                queue.append(u)
+    for v in range(n):
+        if owner[v] < 0:
+            owner[v] = count
+            count += 1
+    # Color aggregates so that adjacent ones differ.
+    adjacent = [set() for _ in range(count)]
+    for v in range(n):
+        for u in neighbors[v]:
+            if owner[u] != owner[v]:
+                adjacent[owner[v]].add(owner[u])
+    color = [-1] * count
+    for g in range(count):
+        used = {color[h] for h in adjacent[g]}
+        color[g] = next(c for c in range(len(SERIES)) if c not in used)
+    fig, ax = plt.subplots(figsize=(6.4, 4.6))
+    for t in tris:
+        groups = {owner[i] for i in t}
+        fc = '#f4f4f4'
+        if len(groups) == 1:
+            fc = SERIES[color[groups.pop()]] + '33'
+        ax.add_patch(Polygon(x[list(t)], closed=True, fc=fc, ec='#c8c8c8',
+                             lw=.8))
+    for v in range(n):
+        ax.plot(*x[v], 'o', color=SERIES[color[owner[v]]], mec='white',
+                mew=1.2, ms=12 if v in seeds else 8)
+    ax.set_title(f'{n} vertices in {count} aggregates; each becomes 6 '
+                 'coarse unknowns', fontsize=11)
+    bare(ax)
+    save(fig, 'aggregates.svg')
+
+
+def vcycle():
+    """The V-cycle over the measured hierarchy of a 7533-vertex sheet."""
+    sizes = ['22,599', '5,208', '660', '96']
+    fig, ax = plt.subplots(figsize=(8.2, 4.4))
+    ax.set_xlim(-.6, 8.6)
+    ax.set_ylim(-.9, 3.9)
+    ax.axis('off')
+    levels = len(sizes)
+    down = [(k * 1.25, 3 - k) for k in range(levels)]
+    up = [(8 - k * 1.25, 3 - k) for k in range(levels - 1)]
+    for k in range(levels - 1):
+        arrow(ax, down[k], down[k + 1], color=BLUE, lw=1.8,
+              shrinkA=9, shrinkB=9)
+        arrow(ax, up[k + 1] if k + 1 < levels - 1 else down[-1], up[k],
+              color=ORANGE, lw=1.8, shrinkA=9, shrinkB=9)
+    bottom = down[-1]
+    for k, (px, py) in enumerate(down[:-1]):
+        ax.plot(px, py, 'o', color=BLUE, ms=13, mec='white', mew=1.5)
+        ax.text(px - .3, py, f'level {k}\n{sizes[k]}', ha='right',
+                va='center', fontsize=9, color=MUTED)
+    for px, py in up:
+        ax.plot(px, py, 'o', color=ORANGE, ms=13, mec='white', mew=1.5)
+    ax.plot(*bottom, 's', color=TEXT, ms=13, mec='white', mew=1.5)
+    ax.text(bottom[0] + .35, bottom[1], f'level 3\n{sizes[3]}: dense '
+            r'$LDL^T$ solve', ha='left', va='center', fontsize=9, color=MUTED)
+    ax.text(1.15, 2.85, 'pre-smooth\n'
+            r'restrict $r \to P^T r$', ha='left', va='bottom', fontsize=9,
+            color=BLUE)
+    ax.text(6.85, 2.85, 'prolong $x$ += $P e$\n'
+            'post-smooth', ha='right', va='bottom', fontsize=9,
+            color=ORANGE)
+    ax.text(4, -.75, 'unknowns per level (3 per vertex at level 0, 6 per '
+            'aggregate below)', ha='center', fontsize=9, color=MUTED)
+    save(fig, 'vcycle.svg')
+
+
+def scaling():
+    """CG iterations per Newton step against mesh size (measured)."""
+    vertices = [504, 1927, 7533]
+    series = [('block Jacobi', [146, 303, 603]),
+              ('multigrid', [7, 6, 6]),
+              ('multigrid + patches', [3, 3, 4])]
+    fig, ax = plt.subplots(figsize=(6.0, 3.6))
+    for color, (label, values) in zip(SERIES, series):
+        ax.plot(vertices, values, '-o', color=color, lw=2, ms=8,
+                mec='white', mew=1.5, label=label)
+        ax.text(vertices[-1] * 1.12, values[-1], label, va='center',
+                fontsize=9, color=TEXT)
+    ax.set_xscale('log')
+    ax.set_yscale('log')
+    ax.set_xticks(vertices, [f'{v:,}' for v in vertices])
+    ax.set_yticks([3, 10, 30, 100, 300, 1000], ['3', '10', '30', '100',
+                                               '300', '1000'])
+    ax.minorticks_off()
+    ax.set_xlim(380, 30000)
+    ax.set_xlabel('vertices')
+    ax.set_ylabel('CG iterations per Newton step')
+    ax.set_title('Multigrid keeps the iteration count flat', fontsize=11,
+                 pad=26)
+    ax.grid(color=GRID, lw=.8)
+    ax.set_axisbelow(True)
+    ax.legend(frameon=False, fontsize=9, loc='lower center', ncol=3,
+              bbox_to_anchor=(.5, 1.0), handlelength=1.6)
+    for side in ('top', 'right'):
+        ax.spines[side].set_visible(False)
+    save(fig, 'scaling.svg')
+
+
 def main():
     for figure in (timestep, membrane, hinge, coloring, barrier, regions, ccd,
-                   chebyshev):
+                   chebyshev, solver_steps, smoothing, aggregates, vcycle,
+                   scaling):
         figure()
     print(f'Wrote figures to {OUT}')
 

@@ -9,6 +9,12 @@ solvers find the minimum:
 - **Block descent**: one vertex at a time, in parallel color groups. This is
   the form that maps onto a GPU.
 
+Newton's linear solve is either a sparse direct factorization or conjugate
+gradients with a smoothed-aggregation multigrid preconditioner, which keeps
+the iteration count flat as meshes get finer.
+[Solving the timestep](deformable-solvers.md) explains both, with the
+measurements.
+
 This page explains the model and both algorithms from the ground up, in the
 order the code uses them. The headers are short and match the equations
 here: `mesh.hpp` (meshes, hinges), `elements.hpp` (per-element energies and
