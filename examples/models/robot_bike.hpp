@@ -530,13 +530,15 @@ robot_bike_visuals(const RobotBike &b) {
     constexpr unsigned charcoal = 0x2B2F35, silver = 0xC3C9D0,
                        orange = 0xF07A1A, black = 0x1C1E22;
     // Front triangle: a top tube from the top of the seat tube rises to the
-    // torso linkage mount and on to the head tube; a single down tube runs
+    // four-bar's lower pivot on the carrier, and a brace joins the torso
+    // linkage mount to the head tube; a single down tube runs
     // from the head tube to the motor housing at the bottom bracket, which
     // also carries the shock's lower eye.
     const double tube = .04;
     const Vec3 housing{.02, 0, -.17};
     for (const auto &edge : std::vector<std::pair<Vec3, Vec3>>{
-             {seat, b.mount}, {b.mount, b.head}, {b.head, housing},
+             {seat, b.mount + b.follower_base}, {b.mount, b.head},
+             {b.head, housing},
              {seat, bottom}}) {
       bar(b.frame, edge.first, edge.second, charcoal, tube);
     }
@@ -572,7 +574,7 @@ robot_bike_visuals(const RobotBike &b) {
     }
     bar(b.fork, {-.02, -.07, .03}, {-.02, .07, .03}, black, .04);
     bar(b.fork, {0, 0, 0}, {0, 0, .09}, black, .04);
-    bar(b.carrier, Vec3::Zero(), b.follower_base, charcoal, .045);
+    bar(b.carrier, Vec3::Zero(), b.follower_base, silver, .03);
     out.push_back({b.carrier, {.12, .16, .10}, {}, charcoal});
     bar(b.lower, Vec3::Zero(), b.lower_tip, silver, .06);
     bar(b.follower, Vec3::Zero(), b.follower_tip, silver, .035);

@@ -125,8 +125,8 @@ with half the default timestep; recording remains at 50 samples per second.
 
 `RobotBikeParameters::rear_suspension` replaces the rigid rear triangle with a
 linkage-driven swingarm, adding a second closed loop to the model. The top tube
-rises from the top of the seat tube to the torso linkage mount and continues
-to the head tube; a single down tube runs from the head tube to the motor
+rises from the top of the seat tube to the four-bar's lower pivot, and a brace
+joins the torso linkage mount to the head tube; a single down tube runs from the head tube to the motor
 housing at the bottom bracket. Frame
 geometry, wheelbase, wheel size and the four-bar torso are unchanged, and the
 suspension parts take their mass from the frame, so the total stays 40.5 kg.

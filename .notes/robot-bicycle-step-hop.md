@@ -33,6 +33,9 @@ payload box on a two-link arm.
   now continues from the mount down to the seat-tube top as the top tube;
   the mount post and the handlebar were removed. Visual-only change, hop
   result unchanged.
+- Carrier (four-bar ground link on the hip-roll joint) drawn silver and
+  thinner (3 cm) so it reads as linkage; the top tube now ends at the
+  carrier's follower pivot instead of crossing it to the mount.
 
 ## Hop tuning
 
