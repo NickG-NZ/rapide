@@ -36,6 +36,11 @@ payload box on a two-link arm.
 - Carrier (four-bar ground link on the hip-roll joint) drawn silver and
   thinner (3 cm) so it reads as linkage; the top tube now ends at the
   carrier's follower pivot instead of crossing it to the mount.
+- Hip-roll and steering motors drawn as drums on their joint axes (roll
+  axis X at the torso mount; steering axis raked 20 degrees at the head).
+  Convention: a `bar` shorter than its width is a drum in
+  `render_bike_hop.py`; the generic viewer still shows a box. Fork crown
+  made silver so the steering drum stands out.
 
 ## Hop tuning
 

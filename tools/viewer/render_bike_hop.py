@@ -110,6 +110,12 @@ def build(scene, frame):
             half = axes[0] * size[0] / 2
             mesh.tube(center - half, center + half, size[1] / 2,
                       visual['color'])
+        elif size[0] < size[1] and abs(size[1] - size[2]) < 1e-9:
+            # Short bar with a square section: a drum, such as a motor,
+            # whose axis is the bar's length.
+            half = axes[0] * size[0] / 2
+            mesh.tube(center - half, center + half, size[1] / 2,
+                      visual['color'], sides=24, shine=.45)
         else:
             mesh.box(center, axes, size / 2, visual['color'])
             if visual['color'] == TRIM:

@@ -515,6 +515,8 @@ inline std::vector<visualization::BoxVisual>
 robot_bike_visuals(const RobotBike &b) {
   using visualization::BoxVisual;
   std::vector<BoxVisual> out{{0, {18, 5, .04}, {{6, 0, -.02}}, 0x718096}};
+  // A bar shorter than its width is drawn as a drum (short cylinder) by
+  // tools/viewer/render_bike_hop.py.
   const auto bar = [&](BodyId body, const Vec3 &a, const Vec3 &c,
                        unsigned color, double width = .035) {
     out.push_back({body,
@@ -572,10 +574,14 @@ robot_bike_visuals(const RobotBike &b) {
       bar(b.fork, fork * .45 + Vec3{0, y, 0}, fork + Vec3{0, y, 0}, black,
           .045);
     }
-    bar(b.fork, {-.02, -.07, .03}, {-.02, .07, .03}, black, .04);
-    bar(b.fork, {0, 0, 0}, {0, 0, .09}, black, .04);
+    bar(b.fork, {-.02, -.07, .03}, {-.02, .07, .03}, silver, .035);
+    // Steering motor: a drum on the steering axis above the head tube.
+    const double rake = 20 * std::numbers::pi / 180;
+    const Vec3 steer_axis{-std::sin(rake), 0, std::cos(rake)};
+    bar(b.fork, steer_axis * .02, steer_axis * .09, black, .085);
     bar(b.carrier, Vec3::Zero(), b.follower_base, silver, .03);
-    out.push_back({b.carrier, {.12, .16, .10}, {}, charcoal});
+    // Hip-roll motor: a drum on the roll axis at the torso mount.
+    bar(b.carrier, {-.045, 0, 0}, {.045, 0, 0}, black, .11);
     bar(b.lower, Vec3::Zero(), b.lower_tip, silver, .06);
     bar(b.follower, Vec3::Zero(), b.follower_tip, silver, .035);
     bar(b.upper, {-b.parameters.coupler_length, 0, 0}, b.upper_tip, silver,
