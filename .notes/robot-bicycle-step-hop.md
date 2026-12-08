@@ -28,6 +28,11 @@ payload box on a two-link arm.
   to the motor housing at (0, -0.165); rocker drawn as twin plates either
   side of the seat tube. Rerun: airborne 0.577 s, peak clearance 0.440 m,
   peak swingarm 0.220 rad; same jump settings.
+- Frame revised again (2026-12-08): the previous top tube was swung down to
+  become the down tube (head tube to motor housing); the head-to-mount brace
+  now continues from the mount down to the seat-tube top as the top tube;
+  the mount post and the handlebar were removed. Visual-only change, hop
+  result unchanged.
 
 ## Hop tuning
 

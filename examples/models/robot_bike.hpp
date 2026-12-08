@@ -529,17 +529,15 @@ robot_bike_visuals(const RobotBike &b) {
     // swingarm, orange rocker, telescopic fork and a trimmed payload box.
     constexpr unsigned charcoal = 0x2B2F35, silver = 0xC3C9D0,
                        orange = 0xF07A1A, black = 0x1C1E22;
-    // Open front triangle: one top tube from the head tube to the top of
-    // the seat tube. The torso mount stands on a post from the top tube,
-    // braced to the head tube; the shock's lower eye is in the motor housing.
+    // Front triangle: a top tube from the top of the seat tube rises to the
+    // torso linkage mount and on to the head tube; a single down tube runs
+    // from the head tube to the motor housing at the bottom bracket, which
+    // also carries the shock's lower eye.
     const double tube = .04;
-    const double post_x = b.mount.x();
-    const Vec3 post{post_x, 0,
-                    seat.z() + (b.head.z() - seat.z()) * (post_x - seat.x()) /
-                                   (b.head.x() - seat.x())};
+    const Vec3 housing{.02, 0, -.17};
     for (const auto &edge : std::vector<std::pair<Vec3, Vec3>>{
-             {seat, b.head}, {seat, bottom}, {post, b.mount},
-             {b.head, b.mount}}) {
+             {seat, b.mount}, {b.mount, b.head}, {b.head, housing},
+             {seat, bottom}}) {
       bar(b.frame, edge.first, edge.second, charcoal, tube);
     }
     out.push_back({b.frame, {.17, .09, .09}, {{-.06, 0, -.2}}, black});
@@ -574,7 +572,6 @@ robot_bike_visuals(const RobotBike &b) {
     }
     bar(b.fork, {-.02, -.07, .03}, {-.02, .07, .03}, black, .04);
     bar(b.fork, {0, 0, 0}, {0, 0, .09}, black, .04);
-    bar(b.fork, {-.03, -.22, .1}, {-.03, .22, .1}, black, .025);
     bar(b.carrier, Vec3::Zero(), b.follower_base, charcoal, .045);
     out.push_back({b.carrier, {.12, .16, .10}, {}, charcoal});
     bar(b.lower, Vec3::Zero(), b.lower_tip, silver, .06);
