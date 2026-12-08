@@ -124,7 +124,10 @@ with half the default timestep; recording remains at 50 samples per second.
 </p>
 
 `RobotBikeParameters::rear_suspension` replaces the rigid rear triangle with a
-linkage-driven swingarm, adding a second closed loop to the model. Frame
+linkage-driven swingarm, adding a second closed loop to the model. The front
+triangle is open: a single top tube runs from the head tube to the top of the
+seat tube, and the torso mount stands on a post from the top tube, braced to
+the head tube. Frame
 geometry, wheelbase, wheel size and the four-bar torso are unchanged, and the
 suspension parts take their mass from the frame, so the total stays 40.5 kg.
 
@@ -133,12 +136,13 @@ suspension parts take their mass from the frame, so the total stays 40.5 kg.
 | Swingarm pivot / link pin / rear axle | (−0.10, −0.14) / (−0.30, −0.165) / (−0.525, −0.24) m | 0.9 kg |
 | Rocker pivot / link pin / shock eye | (−0.13, −0.02) / (−0.27, 0.02) / (−0.03, 0.045) m | 0.2 kg |
 | Link | swingarm pin to rocker pin | 0.1 kg |
-| Shock mount on the down tube | (0.10, −0.068) m | – |
+| Shock mount in the motor housing | (0.00, −0.165) m | – |
 
 The frame, swingarm, link and rocker form a four-bar loop with one degree of
 freedom. As the axle rises the link turns the rocker, whose front arm
 compresses a coil-over spring-damper (`RobotBike::shock`, 60 kN/m and
-1.5 kN s/m) anchored on the down tube. Its preload is computed from the
+1.5 kN s/m) whose lower eye sits in the motor housing at the bottom bracket.
+The rocker is a pair of plates either side of the seat tube. Its preload is computed from the
 static rear load and the linkage leverage, so the bike settles at
 `rear_sag` (2 cm) of wheel travel. Compliant stops limit the swingarm to
 −0.06…+0.2 rad. `robot_swing_angle` reports the swingarm angle and the rollout

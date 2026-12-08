@@ -54,7 +54,7 @@ struct RobotBike {
   BodyId swingarm = -1, rocker = -1, link = -1;
   Vec3 swing_pivot{-.10, 0, -.14}, swing_link{-.30, 0, -.165};
   Vec3 rocker_pivot{-.13, 0, -.02}, rocker_link{-.27, 0, .02};
-  Vec3 rocker_shock{-.03, 0, .045}, shock_mount{.10, 0, -.068};
+  Vec3 rocker_shock{-.03, 0, .045}, shock_mount{0, 0, -.165};
   LinearSpring shock{};
   double swing_droop = -.06, swing_bump = .2; // Swingarm travel, radians.
 };
@@ -529,17 +529,23 @@ robot_bike_visuals(const RobotBike &b) {
     // swingarm, orange rocker, telescopic fork and a trimmed payload box.
     constexpr unsigned charcoal = 0x2B2F35, silver = 0xC3C9D0,
                        orange = 0xF07A1A, black = 0x1C1E22;
+    // Open front triangle: one top tube from the head tube to the top of
+    // the seat tube. The torso mount stands on a post from the top tube,
+    // braced to the head tube; the shock's lower eye is in the motor housing.
+    const double tube = .04;
+    const double post_x = b.mount.x();
+    const Vec3 post{post_x, 0,
+                    seat.z() + (b.head.z() - seat.z()) * (post_x - seat.x()) /
+                                   (b.head.x() - seat.x())};
     for (const auto &edge : std::vector<std::pair<Vec3, Vec3>>{
-             {seat, b.head}, {bottom, b.head}, {seat, bottom},
-             {bottom, b.mount}, {b.head, b.mount}}) {
-      bar(b.frame, edge.first, edge.second, charcoal, .055);
+             {seat, b.head}, {seat, bottom}, {post, b.mount},
+             {b.head, b.mount}}) {
+      bar(b.frame, edge.first, edge.second, charcoal, tube);
     }
-    bar(b.frame, b.shock_mount + Vec3{0, 0, -.01}, b.shock_mount, charcoal,
-        .04);
-    out.push_back({b.frame, {.13, .09, .08}, {{-.08, 0, -.2}}, black});
+    out.push_back({b.frame, {.17, .09, .09}, {{-.06, 0, -.2}}, black});
     const Vec3 arm = b.rear_axle - b.swing_pivot;
     for (double y : {-.045, .045}) {
-      bar(b.swingarm, {0, y, 0}, arm + Vec3{0, y, 0}, silver, .03);
+      bar(b.swingarm, {0, y, 0}, arm + Vec3{0, y, 0}, silver, .024);
     }
     bar(b.swingarm, {0, -.05, 0}, {0, .05, 0}, silver, .04);
     bar(b.swingarm, {arm.x() * .35, -.05, arm.z() * .35},
@@ -548,9 +554,18 @@ robot_bike_visuals(const RobotBike &b) {
     bar(b.link, Vec3::Zero(), link, silver, .025);
     const Vec3 rl = b.rocker_link - b.rocker_pivot,
                rs = b.rocker_shock - b.rocker_pivot;
-    bar(b.rocker, Vec3::Zero(), rl, orange, .03);
-    bar(b.rocker, Vec3::Zero(), rs, orange, .03);
-    bar(b.rocker, rl, rs, orange, .03);
+    // Twin rocker plates either side of the seat tube, joined by pins at the
+    // pivot, link and shock eyes.
+    for (double y : {-.032, .032}) {
+      const Vec3 side{0, y, 0};
+      bar(b.rocker, side, rl + side, orange, .022);
+      bar(b.rocker, side, rs + side, orange, .022);
+      bar(b.rocker, rl + side, rs + side, orange, .022);
+    }
+    for (const Vec3 &pin : {Vec3::Zero().eval(), rl, rs}) {
+      bar(b.rocker, pin + Vec3{0, -.04, 0}, pin + Vec3{0, .04, 0}, silver,
+          .012);
+    }
     const Vec3 fork = b.front_axle - b.head;
     for (double y : {-.06, .06}) {
       bar(b.fork, {0, y, 0}, fork * .55 + Vec3{0, y, 0}, silver, .03);
@@ -560,7 +575,7 @@ robot_bike_visuals(const RobotBike &b) {
     bar(b.fork, {-.02, -.07, .03}, {-.02, .07, .03}, black, .04);
     bar(b.fork, {0, 0, 0}, {0, 0, .09}, black, .04);
     bar(b.fork, {-.03, -.22, .1}, {-.03, .22, .1}, black, .025);
-    bar(b.carrier, Vec3::Zero(), b.follower_base, charcoal, .055);
+    bar(b.carrier, Vec3::Zero(), b.follower_base, charcoal, .045);
     out.push_back({b.carrier, {.12, .16, .10}, {}, charcoal});
     bar(b.lower, Vec3::Zero(), b.lower_tip, silver, .06);
     bar(b.follower, Vec3::Zero(), b.follower_tip, silver, .035);

@@ -22,6 +22,13 @@ payload box on a two-link arm.
   and corner-tangent plane, fed to the existing compliant tire. Single contact
   per wheel; simultaneous ground + corner contact is not modeled.
 
+- Frame simplified (2026-12-08): single top tube from head tube to seat-tube
+  top, no down tube; torso mount on a post from the top tube braced to the
+  head tube; thinner tubes (4 cm). Shock lower eye moved from the down tube
+  to the motor housing at (0, -0.165); rocker drawn as twin plates either
+  side of the seat tube. Rerun: airborne 0.577 s, peak clearance 0.440 m,
+  peak swingarm 0.220 rad; same jump settings.
+
 ## Hop tuning
 
 Flat-ground hop height (min wheel clearance) with suspension, 2 m/s:
