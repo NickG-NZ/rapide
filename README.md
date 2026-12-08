@@ -14,8 +14,8 @@
 
 ## Overview
 
-**rapide** is a C++20 rigid multibody simulator for robots and mechanical systems.
-Connect bodies with joints—including closed loops—and combine springs, actuators,
+**rapide** is a C++20 multibody simulator for robots and mechanical systems.
+Connect bodies with joints—including closed loop linkages-and combine actuators, springs,
 rigid and compliant contacts to simulate motion.
 
 ### Features
