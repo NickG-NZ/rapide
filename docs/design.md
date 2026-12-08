@@ -1,14 +1,9 @@
 # Simulator design
 
-How the shared model, simulator, and backends fit together. For runnable demos see [examples.md](examples.md); for building see [development.md](development.md).
-
-## Limitations
-
-Joint limits, restitution, continuous collision detection, and autodiff are not
-implemented in the maximal backend. Hard contacts support circular Coulomb
-friction via ADMM with a de Saxce correction, or an explicitly selected convex
-cone approximation. Compliant contacts permit
-penetration and need a timestep appropriate to stiffness and mass.
+How the shared model, simulator, and backends fit together. For runnable demos see
+[examples.md](examples.md); for building see [development.md](development.md); for
+cloth and thin shells see [deformable shells](deformable-shells.md) and
+[their solvers](deformable-solvers.md).
 
 ## Shared simulator and model
 
@@ -22,7 +17,7 @@ simulator as a `std::unique_ptr<SimulationBackend>`.
 `Backend::Maximal` supports joint graphs with loops. `Backend::ABA` rejects loops
 (including multiple attachments back to static ground), supports fixed/revolute/
 prismatic joints, and automatically creates floating roots for unanchored trees.
-Ball joints currently require maximal. ABA compiles its own `TreeData` and
+Ball joints require maximal. ABA compiles its own `TreeData` and
 `JointState`; these are internal numerical representations, not another authored
 model. ABA setup and `set_state` require consistent joint positions/velocities;
 maximal can assemble nearby states by constraint projection.
@@ -54,8 +49,7 @@ body coordinates, and revolute/prismatic axes are frame-local +Z.
 `Simulator::step(dt, forces)` holds those forces constant over the step. Alternatively,
 `set_force_callback` evaluates forces from the current model and state. Helpers in
 `rapide/model/forces.hpp` apply point springs, joint efforts, and scalar joint springs. Revolute
-spring coordinates are wrapped to [-pi, pi]; multi-turn springs need an unwrapped
-coordinate maintained by the caller. `set_joint_effort(id, effort)` and
+spring coordinates are wrapped to [-pi, pi]. `set_joint_effort(id, effort)` and
 `add_joint_spring(id, stiffness, damping, rest)` add persistent scalar actuation
 and springs to `step(dt)`. The explicit `step(dt, forces)` overload uses exactly
 the supplied body forces. In the shared model, `nv` is the size of the packed
@@ -80,17 +74,13 @@ pre-integration velocity solve; `projection_impulses` are separate post-integrat
 joint corrections. With hard contacts, these may also transmit newly detected impacts;
 normal and tangential contact impulses, geometry, and friction residuals are in
 `contact` and `contact_projection`. Redundant constraints can have nonunique
-reactions even when motion is unique. Residual tolerances are per component; angular residuals are in radians.
+reactions. Residual tolerances are per component; angular residuals are in radians.
 
 ABA eliminates joint constraints in coordinates and does not report projection
 impulses or row diagnostics.
 
-The maximal orientation residual uses a principal rotation logarithm, with a chart boundary
-at pi. Position projection is a local assembly method: supply a reasonable initial
-configuration. Singular linkage positions and inconsistent constraints can fail
-assembly. Explicit force integration and projection are first order; projection is
-not energy-preserving. Dense matrices prioritize small-mechanism correctness over
-large-scene throughput, and workspaces currently allocate during solves.
+The maximal orientation residual uses a principal rotation logarithm. Position
+projection is a local assembly method: supply a reasonable initial configuration.
 
 ### Optional Baumgarte stabilization
 
@@ -121,11 +111,9 @@ bias = (max(g - position_tolerance, 0)
 
 Normal complementarity uses `J_normal * v_next + bias`. Penetration recovery is
 relaxed, but positive gaps keep their full closing-velocity allowance. Friction
-uses the existing Coulomb or convex-cone velocity solver and adds no tangential
-position bias. Recovery velocities can inject energy, especially with large
-factors or deep penetration; this method does not guarantee exact closure or
-nonpenetration after each step. Contacts first encountered after integration are
-handled on the next step, so collision margins and timestep still matter.
+uses the Coulomb or convex-cone velocity solver and adds no tangential position
+bias. Contacts first encountered after integration are handled on the next step,
+so choose collision margins and the timestep together.
 
 A Baumgarte timestep performs one coupled velocity solve and integrates once.
 It skips position projection, backtracking, post-integration impact solving, and
@@ -146,11 +134,8 @@ The hard-row bias follows Kamino's `_constraint_recovery_parameters`,
 `_build_free_velocity_bias_joint_kinematics`, and `_build_free_velocity_bias_contacts`
 in [dual.py at Newton commit 4430544](https://github.com/newton-physics/newton/blob/4430544f8a334879c1e601f16d57ffceda64bc8b/newton/_src/solvers/kamino/_src/dynamics/dual.py).
 Its [configuration](https://github.com/newton-physics/newton/blob/4430544f8a334879c1e601f16d57ffceda64bc8b/newton/_src/solvers/kamino/config.py)
-also defaults the joint and contact fractions to `0.01`. Rapide uses its existing
-position tolerance for the contact dead zone. Kamino additionally supports
-recovery times, speed caps, and compliant rows; those extensions are not included
-here. Removing repeated projection solves simplifies the timestep, but Rapide's
-velocity solve still uses dense CPU matrices and factorization.
+also defaults the joint and contact fractions to `0.01`. Rapide uses its position
+tolerance for the contact dead zone.
 
 ### Joints
 
@@ -178,9 +163,8 @@ concurrent queries; separate worlds can be used for independent simulations.
 Contacts contain body/collider IDs, authored-local witness points, a world midpoint,
 an A-to-B world normal, and a signed gap (negative penetration). Coal 3.0.4 is the
 tested API. `add_compliant_forces` adds equal-and-opposite penalty forces at the
-contact midpoint with regularized sliding friction. It does not provide static
-sticking or a persistent multi-point manifold. Stiffness/damping are per contact.
-The existing specialized tire model remains in the ABA motorcycle example.
+contact midpoint with regularized sliding friction. Stiffness/damping are per
+contact.
 
 ### Hard contact and friction
 
@@ -204,31 +188,86 @@ Installing a callback and assigning state also assemble contact constraints.
 
 `ContactReport::impulses` contains normal impulses; `tangent_impulses` contains
 world-space tangential impulses on body B, and `friction_error` measures the
-selected friction law's residual. There are no separate static/dynamic coefficients,
-material mixing rules, or rolling/torsional friction rows. Tangential impulses at
-separated contact points can nevertheless resist spin.
+selected friction law's residual.
 
-Contact is discrete: near contacts use a gap/time-step velocity allowance, but fast
-objects can still tunnel through thin geometry. Restitution is not implemented. Do not apply penalty forces and hard constraints to the same contact.
-Tire spring-damper forces remain a separate, intentionally compliant model.
+Near contacts use a gap/time-step velocity allowance. Do not apply penalty forces
+and hard constraints to the same contact; tire spring-damper forces are a separate,
+intentionally compliant model.
 
 Hard-contact queries build analytic manifolds for boxes and cylinders against
 infinite halfspaces or two-sided planes. Boxes supply vertices within the margin
 (normally four for a resting face); cylinders supply the two side-contact endpoints
 or an eight-point rim for a nearly flat end cap. Every point retains its own signed
 gap and normal constraint. An exact lowest rim point is also included for a tilted
-cap when it differs from the samples. The cap's finite polygon approximates the
-continuous support disk, so tipping very near its circular boundary is approximate.
-Transforms, authored COM offsets, and either collider ordering are supported.
+cap when it differs from the samples. Transforms, authored COM offsets, and either
+collider ordering are supported.
 
 Other pairs (including box-box and convex meshes), and shapes with swept-sphere
-inflation, retain Coal's ordinary contact output. There is no persistent manifold
-matching or warm start. `World::contacts` continues returning the raw Coal
+inflation, use Coal's contact output. `World::contacts` returns the raw Coal
 contacts for the penalty-force path, preserving its per-contact stiffness.
 
 See the [hard-contact derivation](../rapide/maximal/README.md#8-hard-contact)
 and [Coulomb friction formulation](../rapide/maximal/README.md#circular-coulomb-friction-and-the-convex-alternative)
 for equations, diagnostics, defaults, and usage examples.
+
+## GPU backend
+
+`rapide/gpu/` steps many independent worlds of one model in parallel; the
+[batched GPU API](development.md#batched-gpu-api) covers usage. Each world's
+joint and contact solve runs on the device, and only a scalar failure flag is
+read back per step.
+
+### Joint solve
+
+Each step predicts velocities and assembles joint errors and Jacobians on the
+GPU, then forms `W = J M^-1 J^T`. Diagonal scaling gives `A = S W S`, where
+`S[i] = 1/sqrt(W[i,i])` for positive diagonal entries. The right-hand side is
+`b = -J v_predicted - baumgarte_factor * phi / dt`.
+
+The solver uses cuSOLVER's batched Jacobi symmetric eigendecomposition in double
+precision. Eigenvalues above `rank_threshold * largest_eigenvalue` are retained;
+the remaining modes are dropped when computing `p = S A^+ S b`. This handles
+redundant rows without adding compliance. Every solve must satisfy the original unscaled equation
+`max(abs(W p - b)) <= velocity_tolerance`, including discarded modes. A failed
+eigendecomposition or incompatible equality rejects the whole batch step.
+
+Corrected velocities `v_predicted + M^-1 J^T p` drive semi-implicit integration
+and angular-velocity transport. Baumgarte stabilization corrects position drift
+at the velocity level instead of projecting positions. Start batches from
+assembled poses and compatible velocities, or use the CPU maximal backend to
+assemble them before upload. Attachment offsets, COM conventions, rotating prismatic axes, and the
+principal-log orientation chart match the CPU implementation.
+
+The eigendecomposition uses cuSOLVER's
+[`cusolverDnDsyevjBatched`](https://docs.nvidia.com/cuda/archive/12.8.1/cusolver/index.html).
+Row and matrix assembly and body updates are parallel kernels. Impulse
+reconstruction and residual checks run either one thread or one warp per world;
+the warp variant spreads rows and spectral coefficients over 32 lanes and
+combines them with warp shuffles and votes, without cross-warp synchronization.
+
+### Contact solve
+
+`step_with_contacts` assembles joint rows and contact rows (normal rows only
+when every contact in the world is frictionless, otherwise a normal and two
+tangents per contact) into a dense Delassus matrix per world and solves them
+together with scaled ADMM, using one CUDA block per world. Joint multipliers are
+free; contact impulses are projected onto the Coulomb cone, or onto its convex
+relaxation when `ContactFrictionModel::ConvexCone` is selected. The quadratic step factors
+the ADMM-shifted matrix with a cooperative Cholesky, which is positive definite
+even with redundant constraints. Joint rows use the same Baumgarte bias as the
+joint-only step; contacts use the dead-zone normal bias described under
+[Optional Baumgarte stabilization](#optional-baumgarte-stabilization). Contact
+geometry comes from caller-supplied device buffers, so any GPU collision pipeline
+can feed it.
+
+## Deformable shells
+
+`rapide/deformable/` simulates cloth and thin shells as triangle meshes with
+implicit Euler posed as energy minimization, membrane and bending elasticity and
+intersection-free IPC self-contact. It is independent of the rigid-body model and
+simulator. See [Cloth and thin shells](deformable-shells.md) for the model and
+[Solving the timestep](deformable-solvers.md) for the direct and multigrid
+solvers.
 
 ## Architecture
 
@@ -241,70 +280,40 @@ ABA retains scalar-templated spatial algebra internally. Its tree frames can dif
 from authored body frames: setup rotates/translates inertia and converts initial
 states, and each step converts results back to COM body state. External wrenches
 are shifted from COM torque to world-origin torque before the spatial ABA call.
-The public simulator uses doubles; exposing autodiff through the facade is not
-implemented.
+The public simulator uses doubles.
 
 ### Module map
 
 ```
 rapide/
-├── math/
-│   ├── linalg.hpp       Shared Vec3/Mat3 aliases and scalar-generic skew matrix
-│   ├── rotation.hpp     Quaternion increments/logarithms and SO(3) Jacobian
-│   ├── pose.hpp         Shared quaternion Pose and validation
-│   ├── se3.hpp          SE3<S>: (R,p) rigid transform + spatial actions
-│   └── spatial.hpp      Twist<S>, Wrench<S>, SpatialInertia<S>
-├── model/
-│   ├── model.hpp        Shared Model and ModelBuilder
-│   ├── state.hpp        COM body poses and velocities
-│   ├── body.hpp         Mass, COM, inertia, and body-state layout
-│   ├── joint.hpp        Physical Joint and coordinate representations
-│   └── forces.hpp       Common forces, springs, and joint efforts
-├── backend.hpp          SimulationBackend, Backend selection, options/reports
-├── simulator.hpp        Shared simulator and force/effort callbacks
-├── aba/
-│   ├── backend.hpp      Graph validation, tree compilation, state conversion
-│   ├── tree_data.hpp    Internal TreeData, JointState, and spatial inertia
-│   ├── dynamics.hpp     ABA forward_dynamics()
-│   ├── kinematics.hpp   Tree forward_kinematics()
-│   └── configuration.hpp  Packed coordinate integration adapter
-├── integration/
-│   ├── configuration.hpp  Linear and quaternion updates
-│   ├── joint_configuration.hpp  Joint configuration updates
-│   └── euler.hpp        Shared Euler schemes
-├── maximal/
-│   ├── backend.hpp      Coupled joint and hard-contact solver
-│   ├── admm.hpp         Contact impulse and friction-cone solve
-│   ├── contact.hpp      Contact constraint assembly
-│   ├── constraints.hpp  JointConstraints and Jacobian assembly
-│   └── state.hpp        Body velocity packing and retraction
+├── math/                 Vec3/Mat3 aliases, rotations, poses, SE3, spatial algebra
+├── model/                Shared Model/ModelBuilder, body state, joints, forces
+├── backend.hpp           SimulationBackend, Backend selection, options/reports
+├── simulator.hpp         Shared simulator and force/effort callbacks
+├── aba/                  Tree compilation, ABA forward dynamics and kinematics
+├── maximal/              Coupled joint and hard-contact solver (ADMM, constraints)
+├── integration/          Linear, quaternion and joint configuration updates
 ├── contact/
-│   ├── hard_contact.hpp    Contact geometry, coefficients, and reports
-│   ├── compliant_tire.hpp  World-space tire contact for either backend
-│   ├── loop_tire.hpp       Deformable cross-section loop tire
-│   └── tire.hpp         Spatial-wrench tire model used by motorcycle example
-└── visualization/
-    └── recording.hpp    Shared body-state recording export
+│   ├── hard_contact.hpp           Contact geometry, coefficients and reports
+│   ├── compliant_tire.hpp         World-space tire contact for either backend
+│   ├── loop_tire.hpp              Deformable cross-section loop tire
+│   ├── implicit_loop_friction.hpp Implicit friction for the loop tire
+│   └── tire.hpp                   Spatial-wrench tire model (motorcycle example)
+├── collision/
+│   ├── coal.hpp           Coal-backed collision World and contact queries
+│   ├── plane_manifold.hpp Analytic box/cylinder manifolds against planes
+│   └── loop_terrain.hpp   Loop-tire contact against Coal terrain
+├── gpu/                  CUDA batch simulator, joint and contact kernels
+├── deformable/           Cloth and thin shells: elements, assembly, contact,
+│                         multigrid, simulator
+└── visualization/        Shared body-state recording export
 ```
 
-
-```
-examples/
-├── bike_rollout.cpp       Two-wheel bike with rocker suspension
-├── four_bar_rollout.cpp   Closed-loop parallelogram linkage
-├── motorcycle_rollout.cpp ABA motorcycle with spatial-wrench tires
-├── wheel_rollout.cpp      Single deforming tire drop-and-roll
-└── models/
-    ├── arm.hpp
-    ├── bike.hpp
-    ├── four_bar.hpp
-    ├── motorcycle.hpp
-    └── planar_wheel.hpp
-
-test/                      Catch2 unit tests (one file per module)
-tools/viewer/              Meshcat playback of recorded rollouts
-.notes/collision/     Coal vs. Bullet collision benchmark
-```
+Runnable programs are in `examples/` (described in [examples.md](examples.md)),
+with shared models in `examples/models/` and the Newton GPU contact bridge in
+`examples/newton_contacts/`. Tests are in `test/` (Catch2, one file per module),
+Meshcat playback and cloth rendering in `tools/viewer/`, the CUDA Modal runner in
+`tools/modal_cuda.py`, and documentation figure scripts in `tools/docs/`.
 
 ### Internal ABA tree convention
 
@@ -353,7 +362,10 @@ Gravity is handled by the simulator.
 ## Collision backend
 
 [Coal](https://github.com/coal-library/coal) supplies CPU broad-phase acceleration
-and primitive/convex geometry queries through `rapide_collision`. Rapide owns
+and primitive/convex geometry queries through `rapide_collision`. On the GPU,
+[Newton](https://github.com/newton-physics/newton) convex and mesh queries read
+the batch poses and write contacts straight into the contact solve
+(`examples/newton_contacts/`). Rapide owns
 shapes, self-collision filtering, contact conventions, and contact response.
 Rigid geometry can use hard contacts with Coulomb friction or compliant penalty
 forces. Specialized tire models compute their own compliant contact response.
@@ -361,29 +373,3 @@ forces. Specialized tire models compute their own compliant contact response.
 The [collision experiment](../.notes/collision/README.txt) compares Coal and
 Bullet using Panda and A1 collision models, analytic contact checks, and scenes
 with up to 704 shapes. See the [results and decision](../.notes/collision/REPORT.txt).
-
-## Performance characteristics
-
-The maximal backend uses dense constraint matrices and allocates workspace during
-solves. Its cost depends on body and constraint counts, contact manifold size, and
-the iterations needed for contact convergence and pose projection. Jacobians and
-numerical rank can change with configuration; contact counts can change each step.
-The implementation is intended for small mechanisms and does not provide a
-bounded step-time or allocation-free execution guarantee.
-
-## Collision validation
-
-The manifold tests include a T-shaped rigid body assembled from two or four adjacent
-rectangular prisms, using summed mass and COM inertia. They check eccentric static
-loading, duplicate seam contacts, an angled drop, and all prism vertices against
-the ground. The resting patches have 8 or 16 normal rows with rank three. A separate test
-collides three dynamic boxes without any environment collider and checks momentum,
-energy, and separation. Box-box contacts still use Coal's ordinary output.
-
-Position correction preserves each body's linear and total angular momentum,
-including compensation for orbital momentum when translating the COM. Rotational
-integration still introduces some error in the angled T drop. See
-[the angular-momentum investigation](../.notes/yaw-drift.md) for measurements and the
-correction policy. Frictionless contacts do not damp yaw;
-frictional contacts can resist it through tangential impulses. These regression
-tests do not establish full Push-T validation with a moving pusher.

@@ -56,7 +56,7 @@ it is not solely arithmetic time. Stage timings use a separate instrumented
 pass, while total throughput comes from uninstrumented runs. Fixed trial order,
 cloud scheduling, and differing CPU hosts limit cross-run comparisons.
 
-See [PCG options](../../docs/development.md#optional-pcg-joint-solver) and
+See [PCG options](../gpu-pcg.md) and
 [benchmark methodology](../../docs/development.md#gpu-joint-benchmark). The existing
 `--benchmark` Modal command now includes both PCG modes. Raw data:
 [L4 CSV](gpu-pcg-l4.csv), [A100 CSV](gpu-pcg-a100.csv), and

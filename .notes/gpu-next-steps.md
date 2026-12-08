@@ -29,3 +29,33 @@ public product documentation.
   up to 4096 worlds on L4. ADMM/integration dominates; profile its kernels, then
   evaluate warm starts and manifold reduction before changing the linear solver.
 - Revisit the row limit and dense matrix storage as larger models are added.
+
+## Limitations moved from the public docs (2026-12-08)
+
+Removed from `docs/development.md` because they describe implementation status:
+
+- The dense joint solve has a 32 scalar row limit per world, for bounded
+  per-world reconstruction storage (a backend limit, not a cuSOLVER limit).
+  Matrix storage scales quadratically with rows and linearly with worlds;
+  eigen workspaces are still allocated when PCG is selected.
+- The single-world `CudaBackend` adapter rejects hard-contact callbacks; GPU
+  contacts are only available through `BatchSimulator::step_with_contacts`
+  with caller-supplied device contact buffers (see [GPU ADMM](gpu-admm.md)).
+  GPU collision detection exists only as the Newton prototype in
+  `examples/newton_contacts/`.
+- Calls synchronize the instance's CUDA stream; the interface is not
+  asynchronous and does not capture CUDA graphs. A device fault may require
+  recreating the batch. Instances are not safe for concurrent calls.
+- The adapter uploads loads and downloads state every step, requires Baumgarte
+  mode for joint models, and computes final pose/velocity diagnostics on the
+  CPU. There is no post-step position projection on the GPU.
+- The GPU rank cutoff is spectral, unlike the CPU rank-revealing QR
+  threshold, so rank decisions can differ near a singularity.
+- The PCG option is documented in [GPU PCG joint solver](gpu-pcg.md).
+- The Modal image builds with Coal disabled because the CUDA tests do not use
+  the CPU collision pipeline.
+- Benchmark caveats: the CPU backend computes full per-step pose/velocity
+  diagnostics while the GPU batch path does not, so the benchmark compares the
+  available APIs rather than identical kernels. CUDA-event stage timings can
+  include stream idle time and instrumentation overhead, so they do not sum
+  exactly to wall time. CPU hardware and cloud scheduling vary between runs.
