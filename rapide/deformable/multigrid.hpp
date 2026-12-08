@@ -33,6 +33,79 @@ struct MultigridOptions {
   int rebuild_cg_iterations = 20;
 };
 
+/** C = A B for compressed-column matrices whose sparsity patterns stay
+ *  fixed: the symbolic product runs once (and again only if A's pattern
+ *  changes); each numeric product rewrites C's preallocated values column
+ *  by column with a dense accumulator, the reuse pattern of GPU SpGEMM
+ *  libraries. */
+class CachedProduct {
+public:
+  using Sparse = Eigen::SparseMatrix<double>;
+
+  /** Whether the last compute redid the symbolic product. */
+  bool pattern_changed() const { return pattern_changed_; }
+
+  const Sparse &compute(const Sparse &a, const Sparse &b) {
+    if (!a.isCompressed() || !b.isCompressed()) {
+      throw std::invalid_argument("CachedProduct needs compressed matrices");
+    }
+    pattern_changed_ = !matches(a, b);
+    if (pattern_changed_) {
+      // Symbolic product on all-ones copies, so no cancellation can drop
+      // a structural entry.
+      Sparse ones_a = a, ones_b = b;
+      std::fill_n(ones_a.valuePtr(), ones_a.nonZeros(), 1.);
+      std::fill_n(ones_b.valuePtr(), ones_b.nonZeros(), 1.);
+      c_ = ones_a * ones_b;
+      c_.makeCompressed();
+      a_outer_.assign(a.outerIndexPtr(), a.outerIndexPtr() + a.outerSize() + 1);
+      a_inner_.assign(a.innerIndexPtr(), a.innerIndexPtr() + a.nonZeros());
+      b_outer_.assign(b.outerIndexPtr(), b.outerIndexPtr() + b.outerSize() + 1);
+      b_inner_.assign(b.innerIndexPtr(), b.innerIndexPtr() + b.nonZeros());
+      accumulator_.assign(a.rows(), 0.);
+    }
+    const int *ao = a.outerIndexPtr(), *ai = a.innerIndexPtr();
+    const double *av = a.valuePtr();
+    const int *bo = b.outerIndexPtr(), *bi = b.innerIndexPtr();
+    const double *bv = b.valuePtr();
+    const int *co = c_.outerIndexPtr(), *ci = c_.innerIndexPtr();
+    double *cv = c_.valuePtr();
+    double *acc = accumulator_.data();
+    for (int j = 0; j < c_.cols(); ++j) {
+      for (int q = bo[j]; q < bo[j + 1]; ++q) {
+        const int k = bi[q];
+        const double scale = bv[q];
+        for (int p = ao[k]; p < ao[k + 1]; ++p) {
+          acc[ai[p]] += av[p] * scale;
+        }
+      }
+      for (int q = co[j]; q < co[j + 1]; ++q) {
+        cv[q] = acc[ci[q]];
+        acc[ci[q]] = 0;
+      }
+    }
+    return c_;
+  }
+
+private:
+  static bool same(const std::vector<int> &v, const int *p, long n) {
+    return static_cast<long>(v.size()) == n && std::equal(v.begin(), v.end(), p);
+  }
+  bool matches(const Sparse &a, const Sparse &b) const {
+    return a.isCompressed() && b.isCompressed() && c_.rows() == a.rows() &&
+           c_.cols() == b.cols() &&
+           same(a_outer_, a.outerIndexPtr(), a.outerSize() + 1) &&
+           same(a_inner_, a.innerIndexPtr(), a.nonZeros()) &&
+           same(b_outer_, b.outerIndexPtr(), b.outerSize() + 1) &&
+           same(b_inner_, b.innerIndexPtr(), b.nonZeros());
+  }
+
+  Sparse c_;
+  bool pattern_changed_ = false;
+  std::vector<int> a_outer_, a_inner_, b_outer_, b_inner_;
+  std::vector<double> accumulator_;
+};
+
 /** Smoothed-aggregation algebraic multigrid (Vanek et al. 1996; for cloth,
  *  Tamstorf et al. 2015) for a symmetric positive definite matrix over the
  *  3D positions of mesh vertices. Coarse unknowns per aggregate span the
@@ -190,6 +263,7 @@ public:
       throw std::invalid_argument("Multigrid update before a matching build");
     }
     levels_.front().a = a;
+    levels_.front().a.makeCompressed();
     for (size_t l = 0; l < levels_.size(); ++l) {
       Level &level = levels_[l];
       level.inverse = block_inverses(level.a, level.offsets);
@@ -198,7 +272,20 @@ public:
         level.patch_factors.emplace_back(submatrix(level.a, dofs));
       }
       if (l + 1 < levels_.size()) {
-        levels_[l + 1].a = galerkin(level, level.a);
+        // Coarse operator P^T (A P) through cached products, symmetrized
+        // against rounding.
+        const Sparse &ap = level.ap.compute(level.a, level.p);
+        Sparse &coarse = levels_[l + 1].a;
+        coarse = level.ptap.compute(level.pt, ap);
+        if (level.ptap.pattern_changed() || level.ap.pattern_changed()) {
+          level.transpose = transpose_map(coarse);
+        }
+        const Eigen::VectorXd values =
+            Eigen::Map<const Eigen::VectorXd>(coarse.valuePtr(),
+                                              coarse.nonZeros());
+        for (long k = 0; k < coarse.nonZeros(); ++k) {
+          coarse.valuePtr()[k] = .5 * (values(k) + values(level.transpose[k]));
+        }
       }
     }
     coarse_.compute(Eigen::MatrixXd(levels_.back().a));
@@ -220,7 +307,29 @@ private:
     std::vector<std::vector<int>> patch_dofs;
     std::vector<Eigen::LLT<Eigen::MatrixXd>> patch_factors;
     std::vector<std::vector<int>> patch_colors;
+    CachedProduct ap, ptap;
+    /** Index of each coarse nonzero's transposed entry. */
+    std::vector<long> transpose;
   };
+
+  /** For a structurally symmetric compressed matrix, the value index of
+   *  each entry's transpose. */
+  static std::vector<long> transpose_map(const Sparse &a) {
+    std::vector<long> map(a.nonZeros());
+    for (int j = 0; j < a.outerSize(); ++j) {
+      for (int k = a.outerIndexPtr()[j]; k < a.outerIndexPtr()[j + 1]; ++k) {
+        const int i = a.innerIndexPtr()[k];
+        const int *begin = a.innerIndexPtr() + a.outerIndexPtr()[i];
+        const int *end = a.innerIndexPtr() + a.outerIndexPtr()[i + 1];
+        const int *found = std::lower_bound(begin, end, j);
+        if (found == end || *found != j) {
+          throw std::logic_error("Coarse matrix is not structurally symmetric");
+        }
+        map[k] = found - a.innerIndexPtr();
+      }
+    }
+    return map;
+  }
 
   static std::vector<Eigen::MatrixXd>
   block_inverses(const Sparse &a, const std::vector<int> &offsets) {

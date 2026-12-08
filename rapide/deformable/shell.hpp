@@ -263,31 +263,43 @@ public:
     }
   }
 
-  /** Triplets of the projected minus the exact elastic Hessian: nonzero
-   *  only for triangles whose membrane block is indefinite, since bending
-   *  is Gauss-Newton (PSD) in both. Adding them to the exact Hessian gives
-   *  `hessian_triplets(x, out, true)` without assembling the hinges twice. */
-  void projection_correction_triplets(
-      const Eigen::Matrix3Xd &x,
-      std::vector<Eigen::Triplet<double>> &out) const {
+  /** Element Hessians into per-element slots, independent per element (one
+   *  GPU thread each): triangle t's 9x9 membrane block (column-major) at
+   *  `triangle_exact`/`triangle_projected` + 81 t, a PSD version in the
+   *  latter (nearest PSD matrix, or with `clamp_compression` the cheaper
+   *  compression-clamped Hessian, see membrane_hessian); hinge e's 12x12
+   *  Gauss-Newton block at `hinge` + 144 e. Null outputs are skipped. */
+  void element_hessians(const Eigen::Matrix3Xd &x, double *triangle_exact,
+                        double *triangle_projected, double *hinge,
+                        bool clamp_compression = false) const {
     check(x);
-    for (size_t t = 0; t < triangles_.size(); ++t) {
-      const auto &v = triangles_[t];
-      const Mat9 h = membrane_hessian(membrane_, triangle_rest_[t],
-                                      x.col(v[0]), x.col(v[1]), x.col(v[2]));
-      const Mat9 d = project_psd<9>(h) - h;
-      if (d.cwiseAbs().maxCoeff() <= 1e-14 * h.cwiseAbs().maxCoeff()) {
-        continue;
-      }
-      for (int a = 0; a < 3; ++a) {
-        for (int b = 0; b < 3; ++b) {
-          for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < 3; ++j) {
-              out.emplace_back(3 * v[a] + i, 3 * v[b] + j,
-                               d(3 * a + i, 3 * b + j));
-            }
-          }
+    if (triangle_exact || triangle_projected) {
+      for (size_t t = 0; t < triangles_.size(); ++t) {
+        const auto &v = triangles_[t];
+        const Mat9 h =
+            triangle_exact || !clamp_compression
+                ? membrane_hessian(membrane_, triangle_rest_[t], x.col(v[0]),
+                                   x.col(v[1]), x.col(v[2]))
+                : Mat9::Zero();
+        if (triangle_exact) {
+          Eigen::Map<Mat9>(triangle_exact + 81 * t) = h;
         }
+        if (triangle_projected) {
+          Eigen::Map<Mat9>(triangle_projected + 81 * t) =
+              clamp_compression
+                  ? membrane_hessian(membrane_, triangle_rest_[t],
+                                     x.col(v[0]), x.col(v[1]), x.col(v[2]),
+                                     true)
+                  : project_psd<9>(h);
+        }
+      }
+    }
+    if (hinge) {
+      for (size_t e = 0; e < hinges_.size(); ++e) {
+        const auto &v = hinges_[e];
+        Eigen::Map<Mat12>(hinge + 144 * e) =
+            hinge_hessian(hinge_rest_[e], x.col(v[0]), x.col(v[1]),
+                          x.col(v[2]), x.col(v[3]));
       }
     }
   }

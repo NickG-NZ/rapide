@@ -55,6 +55,31 @@ TEST_CASE("Equilateral sheets have unit-ratio edges and consistent normals") {
   REQUIRE_NOTHROW(hinge_stencils(mesh));
 }
 
+TEST_CASE("Compression-clamped membrane Hessian is PSD and exact in tension") {
+  const StVKMembrane membrane{1.3, .7};
+  const Vec3 r0{0, 0, 0}, r1{1, .1, 0}, r2{.3, .9, 0};
+  const auto rest = triangle_rest(r0, r1, r2);
+  const auto hessians = [&](double scale_x, double scale_y) {
+    const auto map = [&](const Vec3 &r) {
+      return Vec3{scale_x * r.x(), scale_y * r.y(), .1 * r.x() * r.y()};
+    };
+    const Vec3 x0 = map(r0), x1 = map(r1), x2 = map(r2);
+    return std::pair{membrane_hessian(membrane, rest, x0, x1, x2),
+                     membrane_hessian(membrane, rest, x0, x1, x2, true)};
+  };
+  // Stretched both ways: positive stresses, nothing to clamp.
+  const auto [tension, tension_clamped] = hessians(1.2, 1.1);
+  REQUIRE((tension - tension_clamped).norm() < 1e-12 * tension.norm());
+  // Compressed one way: the exact Hessian is indefinite, the clamped one
+  // is not.
+  for (const auto &[sx, sy] : {std::pair{.7, 1.1}, std::pair{.6, .8}}) {
+    const auto [exact, clamped] = hessians(sx, sy);
+    const Eigen::SelfAdjointEigenSolver<Mat9> e(exact), c(clamped);
+    REQUIRE(e.eigenvalues().minCoeff() < -1e-6);
+    REQUIRE(c.eigenvalues().minCoeff() > -1e-12 * c.eigenvalues().maxCoeff());
+  }
+}
+
 TEST_CASE("Element gradients and Hessians match finite differences") {
   const StVKMembrane membrane{1.3, .7};
   const Vec3 r0{0, 0, 0}, r1{1, .1, 0}, r2{.3, .9, 0};
@@ -361,7 +386,7 @@ TEST_CASE("Multigrid V-cycle is symmetric positive definite") {
   }
 }
 
-TEST_CASE("Projection correction turns the exact Hessian into the projected one") {
+TEST_CASE("Preallocated assembly matches triplet assembly") {
   const auto mesh = equilateral_sheet(.3, .3, .05);
   const Shell shell(mesh, cloth());
   // Compressed and bent, so some membrane blocks are indefinite.
@@ -369,22 +394,45 @@ TEST_CASE("Projection correction turns the exact Hessian into the projected one"
   for (int i = 0; i < x.cols(); ++i) {
     x(2, i) = .03 * std::sin(9 * x(0, i)) * std::cos(6 * x(1, i));
   }
-  const int n = 3 * shell.vertex_count();
-  const auto assemble = [&](auto &&add) {
-    std::vector<Eigen::Triplet<double>> triplets;
-    add(triplets);
-    Eigen::SparseMatrix<double> m(n, n);
-    m.setFromTriplets(triplets.begin(), triplets.end());
-    return Eigen::MatrixXd(m);
-  };
-  const auto exact = assemble([&](auto &t) { shell.hessian_triplets(x, t, false); });
-  const auto projected =
-      assemble([&](auto &t) { shell.hessian_triplets(x, t, true); });
-  const auto correction = assemble(
-      [&](auto &t) { shell.projection_correction_triplets(x, t); });
-  REQUIRE(correction.cwiseAbs().maxCoeff() > 0);
-  REQUIRE((exact + correction - projected).cwiseAbs().maxCoeff() <
-          1e-9 * projected.cwiseAbs().maxCoeff());
+  // Pin two vertices so the free-dof reduction is exercised.
+  std::vector<int> dof(shell.vertex_count());
+  int free = 0;
+  for (int i = 0; i < shell.vertex_count(); ++i) {
+    dof[i] = i == 0 || i == 7 ? -1 : free++;
+  }
+  const double inertia = 3600;
+  HessianAssembler assembler(shell, dof, free);
+  // A first fill at another state must be fully overwritten.
+  assembler.assemble(shell, mesh.vertices, inertia, true, true);
+  assembler.assemble(shell, x, inertia, true, true);
+  for (bool project : {false, true}) {
+    std::vector<Eigen::Triplet<double>> full, reduced;
+    shell.hessian_triplets(x, full, project);
+    for (const auto &t : full) {
+      const int a = dof[t.row() / 3], b = dof[t.col() / 3];
+      if (a >= 0 && b >= 0) {
+        reduced.emplace_back(3 * a + t.row() % 3, 3 * b + t.col() % 3,
+                             t.value());
+      }
+    }
+    for (int i = 0; i < shell.vertex_count(); ++i) {
+      for (int k = 0; k < 3 && dof[i] >= 0; ++k) {
+        reduced.emplace_back(3 * dof[i] + k, 3 * dof[i] + k,
+                             inertia * shell.masses()(i));
+      }
+    }
+    Eigen::SparseMatrix<double> reference(3 * free, 3 * free);
+    reference.setFromTriplets(reduced.begin(), reduced.end());
+    const Eigen::MatrixXd expected(reference);
+    const Eigen::MatrixXd actual(project ? assembler.projected()
+                                         : assembler.exact());
+    REQUIRE((expected - actual).cwiseAbs().maxCoeff() <
+            1e-10 * expected.cwiseAbs().maxCoeff());
+  }
+  REQUIRE((Eigen::MatrixXd(assembler.exact()) -
+           Eigen::MatrixXd(assembler.projected()))
+              .cwiseAbs()
+              .maxCoeff() > 0);
 }
 
 TEST_CASE("Multigrid refresh with kept prolongators") {

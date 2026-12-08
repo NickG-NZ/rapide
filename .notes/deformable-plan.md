@@ -305,6 +305,41 @@ Implemented both remedies for the slow convergence above.
   Galerkin products with a cached symbolic structure; both also map
   directly to GPU kernels.
 
+### Preallocated, GPU-shaped assembly (2026-12-08)
+
+- `rapide/deformable/assembly.hpp` `HessianAssembler`: the free-vertex
+  Hessian pattern (CSC), per-element value slots and per-nonzero slot lists
+  are built once per pin set. Each Newton iteration runs an element pass
+  (`Shell::element_hessians`, each element writes only its own slots) and a
+  gather pass (each nonzero sums its slots plus inertia): no triplets, no
+  sort, no allocation, no atomics. Exact and projected Hessians share the
+  pattern; contact pairs stay a separate per-iteration matrix added on top.
+  Used by every Newton variant (direct, CG, multigrid).
+- `CachedProduct` (multigrid.hpp): A P and P^T (A P) with the symbolic
+  product done once (redone only if A's pattern changes, e.g. contact),
+  numeric pass per column with a dense accumulator; coarse matrices are
+  symmetrized through a cached transpose map.
+- The multigrid input matrix uses a compression-clamped membrane Hessian
+  (clamp the 2x2 second PK stress to PSD; exact in tension, PSD by
+  construction) instead of a 9x9 eigendecomposition per triangle. The
+  direct-Newton fallback keeps nearest-PSD projection (documented results).
+- 10 steps, same setup as above (`results2`):
+
+  | 10 steps | 1927 verts | 7533 verts | 7533 before |
+  |---|---|---|---|
+  | direct LDLT | 14.6 s | 232 s | 237 s |
+  | block Jacobi CG | 9.8 s | 47 s | 69 s |
+  | MG reuse | 10.4 s | **36.5 s** | 49 s |
+  | MG rebuild every iteration | 21.3 s | 77 s | 74 s |
+  | MG + patches reuse | 12.3 s | 55 s | 76 s |
+
+  Per Newton iteration at 7533 verts, MG reuse: 329 ms (was 441; 6.3x
+  less than direct). Full builds still use Eigen's products and per-level
+  QR, so rebuild-every-iteration did not improve. Remaining cost is spread
+  over element Hessians, the multigrid refresh (block inverses, coarse
+  LDLT, products) and CG (~15 V-cycles); next gains come from threading or
+  the GPU, not from more CPU restructuring.
+
 ### Next steps
 
 1. Contact friction (smoothed Coulomb, lagged), the edge-edge mollifier,

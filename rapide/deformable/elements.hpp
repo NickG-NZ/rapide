@@ -119,16 +119,40 @@ inline Mat32 edge_variation(int vertex, int axis) {
   return ds;
 }
 
-/** Exact (possibly indefinite) Hessian, ordered (x0, x1, x2). */
+/** Exact (possibly indefinite) Hessian, ordered (x0, x1, x2).
+ *
+ *  With `clamp_compression`, a positive semidefinite approximation instead:
+ *  the stress differential is dP = dF S + F dS(dE), and dF : F dS =
+ *  dE : C : dE >= 0 for mu, lambda >= 0, so only dF : dF S = tr(S dF^T dF)
+ *  can be negative, exactly when the 2x2 second Piola-Kirchhoff stress S has
+ *  a negative eigenvalue (compression). Clamping those eigenvalues to zero
+ *  makes the Hessian PSD at the cost of a closed-form 2x2 eigensolve, and
+ *  leaves it exact in tension. */
 inline Mat9 membrane_hessian(const StVKMembrane &material,
                              const TriangleRest &rest, const Vec3 &x0,
-                             const Vec3 &x1, const Vec3 &x2) {
+                             const Vec3 &x1, const Vec3 &x2,
+                             bool clamp_compression = false) {
   const Mat32 f = deformation_gradient(rest, x0, x1, x2);
+  const Eigen::Matrix2d e =
+      .5 * (f.transpose() * f - Eigen::Matrix2d::Identity());
+  Eigen::Matrix2d s = 2 * material.mu * e +
+                      material.lambda * e.trace() * Eigen::Matrix2d::Identity();
+  if (clamp_compression) {
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eigen;
+    eigen.computeDirect(s);
+    s = eigen.eigenvectors() *
+        eigen.eigenvalues().cwiseMax(0.).asDiagonal() *
+        eigen.eigenvectors().transpose();
+  }
   Mat9 result;
   for (int column = 0; column < 9; ++column) {
     const Mat32 df = edge_variation(column / 3, column % 3) * rest.dm_inverse;
-    const Mat32 dg = rest.area * material.stress_differential(f, df) *
-                     rest.dm_inverse.transpose();
+    const Eigen::Matrix2d de = .5 * (df.transpose() * f + f.transpose() * df);
+    const Eigen::Matrix2d ds =
+        2 * material.mu * de +
+        material.lambda * de.trace() * Eigen::Matrix2d::Identity();
+    const Mat32 dg =
+        rest.area * (df * s + f * ds) * rest.dm_inverse.transpose();
     result.col(column) << -dg.col(0) - dg.col(1), dg.col(0), dg.col(1);
   }
   return .5 * (result + result.transpose());

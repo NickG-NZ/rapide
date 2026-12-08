@@ -1,5 +1,6 @@
 #pragma once
 #include "rapide/deformable/contact.hpp"
+#include "rapide/deformable/assembly.hpp"
 #include "rapide/deformable/multigrid.hpp"
 #include "rapide/deformable/patches.hpp"
 #include "rapide/deformable/shell.hpp"
@@ -447,6 +448,7 @@ private:
     free_count_ = free;
     pattern_ready_ = true;
     free_graph_.clear();
+    assembler_.reset();
     multigrid_stale_ = true;
     ldlt_.analyzed = false;
   }
@@ -457,10 +459,12 @@ private:
       report_.converged = true;
       return;
     }
-    const auto &m = shell_.masses();
+    using Sparse = Eigen::SparseMatrix<double>;
+    if (!assembler_) {
+      assembler_.emplace(shell_, dof_, free_count_);
+    }
     std::vector<Eigen::Triplet<double>> full, reduced;
-    Eigen::SparseMatrix<double> hessian(3 * free_count_, 3 * free_count_),
-        exact;
+    Sparse contact, exact_sum, projected_sum;
     for (int iteration = 1; iteration <= options_.max_newton_iterations;
          ++iteration) {
       const Eigen::Matrix3Xd g = potential_gradient(y);
@@ -470,13 +474,13 @@ private:
           rhs.segment<3>(3 * dof_[i]) = -g.col(i);
         }
       }
-      for (bool project : {false, true}) {
+      // Contact pairs vary between iterations: their Hessian is a separate
+      // matrix added to the preallocated elastic one.
+      bool contacts = false;
+      if (contact_) {
         full.clear();
-        shell_.hessian_triplets(y, full, project);
-        if (contact_) {
-          Eigen::Matrix3Xd unused = Eigen::Matrix3Xd::Zero(3, y.cols());
-          add_contact(y, unused, &full);
-        }
+        Eigen::Matrix3Xd unused = Eigen::Matrix3Xd::Zero(3, y.cols());
+        add_contact(y, unused, &full);
         reduced.clear();
         for (const auto &t : full) {
           const int a = dof_[t.row() / 3], b = dof_[t.col() / 3];
@@ -485,53 +489,54 @@ private:
                                  t.value());
           }
         }
-        for (int i = 0; i < x_.cols(); ++i) {
-          if (dof_[i] >= 0) {
-            for (int k = 0; k < 3; ++k) {
-              reduced.emplace_back(3 * dof_[i] + k, 3 * dof_[i] + k,
-                                   inertia_ * m(i));
-            }
+        contacts = !reduced.empty();
+        if (contacts) {
+          contact.resize(3 * free_count_, 3 * free_count_);
+          contact.setFromTriplets(reduced.begin(), reduced.end());
+        }
+      }
+      const auto with_contact = [&](const Sparse &elastic,
+                                    Sparse &sum) -> const Sparse & {
+        if (!contacts) {
+          return elastic;
+        }
+        sum = elastic + contact;
+        return sum;
+      };
+      const Sparse *exact = nullptr, *projected = nullptr;
+      if (options_.solver == ShellSolver::NewtonCG) {
+        // CG uses the exact Hessian and handles indefiniteness; multigrid
+        // needs a PSD one, filled in the same pass with the cheap
+        // compression-clamped membrane (only the preconditioner uses it).
+        assembler_->assemble(shell_, y, inertia_, true, options_.multigrid,
+                             true);
+        exact = &with_contact(assembler_->exact(), exact_sum);
+        if (options_.multigrid) {
+          projected = &with_contact(assembler_->projected(), projected_sum);
+        }
+      } else {
+        for (bool project : {false, true}) {
+          assembler_->assemble(shell_, y, inertia_, !project, project);
+          const Sparse &hessian =
+              project ? with_contact(assembler_->projected(), projected_sum)
+                      : with_contact(assembler_->exact(), exact_sum);
+          // Contact pairs change the sparsity pattern between iterations.
+          if (!ldlt_.analyzed || contacts || ldlt_.contact_pattern) {
+            ldlt_.analyzePattern(hessian);
+            ldlt_.analyzed = true;
+            ldlt_.contact_pattern = contacts;
           }
-        }
-        hessian.setFromTriplets(reduced.begin(), reduced.end());
-        if (options_.solver == ShellSolver::NewtonCG) {
-          // CG uses the exact Hessian and handles indefiniteness; multigrid
-          // needs the projected one, which differs only on triangles with
-          // an indefinite membrane block: add just their correction.
-          if (options_.multigrid) {
-            exact = hessian;
-            full.clear();
-            shell_.projection_correction_triplets(y, full);
-            reduced.clear();
-            for (const auto &t : full) {
-              const int a = dof_[t.row() / 3], b = dof_[t.col() / 3];
-              if (a >= 0 && b >= 0) {
-                reduced.emplace_back(3 * a + t.row() % 3, 3 * b + t.col() % 3,
-                                     t.value());
-              }
-            }
-            Eigen::SparseMatrix<double> correction(hessian.rows(),
-                                                   hessian.cols());
-            correction.setFromTriplets(reduced.begin(), reduced.end());
-            hessian = exact + correction;
+          ldlt_.factorize(hessian);
+          const bool positive = ldlt_.info() == Eigen::Success &&
+                                (ldlt_.vectorD().array() > 0).all();
+          if (positive) {
+            break;
           }
-          break;
+          if (project) {
+            throw std::runtime_error("Shell Hessian factorization failed");
+          }
+          ++report_.projected_iterations;
         }
-        // Contact pairs change the sparsity pattern between iterations.
-        if (!ldlt_.analyzed || contact_) {
-          ldlt_.analyzePattern(hessian);
-          ldlt_.analyzed = true;
-        }
-        ldlt_.factorize(hessian);
-        const bool positive = ldlt_.info() == Eigen::Success &&
-                              (ldlt_.vectorD().array() > 0).all();
-        if (positive) {
-          break;
-        }
-        if (project) {
-          throw std::runtime_error("Shell Hessian factorization failed");
-        }
-        ++report_.projected_iterations;
       }
       Eigen::VectorXd direction;
       if (options_.solver != ShellSolver::NewtonCG) {
@@ -539,20 +544,20 @@ private:
       } else if (options_.multigrid) {
         const auto &mg = options_.multigrid_options;
         if (multigrid_stale_ || !mg.reuse_prolongators) {
-          build_multigrid(y, hessian);
+          build_multigrid(y, *projected);
           multigrid_stale_ = false;
           ++report_.multigrid_builds;
         } else {
-          multigrid_.update(hessian);
+          multigrid_.update(*projected);
         }
         const int before = report_.cg_iterations;
-        direction = conjugate_gradient(exact, rhs, &multigrid_);
+        direction = conjugate_gradient(*exact, rhs, &multigrid_);
         // A slow solve means the kept prolongators no longer fit the
         // Hessian: rebuild them for the next iteration.
         multigrid_stale_ =
             report_.cg_iterations - before > mg.rebuild_cg_iterations;
       } else {
-        direction = conjugate_gradient(hessian, rhs);
+        direction = conjugate_gradient(*exact, rhs);
       }
       Eigen::Matrix3Xd step = Eigen::Matrix3Xd::Zero(3, x_.cols());
       for (int i = 0; i < x_.cols(); ++i) {
@@ -877,6 +882,7 @@ private:
   std::optional<PatchSet> patches_;
   std::vector<int> local_; // patch-local vertex index scratch (-1 outside)
   Multigrid multigrid_;
+  std::optional<HessianAssembler> assembler_;
   bool multigrid_stale_ = true;
   std::vector<std::vector<int>> free_graph_, free_patches_;
   Eigen::Matrix3Xd x_, v_, a_, xhat_, targets_;
@@ -891,6 +897,8 @@ private:
   /** Cached factorization; copies start without one. */
   struct Factorization : Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> {
     bool analyzed = false;
+    /** The analyzed pattern included contact pairs. */
+    bool contact_pattern = false;
     Factorization() = default;
     Factorization(const Factorization &) {}
     Factorization &operator=(const Factorization &) {
