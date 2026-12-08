@@ -179,3 +179,67 @@ TEST_CASE(
   REQUIRE(std::abs(previous_tilt - 75 * std::numbers::pi / 180) < 1e-10);
   REQUIRE(previous_height > .51);
 }
+
+TEST_CASE("Rear suspension closes, keeps the total mass and settles at its "
+          "design sag") {
+  RobotBikeParameters p;
+  p.rear_suspension = true;
+  const auto rigid = build_robot_bike();
+  auto b = build_robot_bike(p);
+  REQUIRE(b.model.bodies.size() == 12);
+  double rigid_mass = 0, mass = 0;
+  for (const auto &body : rigid.model.bodies) {
+    rigid_mass += body.mass;
+  }
+  for (const auto &body : b.model.bodies) {
+    mass += body.mass;
+  }
+  REQUIRE(std::abs(mass - rigid_mass) < 1e-12);
+  const auto &s = b.model.initial_state;
+  // Wheelbase, wheel radius and the four-bar torso are unchanged.
+  REQUIRE(std::abs(
+              (s.bodies[b.front].pose.position - s.bodies[b.rear].pose.position)
+                  .norm() -
+              1.05) < 1e-12);
+  const auto c = maximal::assemble_constraints(b.model, s);
+  REQUIRE(c.residual.norm() < 1e-12);
+  REQUIRE(std::abs(robot_swing_angle(b, s)) < 1e-12);
+  Simulator sim(b.model, Backend::Maximal);
+  sim.set_force_callback([&](const Model &, const State &state) {
+    return robot_bike_forces(b, state, robot_bike_control(b, state));
+  });
+  for (int i = 0; i < 2000; ++i) {
+    sim.step(.0005);
+  }
+  // The preload targets 2 cm of wheel travel at the static load.
+  const double arm = (b.rear_axle - b.swing_pivot).norm();
+  const double sag = robot_swing_angle(b, sim.state()) * arm;
+  REQUIRE(sag > .015);
+  REQUIRE(sag < .025);
+}
+
+TEST_CASE("Step terrain contact uses the nearest step feature") {
+  auto b = build_robot_bike();
+  b.terrain = {1, .3};
+  BodyState wheel = b.model.initial_state.bodies[b.front];
+  // On top of the step.
+  wheel.pose.position = {1.5, 0, .3 + .25};
+  auto tire = robot_tire_contact(b, wheel);
+  REQUIRE(tire.ground_height == .3);
+  REQUIRE(tire.compute(wheel).wrench.force.z() > 0);
+  // Below the step top, pressing into its face: pushed backward.
+  wheel.pose.position = {1 - .25, 0, .254};
+  tire = robot_tire_contact(b, wheel);
+  REQUIRE(tire.ground_normal.isApprox(-Vec3::UnitX()));
+  REQUIRE(tire.compute(wheel).wrench.force.x() < 0);
+  // Above and behind the corner: the normal points from the corner to the
+  // wheel center.
+  wheel.pose.position = {.9, 0, .5};
+  tire = robot_tire_contact(b, wheel);
+  REQUIRE(tire.ground_normal.isApprox(Vec3(-.1, 0, .2).normalized()));
+  // Far behind the step: flat ground.
+  wheel.pose.position = {0, 0, .25};
+  tire = robot_tire_contact(b, wheel);
+  REQUIRE(tire.ground_normal.isApprox(Vec3::UnitZ()));
+  REQUIRE(tire.ground_height == 0);
+}

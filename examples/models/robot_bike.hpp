@@ -2,6 +2,7 @@
 #include "rapide/contact/compliant_tire.hpp"
 #include "rapide/visualization/recording.hpp"
 #include <array>
+#include <limits>
 #include <numbers>
 
 namespace rapide::examples {
@@ -13,6 +14,20 @@ struct RobotBikeParameters {
   double frame_mass = 3, fork_mass = 2, wheel_mass = 1.5;
   double carrier_mass = 1, lower_mass = 3, upper_mass = 2, torso_mass = 25;
   double forward_speed = 2;
+  // Optional linkage-driven rear suspension: the rear triangle becomes a
+  // swingarm pivoting near the bottom bracket; a link drives a rocker that
+  // compresses a coil-over shock anchored on the down tube. The suspension
+  // parts take their mass from frame_mass, so the total mass is unchanged.
+  bool rear_suspension = false;
+  double swingarm_mass = .9, rocker_mass = .2, link_mass = .1;
+  double shock_stiffness = 60000, shock_damping = 1500;
+  double rear_sag = .02; // Static wheel compression set by the shock preload.
+};
+
+// Ground with an optional step: flat at z=0 for x < edge, raised to `height`
+// for x >= edge. Infinite edge means flat ground.
+struct RobotTerrain {
+  double edge = std::numeric_limits<double>::infinity(), height = 0;
 };
 
 struct RobotActuator {
@@ -33,7 +48,62 @@ struct RobotBike {
   double follower_length;
   Vec3 torso_size{.44, .34, .24};
   RobotBikeParameters parameters;
+  RobotTerrain terrain;
+  // Rear suspension (rear_suspension only; bodies are -1 otherwise). Points
+  // are in frame coordinates at assembly.
+  BodyId swingarm = -1, rocker = -1, link = -1;
+  Vec3 swing_pivot{-.10, 0, -.14}, swing_link{-.30, 0, -.165};
+  Vec3 rocker_pivot{-.13, 0, -.02}, rocker_link{-.27, 0, .02};
+  Vec3 rocker_shock{-.03, 0, .045}, shock_mount{.10, 0, -.068};
+  LinearSpring shock{};
+  double swing_droop = -.06, swing_bump = .2; // Swingarm travel, radians.
 };
+
+/** Tire with its contact plane set to the terrain feature nearest the wheel:
+ *  the ground, the step top, the step face or the plane tangent to the step's
+ *  corner. The compliant tire then responds to that one feature. */
+inline Tire robot_tire_contact(const RobotBike &bike, const BodyState &wheel) {
+  Tire tire = bike.tire;
+  const auto &t = bike.terrain;
+  const Vec3 c = wheel.pose.position;
+  if (!std::isfinite(t.edge) || t.height <= 0) {
+    return tire;
+  }
+  if (c.x() >= t.edge) {
+    tire.ground_height = t.height;
+    return tire;
+  }
+  // Candidates: ground (distance c.z), face (edge - x) or corner.
+  double best = c.z();
+  if (c.z() <= t.height) {
+    if (t.edge - c.x() < best) {
+      tire.ground_normal = -Vec3::UnitX();
+      tire.ground_height = -t.edge;
+      return tire;
+    }
+    return tire;
+  }
+  const Vec3 corner{t.edge, c.y(), t.height};
+  const Vec3 offset = c - corner;
+  if (offset.norm() < best) {
+    tire.ground_normal = offset.normalized();
+    tire.ground_height = tire.ground_normal.dot(corner);
+  }
+  return tire;
+}
+
+/** Height of the terrain directly below a point. */
+inline double robot_terrain_height(const RobotBike &bike, double x) {
+  return x >= bike.terrain.edge ? bike.terrain.height : 0;
+}
+
+/** Swingarm angle relative to the frame (radians, positive lifts the axle). */
+inline double robot_swing_angle(const RobotBike &bike, const State &state) {
+  const Eigen::Quaterniond relative =
+      state.bodies[bike.frame].pose.orientation.conjugate() *
+      state.bodies[bike.swingarm].pose.orientation;
+  return 2 * std::atan2(relative.y(), relative.w());
+}
 
 inline Mat3 robot_box_inertia(double mass, const Vec3 &size) {
   return (mass / 12 *
@@ -145,10 +215,19 @@ inline RobotBike build_robot_bike(RobotBikeParameters p = {}) {
           "Four-bar parameters select the wrong assembly branch");
     }
   }
+  const double suspension_mass =
+      p.rear_suspension ? p.swingarm_mass + p.rocker_mass + p.link_mass : 0;
+  const double frame_mass = p.frame_mass - suspension_mass;
+  if (p.rear_suspension &&
+      (frame_mass <= 0 || p.swingarm_mass <= 0 || p.rocker_mass <= 0 ||
+       p.link_mass <= 0 || !(p.shock_stiffness > 0) ||
+       !(p.shock_damping >= 0) || !(p.rear_sag >= 0))) {
+    throw std::invalid_argument("Invalid robot bicycle suspension parameters");
+  }
   ModelBuilder b;
   bike.frame =
-      b.add_body("rigid_frame", p.frame_mass,
-                 robot_box_inertia(p.frame_mass, {.75, .12, .40}), {origin});
+      b.add_body("rigid_frame", frame_mass,
+                 robot_box_inertia(frame_mass, {.75, .12, .40}), {origin});
   const Vec3 fork_tip = bike.front_axle - bike.head;
   bike.fork = b.add_body("rigid_fork", p.fork_mass,
                          robot_link_inertia(p.fork_mass, fork_tip),
@@ -193,8 +272,39 @@ inline RobotBike build_robot_bike(RobotBikeParameters p = {}) {
   const auto steer = axis({-std::sin(rake), 0, std::cos(rake)});
   const auto steering = b.add_joint(JointType::Revolute, bike.frame, bike.fork,
                                     {bike.head, steer}, {{0, 0, 0}, steer});
-  const auto drive = b.add_joint(JointType::Revolute, bike.frame, bike.rear,
-                                 {bike.rear_axle, axle}, {{0, 0, 0}, axle});
+  JointId drive;
+  if (p.rear_suspension) {
+    // Closed loop frame-swingarm-link-rocker, plus the rear wheel.
+    const Vec3 arm = bike.rear_axle - bike.swing_pivot;
+    bike.swingarm = b.add_body("swingarm", p.swingarm_mass,
+                               robot_link_inertia(p.swingarm_mass, arm),
+                               {origin + bike.swing_pivot}, arm / 2);
+    // Triangle centroid, relative to the rocker pivot.
+    const Vec3 rocker_com = (bike.rocker_link + bike.rocker_shock -
+                             2 * bike.rocker_pivot) /
+                            3;
+    bike.rocker = b.add_body(
+        "rocker", p.rocker_mass,
+        robot_box_inertia(p.rocker_mass, {.16, .03, .08}),
+        {origin + bike.rocker_pivot}, rocker_com);
+    const Vec3 rod = bike.rocker_link - bike.swing_link;
+    bike.link = b.add_body("shock_link", p.link_mass,
+                           robot_link_inertia(p.link_mass, rod),
+                           {origin + bike.swing_link}, rod / 2);
+    b.add_joint(JointType::Revolute, bike.frame, bike.swingarm,
+                {bike.swing_pivot, axle}, {{0, 0, 0}, axle});
+    b.add_joint(JointType::Revolute, bike.swingarm, bike.link,
+                {bike.swing_link - bike.swing_pivot, axle}, {{0, 0, 0}, axle});
+    b.add_joint(JointType::Revolute, bike.link, bike.rocker,
+                {rod, axle}, {bike.rocker_link - bike.rocker_pivot, axle});
+    b.add_joint(JointType::Revolute, bike.frame, bike.rocker,
+                {bike.rocker_pivot, axle}, {{0, 0, 0}, axle});
+    drive = b.add_joint(JointType::Revolute, bike.swingarm, bike.rear,
+                        {arm, axle}, {{0, 0, 0}, axle});
+  } else {
+    drive = b.add_joint(JointType::Revolute, bike.frame, bike.rear,
+                        {bike.rear_axle, axle}, {{0, 0, 0}, axle});
+  }
   bike.front_spin = b.add_joint(JointType::Revolute, bike.fork, bike.front,
                                 {fork_tip, axle}, {{0, 0, 0}, axle});
   const auto roll = b.add_joint(JointType::Revolute, bike.frame, bike.carrier,
@@ -215,6 +325,71 @@ inline RobotBike build_robot_bike(RobotBikeParameters p = {}) {
                      {roll, -.55, .55, 180, 600, 100},
                      {pitch, 0, 40 * std::numbers::pi / 180, 400, 1200, 180}}};
   bike.model = b.build();
+  if (p.rear_suspension) {
+    // Shock preload: support the static rear load at the authored geometry
+    // compressed by rear_sag, so the bike starts near equilibrium.
+    const auto &bodies = bike.model.bodies;
+    const auto &init = bike.model.initial_state.bodies;
+    double mass_total = 0, moment = 0;
+    for (std::size_t i = 1; i < bodies.size(); ++i) {
+      mass_total += bodies[i].mass;
+      moment += bodies[i].mass * init[i].pose.position.x();
+    }
+    const double x_com = moment / mass_total;
+    const double x_rear = init[bike.rear].pose.position.x();
+    const double x_front = init[bike.front].pose.position.x();
+    const double rear_load =
+        mass_total * 9.81 * (x_front - x_com) / (x_front - x_rear) -
+        p.wheel_mass * 9.81 - .5 * p.swingarm_mass * 9.81;
+    // Leverage dl/dz by virtual work over a small swingarm rotation.
+    const auto shock_length = [&](double angle) {
+      // Positive rotation about +Y lifts the rearward-pointing swingarm.
+      const Vec3 link_point =
+          bike.swing_pivot + rotation_increment(Vec3{0, angle, 0}) *
+                                 (bike.swing_link - bike.swing_pivot);
+      const double rl = (bike.rocker_link - bike.rocker_pivot).norm();
+      const double ll = (bike.rocker_link - bike.swing_link).norm();
+      const Vec3 delta = link_point - bike.rocker_pivot;
+      const double distance = delta.norm();
+      const double along = (rl * rl - ll * ll + distance * distance) /
+                           (2 * distance);
+      const Vec3 e = delta / distance;
+      const Vec3 n{-e.z(), 0, e.x()};
+      const Vec3 base_dir = bike.rocker_link - bike.rocker_pivot;
+      const double sign = n.dot(base_dir - along * e) >= 0 ? 1 : -1;
+      const Vec3 r = along * e + sign * std::sqrt(rl * rl - along * along) * n;
+      const double turn = std::atan2(r.z(), r.x()) -
+                          std::atan2(base_dir.z(), base_dir.x());
+      const Vec3 shock_point =
+          bike.rocker_pivot + rotation_increment(Vec3{0, -turn, 0}) *
+                                  (bike.rocker_shock - bike.rocker_pivot);
+      return (shock_point - bike.shock_mount).norm();
+    };
+    const auto axle_height = [&](double angle) {
+      return (rotation_increment(Vec3{0, angle, 0}) *
+              (bike.rear_axle - bike.swing_pivot))
+          .z();
+    };
+    const double h = 1e-5;
+    const double leverage = (shock_length(h) - shock_length(-h)) /
+                            (axle_height(h) - axle_height(-h));
+    if (!(leverage < 0)) {
+      throw std::logic_error("Rear shock must compress as the wheel rises");
+    }
+    const double length = shock_length(0);
+    const double force = rear_load / -leverage;
+    // At the sagged position the shock is shorter by |leverage| * sag and
+    // must carry `force`.
+    const double rest = length + p.rear_sag * leverage +
+                        force / p.shock_stiffness;
+    bike.shock.a = bike.rocker;
+    bike.shock.point_a = bike.rocker_shock - bike.rocker_pivot;
+    bike.shock.b = bike.frame;
+    bike.shock.point_b = bike.shock_mount;
+    bike.shock.stiffness = p.shock_stiffness;
+    bike.shock.damping = p.shock_damping;
+    bike.shock.rest_length = rest;
+  }
   for (auto &body : bike.model.initial_state.bodies) {
     body.velocity.x() = p.forward_speed;
   }
@@ -233,7 +408,27 @@ inline Forces robot_bike_forces(const RobotBike &bike, const State &state,
                                 const std::array<double, 4> &efforts) {
   auto forces = zero_forces(bike.model);
   for (auto wheel : {bike.rear, bike.front}) {
-    forces[wheel] = bike.tire.compute(state.bodies[wheel]).wrench;
+    forces[wheel] =
+        robot_tire_contact(bike, state.bodies[wheel]).compute(state.bodies[wheel])
+            .wrench;
+  }
+  if (bike.parameters.rear_suspension) {
+    add_spring(bike.model, state, forces, bike.shock);
+    // Compliant bump and droop stops on the swingarm.
+    const double angle = robot_swing_angle(bike, state);
+    double stop = 0;
+    if (angle > bike.swing_bump) {
+      stop = -20000 * (angle - bike.swing_bump);
+    } else if (angle < bike.swing_droop) {
+      stop = 20000 * (bike.swing_droop - angle);
+    }
+    if (stop != 0) {
+      // Positive stop torque lifts the axle (rotation about +Y).
+      const Vec3 axis = state.bodies[bike.frame].pose.orientation *
+                        Vec3::UnitY();
+      forces[bike.swingarm].torque += stop * axis;
+      forces[bike.frame].torque -= stop * axis;
+    }
   }
   for (std::size_t i = 0; i < efforts.size(); ++i) {
     const auto &a = bike.actuators[i];
@@ -329,6 +524,52 @@ robot_bike_visuals(const RobotBike &b) {
                    color});
   };
   const Vec3 bottom{-.12, 0, -.18}, seat{-.12, 0, .02};
+  if (b.parameters.rear_suspension) {
+    // Palette and parts of the reference design: charcoal frame, silver
+    // swingarm, orange rocker, telescopic fork and a trimmed payload box.
+    constexpr unsigned charcoal = 0x2B2F35, silver = 0xC3C9D0,
+                       orange = 0xF07A1A, black = 0x1C1E22;
+    for (const auto &edge : std::vector<std::pair<Vec3, Vec3>>{
+             {seat, b.head}, {bottom, b.head}, {seat, bottom},
+             {bottom, b.mount}, {b.head, b.mount}}) {
+      bar(b.frame, edge.first, edge.second, charcoal, .055);
+    }
+    bar(b.frame, b.shock_mount + Vec3{0, 0, -.01}, b.shock_mount, charcoal,
+        .04);
+    out.push_back({b.frame, {.13, .09, .08}, {{-.08, 0, -.2}}, black});
+    const Vec3 arm = b.rear_axle - b.swing_pivot;
+    for (double y : {-.045, .045}) {
+      bar(b.swingarm, {0, y, 0}, arm + Vec3{0, y, 0}, silver, .03);
+    }
+    bar(b.swingarm, {0, -.05, 0}, {0, .05, 0}, silver, .04);
+    bar(b.swingarm, {arm.x() * .35, -.05, arm.z() * .35},
+        {arm.x() * .35, .05, arm.z() * .35}, silver, .025);
+    const Vec3 link = b.rocker_link - b.swing_link;
+    bar(b.link, Vec3::Zero(), link, silver, .025);
+    const Vec3 rl = b.rocker_link - b.rocker_pivot,
+               rs = b.rocker_shock - b.rocker_pivot;
+    bar(b.rocker, Vec3::Zero(), rl, orange, .03);
+    bar(b.rocker, Vec3::Zero(), rs, orange, .03);
+    bar(b.rocker, rl, rs, orange, .03);
+    const Vec3 fork = b.front_axle - b.head;
+    for (double y : {-.06, .06}) {
+      bar(b.fork, {0, y, 0}, fork * .55 + Vec3{0, y, 0}, silver, .03);
+      bar(b.fork, fork * .45 + Vec3{0, y, 0}, fork + Vec3{0, y, 0}, black,
+          .045);
+    }
+    bar(b.fork, {-.02, -.07, .03}, {-.02, .07, .03}, black, .04);
+    bar(b.fork, {0, 0, 0}, {0, 0, .09}, black, .04);
+    bar(b.fork, {-.03, -.22, .1}, {-.03, .22, .1}, black, .025);
+    bar(b.carrier, Vec3::Zero(), b.follower_base, charcoal, .055);
+    out.push_back({b.carrier, {.12, .16, .10}, {}, charcoal});
+    bar(b.lower, Vec3::Zero(), b.lower_tip, silver, .06);
+    bar(b.follower, Vec3::Zero(), b.follower_tip, silver, .035);
+    bar(b.upper, {-b.parameters.coupler_length, 0, 0}, b.upper_tip, silver,
+        .05);
+    out.push_back({b.upper, b.torso_size, {b.upper_tip}, 0x2A2C31});
+    out.push_back({b.lower, {.10, .14, .10}, {b.lower_tip}, charcoal});
+    return out;
+  }
   for (const auto &edge :
        std::vector<std::pair<Vec3, Vec3>>{{b.rear_axle, seat},
                                           {b.rear_axle, bottom},

@@ -1,0 +1,66 @@
+# Rear suspension and a hop onto a 35 cm step
+
+2026-12-08. Adds an optional linkage rear suspension to the four-bar robot
+bicycle and a step terrain, for the README video
+(`docs/media/robot-bike-step-hop.*`). Reference: the user's screenshot of a
+robot bicycle with a silver swingarm, orange rocker, coil-over shock and a
+payload box on a two-link arm.
+
+## Design choices
+
+- Kept the existing kinematics: frame points, wheelbase, 20-inch wheels and
+  the four-bar torso are unchanged. Only the rear triangle becomes a
+  swingarm + link + rocker loop (second closed loop). Total mass unchanged
+  (suspension parts taken from the 3 kg frame).
+- Shock preload is computed from the static rear load and linkage leverage
+  (virtual work over a small swingarm rotation), targeting 2 cm sag. Measured
+  settled sag: 0.046 rad x 0.43 m = 2.0 cm.
+- The shock was rerouted diagonally across the front triangle (rocker front arm
+  to down tube) so it is visible in the side view; the first placement hid
+  it behind the tube junction.
+- Step contact: per wheel, nearest feature among ground, step top, step face
+  and corner-tangent plane, fed to the existing compliant tire. Single contact
+  per wheel; simultaneous ground + corner contact is not modeled.
+
+## Hop tuning
+
+Flat-ground hop height (min wheel clearance) with suspension, 2 m/s:
+
+| opening torque limit | target 0.63 | target 0.69 |
+|---:|---:|---:|
+| 450 N m | 0.162 m | 0.182 m |
+| 700 N m | 0.267 m | 0.300 m |
+| 900 N m | 0.344 m | 0.384 m |
+| 1200 N m | 0.493 m | 0.546 m |
+
+With suspension the rigid bike's 450 N m hop grows from 6.4 cm to 16 cm: the
+push compresses the shock, which returns energy on extension.
+
+Clearing a step with both wheels needs both edge crossings inside the high
+part of the arc; at 2 m/s the 1.05 m wheelbase makes that impossible for
+35 cm. Searched speed x torque x step position on flat-ground trajectories
+(corner distance minus tire radius). Chosen: 3.5 m/s, 1050 N m, target
+0.66 rad (below the 0.698 rad stop), step 0.35 m at x = 5.25 m: predicted
+edge margin 8.8 cm, peak clearance 0.44 m.
+
+## Verification
+
+- Rollout checks: zero contact force on every airborne step (including the
+  step edge), landing on both wheels, rear axle beyond the edge at the end.
+  Result: airborne 0.57 s, peak simultaneous clearance 0.442 m.
+- Halving the timestep (0.5 -> 0.25 ms): max trajectory differences rear_z
+  2.8 mm, front_z 0.4 mm, x 1.8 mm, swing angle 0.004 rad; peak clearance
+  0.4387 vs 0.4389 m (before the final shock reroute; rerun after reroute
+  gave 0.442 m at 0.5 ms).
+- Peak swingarm compression 0.227 rad on push-off (bump stop engages at 0.2);
+  landing compression ~0.13 rad.
+- Tests: suspension variant closes, total mass unchanged, settles at 1.5-2.5
+  cm sag; terrain feature selection.
+
+## Open items
+
+- Front fork is still rigid (rendered telescopic only).
+- Push-off engages the swingarm bump stop briefly; a stiffer spring or
+  progressive leverage would avoid it.
+- The hop pitches nose-down (rear wheel ~26 cm higher than front at the
+  edge crossing); a pitch controller could level it.

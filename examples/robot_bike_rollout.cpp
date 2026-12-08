@@ -1,6 +1,7 @@
 #include "examples/models/robot_bike.hpp"
 #include "rapide/simulator.hpp"
 #include <iomanip>
+#include <limits>
 #include <iostream>
 #include <memory>
 
@@ -8,8 +9,10 @@ int main(int argc, char **argv) try {
   using namespace rapide;
   using namespace rapide::examples;
   std::string path;
-  bool neutral = false, jump = false;
-  constexpr double jump_target = .63;
+  bool neutral = false, jump = false, suspension = false;
+  double jump_target = .63, jump_torque = 450, jump_time = 1, speed = 2;
+  double step_edge = std::numeric_limits<double>::infinity(), step_height = 0;
+  double duration = 4;
   double dt = .0005;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -21,10 +24,27 @@ int main(int argc, char **argv) try {
       dt = std::stod(argv[++i]);
     } else if (arg == "--neutral") {
       neutral = true;
+    } else if (arg == "--suspension") {
+      suspension = true;
+    } else if (arg == "--jump-torque" && i + 1 < argc) {
+      jump_torque = std::stod(argv[++i]);
+    } else if (arg == "--jump-target" && i + 1 < argc) {
+      jump_target = std::stod(argv[++i]);
+    } else if (arg == "--jump-time" && i + 1 < argc) {
+      jump_time = std::stod(argv[++i]);
+    } else if (arg == "--speed" && i + 1 < argc) {
+      speed = std::stod(argv[++i]);
+    } else if (arg == "--step" && i + 2 < argc) {
+      step_edge = std::stod(argv[++i]);
+      step_height = std::stod(argv[++i]);
+    } else if (arg == "--duration" && i + 1 < argc) {
+      duration = std::stod(argv[++i]);
     } else {
       throw std::invalid_argument(
-          "Usage: robot_bike_rollout [--neutral | --jump] [--record "
-          "scene.json] [--dt seconds]");
+          "Usage: robot_bike_rollout [--neutral | --jump] [--suspension] "
+          "[--jump-torque Nm] [--jump-target rad] [--jump-time s] "
+          "[--speed m/s] [--step edge_x height] [--duration s] "
+          "[--record scene.json] [--dt seconds]");
     }
   }
   if ((neutral && jump) || !std::isfinite(dt) || dt < 1e-5 || dt > .001 ||
@@ -33,11 +53,15 @@ int main(int argc, char **argv) try {
                                 "0.02 s between 1e-5 and 0.001 s");
   }
   const int samples = static_cast<int>(std::round(.02 / dt));
-  auto bike = build_robot_bike();
+  RobotBikeParameters parameters;
+  parameters.rear_suspension = suspension;
+  parameters.forward_speed = speed;
+  auto bike = build_robot_bike(parameters);
+  bike.terrain = {step_edge, step_height};
   if (jump) {
     bike.actuators[3].stiffness = 12000;
     bike.actuators[3].damping = 300;
-    bike.actuators[3].torque_limit = 450;
+    bike.actuators[3].torque_limit = jump_torque;
   }
   Simulator sim(bike.model, Backend::Maximal);
   std::unique_ptr<visualization::Recording> recording;
@@ -47,51 +71,65 @@ int main(int argc, char **argv) try {
       tires.push_back(
           {wheel, bike.tire.radius, bike.tire.rim_radius, bike.tire.width});
     }
+    auto visuals = robot_bike_visuals(bike);
+    if (std::isfinite(step_edge) && step_height > 0) {
+      visuals.push_back({0,
+                         {20, 1.6, step_height},
+                         {{step_edge + 10, 0, step_height / 2}},
+                         0x5E666E});
+    }
     recording = std::make_unique<visualization::Recording>(
-        path, bike.model, robot_bike_visuals(bike), 50,
-        std::vector<LinearSpring>{}, tires);
+        path, bike.model, visuals, 50,
+        suspension ? std::vector<LinearSpring>{bike.shock}
+                   : std::vector<LinearSpring>{},
+        tires);
     recording->frame(0, sim.state());
   }
   std::array<double, 4> applied{};
   sim.set_force_callback([&](const Model &, const State &state) {
     std::array<double, 3> targets{};
     if (jump) {
-      targets[2] = sim.time() < 1 ? 0 : jump_target;
+      targets[2] = sim.time() < jump_time ? 0 : jump_target;
     } else if (!neutral && sim.time() > .5 && sim.time() < 3.5) {
       const double wave =
           .5 * (1 - std::cos(2 * std::numbers::pi * (sim.time() - .5) / 3));
       targets[2] = bike.actuators[3].upper * wave;
     }
-    applied = robot_bike_control(bike, state, targets);
+    applied = robot_bike_control(bike, state, targets, speed);
     return robot_bike_forces(bike, state, applied);
   });
   std::cout << "time,x,lean,steering,hip_roll,opening,torso_tilt,torso_x_"
                "relative,torso_z_relative,rear_load,front_load,rear_clearance,"
                "front_clearance,com_z,com_vz,opening_rate,opening_torque,"
-               "opening_torque_limit\n";
+               "opening_torque_limit,swing_angle,shock_length,rear_x,rear_z,front_x,"
+               "front_z\n";
   bool airborne = false, landed = false;
   double air_time = 0, max_clearance = 0;
-  for (int step = 1; step <= 200 * samples; ++step) {
+  const auto contact = [&](BodyId wheel) {
+    return robot_tire_contact(bike, sim.state().bodies[wheel])
+        .compute(sim.state().bodies[wheel]);
+  };
+  // Wheel bottom above the terrain directly beneath it.
+  const auto wheel_clearance = [&](BodyId wheel) {
+    const Vec3 c = sim.state().bodies[wheel].pose.position;
+    return c.z() - bike.tire.radius - robot_terrain_height(bike, c.x());
+  };
+  const int steps = static_cast<int>(std::round(duration / .02)) * samples;
+  for (int step = 1; step <= steps; ++step) {
     sim.step(dt);
     const double clearance =
-        std::min(sim.state().bodies[bike.rear].pose.position.z(),
-                 sim.state().bodies[bike.front].pose.position.z()) -
-        bike.tire.radius;
+        std::min(wheel_clearance(bike.rear), wheel_clearance(bike.front));
     if (clearance > .001) {
       airborne = true;
       air_time += dt;
       max_clearance = std::max(max_clearance, clearance);
       for (auto wheel : {bike.rear, bike.front}) {
-        if (bike.tire.compute(sim.state().bodies[wheel]).wrench.force.norm() >
-            1e-6) {
-          throw std::runtime_error("Airborne wheel still has a ground force");
+        if (contact(wheel).wrench.force.norm() > 1e-6) {
+          throw std::runtime_error("Airborne wheel touches the step edge");
         }
       }
-    } else if (airborne &&
-               bike.tire.compute(sim.state().bodies[bike.rear])
-                       .wrench.force.z() > 1 &&
-               bike.tire.compute(sim.state().bodies[bike.front])
-                       .wrench.force.z() > 1) {
+    } else if (airborne && contact(bike.rear).wrench.force.z() > 1 &&
+               contact(bike.front).wrench.force.z() > 1) {
       landed = true;
     }
     const auto &frame = sim.state().bodies[bike.frame];
@@ -124,13 +162,9 @@ int main(int argc, char **argv) try {
     std::cout << ',' << std::atan2(torso_axis.z(), torso_axis.x());
     std::cout
         << ',' << torso.x() << ',' << torso.z() << ','
-        << bike.tire.compute(sim.state().bodies[bike.rear]).wrench.force.z()
-        << ','
-        << bike.tire.compute(sim.state().bodies[bike.front]).wrench.force.z()
-        << ','
-        << sim.state().bodies[bike.rear].pose.position.z() - bike.tire.radius
-        << ','
-        << sim.state().bodies[bike.front].pose.position.z() - bike.tire.radius;
+        << contact(bike.rear).wrench.force.z() << ','
+        << contact(bike.front).wrench.force.z() << ','
+        << wheel_clearance(bike.rear) << ',' << wheel_clearance(bike.front);
     double mass = 0, com_z = 0, com_vz = 0;
     for (std::size_t i = 1; i < bike.model.bodies.size(); ++i) {
       const double m = bike.model.bodies[i].mass;
@@ -141,12 +175,31 @@ int main(int argc, char **argv) try {
     std::cout << ',' << com_z / mass << ',' << com_vz / mass << ','
               << joint_velocity(bike.model, sim.state(),
                                 bike.actuators[3].joint)
-              << ',' << applied[3] << ',' << bike.actuators[3].torque_limit
-              << '\n';
+              << ',' << applied[3] << ',' << bike.actuators[3].torque_limit;
+    if (suspension) {
+      std::cout << ',' << robot_swing_angle(bike, sim.state()) << ','
+                << (world_point(bike.model, sim.state(), bike.shock.a,
+                                bike.shock.point_a) -
+                    world_point(bike.model, sim.state(), bike.shock.b,
+                                bike.shock.point_b))
+                       .norm();
+    } else {
+      std::cout << ",0,0";
+    }
+    for (auto wheel : {bike.rear, bike.front}) {
+      std::cout << ',' << sim.state().bodies[wheel].pose.position.x() << ','
+                << sim.state().bodies[wheel].pose.position.z();
+    }
+    std::cout << '\n';
   }
   if (jump) {
     if (!airborne || !landed) {
       throw std::runtime_error("Jump did not lift both wheels and land");
+    }
+    if (std::isfinite(step_edge) &&
+        (sim.state().bodies[bike.rear].pose.position.x() < step_edge ||
+         wheel_clearance(bike.rear) < -.02)) {
+      throw std::runtime_error("Bike did not finish on top of the step");
     }
     std::cerr << "Verified jump: airborne=" << air_time
               << " s, peak simultaneous wheel clearance=" << max_clearance

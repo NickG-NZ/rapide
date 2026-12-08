@@ -41,7 +41,8 @@ The wheel radius denotes the modeled tire outer radius, not a rim bead-seat size
 The eight moving bodies are the frame, fork, two wheels, roll carrier, input
 link, follower, and combined coupler/torso. The latter uses a mass-weighted COM
 and full parallel-axis inertia. Eight revolute joints close the mechanism;
-the front wheel spins freely. There are no suspension joints.
+the front wheel spins freely. The rear triangle is rigid unless the optional
+rear suspension below is enabled.
 
 ## Actuation
 
@@ -113,3 +114,55 @@ speed, with side and three-quarter views, a ground grid, and actuator/clearance
 readouts. It also saves a PNG at peak simultaneous wheel clearance. Geometry
 comes from the recorded simulation poses. `--dt .00025` repeats the dynamics
 with half the default timestep; recording remains at 50 samples per second.
+
+## Rear suspension and step hop
+
+<p align="center">
+  <a href="media/robot-bike-step-hop.mp4">
+    <img width="480" alt="The robot bicycle compresses its rear suspension, hops and lands on a 35 cm step" src="media/robot-bike-step-hop.gif">
+  </a>
+</p>
+
+`RobotBikeParameters::rear_suspension` replaces the rigid rear triangle with a
+linkage-driven swingarm, adding a second closed loop to the model. Frame
+geometry, wheelbase, wheel size and the four-bar torso are unchanged, and the
+suspension parts take their mass from the frame, so the total stays 40.5 kg.
+
+| Part | Frame coordinates (x, z) | Mass |
+| --- | --- | ---: |
+| Swingarm pivot / link pin / rear axle | (−0.10, −0.14) / (−0.30, −0.165) / (−0.525, −0.24) m | 0.9 kg |
+| Rocker pivot / link pin / shock eye | (−0.13, −0.02) / (−0.27, 0.02) / (−0.03, 0.045) m | 0.2 kg |
+| Link | swingarm pin to rocker pin | 0.1 kg |
+| Shock mount on the down tube | (0.10, −0.068) m | – |
+
+The frame, swingarm, link and rocker form a four-bar loop with one degree of
+freedom. As the axle rises the link turns the rocker, whose front arm
+compresses a coil-over spring-damper (`RobotBike::shock`, 60 kN/m and
+1.5 kN s/m) anchored on the down tube. Its preload is computed from the
+static rear load and the linkage leverage, so the bike settles at
+`rear_sag` (2 cm) of wheel travel. Compliant stops limit the swingarm to
+−0.06…+0.2 rad. `robot_swing_angle` reports the swingarm angle and the rollout
+adds it and the shock length to the CSV.
+
+`RobotBike::terrain` adds a step: flat ground for x below `edge` and a raised
+top of `height` beyond it. `robot_tire_contact` gives each wheel the compliant
+tire against the nearest feature (ground, step top, step face, or the plane
+tangent to the step corner), so a wheel that clips the edge is pushed back
+rather than passing through.
+
+The hop onto a 35 cm step approaches at 3.5 m/s, then drives the opening
+servo to 0.66 rad with a 1,050 N m motor limit. The push compresses the rear
+suspension, both wheels leave the ground, the front wheel lands on the step
+and the rear wheel clears the corner before landing. The rollout fails if any
+airborne wheel touches the step or if the bike does not finish on top of it.
+
+```sh
+mkdir -p build/robot-bike-step
+build/Release/robot_bike_rollout --suspension --jump --jump-torque 1050 --jump-target .66 --speed 3.5 --step 5.25 .35 --duration 2.6 --record build/robot-bike-step/hop.json > build/robot-bike-step/hop.csv
+uv run --locked --group viewer python tools/viewer/render_bike_hop.py build/robot-bike-step/hop.json --output build/robot-bike-step/hop.mp4 --gif build/robot-bike-step/hop.gif --start 0.6
+```
+
+`render_bike_hop.py` draws the recorded poses with a perspective tracking
+camera, round tubes, knobby tires with spokes and disc rotors, a coil-over for
+each recorded spring, a soft ground shadow and the step. It requires `ffmpeg`.
+

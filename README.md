@@ -35,11 +35,15 @@ contact to simulate motion.
   see [model and algorithms](docs/deformable-shells.md).
 
 <p align="center">
+  <a href="docs/media/robot-bike-step-hop.mp4">
+    <img height="300" alt="A robot bicycle with linkage rear suspension compresses its shock, hops and lands on a 35 cm step" src="docs/media/robot-bike-step-hop.gif">
+  </a>
   <a href="docs/media/cloth-hammock-drop.mp4">
-    <img width="480" alt="A cloth sheet dropped upright onto a hammock pinned at four corners buckles, folds and settles without passing through itself" src="docs/media/cloth-hammock-drop.gif">
+    <img height="300" alt="A cloth sheet dropped upright onto a hammock pinned at four corners buckles, folds and settles without passing through itself" src="docs/media/cloth-hammock-drop.gif">
   </a>
   <br>
-  <em>A cloth sheet dropped onto a hammock folds and settles without passing through itself.</em>
+  <em>Left: a robot bicycle with linkage rear suspension hops onto a 35 cm step.
+  Right: a cloth sheet dropped onto a hammock folds and settles without passing through itself.</em>
 </p>
 
 ## Quick look
