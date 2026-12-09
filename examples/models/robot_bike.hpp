@@ -566,14 +566,14 @@ robot_bike_visuals(const RobotBike &b) {
                rs = b.rocker_shock - b.rocker_pivot;
     // Twin rocker plates either side of the seat tube, joined by pins at the
     // pivot, link and shock eyes.
-    for (double y : {-.045, .045}) {
+    for (double y : {-.055, .055}) {
       const Vec3 side{0, y, 0};
       bar(b.rocker, side, rl + side, orange, .022);
       bar(b.rocker, side, rs + side, orange, .022);
       bar(b.rocker, rl + side, rs + side, orange, .022);
     }
     for (const Vec3 &pin : {Vec3::Zero().eval(), rl, rs}) {
-      bar(b.rocker, pin + Vec3{0, -.055, 0}, pin + Vec3{0, .055, 0}, silver,
+      bar(b.rocker, pin + Vec3{0, -.065, 0}, pin + Vec3{0, .065, 0}, silver,
           .012);
     }
     // Fork legs run parallel to the steering axis, set forward at the crown

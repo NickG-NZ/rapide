@@ -51,6 +51,12 @@ payload box on a two-link arm.
   axis); the steering drum sits on the axis above the crown. Visual only.
 - Down tube's front end raised 6 cm up the steering axis, into the steering
   drum. Visual only.
+- Rocker plates looked like they passed through the seat and top tubes even
+  at y = +/-0.045. Cause: the painter's sort uses face centroids, and the
+  long side faces of the top tube sorted nearer than the rocker plate in
+  front of them. Fixed by splitting tubes into <= 3 cm segments in
+  `render_bike_hop.py` (render about 47 s for 131 frames). Plates also
+  spread to y = +/-0.055, pins +/-0.065.
 
 ## Hop tuning
 

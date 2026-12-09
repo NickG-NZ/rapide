@@ -63,12 +63,17 @@ class Mesh:
         v = np.cross(axis, u)
         ring = [np.cos(t) * u + np.sin(t) * v
                 for t in np.linspace(0, 2 * np.pi, sides, endpoint=False)]
-        for i in range(sides):
-            j = (i + 1) % sides
-            normal = ring[i] + ring[j]
-            self.add([a + radius * ring[i], b + radius * ring[i],
-                      b + radius * ring[j], a + radius * ring[j]], normal,
-                     color, shine)
+        # Short segments keep the painter's sort right where a long tube
+        # passes close to other parts.
+        pieces = max(1, int(np.ceil(length / .03)))
+        stations = [a + (b - a) * k / pieces for k in range(pieces + 1)]
+        for p, q in zip(stations, stations[1:]):
+            for i in range(sides):
+                j = (i + 1) % sides
+                normal = ring[i] + ring[j]
+                self.add([p + radius * ring[i], q + radius * ring[i],
+                          q + radius * ring[j], p + radius * ring[j]], normal,
+                         color, shine)
         if caps:
             self.add([a + radius * r for r in ring[::-1]], -axis, color, shine)
             self.add([b + radius * r for r in ring], axis, color, shine)
