@@ -100,7 +100,9 @@ uv run --locked --group viewer python tools/viewer/render_robot_bike.py build/ro
 Use `--jump` for a rapid actuator-driven extension after one second of rolling.
 The opening servo targets 0.63 rad with gains of 12000 N m/rad and
 300 N m s/rad. This jump demonstration raises the opening motor limit to
-450 N m; ordinary rollouts retain the 400 N m default. The rollout checks that
+450 N m; ordinary rollouts retain the 400 N m default. Once both wheels leave
+the ground the target ramps back to zero over 0.3 s, folding the torso down
+and drawing the bike up toward it. The rollout checks that
 both wheels become airborne with zero ground force and subsequently land.
 
 ```sh
@@ -163,15 +165,15 @@ rather than passing through.
 
 The hop onto a 35 cm step approaches at 3.5 m/s, then drives the opening
 servo to 0.66 rad with a 1,050 N m motor limit. The push compresses the
-suspension and both wheels leave the ground. With `--tuck` the servo then
-folds the torso back down, which draws the bike up toward it in the air; the
+suspension and both wheels leave the ground. The servo then folds the torso
+back down over 0.3 s, which draws the bike up toward it in the air; the
 front wheel lands on the step and the rear wheel clears the corner before
 landing. The rollout fails if any
 airborne wheel touches the step or if the bike does not finish on top of it.
 
 ```sh
 mkdir -p build/robot-bike-step
-build/Release/robot_bike_rollout --suspension --tuck --jump --jump-torque 1050 --jump-target .66 --speed 3.5 --step 5.25 .35 --duration 2.6 --record build/robot-bike-step/hop.json > build/robot-bike-step/hop.csv
+build/Release/robot_bike_rollout --suspension --jump --jump-torque 1050 --jump-target .66 --speed 3.5 --step 5.25 .35 --duration 2.6 --record build/robot-bike-step/hop.json > build/robot-bike-step/hop.csv
 uv run --locked --group viewer python tools/viewer/render_bike_hop.py build/robot-bike-step/hop.json --output build/robot-bike-step/hop.mp4 --gif build/robot-bike-step/hop.gif --start 0.6
 ```
 

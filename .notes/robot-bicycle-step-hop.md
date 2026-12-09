@@ -79,6 +79,10 @@ payload box on a two-link arm.
   With both: airborne 0.478 s, peak clearance 0.477 m, fork travel -0.025
   (top-out in the air) to +0.060 m on landing, opening ends at 0. Half dt:
   0.474 s / 0.4765 m.
+- Tuck is now always on for --jump (flag removed) and ramps the opening
+  target to 0 over 0.3 s after take-off instead of stepping it. Step hop:
+  airborne 0.487 s, peak clearance 0.471 m. Rigid --jump: 0.606 s / 0.282 m
+  (was 0.378 s / 0.167 m without the tuck).
 
 ## Hop tuning
 
