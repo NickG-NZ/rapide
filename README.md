@@ -36,7 +36,7 @@ contact to simulate motion.
 
 <p align="center">
   <a href="docs/media/robot-bike-step-hop.mp4">
-    <img height="300" alt="A robot bicycle with linkage rear suspension and a telescopic fork compresses, hops, tucks its torso and lands on a 35 cm step" src="docs/media/robot-bike-step-hop.gif">
+    <img height="300" alt="A robot bicycle with linkage rear suspension and a telescopic fork compresses, hops, tucks its torso and lands on a 35 cm step" src="docs/media/robot-bike-step-hop-turn.gif">
   </a>
   <br>
   <em>A robot bicycle with linkage rear suspension and a telescopic fork hops onto a 35 cm step.</em>
