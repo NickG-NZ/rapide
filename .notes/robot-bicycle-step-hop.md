@@ -64,6 +64,8 @@ payload box on a two-link arm.
   (the swingarm pivot bar was 2.5x long, so it fell between the tube and
   drum rules and drew as a box); the motor housing became 0.10 x 0.09 to
   stay a box.
+- Hip-roll drum moved forward along the roll axis (0.045 to 0.13 m from the
+  mount) on a silver shaft, clear of the opening pivot. Visual only.
 
 ## Hop tuning
 

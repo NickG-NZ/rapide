@@ -602,10 +602,11 @@ robot_bike_visuals(const RobotBike &b) {
     bar(b.fork, -.02 * steer_axis, crown, silver, .035);
     bar(b.fork, Vec3::Zero(), steer_axis * .075, black, .085);
     bar(b.carrier, Vec3::Zero(), b.follower_base, silver, .03);
-    // Hip-roll motor: a drum at the torso mount on the roll axis, which
-    // runs along the carrier.
+    // Hip-roll motor: a drum on the roll axis, which runs along the
+    // carrier, set forward of the torso mount clear of the opening pivot.
     const Vec3 roll_axis = -b.follower_base.normalized();
-    bar(b.carrier, -.045 * roll_axis, .045 * roll_axis, black, .11);
+    bar(b.carrier, .045 * roll_axis, .13 * roll_axis, black, .11);
+    bar(b.carrier, Vec3::Zero(), .045 * roll_axis, silver, .03);
     bar(b.lower, Vec3::Zero(), b.lower_tip, silver, .06);
     bar(b.follower, Vec3::Zero(), b.follower_tip, silver, .035);
     bar(b.upper, {-b.parameters.coupler_length, 0, 0}, b.upper_tip, silver,
