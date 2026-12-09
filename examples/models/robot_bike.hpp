@@ -22,6 +22,14 @@ struct RobotBikeParameters {
   double swingarm_mass = .9, rocker_mass = .2, link_mass = .1;
   double shock_stiffness = 60000, shock_damping = 1500;
   double rear_sag = .02; // Static wheel compression set by the shock preload.
+  // Optional telescopic front fork: the lower legs slide on a prismatic joint
+  // along the steering axis against a preloaded spring-damper. The lowers take
+  // their mass from fork_mass.
+  bool front_suspension = false;
+  double fork_lower_mass = .8;
+  double fork_stiffness = 6000, fork_damping = 500; // N/m, N s/m.
+  double front_sag = .025;  // Static travel from full extension, m.
+  double fork_travel = .1;  // Full extension to bottom-out, m.
 };
 
 // Ground with an optional step: flat at z=0 for x < edge, raised to `height`
@@ -57,6 +65,11 @@ struct RobotBike {
   Vec3 rocker_shock{-.03, 0, .045}, shock_mount{0, 0, -.165};
   LinearSpring shock{};
   double swing_droop = -.06, swing_bump = .2; // Swingarm travel, radians.
+  // Front suspension (front_suspension only; -1 otherwise). The fork joint
+  // coordinate is compression along the steering axis, zero at static sag.
+  BodyId fork_lower = -1;
+  JointId fork_slide = -1;
+  double fork_preload = 0; // Spring force at zero fork travel, N.
 };
 
 /** Tire with its contact plane set to the terrain feature nearest the wheel:
@@ -229,9 +242,18 @@ inline RobotBike build_robot_bike(RobotBikeParameters p = {}) {
       b.add_body("rigid_frame", frame_mass,
                  robot_box_inertia(frame_mass, {.75, .12, .40}), {origin});
   const Vec3 fork_tip = bike.front_axle - bike.head;
-  bike.fork = b.add_body("rigid_fork", p.fork_mass,
-                         robot_link_inertia(p.fork_mass, fork_tip),
-                         {origin + bike.head}, fork_tip / 2);
+  if (p.front_suspension &&
+      (!(p.fork_lower_mass > 0) || !(p.fork_lower_mass < p.fork_mass) ||
+       !(p.fork_stiffness > 0) || !(p.fork_damping >= 0) ||
+       !(p.front_sag >= 0) || !(p.fork_travel > p.front_sag))) {
+    throw std::invalid_argument("Invalid robot bicycle fork parameters");
+  }
+  const double fork_upper_mass =
+      p.front_suspension ? p.fork_mass - p.fork_lower_mass : p.fork_mass;
+  bike.fork = b.add_body(
+      p.front_suspension ? "fork_upper" : "rigid_fork", fork_upper_mass,
+      robot_link_inertia(fork_upper_mass, fork_tip), {origin + bike.head},
+      fork_tip * (p.front_suspension ? .3 : .5));
   const double wheel_i = p.wheel_mass * p.wheel_radius * p.wheel_radius;
   const Mat3 wheel_inertia =
       Vec3{wheel_i / 2, wheel_i, wheel_i / 2}.asDiagonal();
@@ -305,7 +327,20 @@ inline RobotBike build_robot_bike(RobotBikeParameters p = {}) {
     drive = b.add_joint(JointType::Revolute, bike.frame, bike.rear,
                         {bike.rear_axle, axle}, {{0, 0, 0}, axle});
   }
-  bike.front_spin = b.add_joint(JointType::Revolute, bike.fork, bike.front,
+  BodyId wheel_carrier = bike.fork;
+  if (p.front_suspension) {
+    // Lower legs share the upper fork's origin at the head; they slide along
+    // the steering axis (+ compresses).
+    bike.fork_lower = b.add_body(
+        "fork_lower", p.fork_lower_mass,
+        robot_link_inertia(p.fork_lower_mass, fork_tip / 2),
+        {origin + bike.head}, fork_tip * .75);
+    bike.fork_slide =
+        b.add_joint(JointType::Prismatic, bike.fork, bike.fork_lower,
+                    {{0, 0, 0}, steer}, {{0, 0, 0}, steer});
+    wheel_carrier = bike.fork_lower;
+  }
+  bike.front_spin = b.add_joint(JointType::Revolute, wheel_carrier, bike.front,
                                 {fork_tip, axle}, {{0, 0, 0}, axle});
   // The suspension variant rolls the carrier about its own line, so the
   // hip-roll motor's shaft is the carrier; the original rolls about X.
@@ -394,6 +429,24 @@ inline RobotBike build_robot_bike(RobotBikeParameters p = {}) {
     bike.shock.damping = p.shock_damping;
     bike.shock.rest_length = rest;
   }
+  if (p.front_suspension) {
+    // Fork preload: the sprung front load along the steering axis, so the
+    // bike starts at its static sag.
+    const auto &bodies = bike.model.bodies;
+    const auto &init = bike.model.initial_state.bodies;
+    double mass_total = 0, moment = 0;
+    for (std::size_t i = 1; i < bodies.size(); ++i) {
+      mass_total += bodies[i].mass;
+      moment += bodies[i].mass * init[i].pose.position.x();
+    }
+    const double x_rear = init[bike.rear].pose.position.x();
+    const double x_front = init[bike.front].pose.position.x();
+    const double front_load =
+        mass_total * 9.81 * (moment / mass_total - x_rear) /
+            (x_front - x_rear) -
+        (p.wheel_mass + p.fork_lower_mass) * 9.81;
+    bike.fork_preload = front_load / std::cos(rake);
+  }
   for (auto &body : bike.model.initial_state.bodies) {
     body.velocity.x() = p.forward_speed;
   }
@@ -415,6 +468,20 @@ inline Forces robot_bike_forces(const RobotBike &bike, const State &state,
     forces[wheel] =
         robot_tire_contact(bike, state.bodies[wheel]).compute(state.bodies[wheel])
             .wrench;
+  }
+  if (bike.parameters.front_suspension) {
+    // Preloaded spring-damper with compliant top-out and bottom-out stops.
+    const auto &p = bike.parameters;
+    const double travel = joint_position(bike.model, state, bike.fork_slide);
+    double effort =
+        -bike.fork_preload - p.fork_stiffness * travel -
+        p.fork_damping * joint_velocity(bike.model, state, bike.fork_slide);
+    if (travel < -p.front_sag) {
+      effort += 100000 * (-p.front_sag - travel);
+    } else if (travel > p.fork_travel - p.front_sag) {
+      effort -= 100000 * (travel - (p.fork_travel - p.front_sag));
+    }
+    add_joint_effort(bike.model, state, forces, bike.fork_slide, effort);
   }
   if (bike.parameters.rear_suspension) {
     add_spring(bike.model, state, forces, bike.shock);
@@ -594,8 +661,8 @@ robot_bike_visuals(const RobotBike &b) {
       const Vec3 side{0, y, 0};
       bar(b.fork, crown + side, crown + (fork - crown) * .55 + side, silver,
           .03);
-      bar(b.fork, crown + (fork - crown) * .45 + side, fork + side, black,
-          .045);
+      bar(b.fork_lower >= 0 ? b.fork_lower : b.fork, crown + (fork - crown) * .45 + side,
+          fork + side, black, .045);
     }
     bar(b.fork, crown + Vec3{0, -.075, 0}, crown + Vec3{0, .075, 0}, silver,
         .035);

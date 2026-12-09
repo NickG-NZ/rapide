@@ -9,7 +9,7 @@ int main(int argc, char **argv) try {
   using namespace rapide;
   using namespace rapide::examples;
   std::string path;
-  bool neutral = false, jump = false, suspension = false;
+  bool neutral = false, jump = false, suspension = false, tuck = false;
   double jump_target = .63, jump_torque = 450, jump_time = 1, speed = 2;
   double step_edge = std::numeric_limits<double>::infinity(), step_height = 0;
   double duration = 4;
@@ -26,6 +26,8 @@ int main(int argc, char **argv) try {
       neutral = true;
     } else if (arg == "--suspension") {
       suspension = true;
+    } else if (arg == "--tuck") {
+      tuck = true;
     } else if (arg == "--jump-torque" && i + 1 < argc) {
       jump_torque = std::stod(argv[++i]);
     } else if (arg == "--jump-target" && i + 1 < argc) {
@@ -41,7 +43,7 @@ int main(int argc, char **argv) try {
       duration = std::stod(argv[++i]);
     } else {
       throw std::invalid_argument(
-          "Usage: robot_bike_rollout [--neutral | --jump] [--suspension] "
+          "Usage: robot_bike_rollout [--neutral | --jump] [--suspension] [--tuck] "
           "[--jump-torque Nm] [--jump-target rad] [--jump-time s] "
           "[--speed m/s] [--step edge_x height] [--duration s] "
           "[--record scene.json] [--dt seconds]");
@@ -55,6 +57,7 @@ int main(int argc, char **argv) try {
   const int samples = static_cast<int>(std::round(.02 / dt));
   RobotBikeParameters parameters;
   parameters.rear_suspension = suspension;
+  parameters.front_suspension = suspension;
   parameters.forward_speed = speed;
   auto bike = build_robot_bike(parameters);
   bike.terrain = {step_edge, step_height};
@@ -86,10 +89,14 @@ int main(int argc, char **argv) try {
     recording->frame(0, sim.state());
   }
   std::array<double, 4> applied{};
+  // With --tuck the torso folds back down once both wheels leave the ground,
+  // drawing the bike up toward it.
+  bool took_off = false;
   sim.set_force_callback([&](const Model &, const State &state) {
     std::array<double, 3> targets{};
     if (jump) {
-      targets[2] = sim.time() < jump_time ? 0 : jump_target;
+      targets[2] = sim.time() < jump_time || (tuck && took_off) ? 0
+                                                                : jump_target;
     } else if (!neutral && sim.time() > .5 && sim.time() < 3.5) {
       const double wave =
           .5 * (1 - std::cos(2 * std::numbers::pi * (sim.time() - .5) / 3));
@@ -102,7 +109,7 @@ int main(int argc, char **argv) try {
                "relative,torso_z_relative,rear_load,front_load,rear_clearance,"
                "front_clearance,com_z,com_vz,opening_rate,opening_torque,"
                "opening_torque_limit,swing_angle,shock_length,rear_x,rear_z,front_x,"
-               "front_z\n";
+               "front_z,fork_travel\n";
   bool airborne = false, landed = false;
   double air_time = 0, max_clearance = 0;
   const auto contact = [&](BodyId wheel) {
@@ -121,6 +128,7 @@ int main(int argc, char **argv) try {
         std::min(wheel_clearance(bike.rear), wheel_clearance(bike.front));
     if (clearance > .001) {
       airborne = true;
+      took_off = true;
       air_time += dt;
       max_clearance = std::max(max_clearance, clearance);
       for (auto wheel : {bike.rear, bike.front}) {
@@ -190,6 +198,10 @@ int main(int argc, char **argv) try {
       std::cout << ',' << sim.state().bodies[wheel].pose.position.x() << ','
                 << sim.state().bodies[wheel].pose.position.z();
     }
+    std::cout << ','
+              << (suspension ? joint_position(bike.model, sim.state(),
+                                              bike.fork_slide)
+                             : 0.);
     std::cout << '\n';
   }
   if (jump) {

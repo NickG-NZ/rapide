@@ -218,6 +218,40 @@ TEST_CASE("Rear suspension closes, keeps the total mass and settles at its "
   REQUIRE(sag < .025);
 }
 
+TEST_CASE("Front fork slides along the steering axis and settles at its "
+          "preload") {
+  RobotBikeParameters p;
+  p.rear_suspension = true;
+  p.front_suspension = true;
+  const auto rigid = build_robot_bike();
+  auto b = build_robot_bike(p);
+  REQUIRE(b.model.bodies.size() == 13);
+  double rigid_mass = 0, mass = 0;
+  for (const auto &body : rigid.model.bodies) {
+    rigid_mass += body.mass;
+  }
+  for (const auto &body : b.model.bodies) {
+    mass += body.mass;
+  }
+  REQUIRE(std::abs(mass - rigid_mass) < 1e-12);
+  REQUIRE(b.fork_preload > 0);
+  const auto &s = b.model.initial_state;
+  REQUIRE(maximal::assemble_constraints(b.model, s).residual.norm() < 1e-12);
+  REQUIRE(std::abs(joint_position(b.model, s, b.fork_slide)) < 1e-12);
+  Simulator sim(b.model, Backend::Maximal);
+  sim.set_force_callback([&](const Model &, const State &state) {
+    return robot_bike_forces(b, state, robot_bike_control(b, state));
+  });
+  for (int i = 0; i < 2000; ++i) {
+    sim.step(.0005);
+  }
+  // The preload carries the static front load at zero travel.
+  REQUIRE(std::abs(joint_position(b.model, sim.state(), b.fork_slide)) < .01);
+  // The lowers stay on the steering axis of the upper fork.
+  REQUIRE(maximal::assemble_constraints(b.model, sim.state())
+              .residual.norm() < 1e-6);
+}
+
 TEST_CASE("Step terrain contact uses the nearest step feature") {
   auto b = build_robot_bike();
   b.terrain = {1, .3};

@@ -71,6 +71,14 @@ payload box on a two-link arm.
   (-0.27, 0.02) to (-0.23, 0.01). Chosen by eye, not computed. Rerun: airborne
   0.579 s, peak clearance 0.440 m, peak swingarm 0.217 rad (was 0.220), so
   leverage is close to unchanged.
+- Front fork made a sprung prismatic joint (`front_suspension`; lowers 0.8 kg
+  of the 2 kg fork, k 6000 N/m, c 500 N s/m, preload = front load / cos 20,
+  travel 0.1 m, sag 0.025 m, 100 kN/m stops). Without a tuck the extended
+  fork drops the front wheel 2.5 cm in the air and it clips the step edge.
+- `--tuck`: opening target returns to 0 once both wheels leave the ground.
+  With both: airborne 0.478 s, peak clearance 0.477 m, fork travel -0.025
+  (top-out in the air) to +0.060 m on landing, opening ends at 0. Half dt:
+  0.474 s / 0.4765 m.
 
 ## Hop tuning
 

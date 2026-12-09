@@ -127,7 +127,12 @@ with half the default timestep; recording remains at 50 samples per second.
 linkage-driven swingarm, adding a second closed loop to the model. The top tube
 rises from the top of the seat tube to the four-bar's lower pivot, and a brace
 joins the torso linkage mount to the head tube; a single down tube runs from the head tube to the motor
-housing at the bottom bracket. The base-roll joint turns the carrier about
+housing at the bottom bracket. The fork is telescopic: with
+`RobotBikeParameters::front_suspension` the lower legs, carrying the front
+wheel, slide on a prismatic joint along the steering axis against a preloaded
+spring-damper (6 kN/m, 0.5 kN s/m, 10 cm travel with 2.5 cm static sag and
+compliant stops at both ends); `--suspension` in the rollout enables both
+ends. The base-roll joint turns the carrier about
 its own line, sloping down and back from the torso mount at about 37°,
 instead of about the horizontal x axis. Frame
 geometry, wheelbase, wheel size and the four-bar torso are unchanged, and the
@@ -157,14 +162,16 @@ tangent to the step corner), so a wheel that clips the edge is pushed back
 rather than passing through.
 
 The hop onto a 35 cm step approaches at 3.5 m/s, then drives the opening
-servo to 0.66 rad with a 1,050 N m motor limit. The push compresses the rear
-suspension, both wheels leave the ground, the front wheel lands on the step
-and the rear wheel clears the corner before landing. The rollout fails if any
+servo to 0.66 rad with a 1,050 N m motor limit. The push compresses the
+suspension and both wheels leave the ground. With `--tuck` the servo then
+folds the torso back down, which draws the bike up toward it in the air; the
+front wheel lands on the step and the rear wheel clears the corner before
+landing. The rollout fails if any
 airborne wheel touches the step or if the bike does not finish on top of it.
 
 ```sh
 mkdir -p build/robot-bike-step
-build/Release/robot_bike_rollout --suspension --jump --jump-torque 1050 --jump-target .66 --speed 3.5 --step 5.25 .35 --duration 2.6 --record build/robot-bike-step/hop.json > build/robot-bike-step/hop.csv
+build/Release/robot_bike_rollout --suspension --tuck --jump --jump-torque 1050 --jump-target .66 --speed 3.5 --step 5.25 .35 --duration 2.6 --record build/robot-bike-step/hop.json > build/robot-bike-step/hop.csv
 uv run --locked --group viewer python tools/viewer/render_bike_hop.py build/robot-bike-step/hop.json --output build/robot-bike-step/hop.mp4 --gif build/robot-bike-step/hop.gif --start 0.6
 ```
 
