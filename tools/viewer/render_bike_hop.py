@@ -111,16 +111,14 @@ def build(scene, frame):
         local = rotation(visual['pose'][3:])
         center = to_world(visual['pose'][:3])
         axes = (r @ local).T
-        if size[0] > 2.5 * max(size[1], size[2]):
+        if abs(size[1] - size[2]) < 1e-9 and size[0] != size[1]:
+            # A square-section bar is a cylinder along its length: a tube,
+            # or a drum such as a motor or pivot when it is short.
             half = axes[0] * size[0] / 2
+            short = size[0] < 2.5 * size[1]
             mesh.tube(center - half, center + half, size[1] / 2,
-                      visual['color'])
-        elif size[0] < size[1] and abs(size[1] - size[2]) < 1e-9:
-            # Short bar with a square section: a drum, such as a motor,
-            # whose axis is the bar's length.
-            half = axes[0] * size[0] / 2
-            mesh.tube(center - half, center + half, size[1] / 2,
-                      visual['color'], sides=24, shine=.45)
+                      visual['color'], sides=24 if short else 12,
+                      shine=.45 if short else .35)
         else:
             mesh.box(center, axes, size / 2, visual['color'])
             if visual['color'] == TRIM:

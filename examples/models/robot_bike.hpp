@@ -519,8 +519,8 @@ inline std::vector<visualization::BoxVisual>
 robot_bike_visuals(const RobotBike &b) {
   using visualization::BoxVisual;
   std::vector<BoxVisual> out{{0, {18, 5, .04}, {{6, 0, -.02}}, 0x718096}};
-  // A bar shorter than its width is drawn as a drum (short cylinder) by
-  // tools/viewer/render_bike_hop.py.
+  // tools/viewer/render_bike_hop.py draws bars (square sections) as
+  // cylinders; other boxes stay boxes.
   const auto bar = [&](BodyId body, const Vec3 &a, const Vec3 &c,
                        unsigned color, double width = .035) {
     out.push_back({body,
@@ -552,12 +552,18 @@ robot_bike_visuals(const RobotBike &b) {
              {seat, bottom}}) {
       bar(b.frame, edge.first, edge.second, charcoal, tube);
     }
-    out.push_back({b.frame, {.17, .09, .09}, {{-.06, 0, -.2}}, black});
+    out.push_back({b.frame, {.17, .10, .09}, {{-.06, 0, -.2}}, black});
     const Vec3 arm = b.rear_axle - b.swing_pivot;
     for (double y : {-.045, .045}) {
       bar(b.swingarm, {0, y, 0}, arm + Vec3{0, y, 0}, silver, .024);
     }
-    bar(b.swingarm, {0, -.05, 0}, {0, .05, 0}, silver, .04);
+    // Pivots are short cylinders across the bike on their hinge axes.
+    const auto pivot = [&](BodyId body, const Vec3 &at, double half,
+                           double diameter) {
+      bar(body, at - Vec3{0, half, 0}, at + Vec3{0, half, 0}, black, diameter);
+    };
+    pivot(b.swingarm, Vec3::Zero(), .06, .045);
+    pivot(b.swingarm, b.swing_link - b.swing_pivot, .03, .03);
     bar(b.swingarm, {arm.x() * .35, -.05, arm.z() * .35},
         {arm.x() * .35, .05, arm.z() * .35}, silver, .025);
     const Vec3 link = b.rocker_link - b.swing_link;
@@ -605,7 +611,12 @@ robot_bike_visuals(const RobotBike &b) {
     bar(b.upper, {-b.parameters.coupler_length, 0, 0}, b.upper_tip, silver,
         .05);
     out.push_back({b.upper, b.torso_size, {b.upper_tip}, 0x2A2C31});
-    out.push_back({b.lower, {.10, .14, .10}, {b.lower_tip}, charcoal});
+    // Four-bar pivots: the opening motor at the mount, the follower's ground
+    // pivot, and the two coupler pivots.
+    pivot(b.carrier, Vec3::Zero(), .06, .075);
+    pivot(b.carrier, b.follower_base, .04, .045);
+    pivot(b.lower, b.lower_tip, .05, .06);
+    pivot(b.follower, b.follower_tip, .04, .045);
     return out;
   }
   for (const auto &edge :

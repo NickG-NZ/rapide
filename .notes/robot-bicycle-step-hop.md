@@ -57,6 +57,13 @@ payload box on a two-link arm.
   front of them. Fixed by splitting tubes into <= 3 cm segments in
   `render_bike_hop.py` (render about 47 s for 131 frames). Plates also
   spread to y = +/-0.055, pins +/-0.065.
+- Pivot cylinders (black, across the bike on Y) at the four-bar's four
+  pivots (opening motor at the mount, follower ground pivot, both coupler
+  pivots; the old knee box is gone) and at the swingarm main pivot and
+  link eye. The renderer now draws every square-section bar as a cylinder
+  (the swingarm pivot bar was 2.5x long, so it fell between the tube and
+  drum rules and drew as a box); the motor housing became 0.10 x 0.09 to
+  stay a box.
 
 ## Hop tuning
 
