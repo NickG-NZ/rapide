@@ -52,8 +52,8 @@ struct RobotBike {
   // Rear suspension (rear_suspension only; bodies are -1 otherwise). Points
   // are in frame coordinates at assembly.
   BodyId swingarm = -1, rocker = -1, link = -1;
-  Vec3 swing_pivot{-.10, 0, -.14}, swing_link{-.30, 0, -.165};
-  Vec3 rocker_pivot{-.13, 0, -.02}, rocker_link{-.27, 0, .02};
+  Vec3 swing_pivot{-.10, 0, -.14}, swing_link{-.24, 0, -.17};
+  Vec3 rocker_pivot{-.13, 0, -.02}, rocker_link{-.23, 0, .01};
   Vec3 rocker_shock{-.03, 0, .045}, shock_mount{0, 0, -.165};
   LinearSpring shock{};
   double swing_droop = -.06, swing_bump = .2; // Swingarm travel, radians.

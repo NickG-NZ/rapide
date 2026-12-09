@@ -66,6 +66,11 @@ payload box on a two-link arm.
   stay a box.
 - Hip-roll drum moved forward along the roll axis (0.045 to 0.13 m from the
   mount) on a silver shaft, clear of the opening pivot. Visual only.
+- Push rod's lower pivot moved forward out of the tyre, from (-0.30, -0.165)
+  to (-0.24, -0.17); the rocker's link arm shortened to compensate, from
+  (-0.27, 0.02) to (-0.23, 0.01). Chosen by eye, not computed. Rerun: airborne
+  0.579 s, peak clearance 0.440 m, peak swingarm 0.217 rad (was 0.220), so
+  leverage is close to unchanged.
 
 ## Hop tuning
 

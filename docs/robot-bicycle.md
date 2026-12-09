@@ -135,8 +135,8 @@ suspension parts take their mass from the frame, so the total stays 40.5 kg.
 
 | Part | Frame coordinates (x, z) | Mass |
 | --- | --- | ---: |
-| Swingarm pivot / link pin / rear axle | (−0.10, −0.14) / (−0.30, −0.165) / (−0.525, −0.24) m | 0.9 kg |
-| Rocker pivot / link pin / shock eye | (−0.13, −0.02) / (−0.27, 0.02) / (−0.03, 0.045) m | 0.2 kg |
+| Swingarm pivot / link pin / rear axle | (−0.10, −0.14) / (−0.24, −0.17) / (−0.525, −0.24) m | 0.9 kg |
+| Rocker pivot / link pin / shock eye | (−0.13, −0.02) / (−0.23, 0.01) / (−0.03, 0.045) m | 0.2 kg |
 | Link | swingarm pin to rocker pin | 0.1 kg |
 | Shock mount in the motor housing | (0.00, −0.165) m | – |
 
