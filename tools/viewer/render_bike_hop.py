@@ -229,8 +229,12 @@ LEAD = .55  # Look slightly ahead of the bike, at what it is riding into.
 def camera_track(scene, frames, frame_body):
     """Zero-lag (centred Gaussian) smoothing of the frame position, so the
     bike stays centred while the camera motion stays smooth. The camera
-    rises with most of the bike's height change."""
+    rises with most of the bike's height change, looks ahead along the
+    heading, and swings round by half of any turn. Returns (target, yaw)."""
     p = np.array([scene['frames'][i]['poses'][frame_body][:3] for i in frames])
+    q = [scene['frames'][i]['poses'][frame_body][3:] for i in frames]
+    forward = np.array([rotation(qi)[:, 0] for qi in q])
+    heading = np.unwrap(np.arctan2(forward[:, 1], forward[:, 0]))
     fps = scene['fps']
 
     def smooth(values, sigma):
@@ -240,8 +244,12 @@ def camera_track(scene, frames, frame_body):
         return np.convolve(padded, w / w.sum(), mode='valid')
 
     x = smooth(p[:, 0], .12)
+    y = smooth(p[:, 1], .12)
     z = smooth(p[:, 2] - p[0, 2], .25)
-    return [np.array([xi + LEAD, 0, .6 + .8 * zi]) for xi, zi in zip(x, z)]
+    yaw = smooth(heading, .3)
+    return [(np.array([xi + LEAD * np.cos(h), yi + LEAD * np.sin(h),
+                       .6 + .8 * zi]), h / 2)
+            for xi, yi, zi, h in zip(x, y, z, yaw)]
 
 
 class Camera:
@@ -298,6 +306,30 @@ def terrain(scene):
     return steps
 
 
+def segment(draw, camera, ends, color, width):
+    """Draw a world-space line segment, clipped to the near plane."""
+    a, b = np.asarray(ends, float)
+    near = .1
+    da, db = (a - camera.position) @ camera.forward, \
+        (b - camera.position) @ camera.forward
+    if da < near and db < near:
+        return
+    if da < near:
+        a = a + (b - a) * (near - da) / (db - da)
+    elif db < near:
+        b = b + (a - b) * (near - db) / (da - db)
+    pts, _ = camera.project(np.array([a, b]))
+    draw.line([tuple(p) for p in pts], fill=color, width=width)
+
+
+def grid(draw, camera, xs, ys, z, color, spacing=.5):
+    """Half-metre grid lines over the rectangle xs x ys at height z."""
+    for x in np.arange(np.ceil(xs[0] / spacing) * spacing, xs[1], spacing):
+        segment(draw, camera, [[x, ys[0], z], [x, ys[1], z]], color, SUPER)
+    for y in np.arange(np.ceil(ys[0] / spacing) * spacing, ys[1], spacing):
+        segment(draw, camera, [[xs[0], y, z], [xs[1], y, z]], color, SUPER)
+
+
 def background(camera, steps):
     image = Image.new('RGB', (WIDTH * SUPER, HEIGHT * SUPER))
     top, bottom = np.array([24, 27, 31]), np.array([54, 59, 65])
@@ -306,33 +338,24 @@ def background(camera, steps):
     image.paste(Image.fromarray(np.repeat(gradient[:, None, :], WIDTH * SUPER,
                                           1)))
     draw = ImageDraw.Draw(image)
-    x0 = camera.position[0]
-    # Floor bands fading into the backdrop, with a faint grid.
-    for y0, y1, shade_ in ((-4, 1, 66), (1, 4, 60), (4, 8, 52), (8, 14, 44)):
-        floor = camera.clip(np.array([[x0 - 12, y0, 0], [x0 + 12, y0, 0],
-                                      [x0 + 12, y1, 0], [x0 - 12, y1, 0]]))
-        if len(floor) >= 3:
-            pts, _ = camera.project(floor)
-            draw.polygon([tuple(p) for p in pts],
-                         fill=(shade_, shade_ + 5, shade_ + 11))
-    for x in np.arange(np.floor(x0 - 12), x0 + 12, .5):
-        line = camera.clip(np.array([[x, -3, 0], [x, 5, 0], [x, 5, 0]]))
-        if len(line) >= 2:
-            pts, _ = camera.project(line[:2])
-            draw.line([tuple(p) for p in pts], fill=(74, 80, 87), width=SUPER)
-    for y in np.arange(-3, 5.01, .5):
-        pts, z = camera.project(np.array([[x0 - 12, y, 0], [x0 + 12, y, 0]]))
-        if (z > 0).all():
-            draw.line([tuple(p) for p in pts], fill=(74, 80, 87), width=SUPER)
+    x0, y0 = np.floor(camera.position[:2])
+    # Floor around the camera, with a faint half-metre grid.
+    floor = camera.clip(np.array([[x0 - 16, y0 - 16, 0], [x0 + 16, y0 - 16, 0],
+                                  [x0 + 16, y0 + 16, 0], [x0 - 16, y0 + 16, 0]]))
+    if len(floor) >= 3:
+        pts, _ = camera.project(floor)
+        draw.polygon([tuple(p) for p in pts], fill=(60, 65, 71))
+    grid(draw, camera, (x0 - 16, x0 + 16), (y0 - 16, y0 + 16), 0,
+         (74, 80, 87))
     for center, size, color in steps:
         mesh = Mesh()
         mesh.box(center, np.eye(3), size / 2, color)
         draw_mesh(draw, camera, mesh)
-        edge = np.array([[center[0] - size[0] / 2, -size[1] / 2, size[2]],
-                         [center[0] - size[0] / 2, size[1] / 2, size[2]]])
-        pts, _ = camera.project(edge)
-        draw.line([tuple(p) for p in pts], fill=(190, 196, 202),
-                  width=2 * SUPER)
+        lo, hi = center - size / 2, center + size / 2
+        grid(draw, camera, (lo[0], hi[0]), (lo[1], hi[1]), hi[2],
+             (112, 120, 128))
+        edge = np.array([[lo[0], lo[1], hi[2]], [lo[0], hi[1], hi[2]]])
+        segment(draw, camera, edge, (190, 196, 202), 2 * SUPER)
     return image
 
 
@@ -409,8 +432,11 @@ def main():
                '-pix_fmt', 'yuv420p', '-crf', '18', '-movflags', '+faststart',
                str(args.output)]
     with subprocess.Popen(command, stdin=subprocess.PIPE) as process:
-        for n, (index, target) in enumerate(zip(frames, track)):
-            camera = Camera(target, VIEW, DISTANCE)
+        for n, (index, (target, yaw)) in enumerate(zip(frames, track)):
+            c, s = np.cos(yaw), np.sin(yaw)
+            view = [c * VIEW[0] - s * VIEW[1], s * VIEW[0] + c * VIEW[1],
+                    VIEW[2]]
+            camera = Camera(target, view, DISTANCE)
             image = render(scene, index, camera)
             if args.still is not None and \
                     abs(scene['frames'][index]['time'] - args.still) < 1e-6:

@@ -168,12 +168,15 @@ servo to 0.66 rad with a 1,050 N m motor limit. The push compresses the
 suspension and both wheels leave the ground. The servo then folds the torso
 back down over 0.3 s, which draws the bike up toward it in the air; the
 front wheel lands on the step and the rear wheel clears the corner before
-landing. The rollout fails if any
+landing. Once both wheels are down, the base-roll servo leans the torso
+0.45 rad to the left over 0.8 s while `robot_balance_steering` steers into
+the frame's lean, as a rider balances, so the bike settles into a steady
+left turn. The rollout fails if any
 airborne wheel touches the step or if the bike does not finish on top of it.
 
 ```sh
 mkdir -p build/robot-bike-step
-build/Release/robot_bike_rollout --suspension --jump --jump-torque 1050 --jump-target .66 --speed 3.5 --step 5.25 .35 --duration 2.6 --record build/robot-bike-step/hop.json > build/robot-bike-step/hop.csv
+build/Release/robot_bike_rollout --suspension --jump --jump-torque 1050 --jump-target .66 --speed 3.5 --step 5.25 .35 --duration 5 --record build/robot-bike-step/hop.json > build/robot-bike-step/hop.csv
 uv run --locked --group viewer python tools/viewer/render_bike_hop.py build/robot-bike-step/hop.json --output build/robot-bike-step/hop.mp4 --gif build/robot-bike-step/hop.gif --start 0.6
 ```
 

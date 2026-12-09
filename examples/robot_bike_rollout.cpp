@@ -1,6 +1,7 @@
 #include "examples/models/robot_bike.hpp"
 #include "rapide/simulator.hpp"
 #include <algorithm>
+#include <numbers>
 #include <iomanip>
 #include <limits>
 #include <iostream>
@@ -76,7 +77,7 @@ int main(int argc, char **argv) try {
     auto visuals = robot_bike_visuals(bike);
     if (std::isfinite(step_edge) && step_height > 0) {
       visuals.push_back({0,
-                         {20, 1.6, step_height},
+                         {20, 12, step_height},
                          {{step_edge + 10, 0, step_height / 2}},
                          0x5E666E});
     }
@@ -92,6 +93,11 @@ int main(int argc, char **argv) try {
   // bike up toward it in the air.
   constexpr double tuck_time = .3;
   double take_off = std::numeric_limits<double>::infinity();
+  double touch_down = std::numeric_limits<double>::infinity();
+  // After landing on a step, the torso rolls smoothly to the left while a
+  // lean-to-steer balance loop steers into the resulting lean: a left turn.
+  const bool turn = jump && std::isfinite(step_edge);
+  constexpr double turn_delay = .15, turn_ramp = .8, turn_roll = -.45;
   sim.set_force_callback([&](const Model &, const State &state) {
     std::array<double, 3> targets{};
     if (jump) {
@@ -103,6 +109,12 @@ int main(int argc, char **argv) try {
           .5 * (1 - std::cos(2 * std::numbers::pi * (sim.time() - .5) / 3));
       targets[2] = bike.actuators[3].upper * wave;
     }
+    if (turn && std::isfinite(touch_down)) {
+      const double s = std::clamp(
+          (sim.time() - touch_down - turn_delay) / turn_ramp, 0., 1.);
+      targets[0] = robot_balance_steering(bike, state);
+      targets[1] = turn_roll * .5 * (1 - std::cos(std::numbers::pi * s));
+    }
     applied = robot_bike_control(bike, state, targets, speed);
     return robot_bike_forces(bike, state, applied);
   });
@@ -110,7 +122,7 @@ int main(int argc, char **argv) try {
                "relative,torso_z_relative,rear_load,front_load,rear_clearance,"
                "front_clearance,com_z,com_vz,opening_rate,opening_torque,"
                "opening_torque_limit,swing_angle,shock_length,rear_x,rear_z,front_x,"
-               "front_z,fork_travel\n";
+               "front_z,fork_travel,y,heading\n";
   bool airborne = false, landed = false;
   double air_time = 0, max_clearance = 0;
   const auto contact = [&](BodyId wheel) {
@@ -140,6 +152,7 @@ int main(int argc, char **argv) try {
     } else if (airborne && contact(bike.rear).wrench.force.z() > 1 &&
                contact(bike.front).wrench.force.z() > 1) {
       landed = true;
+      touch_down = std::min(touch_down, sim.time());
     }
     const auto &frame = sim.state().bodies[bike.frame];
     const double lean = std::asin(
@@ -203,6 +216,9 @@ int main(int argc, char **argv) try {
               << (suspension ? joint_position(bike.model, sim.state(),
                                               bike.fork_slide)
                              : 0.);
+    const Vec3 forward = frame.pose.orientation * Vec3::UnitX();
+    std::cout << ',' << frame.pose.position.y() << ','
+              << std::atan2(forward.y(), forward.x());
     std::cout << '\n';
   }
   if (jump) {

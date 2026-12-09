@@ -252,6 +252,36 @@ TEST_CASE("Front fork slides along the steering axis and settles at its "
               .residual.norm() < 1e-6);
 }
 
+TEST_CASE("Rolling the torso left with balance steering turns the bike "
+          "left") {
+  RobotBikeParameters p;
+  p.rear_suspension = p.front_suspension = true;
+  p.forward_speed = 3.5;
+  auto b = build_robot_bike(p);
+  Simulator sim(b.model, Backend::Maximal);
+  sim.set_force_callback([&](const Model &, const State &state) {
+    const double s = std::clamp(sim.time() / .8, 0., 1.);
+    const std::array<double, 3> targets{
+        robot_balance_steering(b, state),
+        -.45 * .5 * (1 - std::cos(std::numbers::pi * s)), 0};
+    return robot_bike_forces(b, state,
+                             robot_bike_control(b, state, targets, 3.5));
+  });
+  for (int i = 0; i < 6000; ++i) {
+    sim.step(.0005);
+  }
+  const auto &frame = sim.state().bodies[b.frame];
+  const Vec3 forward = frame.pose.orientation * Vec3::UnitX();
+  const double heading = std::atan2(forward.y(), forward.x());
+  const auto [lean, rate] = robot_lean(b, sim.state());
+  REQUIRE(heading > .3);
+  REQUIRE(frame.pose.position.y() > 0);
+  // A steady turn: leaning left, gently, not falling.
+  REQUIRE(lean < 0);
+  REQUIRE(lean > -.15);
+  REQUIRE(std::abs(rate) < .05);
+}
+
 TEST_CASE("Step terrain contact uses the nearest step feature") {
   auto b = build_robot_bike();
   b.terrain = {1, .3};

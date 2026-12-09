@@ -83,6 +83,16 @@ payload box on a two-link arm.
   target to 0 over 0.3 s after take-off instead of stepping it. Step hop:
   airborne 0.487 s, peak clearance 0.471 m. Rigid --jump: 0.606 s / 0.282 m
   (was 0.378 s / 0.167 m without the tuck).
+- Left turn after landing on the step (only when --step is given): roll
+  target ramps to -0.45 rad over 0.8 s starting 0.15 s after touch-down;
+  steering target = -(3 lean + 0.6 lean rate) (`robot_balance_steering`).
+  Holding steering at zero lets the bike fall; passive steering also falls.
+  Steady state at 3.5 m/s: frame lean -0.055 rad, steer +0.15 rad, heading
+  ~1 rad by 5 s. Negative roll (torso to the left) turns left. Rigid bike at
+  2 m/s with the same roll nears the 0.65 rad steering limit, so the turn is
+  limited to the step hop. Duration raised to 5 s; step visual widened to
+  12 m; renderer camera now follows y and swings by half the heading, and
+  draws clipped grids on the floor and step top.
 
 ## Hop tuning
 

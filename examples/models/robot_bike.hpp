@@ -1,9 +1,11 @@
 #pragma once
 #include "rapide/contact/compliant_tire.hpp"
 #include "rapide/visualization/recording.hpp"
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <numbers>
+#include <utility>
 
 namespace rapide::examples {
 
@@ -525,6 +527,25 @@ inline Forces robot_bike_forces(const RobotBike &bike, const State &state,
 // Position servos for steering/arm, speed servo for drive. No balance forces or
 // prescribed poses: all reactions enter through equal-and-opposite joint
 // torques.
+// Frame lean, positive to the right, and its rate.
+inline std::pair<double, double> robot_lean(const RobotBike &bike,
+                                            const State &state) {
+  const auto &frame = state.bodies[bike.frame];
+  const Vec3 forward = frame.pose.orientation * Vec3::UnitX();
+  const double lean = std::asin(
+      std::clamp((frame.pose.orientation * Vec3::UnitY()).z(), -1., 1.));
+  return {lean, forward.dot(frame.pose.orientation * frame.omega)};
+}
+
+// Steering target that steers into the lean, as a rider balances: a lean to
+// the left steers left, bringing the wheels back under the bike.
+inline double robot_balance_steering(const RobotBike &bike, const State &state,
+                                     double lean_gain = 3,
+                                     double rate_gain = .6) {
+  const auto [lean, rate] = robot_lean(bike, state);
+  return -(lean_gain * lean + rate_gain * rate);
+}
+
 inline std::array<double, 4>
 robot_bike_control(const RobotBike &bike, const State &state,
                    const std::array<double, 3> &targets = {},
