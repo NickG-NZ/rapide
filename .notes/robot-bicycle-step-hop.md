@@ -49,6 +49,8 @@ payload box on a two-link arm.
 - Fork drawn with legs parallel to the 20 degree steering axis, set forward
   by the 6.2 cm fork offset at the crown (the axle is ahead of the steering
   axis); the steering drum sits on the axis above the crown. Visual only.
+- Down tube's front end raised 6 cm up the steering axis, into the steering
+  drum. Visual only.
 
 ## Hop tuning
 

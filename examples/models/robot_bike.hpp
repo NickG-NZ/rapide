@@ -542,9 +542,13 @@ robot_bike_visuals(const RobotBike &b) {
     // also carries the shock's lower eye.
     const double tube = .04;
     const Vec3 housing{.02, 0, -.17};
+    // The down tube meets the head tube high up, beside the steering motor.
+    const double head_rake = 20 * std::numbers::pi / 180;
+    const Vec3 head_up =
+        .06 * Vec3{-std::sin(head_rake), 0, std::cos(head_rake)};
     for (const auto &edge : std::vector<std::pair<Vec3, Vec3>>{
              {seat, b.mount + b.follower_base}, {b.mount, b.head},
-             {b.head, housing},
+             {b.head + head_up, housing},
              {seat, bottom}}) {
       bar(b.frame, edge.first, edge.second, charcoal, tube);
     }
