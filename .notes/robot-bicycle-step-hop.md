@@ -46,6 +46,9 @@ payload box on a two-link arm.
   Roll now couples some yaw; the planar hop is unchanged (0.440 m). The rigid
   variant keeps X. Rocker plates spread to y = +/-0.045 (pins +/-0.055) to
   clear the 4 cm seat tube.
+- Fork drawn with legs parallel to the 20 degree steering axis, set forward
+  by the 6.2 cm fork offset at the crown (the axle is ahead of the steering
+  axis); the steering drum sits on the axis above the crown. Visual only.
 
 ## Hop tuning
 

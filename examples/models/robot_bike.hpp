@@ -572,17 +572,25 @@ robot_bike_visuals(const RobotBike &b) {
       bar(b.rocker, pin + Vec3{0, -.055, 0}, pin + Vec3{0, .055, 0}, silver,
           .012);
     }
-    const Vec3 fork = b.front_axle - b.head;
-    for (double y : {-.06, .06}) {
-      bar(b.fork, {0, y, 0}, fork * .55 + Vec3{0, y, 0}, silver, .03);
-      bar(b.fork, fork * .45 + Vec3{0, y, 0}, fork + Vec3{0, y, 0}, black,
-          .045);
-    }
-    bar(b.fork, {-.02, -.07, .03}, {-.02, .07, .03}, silver, .035);
-    // Steering motor: a drum on the steering axis above the head tube.
+    // Fork legs run parallel to the steering axis, set forward at the crown
+    // by the fork offset so they reach the axle; the steering motor is a drum
+    // on the steering axis above the crown.
     const double rake = 20 * std::numbers::pi / 180;
     const Vec3 steer_axis{-std::sin(rake), 0, std::cos(rake)};
-    bar(b.fork, steer_axis * .02, steer_axis * .09, black, .085);
+    const Vec3 fork = b.front_axle - b.head;
+    const Vec3 offset = fork - fork.dot(steer_axis) * steer_axis;
+    const Vec3 crown = offset - .02 * steer_axis;
+    for (double y : {-.06, .06}) {
+      const Vec3 side{0, y, 0};
+      bar(b.fork, crown + side, crown + (fork - crown) * .55 + side, silver,
+          .03);
+      bar(b.fork, crown + (fork - crown) * .45 + side, fork + side, black,
+          .045);
+    }
+    bar(b.fork, crown + Vec3{0, -.075, 0}, crown + Vec3{0, .075, 0}, silver,
+        .035);
+    bar(b.fork, -.02 * steer_axis, crown, silver, .035);
+    bar(b.fork, Vec3::Zero(), steer_axis * .075, black, .085);
     bar(b.carrier, Vec3::Zero(), b.follower_base, silver, .03);
     // Hip-roll motor: a drum at the torso mount on the roll axis, which
     // runs along the carrier.
