@@ -121,7 +121,7 @@ with half the default timestep; recording remains at 50 samples per second.
 
 <p align="center">
   <a href="media/robot-bike-step-hop.mp4">
-    <img width="480" alt="The robot bicycle compresses its rear suspension, hops and lands on a 35 cm step" src="media/robot-bike-step-hop.gif">
+    <img width="480" alt="The robot bicycle compresses its suspension, hops onto a 35 cm step and turns left" src="media/robot-bike-step-hop-turn.gif">
   </a>
 </p>
 
