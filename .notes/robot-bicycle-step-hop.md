@@ -41,6 +41,11 @@ payload box on a two-link arm.
   Convention: a `bar` shorter than its width is a drum in
   `render_bike_hop.py`; the generic viewer still shows a box. Fork crown
   made silver so the steering drum stands out.
+- Suspension variant: base-roll joint axis tilted from X to the carrier line
+  (-follower_base, about 37 degrees down-back), with the hip-roll drum on it.
+  Roll now couples some yaw; the planar hop is unchanged (0.440 m). The rigid
+  variant keeps X. Rocker plates spread to y = +/-0.045 (pins +/-0.055) to
+  clear the 4 cm seat tube.
 
 ## Hop tuning
 

@@ -307,9 +307,13 @@ inline RobotBike build_robot_bike(RobotBikeParameters p = {}) {
   }
   bike.front_spin = b.add_joint(JointType::Revolute, bike.fork, bike.front,
                                 {fork_tip, axle}, {{0, 0, 0}, axle});
+  // The suspension variant rolls the carrier about its own line, so the
+  // hip-roll motor's shaft is the carrier; the original rolls about X.
+  const auto roll_axis =
+      axis(p.rear_suspension ? Vec3(-bike.follower_base.normalized())
+                             : Vec3::UnitX());
   const auto roll = b.add_joint(JointType::Revolute, bike.frame, bike.carrier,
-                                {bike.mount, axis(Vec3::UnitX())},
-                                {{0, 0, 0}, axis(Vec3::UnitX())});
+                                {bike.mount, roll_axis}, {{0, 0, 0}, roll_axis});
   const auto pitch = b.add_joint(JointType::Revolute, bike.carrier, bike.lower,
                                  {{0, 0, 0}, axle}, {{0, 0, 0}, axle});
   const auto upper_axis = folded.torso_orientation.conjugate() * axle;
@@ -558,14 +562,14 @@ robot_bike_visuals(const RobotBike &b) {
                rs = b.rocker_shock - b.rocker_pivot;
     // Twin rocker plates either side of the seat tube, joined by pins at the
     // pivot, link and shock eyes.
-    for (double y : {-.032, .032}) {
+    for (double y : {-.045, .045}) {
       const Vec3 side{0, y, 0};
       bar(b.rocker, side, rl + side, orange, .022);
       bar(b.rocker, side, rs + side, orange, .022);
       bar(b.rocker, rl + side, rs + side, orange, .022);
     }
     for (const Vec3 &pin : {Vec3::Zero().eval(), rl, rs}) {
-      bar(b.rocker, pin + Vec3{0, -.04, 0}, pin + Vec3{0, .04, 0}, silver,
+      bar(b.rocker, pin + Vec3{0, -.055, 0}, pin + Vec3{0, .055, 0}, silver,
           .012);
     }
     const Vec3 fork = b.front_axle - b.head;
@@ -580,8 +584,10 @@ robot_bike_visuals(const RobotBike &b) {
     const Vec3 steer_axis{-std::sin(rake), 0, std::cos(rake)};
     bar(b.fork, steer_axis * .02, steer_axis * .09, black, .085);
     bar(b.carrier, Vec3::Zero(), b.follower_base, silver, .03);
-    // Hip-roll motor: a drum on the roll axis at the torso mount.
-    bar(b.carrier, {-.045, 0, 0}, {.045, 0, 0}, black, .11);
+    // Hip-roll motor: a drum at the torso mount on the roll axis, which
+    // runs along the carrier.
+    const Vec3 roll_axis = -b.follower_base.normalized();
+    bar(b.carrier, -.045 * roll_axis, .045 * roll_axis, black, .11);
     bar(b.lower, Vec3::Zero(), b.lower_tip, silver, .06);
     bar(b.follower, Vec3::Zero(), b.follower_tip, silver, .035);
     bar(b.upper, {-b.parameters.coupler_length, 0, 0}, b.upper_tip, silver,
