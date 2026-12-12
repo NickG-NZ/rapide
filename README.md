@@ -30,8 +30,7 @@ contact to simulate motion.
 - **Tire dynamics.** Compliant tires with combined longitudinal and lateral slip, and a
   3D model with sidewall deformation; see [model and examples](docs/loop-tire.md).
 - **Deformable objects.** Cloth and thin shells that stretch, bend and never pass through
-  themselves, built on [Incremental Potential Contact (IPC)](https://ipc-sim.github.io/)
-  and solved implicitly by Newton's method with a direct or multigrid solver;
+  themselves, built on IPC and solved implicitly by Newton's method with a direct or multigrid solver;
   see [model and algorithms](docs/deformable-shells.md).
 
 <p align="center">
