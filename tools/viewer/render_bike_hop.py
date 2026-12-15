@@ -41,16 +41,18 @@ def rotation(q):
 
 
 class Mesh:
-    """Polygons with outward normals, colour and a specular weight."""
+    """Polygons with outward normals, colour, a specular weight and a depth
+    bias that draws a face as if it were that much nearer the camera."""
 
     def __init__(self):
         self.faces = []
 
-    def add(self, points, normal, color, shine=0.):
+    def add(self, points, normal, color, shine=0., bias=0.):
         self.faces.append((np.asarray(points, float), np.asarray(normal, float),
-                           color, shine))
+                           color, shine, bias))
 
-    def tube(self, a, b, radius, color, sides=12, shine=.35, caps=True):
+    def tube(self, a, b, radius, color, sides=12, shine=.35, caps=True,
+             bias=0.):
         a, b = np.asarray(a, float), np.asarray(b, float)
         axis = b - a
         length = np.linalg.norm(axis)
@@ -73,23 +75,92 @@ class Mesh:
                 normal = ring[i] + ring[j]
                 self.add([p + radius * ring[i], q + radius * ring[i],
                           q + radius * ring[j], p + radius * ring[j]], normal,
-                         color, shine)
+                         color, shine, bias)
         if caps:
-            self.add([a + radius * r for r in ring[::-1]], -axis, color, shine)
-            self.add([b + radius * r for r in ring], axis, color, shine)
+            self.add([a + radius * r for r in ring[::-1]], -axis, color, shine,
+                     bias)
+            self.add([b + radius * r for r in ring], axis, color, shine, bias)
 
-    def box(self, center, axes, half, color, shine=.15):
+    def box(self, center, axes, half, color, shine=.15, joined=()):
+        """Add a box with tiled faces.
+
+        Small tiles keep the painter's sort right next to small parts.
+        `joined` lists the other boxes, as (center, axes, half), that form one
+        solid with this one; tiles on their surface are internal and dropped.
+        """
         center = np.asarray(center, float)
         for k in range(3):
             for sign in (-1, 1):
                 n = sign * axes[k]
                 i, j = (k + 1) % 3, (k + 2) % 3
                 c = center + sign * half[k] * axes[k]
-                ui, uj = half[i] * axes[i], half[j] * axes[j]
-                quad = [c - ui - uj, c + ui - uj, c + ui + uj, c - ui + uj]
-                if sign < 0:
-                    quad = quad[::-1]
-                self.add(quad, n, color, shine)
+                for a0, a1 in tile_spans(center, axes[i], half[i], joined):
+                    for b0, b1 in tile_spans(center, axes[j], half[j], joined):
+                        middle = c + (a0 + a1) / 2 * axes[i] + \
+                            (b0 + b1) / 2 * axes[j]
+                        if inside_any(middle, joined):
+                            continue
+                        quad = [c + a * axes[i] + b * axes[j]
+                                for a, b in ((a0, b0), (a1, b0), (a1, b1),
+                                             (a0, b1))]
+                        if sign < 0:
+                            quad = quad[::-1]
+                        self.add(quad, n, color, shine)
+
+
+TILE = .04
+
+
+def box_corners(center, axes, half):
+    return [center + sx * half[0] * axes[0] + sy * half[1] * axes[1] +
+            sz * half[2] * axes[2]
+            for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
+
+
+def inside_any(point, boxes, eps=1e-6):
+    """Whether a point lies in or on any of the (center, axes, half) boxes."""
+    return any(np.all(np.abs(axes @ (point - center)) <= half + eps)
+               for center, axes, half in boxes)
+
+
+def tile_spans(center, axis, half, joined):
+    """Intervals along one box axis, split where joined boxes end and then
+    into pieces no longer than TILE."""
+    cuts = {-half, half}
+    for other in joined:
+        for corner in box_corners(*other):
+            t = (corner - center) @ axis
+            if -half + 1e-6 < t < half - 1e-6:
+                cuts.add(round(t, 9))
+    cuts = sorted(cuts)
+    spans = []
+    for a, b in zip(cuts, cuts[1:]):
+        pieces = max(1, int(np.ceil((b - a) / TILE)))
+        spans += [(a + (b - a) * n / pieces, a + (b - a) * (n + 1) / pieces)
+                  for n in range(pieces)]
+    return spans
+
+
+def exposed_runs(a, b, joined, step=.01):
+    """The parts of segment a-b that do not lie in or on a joined box."""
+    pieces = max(1, int(np.ceil(np.linalg.norm(b - a) / step)))
+    runs, start = [], None
+    for n in range(pieces):
+        p, q = a + (b - a) * n / pieces, a + (b - a) * (n + 1) / pieces
+        if inside_any((p + q) / 2, joined):
+            if start is not None:
+                runs.append((start, p))
+                start = None
+        elif start is None:
+            start = p
+    if start is not None:
+        runs.append((start, b))
+    return runs
+
+
+def is_bar(size):
+    """A square-section bar is drawn as a cylinder along its length."""
+    return abs(size[1] - size[2]) < 1e-9 and size[0] != size[1]
 
 
 def body_transform(scene, poses, body):
@@ -103,6 +174,7 @@ def body_transform(scene, poses, body):
 def build(scene, frame):
     poses = scene['frames'][frame]['poses']
     mesh = Mesh()
+    placed = []
     for visual in scene['visuals']:
         if visual['body'] == 0:
             continue
@@ -111,28 +183,41 @@ def build(scene, frame):
         local = rotation(visual['pose'][3:])
         center = to_world(visual['pose'][:3])
         axes = (r @ local).T
-        if abs(size[1] - size[2]) < 1e-9 and size[0] != size[1]:
-            # A square-section bar is a cylinder along its length: a tube,
-            # or a drum such as a motor or pivot when it is short.
+        placed.append((visual, center, axes, size))
+    # Boxes of one colour on one body form one solid, such as a box with a
+    # slot cut in it; the faces and edges where they meet are internal.
+    solids = {}
+    for visual, center, axes, size in placed:
+        if not is_bar(size):
+            solids.setdefault((visual['body'], visual['color']), []).append(
+                (center, axes, size / 2))
+    for visual, center, axes, size in placed:
+        if is_bar(size):
+            # A bar is a tube, or a drum such as a motor or pivot when it is
+            # short.
             half = axes[0] * size[0] / 2
             short = size[0] < 2.5 * size[1]
             mesh.tube(center - half, center + half, size[1] / 2,
                       visual['color'], sides=24 if short else 12,
                       shine=.45 if short else .35)
-        else:
-            mesh.box(center, axes, size / 2, visual['color'])
-            if visual['color'] == TRIM:
-                edges = []
-                for k in range(3):
-                    i, j = (k + 1) % 3, (k + 2) % 3
-                    for si in (-1, 1):
-                        for sj in (-1, 1):
-                            c = (center + si * size[i] / 2 * axes[i] +
-                                 sj * size[j] / 2 * axes[j])
-                            edges.append((c - size[k] / 2 * axes[k],
-                                          c + size[k] / 2 * axes[k]))
-                for a, b in edges:
-                    mesh.tube(a, b, .012, ORANGE, sides=8, shine=.4)
+            continue
+        joined = [box for box in solids[(visual['body'], visual['color'])]
+                  if box[0] is not center]
+        mesh.box(center, axes, size / 2, visual['color'], joined=joined)
+        if visual['color'] == TRIM:
+            for k in range(3):
+                i, j = (k + 1) % 3, (k + 2) % 3
+                for si in (-1, 1):
+                    for sj in (-1, 1):
+                        c = (center + si * size[i] / 2 * axes[i] +
+                             sj * size[j] / 2 * axes[j])
+                        edge = (c - size[k] / 2 * axes[k],
+                                c + size[k] / 2 * axes[k])
+                        # The bias draws the trim over the face tiles
+                        # beside its edge.
+                        for a, b in exposed_runs(*edge, joined):
+                            mesh.tube(a, b, .012, ORANGE, sides=8, shine=.4,
+                                      bias=TILE)
     for tire in scene['tires']:
         add_wheel(mesh, scene, poses, tire)
     for spring in scene['springs']:
@@ -361,13 +446,13 @@ def background(camera, steps):
 
 def draw_mesh(draw, camera, mesh):
     items = []
-    for points, normal, color, shine in mesh.faces:
+    for points, normal, color, shine, bias in mesh.faces:
         centroid = points.mean(0)
         view = camera.position - centroid
         dist = np.linalg.norm(view)
         if normal @ view <= 0:
             continue
-        items.append((dist, points, normal, color, shine, view / dist))
+        items.append((dist - bias, points, normal, color, shine, view / dist))
     items.sort(key=lambda item: -item[0])
     for _, points, normal, color, shine, view in items:
         points = camera.clip(points)
@@ -383,7 +468,7 @@ def shadow(camera, mesh, steps):
     draw = ImageDraw.Draw(mask)
     edge = min((c[0] - s[0] / 2 for c, s, _ in steps), default=np.inf)
     height = max((s[2] for _, s, _ in steps), default=0)
-    for points, normal, _, _ in mesh.faces:
+    for points, normal, *_ in mesh.faces:
         if normal @ LIGHT <= 0:
             continue
         # Project along the light onto the ground or the step top.

@@ -697,9 +697,28 @@ robot_bike_visuals(const RobotBike &b) {
     bar(b.carrier, Vec3::Zero(), .045 * roll_axis, silver, .03);
     bar(b.lower, Vec3::Zero(), b.lower_tip, silver, .06);
     bar(b.follower, Vec3::Zero(), b.follower_tip, silver, .035);
-    bar(b.upper, {-b.parameters.coupler_length, 0, 0}, b.upper_tip, silver,
-        .05);
-    out.push_back({b.upper, b.torso_size, {b.upper_tip}, 0x2A2C31});
+    // The payload box has a slot open at its rear and underside, so the
+    // coupler and the input link's pivot sit inside it and the input link
+    // swings through it without passing through the box. The coupler runs
+    // along the slot's ceiling to its front wall. Four boxes of one colour
+    // make the slotted box; the renderer joins same-coloured boxes on a
+    // body into one solid.
+    constexpr double slot_end = .28, slot_half_width = .075,
+                     slot_ceiling = .032;
+    const Vec3 box_min = b.upper_tip - b.torso_size / 2,
+               box_max = b.upper_tip + b.torso_size / 2;
+    const auto block = [&](const Vec3 &low, const Vec3 &high) {
+      out.push_back({b.upper, high - low, {(low + high) / 2}, 0x2A2C31});
+    };
+    block({slot_end, box_min.y(), box_min.z()}, box_max);
+    block({box_min.x(), box_min.y(), slot_ceiling},
+          {slot_end, box_max.y(), box_max.z()});
+    block({box_min.x(), slot_half_width, box_min.z()},
+          {slot_end, box_max.y(), slot_ceiling});
+    block({box_min.x(), box_min.y(), box_min.z()},
+          {slot_end, -slot_half_width, slot_ceiling});
+    bar(b.upper, {-b.parameters.coupler_length, 0, 0}, {slot_end, 0, 0},
+        silver, .05);
     // Four-bar pivots: the opening motor at the mount, the follower's ground
     // pivot, and the two coupler pivots.
     pivot(b.carrier, Vec3::Zero(), .06, .075);

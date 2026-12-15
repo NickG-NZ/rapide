@@ -129,6 +129,25 @@ edge margin 8.8 cm, peak clearance 0.44 m.
 - Tests: suspension variant closes, total mass unchanged, settles at 1.5-2.5
   cm sag; terrain feature selection.
 
+## Slotted payload box (2026-12-14)
+
+- The coupler bar ran into the payload box's center, and the input link's
+  pivot sat 4 cm inside the box, so the input link visibly passed through the
+  box, most obviously during the turn. The box now has a slot open at its
+  rear and underside (x from the rear face to 0.28 in coupler coordinates,
+  y within +/-0.075, z up to 0.032) and the coupler bar ends at the slot's
+  front wall. Over the 0-40 degree opening range the input link leaves its
+  pivot 40-135 degrees below the torso's long axis, so the slot clears it.
+  Measured on the step-hop recording: no other visual enters the box; the
+  input pivot drum comes within 2 mm of the slot ceiling.
+- Visual only: inertia still uses the solid box, and the hop result is
+  unchanged.
+- The slotted box is four boxes of one colour. `render_bike_hop.py` joins
+  same-coloured boxes on one body into one solid: tiles and trim on the
+  surfaces where they meet are dropped. Box faces are now tiled (<= 4 cm) so
+  the painter's sort stays right inside the slot, and the edge trim has a
+  4 cm depth bias so face tiles beside an edge do not cover it.
+
 ## Open items
 
 - Front fork is still rigid (rendered telescopic only).
