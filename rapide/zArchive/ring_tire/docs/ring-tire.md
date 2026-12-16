@@ -1,6 +1,6 @@
 > Archived 2D prototype. Enable `RAPIDE_BUILD_ARCHIVED_RING_TIRE=ON`
-> before building these examples. Source files now live under `archive/ring_tire/`.
-> Use [LoopTire](../../../docs/loop-tire.md) for the current 3D model.
+> before building these examples. Source files now live under `rapide/zArchive/ring_tire/`.
+> Use [LoopTire](../../../../docs/loop-tire.md) for the current 3D model.
 
 # Experimental radial ring tire
 
@@ -135,7 +135,7 @@ vertices, forces, compression, geometry-iteration count, and residual penetratio
 An optional side-view video renderer uses Pillow and ffmpeg:
 
 ```bash
-uv run --locked --group viewer python archive/ring_tire/tools/viewer/render_ring_rollout.py build/ring-examples/stairs.csv \
+uv run --locked --group viewer python rapide/zArchive/ring_tire/tools/viewer/render_ring_rollout.py build/ring-examples/stairs.csv \
   --scene stairs --output build/ring-examples/stairs.mp4
 ```
 

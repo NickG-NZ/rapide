@@ -3,7 +3,7 @@
 `rapide/contact/loop_tire.hpp` adds `LoopTire`, a reduced 3D deformation model
 with a matching Coal adapter in `rapide/collision/loop_terrain.hpp`. It remains
 separate from the existing analytic `Tire`. The earlier 2D `RingTire` prototype
-is [archived](../archive/ring_tire).
+is [archived](../rapide/zArchive/ring_tire).
 
 ## Geometry and state
 

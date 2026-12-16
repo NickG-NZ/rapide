@@ -2,7 +2,7 @@
 
 This preserves the original radial-only `RingTire`, Coal terrain adapter,
 experiments, renderer, tests and documentation. The active deformable tire is
-[LoopTire](../../docs/loop-tire.md), with a 3D surface and cross-section deformation.
+[LoopTire](../../../docs/loop-tire.md), with a 3D surface and cross-section deformation.
 The archived model is excluded from normal builds and tests.
 
 To reproduce its experiments from the repository root:

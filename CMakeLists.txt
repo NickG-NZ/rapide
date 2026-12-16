@@ -149,5 +149,5 @@ endif()
 
 option(RAPIDE_BUILD_ARCHIVED_RING_TIRE "Build the archived 2D ring tire prototype" OFF)
 if(RAPIDE_BUILD_ARCHIVED_RING_TIRE)
-    add_subdirectory(archive/ring_tire)
+    add_subdirectory(rapide/zArchive/ring_tire)
 endif()
