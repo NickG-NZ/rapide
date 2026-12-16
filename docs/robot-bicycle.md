@@ -121,7 +121,7 @@ with half the default timestep; recording remains at 50 samples per second.
 
 <p align="center">
   <a href="media/robot-bike-step-hop.mp4">
-    <img width="480" alt="The robot bicycle compresses its suspension, hops onto a 35 cm step and turns left" src="media/robot-bike-step-hop-turn.gif">
+    <img width="480" alt="The robot bicycle compresses its suspension, hops onto a 35 cm step, countersteers into a U-turn and hops back off" src="media/robot-bike-step-hop-turn.gif">
   </a>
 </p>
 
@@ -168,19 +168,31 @@ servo to 0.66 rad with a 1,050 N m motor limit. The push compresses the
 suspension and both wheels leave the ground. The servo then folds the torso
 back down over 0.3 s, which draws the bike up toward it in the air; the
 front wheel lands on the step and the rear wheel clears the corner before
-landing. Once both wheels are down, the base-roll servo leans the torso
-0.45 rad to the left over 0.8 s while `robot_balance_steering` steers into
-the frame's lean, as a rider balances, so the bike settles into a steady
-left turn. The rollout fails if any
-airborne wheel touches the step or if the bike does not finish on top of it.
+landing.
+
+Once both wheels are down the bike makes a U-turn to the left. The heading
+error to 180°, predicted 0.5 s ahead at the current yaw rate, sets a target
+lean of up to 0.3 rad. `robot_balance_steering` tracks it: steering to
+reach a lean the bike does not yet have first steers right, a countersteer
+that tips the bike into the turn, then steers left into the lean to hold
+it. The base-roll servo hangs the torso 0.45 rad into the turn and eases it
+back upright over 0.8 s once the predicted heading error falls below 1.2
+rad. The bike leans about 0.38 rad and turns on a radius of about 2.3 m.
+Heading back with its front wheel 0.3 m from the edge, it hops off the step
+with a smaller 0.3 rad push and lands on the ground below. The rollout fails
+if any airborne wheel touches the step, if either hop does not lift both
+wheels and land, or if the bike does not finish below the step heading
+back.
 
 ```sh
 mkdir -p build/robot-bike-step
-build/Release/robot_bike_rollout --suspension --jump --jump-torque 1050 --jump-target .66 --speed 3.5 --step 5.25 .35 --duration 5 --record build/robot-bike-step/hop.json > build/robot-bike-step/hop.csv
-uv run --locked --group viewer python tools/viewer/render_bike_hop.py build/robot-bike-step/hop.json --output build/robot-bike-step/hop.mp4 --gif build/robot-bike-step/hop.gif --start 0.6
+build/Release/robot_bike_rollout --suspension --jump --jump-torque 1050 --jump-target .66 --speed 3.5 --step 5.25 .35 --duration 7.2 --record build/robot-bike-step/hop.json > build/robot-bike-step/hop.csv
+uv run --locked --group viewer python tools/viewer/render_bike_hop.py build/robot-bike-step/hop.json --output build/robot-bike-step/hop.mp4 --gif build/robot-bike-step/hop.gif --start 0.6 --follow 0
 ```
 
 `render_bike_hop.py` draws the recorded poses with a perspective tracking
 camera, round tubes, knobby tires with spokes and disc rotors, a coil-over for
-each recorded spring, a soft ground shadow and the step. It requires `ffmpeg`.
+each recorded spring, a soft ground shadow and the step. `--follow` sets the
+fraction of a turn the camera swings round by (0.5 by default; 0 keeps one
+viewing direction). It requires `ffmpeg`.
 

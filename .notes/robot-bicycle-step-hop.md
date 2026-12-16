@@ -148,6 +148,35 @@ edge margin 8.8 cm, peak clearance 0.44 m.
   the painter's sort stays right inside the slot, and the edge trim has a
   4 cm depth bias so face tiles beside an edge do not cover it.
 
+## U-turn with countersteer and a hop back off (2026-12-15)
+
+- Replaces the gentle left turn (frame lean ~0.055 rad, radius ~7 m) with a
+  U-turn on the step and a second hop back off it.
+- Steering tracks a target lean (`robot_balance_steering` gained
+  `target_lean`): it steers away first, the countersteer (about -0.19 rad,
+  heading dips -0.15 rad), then into the lean. Target lean comes from the
+  heading error to pi, predicted 0.5 s ahead at the yaw rate, gain 0.3,
+  saturated at 0.3 rad. Result: lean ~0.38 rad, radius ~2.3 m, heading
+  past 2.6 rad within ~2.5 s of the turn starting but only within 0.2 rad
+  of pi after ~4 s (slow final approach).
+- Tuning history:
+  - Balance gains (3, 0.6) with a 0.35 target let the lean overshoot to 0.53
+    and fall; (5, 1.2) with a 0.3 target holds it.
+  - Without the yaw-rate lookahead the heading overshot pi by ~0.8 rad.
+  - Torso roll proportional to the target lean swung +/-0.4 rad and drove a
+    heading oscillation. Without roll the turn was stable but wide (~4 m).
+    Final: the torso hangs in (-0.45) and is released once, over 0.8 s, when
+    the predicted error first drops below 1.2 rad.
+  - Hopping off at full strength (0.66 rad) pitched the bike nose-down and
+    flipped it over the front on landing; 0.3 rad lands cleanly (clearance
+    0.28 m, airborne 0.42 s).
+- Render uses `--follow 0` (fixed viewing direction): half-follow would look
+  head-on at the hop off after a 180° turn, and full follow hides the lean.
+- The step visual is now 40 m wide so the turn stays on it (the physics step
+  is infinite in y).
+- Box tiling made terrain boxes enormous (20 m step at 4 cm tiles); terrain
+  boxes now pass `tile=np.inf`.
+
 ## Open items
 
 - Front fork is still rigid (rendered telescopic only).

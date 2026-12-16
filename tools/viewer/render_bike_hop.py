@@ -81,21 +81,25 @@ class Mesh:
                      bias)
             self.add([b + radius * r for r in ring], axis, color, shine, bias)
 
-    def box(self, center, axes, half, color, shine=.15, joined=()):
+    def box(self, center, axes, half, color, shine=.15, joined=(),
+            tile=None):
         """Add a box with tiled faces.
 
-        Small tiles keep the painter's sort right next to small parts.
-        `joined` lists the other boxes, as (center, axes, half), that form one
+        Tiles no longer than `tile` (TILE by default) keep the painter's
+        sort right next to small parts; pass np.inf for terrain. `joined` lists the other boxes, as (center, axes, half), that form one
         solid with this one; tiles on their surface are internal and dropped.
         """
         center = np.asarray(center, float)
+        tile = TILE if tile is None else tile
         for k in range(3):
             for sign in (-1, 1):
                 n = sign * axes[k]
                 i, j = (k + 1) % 3, (k + 2) % 3
                 c = center + sign * half[k] * axes[k]
-                for a0, a1 in tile_spans(center, axes[i], half[i], joined):
-                    for b0, b1 in tile_spans(center, axes[j], half[j], joined):
+                for a0, a1 in tile_spans(center, axes[i], half[i], joined,
+                                         tile):
+                    for b0, b1 in tile_spans(center, axes[j], half[j], joined,
+                                             tile):
                         middle = c + (a0 + a1) / 2 * axes[i] + \
                             (b0 + b1) / 2 * axes[j]
                         if inside_any(middle, joined):
@@ -123,9 +127,9 @@ def inside_any(point, boxes, eps=1e-6):
                for center, axes, half in boxes)
 
 
-def tile_spans(center, axis, half, joined):
+def tile_spans(center, axis, half, joined, tile):
     """Intervals along one box axis, split where joined boxes end and then
-    into pieces no longer than TILE."""
+    into pieces no longer than tile."""
     cuts = {-half, half}
     for other in joined:
         for corner in box_corners(*other):
@@ -135,7 +139,7 @@ def tile_spans(center, axis, half, joined):
     cuts = sorted(cuts)
     spans = []
     for a, b in zip(cuts, cuts[1:]):
-        pieces = max(1, int(np.ceil((b - a) / TILE)))
+        pieces = max(1, int(np.ceil((b - a) / tile)))
         spans += [(a + (b - a) * n / pieces, a + (b - a) * (n + 1) / pieces)
                   for n in range(pieces)]
     return spans
@@ -311,11 +315,13 @@ VIEW, DISTANCE = [.22, -1, .1], 4.4
 LEAD = .55  # Look slightly ahead of the bike, at what it is riding into.
 
 
-def camera_track(scene, frames, frame_body):
+def camera_track(scene, frames, frame_body, follow=.5):
     """Zero-lag (centred Gaussian) smoothing of the frame position, so the
     bike stays centred while the camera motion stays smooth. The camera
     rises with most of the bike's height change, looks ahead along the
-    heading, and swings round by half of any turn. Returns (target, yaw)."""
+    heading, and swings round by `follow` of any turn: 0 keeps one viewing
+    direction, 1 keeps the same side of the bike in view. Returns (target,
+    yaw)."""
     p = np.array([scene['frames'][i]['poses'][frame_body][:3] for i in frames])
     q = [scene['frames'][i]['poses'][frame_body][3:] for i in frames]
     forward = np.array([rotation(qi)[:, 0] for qi in q])
@@ -333,7 +339,7 @@ def camera_track(scene, frames, frame_body):
     z = smooth(p[:, 2] - p[0, 2], .25)
     yaw = smooth(heading, .3)
     return [(np.array([xi + LEAD * np.cos(h), yi + LEAD * np.sin(h),
-                       .6 + .8 * zi]), h / 2)
+                       .6 + .8 * zi]), follow * h)
             for xi, yi, zi, h in zip(x, y, z, yaw)]
 
 
@@ -434,7 +440,7 @@ def background(camera, steps):
          (74, 80, 87))
     for center, size, color in steps:
         mesh = Mesh()
-        mesh.box(center, np.eye(3), size / 2, color)
+        mesh.box(center, np.eye(3), size / 2, color, tile=np.inf)
         draw_mesh(draw, camera, mesh)
         lo, hi = center - size / 2, center + size / 2
         grid(draw, camera, (lo[0], hi[0]), (lo[1], hi[1]), hi[2],
@@ -500,12 +506,14 @@ def main():
     parser.add_argument('--speed', type=float, default=.5)
     parser.add_argument('--start', type=float, default=0)
     parser.add_argument('--still', type=float, help='Also save a PNG at this time')
+    parser.add_argument('--follow', type=float, default=.5,
+                        help='Fraction of a turn the camera swings round by')
     args = parser.parse_args()
     scene = json.loads(args.recording.read_text())
     frame_body = next(i for i, b in enumerate(scene['bodies'])
                       if b['name'] == 'rigid_frame')
     frames = [i for i, f in enumerate(scene['frames']) if f['time'] >= args.start]
-    track = camera_track(scene, frames, frame_body)
+    track = camera_track(scene, frames, frame_body, args.follow)
     ffmpeg = shutil.which('ffmpeg')
     if not ffmpeg:
         raise RuntimeError('ffmpeg is required')

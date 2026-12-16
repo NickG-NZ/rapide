@@ -6,6 +6,7 @@
 #include <limits>
 #include <iostream>
 #include <memory>
+#include <string>
 
 int main(int argc, char **argv) try {
   using namespace rapide;
@@ -77,7 +78,7 @@ int main(int argc, char **argv) try {
     auto visuals = robot_bike_visuals(bike);
     if (std::isfinite(step_edge) && step_height > 0) {
       visuals.push_back({0,
-                         {20, 12, step_height},
+                         {20, 40, step_height},
                          {{step_edge + 10, 0, step_height / 2}},
                          0x5E666E});
     }
@@ -92,28 +93,73 @@ int main(int argc, char **argv) try {
   // After take-off the torso folds back down over tuck_time, drawing the
   // bike up toward it in the air.
   constexpr double tuck_time = .3;
-  double take_off = std::numeric_limits<double>::infinity();
-  double touch_down = std::numeric_limits<double>::infinity();
-  // After landing on a step, the torso rolls smoothly to the left while a
-  // lean-to-steer balance loop steers into the resulting lean: a left turn.
-  const bool turn = jump && std::isfinite(step_edge);
-  constexpr double turn_delay = .15, turn_ramp = .8, turn_roll = -.45;
+  constexpr double never = std::numeric_limits<double>::infinity();
+  // Up to two hops: onto the step, then back off it. Each has a push-off
+  // start, a take-off and a touch-down time.
+  std::array<double, 2> hop_start{jump_time, never}, take_off{never, never},
+      touch_down{never, never}, air_time{}, max_clearance{};
+  int hop = 0;
+  // After landing on a step the bike makes a U-turn to the left and hops
+  // back off. The heading error sets a target lean, saturated for a hard
+  // turn; steering that tracks it countersteers to the right first so the
+  // bike falls into the lean, and the torso hangs into the turn. The second
+  // hop starts drop_hop_lead before the edge, at the front wheel.
+  const bool u_turn = jump && std::isfinite(step_edge);
+  constexpr double turn_delay = .15, turn_ramp = .5, turn_lean = -.3,
+                   heading_gain = .3, turn_roll = -.45, drop_hop_lead = .3,
+                   drop_hop_target = .3;
+  // Lean tracking is stiffer and better damped than plain balancing, so the
+  // bike holds the hard lean without overshooting it.
+  constexpr double lean_gain = 5, lean_rate_gain = 1.2;
+  constexpr double turn_heading = std::numbers::pi;
+  // The heading error is taken turn_lookahead seconds ahead at the current
+  // yaw rate, so the bike starts to straighten before it reaches the heading.
+  constexpr double turn_lookahead = .5, roll_release = .8,
+                   roll_release_error = 1.2;
+  double roll_release_start = never;
+  // Heading in [-pi/2, 3pi/2), continuous through the left U-turn.
+  const auto heading = [&](const State &state) {
+    const Vec3 forward =
+        state.bodies[bike.frame].pose.orientation * Vec3::UnitX();
+    const double h = std::atan2(forward.y(), forward.x());
+    return h < -std::numbers::pi / 2 ? h + 2 * std::numbers::pi : h;
+  };
   sim.set_force_callback([&](const Model &, const State &state) {
     std::array<double, 3> targets{};
     if (jump) {
       const double tuck =
-          std::clamp((sim.time() - take_off) / tuck_time, 0., 1.);
-      targets[2] = sim.time() < jump_time ? 0 : jump_target * (1 - tuck);
+          std::clamp((sim.time() - take_off[hop]) / tuck_time, 0., 1.);
+      // The hop off the step only needs to clear the edge: a smaller push.
+      targets[2] = sim.time() < hop_start[hop]
+                       ? 0
+                       : (hop ? drop_hop_target : jump_target) * (1 - tuck);
     } else if (!neutral && sim.time() > .5 && sim.time() < 3.5) {
       const double wave =
           .5 * (1 - std::cos(2 * std::numbers::pi * (sim.time() - .5) / 3));
       targets[2] = bike.actuators[3].upper * wave;
     }
-    if (turn && std::isfinite(touch_down)) {
+    if (u_turn && std::isfinite(touch_down[0])) {
       const double s = std::clamp(
-          (sim.time() - touch_down - turn_delay) / turn_ramp, 0., 1.);
-      targets[0] = robot_balance_steering(bike, state);
-      targets[1] = turn_roll * .5 * (1 - std::cos(std::numbers::pi * s));
+          (sim.time() - touch_down[0] - turn_delay) / turn_ramp, 0., 1.);
+      const auto &frame = state.bodies[bike.frame];
+      const double yaw_rate = (frame.pose.orientation * frame.omega).z();
+      const double error =
+          turn_heading - heading(state) - turn_lookahead * yaw_rate;
+      const double lean = .5 * (1 - std::cos(std::numbers::pi * s)) *
+                          std::clamp(-heading_gain * error, turn_lean,
+                                     -turn_lean);
+      targets[0] = robot_balance_steering(bike, state, lean_gain,
+                                          lean_rate_gain, lean);
+      // The torso hangs into the turn, then eases back upright over
+      // roll_release once the predicted heading error first drops below
+      // roll_release_error.
+      if (error < roll_release_error) {
+        roll_release_start = std::min(roll_release_start, sim.time());
+      }
+      const double release = std::clamp(
+          (sim.time() - roll_release_start) / roll_release, 0., 1.);
+      targets[1] = turn_roll * .5 * (1 - std::cos(std::numbers::pi * s)) *
+                   .5 * (1 + std::cos(std::numbers::pi * release));
     }
     applied = robot_bike_control(bike, state, targets, speed);
     return robot_bike_forces(bike, state, applied);
@@ -123,8 +169,6 @@ int main(int argc, char **argv) try {
                "front_clearance,com_z,com_vz,opening_rate,opening_torque,"
                "opening_torque_limit,swing_angle,shock_length,rear_x,rear_z,front_x,"
                "front_z,fork_travel,y,heading\n";
-  bool airborne = false, landed = false;
-  double air_time = 0, max_clearance = 0;
   const auto contact = [&](BodyId wheel) {
     return robot_tire_contact(bike, sim.state().bodies[wheel])
         .compute(sim.state().bodies[wheel]);
@@ -140,19 +184,25 @@ int main(int argc, char **argv) try {
     const double clearance =
         std::min(wheel_clearance(bike.rear), wheel_clearance(bike.front));
     if (clearance > .001) {
-      airborne = true;
-      take_off = std::min(take_off, sim.time());
-      air_time += dt;
-      max_clearance = std::max(max_clearance, clearance);
+      take_off[hop] = std::min(take_off[hop], sim.time());
+      air_time[hop] += dt;
+      max_clearance[hop] = std::max(max_clearance[hop], clearance);
       for (auto wheel : {bike.rear, bike.front}) {
         if (contact(wheel).wrench.force.norm() > 1e-6) {
           throw std::runtime_error("Airborne wheel touches the step edge");
         }
       }
-    } else if (airborne && contact(bike.rear).wrench.force.z() > 1 &&
+    } else if (std::isfinite(take_off[hop]) &&
+               contact(bike.rear).wrench.force.z() > 1 &&
                contact(bike.front).wrench.force.z() > 1) {
-      landed = true;
-      touch_down = std::min(touch_down, sim.time());
+      touch_down[hop] = std::min(touch_down[hop], sim.time());
+    }
+    if (u_turn && hop == 0 && std::isfinite(touch_down[0]) &&
+        std::abs(turn_heading - heading(sim.state())) < .3 &&
+        sim.state().bodies[bike.front].pose.position.x() <
+            step_edge + drop_hop_lead) {
+      hop = 1;
+      hop_start[1] = sim.time();
     }
     const auto &frame = sim.state().bodies[bike.frame];
     const double lean = std::asin(
@@ -222,17 +272,25 @@ int main(int argc, char **argv) try {
     std::cout << '\n';
   }
   if (jump) {
-    if (!airborne || !landed) {
-      throw std::runtime_error("Jump did not lift both wheels and land");
+    const int hops = u_turn ? 2 : 1;
+    for (int i = 0; i < hops; ++i) {
+      if (!std::isfinite(take_off[i]) || !std::isfinite(touch_down[i])) {
+        throw std::runtime_error("Hop " + std::to_string(i + 1) +
+                                 " did not lift both wheels and land");
+      }
     }
-    if (std::isfinite(step_edge) &&
-        (sim.state().bodies[bike.rear].pose.position.x() < step_edge ||
-         wheel_clearance(bike.rear) < -.02)) {
-      throw std::runtime_error("Bike did not finish on top of the step");
+    if (u_turn &&
+        (sim.state().bodies[bike.rear].pose.position.x() >= step_edge ||
+         wheel_clearance(bike.rear) < -.02 ||
+         std::abs(turn_heading - heading(sim.state())) > .3)) {
+      throw std::runtime_error(
+          "Bike did not finish below the step, heading back");
     }
-    std::cerr << "Verified jump: airborne=" << air_time
-              << " s, peak simultaneous wheel clearance=" << max_clearance
-              << " m; landed on both wheels.\n";
+    for (int i = 0; i < hops; ++i) {
+      std::cerr << "Verified hop " << i + 1 << ": airborne=" << air_time[i]
+                << " s, peak simultaneous wheel clearance="
+                << max_clearance[i] << " m; landed on both wheels.\n";
+    }
   }
   if (recording) {
     recording->finish();

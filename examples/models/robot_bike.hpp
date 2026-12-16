@@ -538,12 +538,15 @@ inline std::pair<double, double> robot_lean(const RobotBike &bike,
 }
 
 // Steering target that steers into the lean, as a rider balances: a lean to
-// the left steers left, bringing the wheels back under the bike.
+// the left steers left, bringing the wheels back under the bike. With a
+// target lean it first steers away from that side, as a rider countersteers,
+// so the bike falls into the lean, then steers into it to hold the turn.
 inline double robot_balance_steering(const RobotBike &bike, const State &state,
                                      double lean_gain = 3,
-                                     double rate_gain = .6) {
+                                     double rate_gain = .6,
+                                     double target_lean = 0) {
   const auto [lean, rate] = robot_lean(bike, state);
-  return -(lean_gain * lean + rate_gain * rate);
+  return -(lean_gain * (lean - target_lean) + rate_gain * rate);
 }
 
 inline std::array<double, 4>
