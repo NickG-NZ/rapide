@@ -47,6 +47,66 @@ Events in a separate pass total 0.691 ms. The equivalent PCG solve interval
 now takes 1.030 ms. Assembly fell from 0.773 to 0.281 ms. Both assembly
 and solving still matter for closing the remaining gap.
 
+### Four-bar kernel experiment on 2026-12-18
+
+**The current direct path spends most of its time in elimination and
+back-substitution.** A four-bar-specific kernel improved throughput by
+20% in a diagnostic build of 7919466. Production dispatch is unchanged.
+
+| 4,096 worlds on one L4 | Solve and checks, ms | Full step, ms | World-steps/s | Steel / Rapide |
+| --- | ---: | ---: | ---: | ---: |
+| Current 24-row kernel | 0.355 | 0.695 | 5,897,599 | 4.10× |
+| Exact 20-row kernel | 0.288 | 0.624 | 6,563,882 | 3.69× |
+| 20 rows with four-bar sparsity | 0.242 | 0.579 | 7,074,245 | 3.42× |
+| Current 24-row kernel, fallback disabled | 0.343 | 0.677 | 6,047,707 | 4.00× |
+
+Each hinge has five rows. In model order, only neighboring hinges share
+a moving body. The fixed chassis contributes zero inverse mass. The four
+diagonal 5×5 blocks and their neighbors form a block tridiagonal system.
+Eliminating from one end preserves this pattern. In the zero-based pivot
+loop, only update columns through the end of the next block. This reduces
+the number of inner-loop column updates per warp from 276 with padding to
+190 at exact size and 115 with the block pattern. The solver still processes
+all 20 equations and checks every physical residual, including dependent
+rows. A production version must select the schedule using model connectivity.
+The row count alone is insufficient.
+
+**Separating the solve costs.** A diagnostic pass launched two kernels on
+each assembled system. The second always ran the full checked solve before
+integration. In [probe 3](validation/four-bar-kernels-l4/kernel.txt) the
+first kernel computed and stored impulses without a residual. In probe 4
+both kernels performed the full check. Comparing the first launches gave
+0.323 ms for loading, elimination, back-substitution and impulse writes,
+versus 0.343 ms with residual and reporting. The difference of about 0.019 ms
+is an estimate because the compiler can change register use and eliminate
+unused diagnostics. The difference between the 0.355 ms solve interval and
+0.343 ms checked kernel is consistent with about 0.012 ms for fallback
+coordination. Disabling fallback only gained 2.5% in wall throughput.
+
+**Next bottleneck.** On the specialized path, prediction and row assembly
+took 0.132 ms, matrix assembly 0.147 ms, solve and checks 0.242 ms, and
+application and integration 0.049 ms. Combined assembly now exceeds the
+solve. Even removing the whole solve interval from the current 0.695 ms
+step leaves 0.340 ms, twice Steel's 0.169 ms. Test forming only the connected
+blocks and solving in the same kernel, with a physical residual from the
+body impulses. The two dense 20×20 FP64 buffers occupy 25 MiB together at
+4,096 worlds. Rebuild an eigen input only on fallback. Keep independent
+body coordinates, the 1e-8 acceptance check and rollback.
+
+**Method.** The [benchmark-only patch](validation/four-bar-kernels-l4/probe.patch)
+applies to 7919466. Build `gpu_joint_benchmark` with the CUDA include path
+available to the host compiler. The [L4 run](validation/four-bar-kernels-l4/gpu.txt)
+used the usual 10 warmup steps, then three synchronized 50-step trials per
+variant in forward and reverse variant order. The table averages each pair
+of median wall times from the [CSV](validation/four-bar-kernels-l4/joint.csv)
+and computes stepping throughput excluding state transfers. The solve
+intervals use separate event-instrumented passes. All variants passed
+closure and crank-angle checks, had final rank 17 without fallback on the
+last step and a maximum CPU state difference of 2.62e-13. The 129 distinct
+initial conditions and loads repeat across worlds, so this experiment
+reused their CPU references. The [Steel timing](validation/steel-l4/steel/four-bar.csv)
+is from the earlier L4 comparison.
+
 ### What changed in the joint-only timestep
 
 Rapide already used independent body poses and twists, with hard bilateral

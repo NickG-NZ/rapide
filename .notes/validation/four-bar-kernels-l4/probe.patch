@@ -1,0 +1,228 @@
+--- a/rapide/gpu/kernels.cu
++++ b/rapide/gpu/kernels.cu
+@@ -265,7 +265,7 @@
+ // scaled Delassus matrix. Its upper triangle survives for back substitution.
+ // Zero pivots can be redundant equalities. Set their impulses to zero and
+ // check every original equation, including those skipped, before committing.
+-template <int capacity>
++template <int capacity, bool band>
+ __device__ __forceinline__ double direct_impulse(const double *matrix, int rows,
+                                                 double rhs, double threshold,
+                                                 int &rank, bool &valid) {
+@@ -293,6 +293,9 @@
+     rhs -= multiplier * __shfl_sync(mask, rhs, k);
+ #pragma unroll
+     for (int j = k + 1; j < capacity; ++j) {
++      if constexpr (band) {
++        if (j >= 5 * (k / 5 + 2)) continue;
++      }
+       row[j] -= multiplier * __shfl_sync(mask, column, j);
+     }
+   }
+@@ -311,7 +314,7 @@
+
+ // capacity == 0 selects PCG. Both paths use the original unscaled equation
+ // for acceptance and leave the scaled matrix intact for eigen fallback.
+-template <int capacity>
++template <int capacity, bool band = false, bool probe = false>
+ __global__ void solve_joint_warp(int rows, std::size_t worlds,
+                                  JointSolverOptions options, JointWorkspace ws,
+                                  int *failure) {
+@@ -336,7 +339,7 @@
+       iterations = cg.iterations;
+       x = cg.x;
+     } else {
+-      x = direct_impulse<capacity>(a, rows, rhs * scale, options.rank_threshold,
++      x = direct_impulse<capacity, band>(a, rows, rhs * scale, options.rank_threshold,
+                                    rank, valid);
+     }
+     const double impulse = lane < rows ? x * scale : 0;
+@@ -344,6 +347,11 @@
+       ws.impulses[o + lane] = impulse;
+     }
+     ws.reports[w].impulses[lane] = impulse;
++    if constexpr (probe) {
++      // Only a timed duplicate. The checked kernel overwrites these outputs.
++      if (lane == 0) ws.reports[w].rank = valid ? rank : -1;
++      continue;
++    }
+     double residual = -rhs;
+     for (int j = 0; j < rows; ++j) {
+       const double pj = __shfl_sync(mask, impulse, j);
+@@ -405,6 +413,8 @@
+       std::min<std::size_t>((count + 127) / 128, 65535));
+ }
+
++int probe_mode = 0;
++cudaEvent_t probe_events[3]{};
+ void launch_joint_warp(int rows, std::size_t worlds, JointSolverOptions options,
+                        JointWorkspace ws, int *failure, cudaStream_t stream) {
+   const unsigned blocks = blocks_for(worlds * 32);
+@@ -414,9 +424,23 @@
+   } else if (rows <= 16) {
+     solve_joint_warp<16><<<blocks, 128, 0, stream>>>(rows, worlds, options, ws,
+                                                      failure);
++  } else if (rows == 20 && probe_mode == 1) {
++    solve_joint_warp<20><<<blocks, 128, 0, stream>>>(20, worlds, options, ws, failure);
++  } else if (rows == 20 && probe_mode == 2) {
++    solve_joint_warp<20, true><<<blocks, 128, 0, stream>>>(20, worlds, options, ws, failure);
+   } else if (rows <= 24) {
++    if (probe_mode == 3 || probe_mode == 4) {
++      cudaEventRecord(probe_events[0], stream);
++      if (probe_mode == 3) {
++        solve_joint_warp<24,false,true><<<blocks, 128, 0, stream>>>(rows,worlds,options,ws,failure);
++      } else {
++        solve_joint_warp<24><<<blocks, 128, 0, stream>>>(rows,worlds,options,ws,failure);
++      }
++      cudaEventRecord(probe_events[1], stream);
++    }
+     solve_joint_warp<24><<<blocks, 128, 0, stream>>>(rows, worlds, options, ws,
+                                                      failure);
++    if (probe_mode == 3 || probe_mode == 4) cudaEventRecord(probe_events[2], stream);
+   } else {
+     solve_joint_warp<32><<<blocks, 128, 0, stream>>>(rows, worlds, options, ws,
+                                                      failure);
+--- a/examples/gpu_joint_benchmark.cpp
++++ b/examples/gpu_joint_benchmark.cpp
+@@ -7,6 +7,8 @@
+ #include <iomanip>
+ #include <iostream>
+
++#include <cuda_runtime_api.h>
++namespace rapide::gpu::detail {extern int probe_mode; extern cudaEvent_t probe_events[3];}
+ using namespace rapide;
+ using Clock = std::chrono::steady_clock;
+ constexpr int steps = 50, trials = 3, warmup = 10;
+@@ -92,7 +94,7 @@
+       << "worlds,mode,steps,trials,wall_ms,min_wall_ms,max_wall_ms,transfer_ms,"
+          "roundtrip_ms,world_steps_per_second,rows_ms,matrix_ms,decomposition_"
+          "ms,reconstruction_ms,integration_ms,max_state_error\n";
+-  for (int worlds : {1, 16, 128, 1024, 4096}) {
++  for (int worlds : {4096}) {
+     std::vector<State> initial;
+     std::vector<Forces> forces(worlds, zero_forces(model));
+     for (int w = 0; w < worlds; ++w) {
+@@ -105,65 +107,20 @@
+           mount.orientation * Vec3{0, 0, .2 + .01 * (w % 129)};
+     }
+     std::vector<State> expected;
+-    // CPU setup/state projection is excluded, as is GPU construction below.
+-    for (int workers : {1, 2}) {
+-      std::vector<maximal::MaximalBackend> cpu(worlds);
+-      for (int w = 0; w < worlds; ++w) {
+-        cpu[w].setup(model, options);
+-      }
+-      const auto run = [&](int count) {
+-        auto work = [&](int worker) {
+-          for (int step = 0; step < count; ++step) {
+-            for (int w = worker; w < worlds; w += workers) {
+-              cpu[w].advance(dt, forces[w], {0, 0, -9.81});
+-            }
+-          }
+-        };
+-        if (workers == 1) {
+-          work(0);
+-        } else {
+-          auto other = std::async(std::launch::async, work, 1);
+-          work(0);
+-          other.get();
+-        }
+-      };
+-      run(warmup);
+-      std::vector<double> wall;
+-      for (int trial = 0; trial < trials; ++trial) {
+-        for (int w = 0; w < worlds; ++w) {
+-          cpu[w].set_state(initial[w]);
+-        }
+-        const auto start = Clock::now();
+-        run(steps);
+-        wall.push_back(milliseconds(start));
+-      }
+-      std::vector<State> actual;
+-      for (const auto &sim : cpu) {
+-        actual.push_back(sim.state());
+-      }
+-      if (workers == 1) {
+-        expected = actual;
+-      }
+-      const double difference = error(actual, expected);
+-      std::cout << worlds << ",cpu" << workers << ',' << steps << ',' << trials
+-                << ',' << median(wall) << ','
+-                << *std::min_element(wall.begin(), wall.end()) << ','
+-                << *std::max_element(wall.begin(), wall.end()) << ",0,"
+-                << median(wall) << ',' << worlds * steps * 1000. / median(wall)
+-                << ",0,0,0,0,0," << difference << std::endl;
+-    }
+-    for (int variant : {0, 1, 2, 3, 4}) {
++    for (int w = 0; w < 129; ++w) {
++      maximal::MaximalBackend reference;
++      reference.setup(model, options);
++      reference.set_state(initial[w]);
++      for(int k=0;k<steps;++k)reference.advance(dt,forces[w],{0,0,-9.81});
++      expected.push_back(reference.state());
++    }
++    for(int w=129;w<worlds;++w) {auto copy=expected[w%129];expected.push_back(copy);}
++    for (int variant : {0,1,2,3,3,2,1,0}) {
++      gpu::detail::probe_mode = variant == 3 ? 0 : variant;
+       gpu::JointSolverOptions config;
+       config.baumgarte_factor = .2;
+-      config.reconstruction = variant == 0
+-                                  ? gpu::ImpulseReconstruction::ThreadPerWorld
+-                                  : gpu::ImpulseReconstruction::WarpPerWorld;
+-      config.solver =
+-          variant >= 2 ? gpu::JointSolver::PCG : gpu::JointSolver::Eigen;
+-      config.pcg_fallback = variant != 3;
+-      if (variant == 4) {
+-        config.solver = gpu::JointSolver::Direct;
+-      }
++      config.solver = gpu::JointSolver::Direct;
++      config.direct_fallback = variant != 3;
+       gpu::BatchSimulator batch(model, worlds, 0, config);
+       batch.set_states(initial);
+       batch.set_forces(forces);
+@@ -214,17 +171,13 @@
+       for (const auto &r : reports) {
+         if ((r.rank != 17 && !(config.solver == gpu::JointSolver::PCG &&
+                                 r.rank == -1)) ||
+-            (variant == 4 && r.used_fallback) ||
++            r.used_fallback ||
+             r.stabilization_error > config.velocity_tolerance) {
+           throw std::runtime_error("Benchmark joint diagnostics failed");
+         }
+       }
+       std::cout << worlds << ','
+-                << (variant == 0   ? "gpu_thread"
+-                    : variant == 1 ? "gpu_warp"
+-                    : variant == 2 ? "gpu_pcg"
+-                    : variant == 3 ? "gpu_pcg_strict"
+-                                   : "gpu_direct")
++                << (variant == 0 ? "dense24" : variant == 1 ? "dense20" : variant == 2 ? "band20" : "dense24_strict")
+                 << ',' << steps << ',' << trials << ',' << median(wall) << ','
+                 << *std::min_element(wall.begin(), wall.end()) << ','
+                 << *std::max_element(wall.begin(), wall.end()) << ','
+@@ -235,6 +188,25 @@
+       }
+       std::cout << ',' << difference << std::endl;
+     }
++    for (auto &ev : gpu::detail::probe_events) if (cudaEventCreate(&ev)!=cudaSuccess)throw std::runtime_error("event");
++    for(int mode : {3,4,4,3}){
++      gpu::detail::probe_mode=mode;
++      gpu::JointSolverOptions config;
++      config.solver=gpu::JointSolver::Direct;
++      config.baumgarte_factor=.2;
++      gpu::BatchSimulator batch(model,worlds,0,config);
++      batch.set_states(initial);batch.set_forces(forces);
++      double first=0,second=0;
++      for(int step=0;step<steps;++step){
++         batch.step(dt);
++         auto ev=gpu::detail::probe_events;
++         float t1,t2;
++         if(cudaEventElapsedTime(&t1,ev[0],ev[1])!=cudaSuccess||cudaEventElapsedTime(&t2,ev[1],ev[2])!=cudaSuccess)throw std::runtime_error("probe");
++         first+=t1; second+=t2;
++      }
++      std::cerr<<"probe "<<mode<<" first_ms "<<first/steps<<" checked_repeat_ms "<<second/steps<<" parity "<<error(batch.states(),expected)<<std::endl;
++    }
++    for(auto ev:gpu::detail::probe_events)cudaEventDestroy(ev);
+   }
+ } catch (const std::exception &e) {
+   std::cerr << e.what() << '\n';

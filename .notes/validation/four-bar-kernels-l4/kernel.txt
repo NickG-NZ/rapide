@@ -1,0 +1,4 @@
+probe 3 first_ms 0.323995 checked_repeat_ms 0.343162 parity 2.6162e-13
+probe 4 first_ms 0.342934 checked_repeat_ms 0.342569 parity 2.6162e-13
+probe 4 first_ms 0.342858 checked_repeat_ms 0.34263 parity 2.6162e-13
+probe 3 first_ms 0.322845 checked_repeat_ms 0.343062 parity 2.6162e-13
