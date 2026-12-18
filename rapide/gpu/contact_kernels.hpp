@@ -10,6 +10,7 @@ struct ContactWorkspace {
   double *matrix = nullptr, *factor = nullptr, *rhs = nullptr;
   double *scale = nullptr, *impulses = nullptr;
   ContactSolveReport *reports = nullptr;
+  const ContactSolveReport *previous = nullptr; // non-owning, per step
 };
 
 void launch_contact_step(const BodyProperties *bodies, int body_count,

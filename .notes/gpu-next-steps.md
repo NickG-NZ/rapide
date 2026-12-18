@@ -31,8 +31,8 @@ public product documentation.
 - The [end-to-end contact benchmark](benchmarks/gpu-contacts.md) now measures
   up to 4096 worlds on L4. The [Steel comparison](benchmarks/steel.md) covers
   the small-system warp path, sticking predictor and joint PCG changes.
-  Profile the remaining iterative solve work, then evaluate persistent warm
-  starts and manifold reduction on mixed sliding and impact workloads.
+  Measure the optional [contact warm start](performance.md) on L4,
+  then evaluate manifold reduction on sliding and impact workloads.
 - Revisit the row limit and dense matrix storage as larger models are added.
 
 ## Limitations moved from the public docs (2026-12-08)

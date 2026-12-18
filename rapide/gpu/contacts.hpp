@@ -34,6 +34,9 @@ struct ContactSolverOptions {
   // Seed ADMM from up to eight CG iterations on a sticking hypothesis when
   // at most 32 rows are active. Reported iterations count ADMM only.
   bool sticking_predictor = false;
+  // Try the last committed impulses in slot order on systems up to 32 rows.
+  // A current-problem projection screens stale guesses before ADMM.
+  bool warm_start = false;
 };
 
 struct ContactSolveReport {

@@ -281,12 +281,53 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
   const double mu =
       normal ? input.contacts[world * input.capacity + (lane - nb) / 3].friction
              : 0.;
-  double x = 0, rho = options.penalty;
+  double x = 0, rho = options.penalty, u = 0;
   if constexpr (small) {
+    bool seeded = false;
+    if (ws.previous && n > nb && ws.previous[world].rows == n &&
+        ws.previous[world].cones == cones) {
+      // Compute the scaled dual from the current stationarity equation.
+      // Reordering or changing contacts can make an old impulse useless.
+      // Test the ADMM fixed point against the new cones before reusing it.
+      const double guess =
+          lane < n ? ws.previous[world].impulses[lane] / scale : 0.;
+      double gradient = -rhs;
+      for (int j = 0; j < n; ++j) {
+        const double zj = __shfl_sync(full_warp, guess, j);
+        if (lane < n) {
+          gradient += h[lane * ws.stride + j] * zj;
+        }
+      }
+      const double v1 = __shfl_down_sync(full_warp, gradient, 1);
+      const double v2 = __shfl_down_sync(full_warp, gradient, 2);
+      if (normal && options.friction_model == ContactFrictionModel::Coulomb) {
+        gradient += mu * hypot(v1, v2);
+      }
+      const double candidate = guess - gradient / rho;
+      const double t1 = __shfl_down_sync(full_warp, candidate, 1);
+      const double t2 = __shfl_down_sync(full_warp, candidate, 2);
+      const double p1 = __shfl_down_sync(full_warp, guess, 1);
+      const double p2 = __shfl_down_sync(full_warp, guess, 2);
+      double error = 0;
+      if (normal) {
+        const auto diff = cone({candidate, t1, t2}, mu) - Vector{guess, p1, p2};
+        error = fmax(fabs(diff.x), fmax(fabs(diff.y), fabs(diff.z)));
+      } else if (lane < nb || (!cones && lane < n)) {
+        error = fabs((lane < nb ? candidate : fmax(0., candidate)) - guess);
+      }
+      // This relative bound only selects an initializer. Every step must
+      // still satisfy all of the original physical stopping tests below.
+      const double limit = .01 * warp_max(fabs(guess));
+      seeded = __all_sync(full_warp, finite(candidate) && error <= limit);
+      if (seeded) {
+        x = guess;
+        u = -gradient / rho;
+      }
+    }
     // Try a sticking solution before starting ADMM. This is a guess only.
     // A sliding or separating contact, singular breakdown or a large residual
     // discards the entire guess. ADMM still checks the full physical problem.
-    if (options.sticking_predictor && n > nb) {
+    if (!seeded && options.sticking_predictor && n > nb) {
       const auto cg = warp_cg(h, n, ws.stride, 1, rhs, scale,
                               .1 * options.tolerance, 8);
       const double t1 = __shfl_down_sync(full_warp, cg.x, 1);
@@ -303,7 +344,7 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
     }
   }
   z[lane] = x;
-  dual[lane] = 0;
+  dual[lane] = u;
   __syncthreads();
   if (lane == 0) {
     report.status = 2;

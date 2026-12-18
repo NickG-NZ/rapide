@@ -468,6 +468,8 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
   p.reserve_contacts(std::max(1, p.rows + 3 * contacts.capacity));
   check(cudaMemsetAsync(p.failure, 0, sizeof(int), p.stream),
         "Clear contact failure flag");
+  p.contact_ws.previous =
+      options.warm_start ? p.committed_contact_reports : nullptr;
   detail::launch_contact_step(
       p.properties, static_cast<int>(p.model.bodies.size()), p.joints, p.rows,
       p.current, p.forces, p.candidate, p.worlds, detail::pack_vector(gravity),

@@ -337,7 +337,7 @@ TEST_CASE("CUDA warp reconstruction matches thread reconstruction for partial "
   }
 }
 
-TEST_CASE("CUDA PCG agrees with eigen solves across redundant and "
+TEST_CASE("CUDA warp solvers agree with eigen solves across redundant and "
           "near-singular four-bars") {
   for (double angle : {.7, .01, 1e-4}) {
     const auto mechanism = examples::build_four_bar(angle);
@@ -345,20 +345,22 @@ TEST_CASE("CUDA PCG agrees with eigen solves across redundant and "
     gpu::JointSolverOptions config;
     config.baumgarte_factor = .2;
     gpu::BatchSimulator reference(model, 33, 0, config);
-    config.solver = gpu::JointSolver::PCG;
+    config.solver = GENERATE(gpu::JointSolver::PCG, gpu::JointSolver::Direct);
+    config.direct_fallback = false;
     config.pcg_fallback = false;
-    gpu::BatchSimulator pcg(model, 33, 0, config);
+    gpu::BatchSimulator warp(model, 33, 0, config);
     std::vector<Forces> forces(33, zero_forces(model));
     for (int w = 0; w < 33; ++w) {
       forces[w][mechanism.crank].torque = {0, 0, .1 + .01 * w};
     }
     reference.set_forces(forces);
-    pcg.set_forces(forces);
+    warp.set_forces(forces);
     for (int step = 0; step < 50; ++step) {
       reference.step(.001);
-      pcg.step(.001);
+      warp.step(.001);
     }
-    const auto a = pcg.states(), b = reference.states();
+    const auto a = warp.states(), b = reference.states();
+    const auto reports = warp.joint_reports();
     for (int w = 0; w < 33; ++w) {
       for (std::size_t i = 0; i < model.bodies.size(); ++i) {
         REQUIRE((a[w].bodies[i].pose.position - b[w].bodies[i].pose.position)
@@ -369,8 +371,8 @@ TEST_CASE("CUDA PCG agrees with eigen solves across redundant and "
         REQUIRE(a[w].bodies[i].pose.orientation.angularDistance(
                     b[w].bodies[i].pose.orientation) < 1e-8);
       }
-      const auto report = pcg.joint_reports()[w];
-      REQUIRE(report.rank == -1);
+      const auto &report = reports[w];
+      REQUIRE(report.rank == (config.solver == gpu::JointSolver::PCG ? -1 : 17));
       REQUIRE_FALSE(report.used_fallback);
       REQUIRE(report.stabilization_error <= config.velocity_tolerance);
     }
@@ -402,8 +404,8 @@ TEST_CASE("CUDA PCG iteration exhaustion falls back or rolls back explicitly") {
   }
 }
 
-TEST_CASE(
-    "CUDA PCG rejects inconsistent redundant equalities even with fallback") {
+TEST_CASE("CUDA warp solvers reject inconsistent redundant equalities "
+          "even with fallback") {
   ModelBuilder builder;
   const auto body = builder.add_body("body", 1, Mat3::Identity());
   builder.add_joint(JointType::Fixed, 0, body);
@@ -411,7 +413,8 @@ TEST_CASE(
   const auto model = builder.build();
   for (bool fallback : {false, true}) {
     gpu::JointSolverOptions options;
-    options.solver = gpu::JointSolver::PCG;
+    options.solver = GENERATE(gpu::JointSolver::PCG, gpu::JointSolver::Direct);
+    options.direct_fallback = fallback;
     options.pcg_fallback = fallback;
     gpu::BatchSimulator batch(model, 2, 0, options);
     REQUIRE_THROWS_AS(batch.step(.001), std::runtime_error);

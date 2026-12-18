@@ -76,6 +76,48 @@ through velocity, so finite timesteps still allow some drift.
   remains 32. Coupled contact steps still use iterative ADMM.
 
 
+## Contact warm starts and additional checks
+
+The last measured frictional box result is still **142,062 world-steps/s**
+on L4, 22.49× behind Steel. At 4,096 worlds it would need at least
+319,510 world-steps/s, or about 12.82 ms per batch, to meet the 10× goal.
+The direct joint timings above exclude contacts.
+
+The new optional `ContactSolverOptions::warm_start` uses impulses from the
+last committed contact solve when the active layout matches and fits a warp.
+It rescales by the current diagonal, recomputes the dual from the current
+matrix, RHS and friction correction, and checks how much a projection moves
+the guess. A discrepancy above 1% of the largest scaled impulse rejects the
+guess and leaves the existing initialization path in place. This is a
+heuristic for row slots, without geometric feature tracking. The solver
+still tests consensus, dual change, feasibility, complementarity and friction
+on the current problem. The default is off.
+
+The following checks ran locally on CPU threads emulating a warp with
+barriers and shuffles. They exercise the solver arithmetic only. The
+additional CUDA tests and contact benchmark still need a GPU run.
+
+- [Direct solver check](validation/host-check/loop.txt). Ran 50 steps at
+  each of three angles and crank torques 0.10, 0.26 and 0.42, using the
+  packed geometry and an independent CPU eigensolve. At 0.0001 rad the
+  largest final position, linear velocity or angular velocity difference was
+  2.43e-12. All steps retained rank 17 and passed the unscaled residual test.
+- [Contact check](validation/host-check/contacts.txt). For a single contact
+  with unit diagonal, tested frictionless rest, frictional rest and sliding
+  at 0.2 m/s. Each converged in one iteration from the previous impulse
+  at 1e-8 tolerance. A changed load with a one-iteration budget failed as
+  expected (status 3). Separation returned zero impulse. This test does
+  not measure the iteration count of Newton's seven-contact box.
+
+For the L4 comparison, run the two commands on the same revision. The
+benchmark CSV identifies the setting in the final column. The runner
+uploads build inputs to Modal and uses billed GPU time.
+
+```sh
+uv run --locked --group modal modal run tools/modal_cuda.py --newton --benchmark --output-dir build/modal-cold
+uv run --locked --group modal modal run tools/modal_cuda.py --newton --benchmark --warm-start --output-dir build/modal-warm
+```
+
 ## Earlier PCG baseline and the instantaneous solve estimate
 
 On the 4,096-world tilted four-bar, Rapide took **2.474 ms** per batch

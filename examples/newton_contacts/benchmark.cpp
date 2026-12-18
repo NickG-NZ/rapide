@@ -6,6 +6,7 @@
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 using namespace rapide;
@@ -39,8 +40,12 @@ template <class T> struct Buffer {
 };
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
   try {
+    const bool warm_start =
+        argc == 2 && std::string_view(argv[1]) == "--warm-start";
+    require(argc == 1 || warm_start,
+            "Usage: gpu_contact_benchmark [--warm-start]");
     constexpr int capacity = 32, warmup = 20, steps = 200;
     using Clock = std::chrono::steady_clock;
     const auto milliseconds = [](auto a, auto b) {
@@ -50,7 +55,8 @@ int main() {
               << "worlds,mu,trial,warmup_steps,measured_steps,dt,wall_ms,pose_"
                  "ms,collision_pack_ms,solve_integrate_ms,world_steps_per_"
                  "second,last_mean_iterations,last_max_iterations,last_mean_"
-                 "contacts,max_height_error,max_normal_speed,max_slide\n";
+                 "contacts,max_height_error,max_normal_speed,max_slide,"
+                 "warm_start\n";
     ModelBuilder builder;
     const auto box =
         builder.add_body("box", 1, Mat3::Identity() / 6, {{0, 0, .6}});
@@ -84,6 +90,7 @@ int main() {
           batch.set_states(initial);
           ContactSolverOptions options;
           options.sticking_predictor = true;
+          options.warm_start = warm_start;
           options.contact_baumgarte = .2;
           options.position_slop = 1e-5;
           options.tolerance = options.impulse_tolerance = 1e-7;
@@ -151,7 +158,8 @@ int main() {
                     << ',' << double(worlds) * steps * 1000 / wall_ms << ','
                     << mean_iterations << ',' << max_iterations << ','
                     << mean_contacts << ',' << max_height_error << ','
-                    << max_normal_speed << ',' << max_slide << std::endl;
+                    << max_normal_speed << ',' << max_slide << ',' << warm_start
+                    << std::endl;
         }
       }
       check(cudaStreamDestroy(stream));

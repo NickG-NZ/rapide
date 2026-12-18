@@ -1,0 +1,12 @@
+mu 0 rhs 0.04905 status 0 iters 30 impulse 0.04905
+mu 0 rhs 0.1 status 3 iters 1 impulse 0
+mu 0 rhs 0.04905 status 0 iters 1 impulse 0.04905
+mu 0 rhs -9.95 status 0 iters 29 impulse 0
+mu 0.6 rhs 0.04905 status 0 iters 30 impulse 0.04905
+mu 0.6 rhs 0.1 status 3 iters 1 impulse 0
+mu 0.6 rhs 0.04905 status 0 iters 1 impulse 0.04905
+mu 0.6 rhs -9.95 status 0 iters 29 impulse 0
+mu 0.6 rhs 0.04905 status 0 iters 52 impulse 0.04905
+mu 0.6 rhs 0.1 status 3 iters 1 impulse 0
+mu 0.6 rhs 0.04905 status 0 iters 1 impulse 0.04905
+mu 0.6 rhs -9.95 status 0 iters 29 impulse 0

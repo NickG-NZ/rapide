@@ -414,3 +414,57 @@ TEST_CASE("GPU sticking predictor seeds only admissible solutions") {
   REQUIRE((states[1].bodies[body].velocity - sliding).norm() < 1e-7);
   REQUIRE((states[2].bodies[body].velocity - Vec3::UnitZ()).norm() < 1e-7);
 }
+
+TEST_CASE("GPU contact warm starts recheck contacts and honor rollback") {
+  ModelBuilder builder;
+  const auto body = builder.add_body("body", 1, Mat3::Identity());
+  const auto model = builder.build();
+  for (int scenario : {0, 1, 2}) {
+    const double mu = scenario == 0 ? 0. : .6;
+    const double speed = scenario == 2 ? .2 : 0.;
+    Contacts contacts(1, 1);
+    contacts.counts[0] = 1;
+    contacts.set(0, 0, {0, body, Vec3::Zero(), Vec3::UnitZ(), 0, mu});
+    gpu::BatchSimulator batch(model, 1);
+    auto initial = model.initial_state;
+    initial.bodies[body].velocity.x() = speed;
+    batch.set_states(std::vector<State>{initial});
+    gpu::ContactSolverOptions options;
+    options.warm_start = true;
+    options.tolerance = options.impulse_tolerance = 1e-11;
+    batch.step_with_contacts(.005, contacts.upload(), options);
+    const auto cold = batch.contact_reports()[0];
+    valid(cold, options);
+    REQUIRE(cold.iterations > 1);
+
+    // Keep the contact through the center of mass as the body slides.
+    const auto center = batch.states()[0].bodies[body].pose.position;
+    contacts.set(0, 0, {0, body, center, Vec3::UnitZ(), 0, mu});
+    options.max_iterations = 1;
+    options.tolerance = options.impulse_tolerance = 1e-8;
+    REQUIRE_THROWS_AS(batch.step_with_contacts(.005, contacts.upload(), options,
+                                              Vec3{0, 0, -20}),
+                      std::runtime_error);
+    REQUIRE(batch.contact_reports()[0].impulses[0] == cold.impulses[0]);
+    batch.step_with_contacts(.005, contacts.upload(), options);
+    const auto warm = batch.contact_reports()[0];
+    valid(warm, options);
+    REQUIRE(warm.iterations == 1);
+    REQUIRE(std::abs(warm.impulses[0] - .005 * 9.81) < 1e-8);
+
+    const double expected = std::max(0., speed - 2 * mu * .005 * 9.81);
+    REQUIRE(std::abs(batch.states()[0].bodies[body].velocity.x() - expected) <
+            1e-8);
+
+    // Same layout, but the surface is now separating.
+    const auto next_center = batch.states()[0].bodies[body].pose.position;
+    contacts.set(0, 0, {0, body, next_center, Vec3::UnitZ(), .05, mu});
+    options.max_iterations = 2000;
+    batch.step_with_contacts(.005, contacts.upload(), options);
+    const auto separated = batch.contact_reports()[0];
+    valid(separated, options);
+    REQUIRE(separated.impulses[0] == 0);
+    REQUIRE(std::abs(batch.states()[0].bodies[body].velocity.z() + .005 * 9.81) <
+            1e-8);
+  }
+}

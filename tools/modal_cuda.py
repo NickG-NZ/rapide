@@ -77,7 +77,7 @@ newton_image = newton_image.add_local_dir(
 
 
 @app.function(image=newton_image, gpu="L4", cpu=2, memory=8192, timeout=1800)
-def validate_newton(benchmark: bool = False) -> dict[str, str]:
+def validate_newton(benchmark: bool = False, warm_start: bool = False) -> dict[str, str]:
     """Exercise Newton-generated kernels from a native executable on a real GPU."""
     artifacts = {}
     binary = f"{REMOTE}/build/Release/examples/newton_contacts/test_newton_contacts"
@@ -97,8 +97,11 @@ def validate_newton(benchmark: bool = False) -> dict[str, str]:
         result.check_returncode()
         artifacts[name] = result.stdout
     if benchmark:
+        command = [binary.replace("test_newton_contacts", "gpu_contact_benchmark")]
+        if warm_start:
+            command.append("--warm-start")
         result = subprocess.run(
-            [binary.replace("test_newton_contacts", "gpu_contact_benchmark")],
+            command,
             capture_output=True, text=True, timeout=1500,
         )
         print(result.stdout, end="", flush=True)
@@ -143,19 +146,25 @@ def validate(benchmark: bool = False) -> dict[str, str]:
 
 @app.local_entrypoint()
 def main(output_dir: str = "build/modal", gpu: str = "L4", benchmark: bool = False,
-         newton: bool = False):
+         newton: bool = False, warm_start: bool = False):
     """Run validation on L4 (or A100) and download its artifacts."""
     if gpu not in ("L4", "A100"):
         raise ValueError("Supported GPU choices are L4 and A100")
-    runner = validate_newton if newton else validate
-    artifacts = runner.with_options(gpu=gpu).remote(benchmark=benchmark)
+    if warm_start and not (newton and benchmark):
+        raise ValueError("--warm-start requires --newton --benchmark")
+    if newton:
+        artifacts = validate_newton.with_options(gpu=gpu).remote(
+            benchmark=benchmark, warm_start=warm_start
+        )
+    else:
+        artifacts = validate.with_options(gpu=gpu).remote(benchmark=benchmark)
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
     for name, content in artifacts.items():
         (destination / name).write_text(content)
     (destination / "result.json").write_text(
         json.dumps({"status": "passed", "gpu": gpu, "newton": newton, "benchmark": benchmark,
-                    "artifacts": list(artifacts)}, indent=2)
+                    "warm_start": warm_start, "artifacts": list(artifacts)}, indent=2)
         + "\n"
     )
     print(f"CUDA validation passed. Results saved to {destination.resolve()}")
