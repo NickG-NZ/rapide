@@ -14,14 +14,28 @@
 
 ## Overview
 
-**rapide** is a C++20 multibody simulator for robots and mechanical systems.
-Connect bodies with joints, including closed loops, and add springs, actuators and
-contact to simulate motion.
+**rapide** is a multibody simulator for robots and mechanical systems.
+Model passive and actuated mechanisms with any arrangement of joints, from
+branched chains to closed-loop linkages. Combine motors, dampers and frictional
+contact with energy storage elements such as springs and flywheels.
+
+### Design goal
+
+**Combine the efficiency of articulated-body dynamics with the flexibility
+and constraint accuracy of maximal-coordinate simulation.**
+
+We aim to simulate thousands of worlds in parallel on a GPU while enforcing
+rigid joints without artificial compliance and resolving joint and contact
+impulses accurately. Simulations should remain stable even when bodies of
+very different masses collide.
 
 ### Features
 
 - **GPU-accelerated batches.** Many independent CUDA worlds with joints, closed loops
   and contact; see the [GPU API](docs/development.md#batched-gpu-api).
+- **One API across solvers.** Inspect body poses, velocities and constraint
+  impulses through the same interface whether the solver uses maximal coordinates,
+  generalized coordinates or a mix suited to the mechanism's structure.
 - **Closed-loop mechanisms.** Ball, fixed, revolute and prismatic joints in any graph,
   including redundant constraints, using a [maximal coordinate solver](rapide/maximal/README.md).
 - **Rigid and compliant contact.** Frictional contact solved together with the joints,
