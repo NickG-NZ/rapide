@@ -243,8 +243,10 @@ block tridiagonal pattern of four 5×5 blocks.
 
 For four revolute joints with the full block tridiagonal pattern, both
 direct modes store just the 135 distinct coefficients of each of `W` and
-`A`. A CUDA block shares each endpoint's angular Jacobian and its product
-with the body's inverse inertia. The three translation rows use signed
+`A`. One CUDA thread per row applies each body's inverse inertia to its
+angular Jacobian vector. The thread computes the diagonal scale from
+these products and shares both the products and the scale with the
+block assembling the matrix. The three translation rows use signed
 world axes, so their linear contributions reduce to signed inverse masses
 on matching axes. Only the two angular triples per Jacobian row need
 storage, with adjacent worlds contiguous for each component. The first

@@ -10,9 +10,10 @@ public product documentation.
 - Eigendecomposition is the default. Optional PCG has physical residual checks,
   explicit unknown rank, and whole-batch eigen fallback.
 - The optional [direct solvers](performance.md) check all physical rows
-  in FP64. At 4,096 tilted four-bars, 9220606 reached 9.42M world-steps/s
-  with Direct and 14.76M/s with MixedDirect using FP32 factors and one correction
-  from the FP64 residual. MixedDirect can retry with Direct, then Eigen.
+  in FP64. At 4,096 tilted four-bars on an L4, the standard benchmark
+  reached 10.05M world-steps/s with Direct and 16.30M/s with MixedDirect.
+  MixedDirect uses FP32 factors and one correction from the FP64 residual.
+  It can retry with Direct, then Eigen.
 - The optional [GPU ADMM timestep](gpu-admm.md) couples joints and contacts,
   including Coulomb friction and Baumgarte stabilization, with 128 total rows.
 - A separate [native Newton narrow-phase prototype](newton-contact-prototype.md)
@@ -24,13 +25,14 @@ public product documentation.
 
 ## Next steps
 
-- [One status read per attempt](performance.md) is implemented. Run native
-  CUDA tests and compare against 9220606 on one L4. Measure both the usual
-  four-bar workload and the [retry workload](validation/joint-retry/retry.cpp)
-  with 0, 1, 64 and 4,096 near-singular worlds per 4,096-world batch.
-- Benchmark the [shared angular response patch](validation/joint-retry/shared-response.patch)
-  on top of the status change. Check total time as the patch shifts
-  diagonal scaling from row assembly to the matrix kernel.
+- [A single near-singular world](validation/joint-retry-l4/retry.csv)
+  requiring a double solve every step reduced throughput from 16.01M to
+  8.18M world-steps/s. Compare whole-batch retries with retrying failed
+  worlds only. Preserve FP64 checks and atomic rollback. Check rank,
+  impulses and fallback reporting for every world.
+- [Matrix assembly](performance.md) now accounts for 33% of the profiled
+  mixed four-bar step. Try precomputing which joint endpoints share
+  moving bodies, then measure the full step with the same error checks.
 - Follow the [GPU contact research](gpu-contact-research.md) for collision-library
   options, source examples, and the proposed contact implementation sequence.
 - Extend PCG validation to longer trajectories, more mechanisms, and changing

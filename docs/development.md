@@ -264,7 +264,9 @@ In `benchmark.csv`, `stepping_world_steps_per_second` uses the median
 uses `roundtrip_ms`, including one upload of states and forces and one
 final state download. `transfer_ms` measures those transfers. A separate
 profiled pass gives mean per-step times for row assembly, matrix assembly,
-the solve, reconstruction and body updates. For direct modes,
+the solve, reconstruction and body updates. The compact four-hinge path
+computes diagonal scaling during matrix assembly. Other paths include it
+in row assembly. For direct modes,
 `decomposition_ms` includes factorization, back substitution, any refinement,
 the residual check and any failed attempts before the final solve.
 The final status transfer and synchronization count toward wall time.

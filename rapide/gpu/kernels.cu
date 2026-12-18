@@ -122,6 +122,11 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
       ws.rhs[k] = -dot(row.angular_a, a.omega) - dot(row.linear_a, a.velocity) -
                   dot(row.angular_b, b.omega) - dot(row.linear_b, b.velocity) -
                   bias * row.residual;
+      // The compact matrix block can reuse the same angular response for
+      // scaling and the physical matrix.
+      if constexpr (compact) {
+        continue;
+      }
       double diagonal;
       if constexpr (revolute) {
         const auto &pa = bodies[id.a], &pb = bodies[id.b];
@@ -147,15 +152,24 @@ __global__ void assemble_hinge_band(const BodyProperties *bodies,
   __shared__ double3 angular[2 * rows], response[2 * rows];
   __shared__ double inverse_mass[2 * rows];
   __shared__ int body[2 * rows];
-  if (i < 2 * rows) {
-    const int r = i % rows;
-    const int id = i < rows ? joints[r].a : joints[r].b;
-    const auto v = ws.hinges.load(blockIdx.x, r, i >= rows);
-    const auto u = bodies[id].inverse_inertia * v;
-    angular[i] = make_double3(v.x, v.y, v.z);
-    response[i] = make_double3(u.x, u.y, u.z);
-    inverse_mass[i] = bodies[id].inverse_mass;
-    body[i] = id;
+  __shared__ double scale[rows];
+  if (i < rows) {
+    double diagonal = 0;
+#pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      const int k = i + side * rows;
+      const int id = side == 0 ? joints[i].a : joints[i].b;
+      const auto v = ws.hinges.load(blockIdx.x, i, side);
+      const auto u = bodies[id].inverse_inertia * v;
+      angular[k] = make_double3(v.x, v.y, v.z);
+      response[k] = make_double3(u.x, u.y, u.z);
+      inverse_mass[k] = bodies[id].inverse_mass;
+      body[k] = id;
+      diagonal += dot(v, u) + (i % 5 < 3 ? bodies[id].inverse_mass : 0.);
+    }
+    scale[i] = diagonal > 0 ? 1 / sqrt(diagonal) : 1;
+    // Dense reconstruction and the warp solve still need the scales.
+    ws.scale[o + i] = scale[i];
   }
   __syncthreads();
   if (i >= HingeBand::entries) {
@@ -180,7 +194,7 @@ __global__ void assemble_hinge_band(const BodyProperties *bodies,
     }
   }
   auto *scaled = ws.matrix + blockIdx.x * (2 * HingeBand::entries);
-  scaled[i] = ws.scale[o + a] * ws.scale[o + b] * w;
+  scaled[i] = scale[a] * scale[b] * w;
   scaled[HingeBand::entries + i] = w;
 }
 

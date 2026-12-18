@@ -1,20 +1,96 @@
 # Maximal-coordinate GPU performance
 
-## One status read per joint solve attempt on 2026-12-18
+## Deferred retry checks and shared hinge responses on 2026-12-18
 
-**GPU timing pending.** The last measured L4 baseline is 9220606 at
-14.76M world-steps/s for 4,096 four-bars with MixedDirect and retries.
-The earlier 12.9 µs difference between enabled and disabled retries
-included scheduling and event overhead. The speedup from removing the
-intermediate wait still needs a paired GPU measurement.
+At 4,096 tilted four-bars, **MixedDirect with retries went from 14.79M
+to 16.32M world-steps/s (+10.4%)** in a matched L4 comparison. Deferring
+the status read saved 13.9 µs per batch step. Reusing the angular response
+for diagonal scaling saved another 12.2 µs. Both changes improved the
+mixed and FP64 direct results in all six rounds. The mechanism still
+uses maximal body coordinates, rigid hinges and an FP64 acceptance check
+of all 20 original equations with a 1e-8 tolerance.
+
+| Millions of world-steps/s | 9220606 | Deferred read | Also share response | Total gain | Max final error vs CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PCG | 3.08 | 3.12 | 3.12 | +1.3% | 1.23e-9 |
+| Direct | 9.46 | 9.82 | 10.05 | +6.3% | 2.48e-13 |
+| MixedDirect | 14.79 | 15.57 | 16.32 | +10.4% | 2.13e-10 |
+| MixedDirect, retries disabled | 15.55 | 15.49 | 16.31 | +4.9% | 2.13e-10 |
+
+The [paired measurements](validation/joint-retry-l4/paired.csv) used
+[one L4](validation/joint-retry-l4/comparison-gpu.txt) for all three builds.
+The [prior Steel 0.4.0 run](validation/steel-l4/steel/four-bar.csv) on a
+separate L4 reached 24.20M/s, **1.48×** the new paired MixedDirect rate.
+Steel used FP32 and graph replay. Rapide synchronized each step. Both
+passed the same final crank angle and loop closure checks on this
+[joint-only workload](benchmarks/steel.md).
+
+Independent standard sweeps from 1 to 4,096 worlds confirmed
+[15.58M/s with the deferred read](validation/joint-retry-l4/benchmark.csv)
+and [16.30M/s with both changes](validation/joint-retry-l4/response-standard-benchmark.csv)
+at the largest batch size. Including one upload of states and forces
+and the final state download over 50 steps gave 11.36M/s and 10.96M/s.
+Transfers varied between the two L4 runs, from 4.88 to 6.12 ms. The
+paired speedup above measures stepping with data resident on the device.
+
+### Where the mixed step goes
+
+| µs per 4,096-world step | 9220606 | Deferred read | Both changes | Final profile share |
+| --- | ---: | ---: | ---: | ---: |
+| Body prediction, Jacobians and right-hand side | 90.4 | 90.9 | 65.3 | 26.5% |
+| Matrix assembly | 67.4 | 67.4 | 81.4 | 33.0% |
+| Factor, solve, refine and check residual | 82.9 | 71.6 | 71.6 | 29.0% |
+| Empty reconstruction interval | 2.1 | 1.8 | 1.9 | 0.8% |
+| Impulse application and integration | 27.9 | 26.5 | 26.4 | 10.7% |
+| **Synchronized wall time** | **277.0** | **263.1** | **250.9** | |
+
+CUDA event profiles run separately from wall timing. The first solve
+interval includes the status read. Diagonal scaling moved from the row
+kernel to the matrix kernel in the last build. Compare the first two
+intervals together. They fell from 158.4 to 146.7 µs with response reuse.
+The matrix kernel now takes the largest share. Within the compact
+four-hinge path, 20 threads each handle both endpoints of one row. The
+same 40 inverse-inertia products supply the diagonal and the rest of the
+matrix. The block stores 20 scales in 160 additional shared bytes.
+
+### One near-singular world can halve throughput
+
+In the [retry measurements](validation/joint-retry-l4/retry.csv), a single
+near-singular four-bar requiring FP64 every step took almost as long as
+4,096 such mechanisms. The current retry solves the entire batch in FP64.
+These cases measure the cost when a retry is needed, independent of how
+often it occurs in a typical simulation.
+
+| Near-singular worlds out of 4,096 | 9220606, M/s | Deferred read, M/s | Both changes, M/s | Steps retried |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 14.55 | 15.37 | 16.01 | 0/50 |
+| 1 | 7.78 | 7.96 | 8.18 | 50/50 |
+| 64 | 7.77 | 7.97 | 8.17 | 50/50 |
+| 4,096 | 7.77 | 7.98 | 8.16 | 50/50 |
+
+Every checked report had rank 17. The largest unscaled residual was
+1.81e-16 and the largest final state error against CPU was 4.20e-14.
+Next measure retrying only the rejected worlds. Preserve all-row
+validation and atomic batch commit. Check the impact on per-world
+fallback reporting, rank and impulses before changing retry semantics.
+
+### Execution and validation
 
 The host now queues solve and integration together. Stream ordering makes
 the completed solve flag visible to the impulse kernel. If any world
 fails, that kernel returns before modifying predicted state. The host
 reads separate solve and integration flags in one 8-byte transfer. This
-allows whole-batch retries from the same prediction and keeps an overflow
-during integration terminal. All physical equations still have to pass
+allows whole-batch retries from the same prediction. An overflow during
+integration aborts the step. All physical equations still have to pass
 the FP64 check before the simulator commits time, state and reports.
+
+The deferred read passed [CUDA tests](validation/joint-retry-l4/cuda.txt)
+and [packing tests](validation/joint-retry-l4/packing.txt). With both
+changes, all [26 CUDA cases](validation/joint-retry-l4/response-standard-cuda.txt)
+and [7 packing cases](validation/joint-retry-l4/response-standard-packing.txt)
+passed on the L4. These include forced eigen recovery, a single rejected
+world with 256 other worlds in motion and integration overflow after a
+successful solve.
 
 ### Local checks
 
@@ -36,8 +112,6 @@ for warp operations and Eigen for cuSOLVER. The tests include one rejected
 world out of 257, motion in the other worlds, an integration overflow
 after a successful solve, strict rollback and dense eigen recovery.
 Clang parsed the host and device code using stand-in CUDA declarations.
-These checks leave native CUDA compilation, hardware execution and
-performance unverified.
 
 A [two-world emulation](validation/joint-retry/host-retry.csv) of the
 retry benchmark used one warmup step, one 50-step trial and one 50-step
@@ -48,23 +122,24 @@ timings are omitted.
 
 ### Reproducing the GPU comparisons
 
-- Use the [paired benchmark patch](validation/hinge-rows-l4/paired.patch)
-  on both 9220606 and the new version, following the alternating run
-  order below. Compare PCG, Direct and MixedDirect with strict mixed as
-  a control. Profile the successful path separately from wall time.
-- For the [retry benchmark](validation/joint-retry/retry.cpp), substitute
-  the file for `examples/gpu_joint_benchmark.cpp` in a scratch build of
-  each version. This uses 4,096 planar four-bars, zero gravity, a unit
-  crank torque and 0, 1, 64 or 4,096 worlds starting at 0.002 rad. Other
-  worlds start at 0.7 rad. Each trial steps 50 times at 1 ms. An untimed
-  pass checks fallback, rank and residual every step. Each final state
-  must agree with the CPU within 1e-8.
-- Test the [angular response prototype](validation/joint-retry/shared-response.patch)
-  separately. It computes the diagonal scale in the matrix block, using
-  the same inverse-inertia products as the matrix entries. It changes
-  the work distribution from 40 endpoint threads to 20 row threads and
-  adds 160 bytes of shared memory per block. Keep the current kernel
-  until throughput measurements show a gain.
+Build three binaries with identical optimization flags. The CSV label
+`before` denotes 9220606, `after` denotes f0bc0d8 and `response` applies
+the [shared response patch](validation/joint-retry/shared-response.patch)
+to f0bc0d8. That patch is now in the production kernel. Run all six
+permutations of the three binaries on one L4, once per order. For each
+mode, warm up for 10 steps and take the median of three synchronized
+50-step trials at 1 ms. Compute throughput as 204,800 world-steps divided
+by the mean of the six median times in seconds.
+
+- Apply the [paired benchmark patch](validation/hinge-rows-l4/paired.patch)
+  to each build. Compile with `CPLUS_INCLUDE_PATH=/usr/local/cuda/include`.
+  The CPU reference repeats across 129 distinct starts and loads.
+- Build the [retry benchmark](validation/joint-retry/retry.cpp) as a
+  separate executable linked like `gpu_joint_benchmark`. It uses 4,096
+  planar four-bars, zero gravity and a unit crank torque. Near-singular
+  worlds start at 0.002 rad and the others at 0.7 rad. An untimed pass
+  checks fallback, rank and residual every step. Each final state must
+  agree with the CPU within 1e-8.
 
 In a [local assembly check](validation/joint-retry/host-assembly.csv),
 the prototype and control produced identical bytes for the 20 scales,
