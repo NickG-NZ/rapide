@@ -275,12 +275,30 @@ accumulates `p += S x` in FP64. Every solver must satisfy the original
 unscaled equation `max(abs(W p - b)) <= velocity_tolerance`, including
 discarded rows.
 
-The host queues the solve and impulse application on the same stream.
-If any world fails the solve, the application kernel returns before
-updating any body. The host reads the solve and integration flags together
-once per attempt. A retry reuses the original predicted velocities for
-every world. Integration failure or exhausted retries leave the whole
-batch at its previous state.
+Each rejected warp appends its original world index to a device queue
+with one atomic increment. With retries enabled, MixedDirect queues the
+FP64 Direct kernel on the same stream. The warps read the rejection
+count on the GPU and solve only the listed systems, using the original
+matrices, scales and right-hand sides. An empty queue skips all FP64
+solves. The first queue borrows cuSOLVER’s idle status array. Direct
+and PCG write their rejections to a separate preallocated queue that
+survives the eigendecomposition.
+
+The host reads the outstanding rejection count and integration status
+together. Only a retry through Eigen requires another synchronization.
+For that retry the host passes the rejection count to cuSOLVER. The GPU
+rebuilds just those dense matrices at the start of the existing buffer.
+Both reconstruction kernels read eigenvectors, eigenvalues and status by
+packed slot, then use the corresponding original world for the Jacobian,
+right-hand side, scales, impulses and report. The host never needs the
+list of world indices.
+
+Impulse application runs on the same stream and returns before changing
+any predicted velocity if an outstanding rejection remains. Once all
+worlds pass, the kernel integrates the full batch exactly once, using each
+world’s accepted impulses. Failed validation after the last permitted
+solver or nonfinite integration leaves the committed state, time and
+diagnostics unchanged. Integration failure never triggers a solve.
 
 Corrected velocities `v_predicted + M^-1 J^T p` drive semi-implicit integration
 and angular-velocity transport. Baumgarte stabilization corrects position drift

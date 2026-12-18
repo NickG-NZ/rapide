@@ -32,8 +32,8 @@ struct JointSolverOptions {
   JointSolver solver = JointSolver::Auto;
   int pcg_max_iterations = 128;
   bool pcg_fallback = true;
-  // Retry a rejected MixedDirect batch with Direct, then a rejected Direct
-  // batch with Eigen. Disabling this rejects the step on the first failure.
+  // Retry only rejected worlds with Direct (if mixed), then Eigen.
+  // Disabling this rejects the entire step on the first failure.
   bool direct_fallback = true;
 };
 
@@ -42,7 +42,7 @@ struct JointSolveReport {
   // MixedDirect. PCG does not estimate rank and reports -1 on success.
   int rank = 0;
   int iterations = 0;
-  bool used_fallback = false;
+  bool used_fallback = false; // Only true if this world needed a retry.
   double stabilization_error = 0;
   // Model joint order, linear rows followed by angular rows; unused tail is
   // zero.

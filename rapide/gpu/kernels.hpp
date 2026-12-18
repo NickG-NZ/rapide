@@ -7,11 +7,12 @@ void launch_copy_pair_poses(const double *state, std::size_t count,
                             std::size_t worlds, int a, int b,
                             double *destination, cudaStream_t stream);
 
-// The apply kernel reads the completed solve status and can independently
-// report an integration failure. Both fields travel in one status transfer.
-struct StepFailure {
-  int solve;
+// Only outstanding solves prevent integration. The mixed count is consumed
+// on device before impulse application, without a separate status transfer.
+struct StepStatus {
+  int solve; // Outstanding warp rejections, or a terminal Eigen failure.
   int integration;
+  int mixed; // Queue length for the FP64 Direct retry.
 };
 
 struct SparseWorkspace {
@@ -32,7 +33,8 @@ struct JointWorkspace {
   bool revolute_only = true;
   bool block_tridiagonal = false;
   bool compact_hinges = false;
-  bool clear_matrix = true;
+  // Number of dense matrices whose structural zeros need initialization.
+  std::size_t clear_prefix = 0;
   int *pairs = nullptr;
   RowValues *rows = nullptr;
   HingeJacobian hinges;
@@ -40,6 +42,10 @@ struct JointWorkspace {
   double *matrix = nullptr, *eigenvalues = nullptr;
   double *rhs = nullptr, *scale = nullptr, *impulses = nullptr;
   int *info = nullptr;
+  // Each attempt reads a list of world IDs and appends only its rejections.
+  // A null selection runs the full batch in model order.
+  const int *selection = nullptr;
+  int *rejected = nullptr;
   JointSolveReport *reports = nullptr;
 };
 
@@ -55,20 +61,17 @@ cudaError_t launch_dense_joint_matrix(const BodyProperties *bodies,
                                       const JointRow *joints, int rows,
                                       std::size_t worlds, JointWorkspace ws,
                                       cudaStream_t stream);
-cudaError_t
-launch_joint_solution(const BodyProperties *bodies, const JointRow *joints,
-                      int rows, double *next, std::size_t count,
-                      std::size_t worlds, double dt, JointSolverOptions options,
-                      JointWorkspace workspace, StepFailure *failure,
-                      cudaStream_t stream, cudaEvent_t impulses_done = nullptr);
-
+void launch_joint_solution(const BodyProperties *bodies, const JointRow *joints,
+                           int rows, std::size_t active,
+                           JointSolverOptions options, JointWorkspace workspace,
+                           int *failure, cudaStream_t stream);
 void launch_joint_warp(int rows, std::size_t worlds, JointSolverOptions options,
-                       JointWorkspace workspace, int *failure,
-                       cudaStream_t stream, JointSolver attempt);
+                       JointWorkspace workspace, StepStatus *failure,
+                       cudaStream_t stream);
 void launch_joint_apply(const BodyProperties *bodies, const JointRow *joints,
                         int rows, double *next, std::size_t count,
                         std::size_t worlds, double dt, JointWorkspace workspace,
-                        StepFailure *failure, cudaStream_t stream);
+                        StepStatus *failure, cudaStream_t stream);
 
 void launch_integrate(const BodyProperties *bodies, const double *state,
                       const double *forces, double *next, std::size_t count,

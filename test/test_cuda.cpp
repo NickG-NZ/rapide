@@ -2,6 +2,7 @@
 #include "rapide/gpu/backend.hpp"
 #include "rapide/simulator.hpp"
 #include "test/gpu_fixture.hpp"
+#include <algorithm>
 #include <catch2/catch_session.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -434,33 +435,84 @@ TEST_CASE("CUDA warp solvers agree with eigen solves across redundant and "
   }
 }
 
+namespace {
+void check_joint_report(const gpu::JointSolveReport &actual,
+                        const gpu::JointSolveReport &expected) {
+  REQUIRE(actual.used_fallback == expected.used_fallback);
+  REQUIRE(actual.rank == expected.rank);
+  REQUIRE(actual.iterations == expected.iterations);
+  REQUIRE(actual.stabilization_error == expected.stabilization_error);
+  REQUIRE(std::equal(std::begin(actual.impulses), std::end(actual.impulses),
+                     std::begin(expected.impulses)));
+}
+
+void check_joint_state(const State &actual, const State &expected) {
+  for (std::size_t i = 0; i < actual.bodies.size(); ++i) {
+    const auto &a = actual.bodies[i], &b = expected.bodies[i];
+    REQUIRE((a.pose.position - b.pose.position).norm() < 1e-8);
+    REQUIRE(a.pose.orientation.angularDistance(b.pose.orientation) < 1e-8);
+    REQUIRE((a.omega - b.omega).norm() < 1e-8);
+    REQUIRE((a.velocity - b.velocity).norm() < 1e-8);
+  }
+}
+} // namespace
+
 TEST_CASE("CUDA PCG iteration exhaustion falls back or rolls back explicitly") {
   const auto mechanism = examples::build_four_bar(.7);
   const auto &model = mechanism.model;
   gpu::JointSolverOptions config;
   config.solver = gpu::JointSolver::PCG;
   config.pcg_max_iterations = 1;
-  gpu::BatchSimulator fallback(model, 3, 0, config);
-  std::vector<Forces> forces(3, zero_forces(model));
-  forces[2][mechanism.crank].torque = {.1, .3, .7};
-  fallback.set_forces(forces);
-  REQUIRE_NOTHROW(fallback.step(.001));
-  REQUIRE(fallback.joint_reports()[2].used_fallback);
-  REQUIRE(fallback.joint_reports()[2].rank == 17);
-  // Eigen overwrites the structural zeros. The next assembly must restore
-  // them before either PCG or another eigen solve reads the matrix.
-  REQUIRE_NOTHROW(fallback.step(.001));
-  REQUIRE(fallback.joint_reports()[2].used_fallback);
-  REQUIRE(fallback.joint_reports()[2].rank == 17);
+  config.reconstruction = GENERATE(gpu::ImpulseReconstruction::ThreadPerWorld,
+                                   gpu::ImpulseReconstruction::WarpPerWorld);
+  // The packed Eigen slots have different matrices, scales and RHSs.
+  constexpr int worlds = 33;
+  const auto hard = [](int w) { return w == 3 || w == 25 || w == 32; };
+  std::vector<Forces> loads(worlds, zero_forces(model));
+  std::vector<State> initial;
+  std::vector<maximal::MaximalBackend> cpu(worlds);
+  SolverOptions options;
+  options.stabilization = ConstraintStabilization::Baumgarte;
+  options.baumgarte_joint_factor = config.baumgarte_factor;
+  for (int w = 0; w < worlds; ++w) {
+    initial.push_back(examples::build_four_bar(.4 + .02 * w).model.initial_state);
+    cpu[w].setup(model, options);
+    cpu[w].set_state(initial[w]);
+    if (hard(w)) {
+      loads[w][mechanism.crank].torque = {.1, .3, .7 + .01 * w};
+    }
+  }
+  gpu::BatchSimulator fallback(model, worlds, 0, config);
+  fallback.set_states(initial);
+  fallback.set_forces(loads);
+  // Eigen overwrites structural zeros at the front of the matrix buffer.
+  // The next assembly must restore them before PCG reads those systems.
+  for (int step = 0; step < 2; ++step) {
+    fallback.step(.001, Vec3::Zero());
+    const auto states = fallback.states();
+    const auto reports = fallback.joint_reports();
+    for (int w = 0; w < worlds; ++w) {
+      cpu[w].advance(.001, loads[w], Vec3::Zero());
+      check_joint_state(states[w], cpu[w].state());
+      REQUIRE(reports[w].used_fallback == hard(w));
+      REQUIRE(reports[w].rank == (hard(w) ? 17 : -1));
+      REQUIRE(reports[w].stabilization_error <= config.velocity_tolerance);
+    }
+  }
   config.pcg_fallback = false;
-  gpu::BatchSimulator strict(model, 3, 0, config);
-  strict.set_forces(forces);
-  REQUIRE_THROWS_AS(strict.step(.001), std::runtime_error);
-  REQUIRE(strict.time() == 0);
-  for (const auto &state : strict.states()) {
-    REQUIRE((state.bodies[mechanism.crank].pose.position -
-             model.initial_state.bodies[mechanism.crank].pose.position)
-                .norm() == 0);
+  gpu::BatchSimulator strict(model, worlds, 0, config);
+  strict.set_states(initial);
+  strict.step(.001, Vec3::Zero());
+  const auto before = strict.states();
+  const auto reports = strict.joint_reports();
+  strict.set_forces(loads);
+  REQUIRE_THROWS_AS(strict.step(.001, Vec3::Zero()), std::runtime_error);
+  REQUIRE(strict.time() == .001);
+  const auto after = strict.states();
+  const auto current = strict.joint_reports();
+  for (int w = 0; w < worlds; ++w) {
+    check_joint_state(after[w], before[w]);
+    check_joint_report(current[w], reports[w]);
   }
 }
 
@@ -666,9 +718,11 @@ TEST_CASE("CUDA compact hinges recover after a dense eigen retry") {
   if (options.direct_fallback) {
     for (int step = 0; step < 2; ++step) {
       batch.step(.001, Vec3::Zero());
-      for (const auto &report : batch.joint_reports()) {
-        REQUIRE(report.used_fallback);
-        REQUIRE(report.rank == 5);
+      const auto reports = batch.joint_reports();
+      for (int w = 0; w < 3; ++w) {
+        const auto &report = reports[w];
+        REQUIRE(report.used_fallback == (w == 2));
+        REQUIRE(report.rank == (w == 2 ? 5 : 10));
         REQUIRE(report.stabilization_error <= options.velocity_tolerance);
       }
     }
@@ -715,9 +769,11 @@ TEST_CASE("CUDA mixed direct retries dropped independent pivots in double") {
   if (options.direct_fallback) {
     batch.step(.01, Vec3::Zero());
     REQUIRE(batch.time() == .02);
-    for (const auto &r : batch.joint_reports()) {
-      REQUIRE(r.used_fallback);
-      REQUIRE(r.rank == 5);
+    const auto reports = batch.joint_reports();
+    for (int w = 0; w < worlds; ++w) {
+      const auto &r = reports[w];
+      REQUIRE(r.used_fallback == (w == worlds - 1));
+      REQUIRE(r.rank == (w == worlds - 1 ? 5 : 3));
       REQUIRE(r.stabilization_error <= options.velocity_tolerance);
     }
     const auto states = batch.states();
@@ -809,4 +865,161 @@ TEST_CASE("CUDA sparse solve checks all 128 rows even for a dense graph") {
   REQUIRE_THROWS_AS(inconsistent.step(.001), std::runtime_error);
   REQUIRE(inconsistent.time() == 0);
   REQUIRE(inconsistent.joint_reports()[0].rank == 0);
+}
+
+TEST_CASE("CUDA sparse and full mixed retries preserve accepted four-bars") {
+  // More than one grid stride of FP64 work when every world is rejected.
+  constexpr int worlds = 4099;
+  const auto mechanism = examples::build_four_bar(.7);
+  const auto &model = mechanism.model;
+  const auto near = examples::build_four_bar(.002).model.initial_state;
+  auto load = zero_forces(model);
+  load[mechanism.crank].torque.z() = 1;
+  gpu::JointSolverOptions config;
+  config.solver = gpu::JointSolver::MixedDirect;
+  config.baumgarte_factor = .2;
+  gpu::BatchSimulator batch(model, worlds, 0, config);
+  batch.set_forces(std::vector<Forces>(worlds, load));
+
+  // Each distinct input has its own CPU trajectory and strict GPU report.
+  SolverOptions options;
+  options.stabilization = ConstraintStabilization::Baumgarte;
+  options.baumgarte_joint_factor = config.baumgarte_factor;
+  State expected[2];
+  gpu::JointSolveReport reference[2];
+  config.direct_fallback = false;
+  for (int hard : {0, 1}) {
+    const auto &start = hard ? near : model.initial_state;
+    maximal::MaximalBackend cpu;
+    cpu.setup(model, options);
+    cpu.set_state(start);
+    cpu.advance(.001, load, Vec3::Zero());
+    expected[hard] = cpu.state();
+    if (hard) {
+      config.solver = gpu::JointSolver::Direct;
+    }
+    gpu::BatchSimulator strict(model, 1, 0, config);
+    strict.set_states(std::vector<State>{start});
+    strict.set_forces(std::vector<Forces>{load});
+    strict.step(.001, Vec3::Zero());
+    reference[hard] = strict.joint_reports().front();
+    REQUIRE_FALSE(reference[hard].used_fallback);
+    reference[hard].used_fallback = hard;
+  }
+
+  for (int rejected : {0, 1, 4, worlds, 0}) {
+    std::vector<State> initial(worlds, model.initial_state);
+    const auto hard = [=](int w) {
+      return rejected == worlds || (rejected && w == 3073) ||
+             (rejected == 4 && (w == 0 || w == 127 || w == worlds - 1));
+    };
+    for (int w = 0; w < worlds; ++w) {
+      if (hard(w)) {
+        initial[w] = near;
+      }
+    }
+    batch.set_states(initial);
+    batch.step(.001, Vec3::Zero());
+    const auto reports = batch.joint_reports();
+    const auto states = batch.states();
+    for (int w = 0; w < worlds; ++w) {
+      CAPTURE(rejected, w);
+      check_joint_report(reports[w], reference[hard(w)]);
+      check_joint_state(states[w], expected[hard(w)]);
+    }
+  }
+}
+
+TEST_CASE("CUDA selective retries preserve each solve level and roll back "
+          "an unsatisfied eigen equation") {
+  // Symmetric anchors give the y and z pairs second pivots of 2.25e-6
+  // and 3.6e-5. Mixed drops both. Direct keeps z. Eigen can satisfy
+  // symmetric y loads by splitting the impulse across the two anchors.
+  ModelBuilder builder;
+  const auto body =
+      builder.add_body("body", 1, Vec3{16, 1, 16}.asDiagonal());
+  for (double x : {-.003, .003}) {
+    const Pose anchor{{x, 0, 0}};
+    builder.add_joint(JointType::Ball, 0, body, anchor, anchor);
+  }
+  const auto model = builder.build();
+  gpu::JointSolverOptions config;
+  config.solver = GENERATE(gpu::JointSolver::MixedDirect,
+                           gpu::JointSolver::Direct, gpu::JointSolver::PCG);
+  config.reconstruction = GENERATE(gpu::ImpulseReconstruction::ThreadPerWorld,
+                                   gpu::ImpulseReconstruction::WarpPerWorld);
+  config.rank_threshold = 5e-6;
+  config.pcg_max_iterations = 1;
+  config.profile = true;
+  const bool mixed = config.solver == gpu::JointSolver::MixedDirect;
+  const bool pcg = config.solver == gpu::JointSolver::PCG;
+  constexpr int worlds = 67;
+  gpu::BatchSimulator batch(model, worlds, 0, config);
+  std::vector<Forces> loads(worlds, zero_forces(model));
+  const auto y_load = [](int w) { return w == 1 || w == 31 || w == 66; };
+  const auto z_load = [](int w) { return w == 0 || w == 32 || w == 51; };
+  for (int w = 0; w < worlds; ++w) {
+    auto &force = loads[w][body].force;
+    force.x() = 100 + w;
+    if (y_load(w)) {
+      force.y() = 120 + w;
+    }
+    if (z_load(w)) {
+      force.z() = 140 + w;
+    }
+  }
+  batch.set_forces(loads);
+  batch.step(.001, Vec3::Zero());
+  const auto states = batch.states();
+  const auto reports = batch.joint_reports();
+  SolverOptions options;
+  options.stabilization = ConstraintStabilization::Baumgarte;
+  options.baumgarte_joint_factor = config.baumgarte_factor;
+  for (int w = 0; w < worlds; ++w) {
+    CAPTURE(w, mixed, pcg);
+    maximal::MaximalBackend cpu;
+    cpu.setup(model, options);
+    cpu.advance(.001, loads[w], Vec3::Zero());
+    check_joint_state(states[w], cpu.state());
+    const auto &r = reports[w];
+    const bool eigen = y_load(w) || (pcg && z_load(w));
+    REQUIRE(r.used_fallback == (eigen || (mixed && z_load(w))));
+    REQUIRE(r.stabilization_error <= config.velocity_tolerance);
+    const int initial_rank = pcg ? -1 : (mixed ? 3 : 4);
+    REQUIRE(r.rank == (eigen || z_load(w) ? 4 : initial_rank));
+    REQUIRE(r.iterations == (pcg && !eigen ? 1 : 0));
+    // Only Eigen and PCG split the redundant x impulse. This also
+    // distinguishes FP64 Direct and Eigen when they report the same rank.
+    const double x = -.001 * loads[w][body].force.x();
+    const double second = eigen || pcg ? .5 * x : 0.;
+    REQUIRE(std::abs(r.impulses[0] - (x - second)) < 1e-11);
+    REQUIRE(std::abs(r.impulses[3] - second) < 1e-11);
+  }
+
+  // A z torque excites the discarded antisymmetric y equation. Neither
+  // retry can repair it. Keep the earlier successful reports byte-for-byte
+  // in their public fields even on repeated failed steps.
+  auto incompatible = loads;
+  incompatible[31][body].torque.z() = 100;
+  batch.set_forces(incompatible);
+  const auto timing = batch.timings();
+  for (int i = 0; i < 2; ++i) {
+    REQUIRE_THROWS_AS(batch.step(.001, Vec3::Zero()), std::runtime_error);
+    REQUIRE(batch.time() == .001);
+    REQUIRE(batch.timings().decomposition_ms == timing.decomposition_ms);
+    const auto after = batch.states();
+    const auto current = batch.joint_reports();
+    for (int w = 0; w < worlds; ++w) {
+      const auto &a = after[w].bodies[body], &b = states[w].bodies[body];
+      REQUIRE(a.pose.position == b.pose.position);
+      REQUIRE(a.pose.orientation.coeffs() == b.pose.orientation.coeffs());
+      REQUIRE(a.velocity == b.velocity);
+      REQUIRE(a.omega == b.omega);
+      check_joint_report(current[w], reports[w]);
+    }
+  }
+  batch.set_forces(loads);
+  batch.step(.001, Vec3::Zero());
+  REQUIRE(batch.time() == .002);
+  REQUIRE(batch.joint_reports()[31].used_fallback);
 }

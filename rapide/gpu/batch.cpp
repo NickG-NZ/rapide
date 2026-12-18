@@ -87,7 +87,7 @@ struct BatchSimulator::Impl {
   cudaStream_t stream = nullptr;
   detail::BodyProperties *properties = nullptr;
   double *current = nullptr, *candidate = nullptr, *forces = nullptr;
-  detail::StepFailure *failure = nullptr;
+  detail::StepStatus *failure = nullptr;
   int rows = 0, solver_work_size = 0;
   JointSolverOptions options;
   detail::JointRow *joints = nullptr;
@@ -269,6 +269,7 @@ struct BatchSimulator::Impl {
                                : rows * rows;
         allocate(ws.matrix, detail::checked_product(
                                 worlds, sparse ? ws.pair_count : stride));
+        ws.clear_prefix = sparse ? 0 : worlds;
         allocate(ws.rhs, entries);
         allocate(ws.scale, entries);
         allocate(ws.impulses, entries);
@@ -287,6 +288,9 @@ struct BatchSimulator::Impl {
         if (can_use_eigen) {
           allocate(ws.eigenvalues, entries);
           allocate(ws.info, worlds);
+          if (options.solver != JointSolver::Eigen) {
+            allocate(ws.rejected, worlds);
+          }
           setup_eigen();
         }
       }
@@ -397,6 +401,7 @@ struct BatchSimulator::Impl {
     cudaFree(ws.sparse.body_offsets);
     cudaFree(ws.sparse.endpoints);
     cudaFree(ws.sparse.scratch);
+    cudaFree(ws.rejected);
     cudaFree(ws.info);
     cudaFree(ws.impulses);
     cudaFree(ws.scale);
@@ -643,7 +648,7 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
           "Record joint row timing");
     p.mark(2);
     check(cudaGetLastError(), "Assemble batched joint systems");
-    p.ws.clear_matrix = false;
+    p.ws.clear_prefix = 0;
   }
 
   // Submit solve and integration together. A rejected solve leaves the
@@ -651,20 +656,26 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
   const bool fallback = p.options.solver == JointSolver::PCG
                             ? p.options.pcg_fallback
                             : p.options.direct_fallback;
-  auto solver = p.options.solver;
+  bool eigen = p.options.solver == JointSolver::Eigen;
+  auto active = p.worlds;
+  auto attempt = p.ws;
   for (;;) {
     if (!p.rows) {
       p.mark(4);
       detail::launch_integrate(p.properties, p.current, p.forces, p.candidate,
                                p.count, p.worlds, detail::pack_vector(gravity),
                                dt, &p.failure->integration, p.stream);
-    } else if (solver == JointSolver::Eigen) {
+    } else if (eigen) {
       // cuSOLVER replaces even structural zeros with eigenvectors. Restore
       // them on the next assembly, including after a rolled-back step.
-      p.ws.clear_matrix = true;
-      if (p.ws.compact_hinges) {
+      p.ws.clear_prefix = active;
+      if (attempt.selection) {
+        // Pack only rejected systems into the front of the matrix buffer.
+        // Accepted worlds need just their saved impulses for integration.
+        attempt.clear_prefix = active;
+        attempt.physical = nullptr;
         check(detail::launch_dense_joint_matrix(p.properties, p.joints, p.rows,
-                                                p.worlds, p.ws, p.stream),
+                                                active, attempt, p.stream),
               "Rebuild dense matrix for eigen retry");
         check(cudaGetLastError(), "Assemble eigen retry matrix");
       }
@@ -672,26 +683,28 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
                 p.solver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER,
                 p.rows, p.ws.matrix, p.rows, p.ws.eigenvalues, p.solver_work,
                 p.solver_work_size, p.ws.info, p.solver_params,
-                static_cast<int>(p.worlds)),
+                static_cast<int>(active)),
             "Solve batched joint systems");
       p.mark(3);
-      check(detail::launch_joint_solution(
-                p.properties, p.joints, p.rows, p.candidate, p.count, p.worlds,
-                dt, p.options, p.ws, p.failure, p.stream, p.events[4]),
-            "Record impulse reconstruction timing");
+      detail::launch_joint_solution(p.properties, p.joints, p.rows, active,
+                                    p.options, attempt, &p.failure->solve,
+                                    p.stream);
+      check(cudaGetLastError(), "Reconstruct eigen impulses");
     } else {
-      detail::launch_joint_warp(p.rows, p.worlds, p.options, p.ws,
-                                &p.failure->solve, p.stream, solver);
+      detail::launch_joint_warp(p.rows, p.worlds, p.options, p.ws, p.failure,
+                                p.stream);
       check(cudaGetLastError(), "Launch warp joint solver");
       p.mark(3);
+    }
+    if (p.rows) {
       p.mark(4);
       detail::launch_joint_apply(p.properties, p.joints, p.rows, p.candidate,
-                                 p.count, p.worlds, dt, p.ws,
-                                 p.failure, p.stream);
+                                 p.count, p.worlds, dt, p.ws, p.failure,
+                                 p.stream);
     }
     p.mark(5);
     check(cudaGetLastError(), "Launch batched integration");
-    detail::StepFailure failed{};
+    detail::StepStatus failed{};
     check(cudaMemcpyAsync(&failed, p.failure, sizeof(failed),
                           cudaMemcpyDeviceToHost, p.stream),
           "Read step status");
@@ -699,12 +712,13 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
     if (!failed.solve && !failed.integration) {
       break;
     }
-    if (failed.integration || !fallback || solver == JointSolver::Eigen) {
+    if (failed.integration || !fallback || eigen) {
       throw std::runtime_error("CUDA integration or joint solve failed; "
                                "batch step was not committed");
     }
-    solver = solver == JointSolver::MixedDirect ? JointSolver::Direct
-                                                : JointSolver::Eigen;
+    active = static_cast<std::size_t>(failed.solve);
+    attempt.selection = p.ws.rejected;
+    eigen = true;
     check(cudaMemsetAsync(p.failure, 0, sizeof(*p.failure), p.stream),
           "Clear step status for fallback");
   }

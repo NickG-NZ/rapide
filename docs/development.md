@@ -159,12 +159,22 @@ six. Every solver checks all original constraints against
 | `MixedDirect` | FP32 elimination and one correction using the FP64 residual | Direct, then Eigen |
 | `PCG` | Preconditioned conjugate gradient | Eigen |
 
-Eigen, Direct, MixedDirect and PCG support up to 32 rows. A retry covers
-the whole batch. Set `direct_fallback = false` for Direct or MixedDirect,
-or `pcg_fallback = false` for PCG, to reject a failed step immediately.
-SparseDirect rejects a failed solve immediately. Reports include
-`used_fallback`, impulses and the biased velocity residual. Direct modes
-report the number of retained pivots.
+Eigen, Direct, MixedDirect and PCG support up to 32 rows. SparseDirect
+rejects a failed solve immediately.
+
+Only worlds that fail validation advance to the next solver. For example,
+if two worlds fail MixedDirect and one also fails Direct, only that last
+world goes to Eigen. Both retried worlds report `used_fallback = true`.
+Every report retains the impulses, rank, iteration count and maximum
+biased velocity residual from the solver that accepted that world.
+
+Set `direct_fallback = false` for Direct or MixedDirect, or
+`pcg_fallback = false` for PCG, to abort the step on the first failure. All
+worlds integrate once after every system passes. An integration failure
+aborts the step without retrying the solver. In either failure case the
+previous state, time, reports and timings remain available.
+
+Direct modes report the number of retained pivots.
 `MixedDirect` uses a scaled pivot cutoff of at least `1e-4`, so weakly
 constrained directions can change the reported rank even on an accepted
 step. Prefer FP64 when resolving these directions matters. PCG reports
