@@ -9,10 +9,11 @@ public product documentation.
 - Auto uses Eigen through 32 rows and an FP64 sparse direct solver through
   128 rows. The [robot suite](performance.md) covers five trees, a shared
   payload and an inline-four with four closed loops. G1 uses 115 rows and
-  945 packed coefficients per world. A failed sparse solve rolls back
-  the batch without a dense retry.
+  945 packed coefficients per world. The sparse solver processes its
+  115 pivots in 50 waves, with up to four independent pivots per wave.
+  A failed sparse solve rolls back the batch without a dense retry.
 - Optional PCG has physical residual checks,
-  explicit unknown rank, and whole-batch eigen fallback.
+  explicit unknown rank, and per-world Eigen fallback.
 - The optional [direct solvers](performance.md) check all physical rows
   in FP64. At 4,096 tilted four-bars on an L4, the standard benchmark
   reached 10.05M world-steps/s with Direct and 16.30M/s with MixedDirect.
@@ -29,11 +30,9 @@ public product documentation.
 
 ## Next steps
 
-- [A single near-singular world](validation/joint-retry-l4/retry.csv)
-  requiring a double solve every step reduced throughput from 16.01M to
-  8.18M world-steps/s. Compare whole-batch retries with retrying failed
-  worlds only. Preserve FP64 checks and atomic rollback. Check rank,
-  impulses and fallback reporting for every world.
+- [Per-world retries](performance.md#per-world-joint-retries-on-2026-12-18)
+  retained 96.8% of throughput for a single near-singular four-bar. Measure
+  the crossover to a full retry grid for batches with many rejected worlds.
 - [Matrix assembly](performance.md) now accounts for 33% of the profiled
   mixed four-bar step. Try precomputing which joint endpoints share
   moving bodies, then measure the full step with the same error checks.
@@ -48,8 +47,9 @@ public product documentation.
   The [warm-start and LDLᵀ results](performance.md) cover a seven-contact
   box. Next measure mixed joint/contact mechanisms, contact reordering,
   changing loads and longer periods of sliding.
-- Investigate parallel elimination of independent branches on G1. Use
-  the same final-state checks and keep redundant joints rigid.
+- Profile the sparse solve inside each wave. Separate the forward updates,
+  back substitution and residual check before specializing the short
+  columns of the G1 limb chains.
 - The 128-row coupled solve leaves only four contact slots on G1. Measure
   foot contact with this budget before scaling to more contact points.
 

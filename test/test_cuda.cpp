@@ -1,4 +1,5 @@
 #include "examples/models/four_bar.hpp"
+#include "examples/models/robots.hpp"
 #include "rapide/gpu/backend.hpp"
 #include "rapide/simulator.hpp"
 #include "test/gpu_fixture.hpp"
@@ -1022,4 +1023,81 @@ TEST_CASE("CUDA selective retries preserve each solve level and roll back "
   batch.step(.001, Vec3::Zero());
   REQUIRE(batch.time() == .002);
   REQUIRE(batch.joint_reports()[31].used_fallback);
+}
+
+TEST_CASE("CUDA branch elimination matches robot impulses and states") {
+  const auto name = GENERATE("g1", "anymal_c", "g1_arms");
+  const auto model = examples::robot_model(name);
+  const int worlds = 9;
+  gpu::JointSolverOptions config;
+  config.baumgarte_factor = .2;
+  gpu::BatchSimulator batch(model, worlds, 0, config);
+  std::vector<State> initial;
+  std::vector<Forces> loads(worlds, zero_forces(model));
+  for (int w = 0; w < worlds; ++w) {
+    initial.push_back(examples::robot_start(model, name, w));
+    loads[w].back().force = {.1 * w, -.7, .1};
+  }
+  batch.set_states(initial);
+  batch.set_forces(loads);
+  for (int k = 0; k < 5; ++k) {
+    batch.step(.001);
+  }
+  const auto states = batch.states();
+  const auto reports = batch.joint_reports();
+  SolverOptions opts;
+  opts.stabilization = ConstraintStabilization::Baumgarte;
+  opts.baumgarte_joint_factor = config.baumgarte_factor;
+  for (int w = 0; w < worlds; ++w) {
+    CAPTURE(name, w);
+    maximal::MaximalBackend cpu;
+    cpu.setup(model, opts);
+    cpu.set_state(initial[w]);
+    for (int k = 0; k < 5; ++k) {
+      cpu.advance(.001, loads[w], {0, 0, -9.81});
+    }
+    check_joint_state(states[w], cpu.state());
+    REQUIRE(reports[w].rank == cpu.report().rank);
+    REQUIRE(reports[w].stabilization_error <= config.velocity_tolerance);
+    for (int r = 0; r < cpu.report().constraint_rows; ++r) {
+      REQUIRE(std::abs(reports[w].impulses[r] -
+                       cpu.report().constraint_impulses[r]) < 1e-8);
+    }
+  }
+}
+
+TEST_CASE("CUDA branch elimination rolls back a failure in the last branch") {
+  // Four independent pairs of almost coincident hinges. Their final
+  // antisymmetric translation pivots fall below the chosen cutoff.
+  ModelBuilder builder;
+  for (int i = 0; i < 4; ++i) {
+    const auto id = builder.add_body("body" + std::to_string(i), 1,
+                                     Mat3::Identity());
+    for (double x : {-.003, .003}) {
+      const Pose anchor{{x, 0, 0}};
+      builder.add_joint(JointType::Revolute, 0, id, anchor, anchor);
+    }
+  }
+  const auto model = builder.build();
+  gpu::JointSolverOptions config;
+  config.rank_threshold = 1e-4;
+  gpu::BatchSimulator batch(model, 3, 0, config);
+  batch.step(.001);
+  const auto states = batch.states();
+  const auto reports = batch.joint_reports();
+  REQUIRE(reports.front().rank == 20);
+  std::vector<Forces> loads(3, zero_forces(model));
+  loads[1].back().torque.z() = 20;
+  batch.set_forces(loads);
+  REQUIRE_THROWS_AS(batch.step(.001), std::runtime_error);
+  REQUIRE(batch.time() == .001);
+  const auto after = batch.states();
+  const auto current = batch.joint_reports();
+  for (int w = 0; w < 3; ++w) {
+    check_joint_state(after[w], states[w]);
+    check_joint_report(current[w], reports[w]);
+  }
+  batch.set_forces(std::vector<Forces>(3, zero_forces(model)));
+  batch.step(.001);
+  REQUIRE(batch.time() == .002);
 }

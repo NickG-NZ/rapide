@@ -18,6 +18,7 @@ __global__ void assemble_sparse(const BodyProperties *bodies,
 // One warp owns a world. Lanes stride over sparse entries rather than owning
 // rows, so any column may span more than 32 rows. Factors and RHS use the
 // symbolic ordering, with body-facing vectors indexed in original row order.
+template <bool use_scratch>
 __global__ void solve_sparse(int rows, JointSolverOptions options,
                              JointWorkspace ws, int *failure) {
   extern __shared__ double storage[];
@@ -26,9 +27,9 @@ __global__ void solve_sparse(int rows, JointSolverOptions options,
   const auto base = world * ws.pair_count;
   const int lane = threadIdx.x;
   const auto plan = ws.sparse;
-  auto *rhs = storage;
-  auto *scale = rhs + rows;
-  auto *factor = plan.scratch ? plan.scratch + base : scale + rows;
+  auto *scale = storage;
+  auto *factor = use_scratch ? plan.scratch + base + offset : scale + rows;
+  auto *rhs = factor + ws.pair_count;
   bool valid = true;
   for (int r = lane; r < rows; r += 32) {
     scale[r] = ws.scale[offset + r];
@@ -44,48 +45,48 @@ __global__ void solve_sparse(int rows, JointSolverOptions options,
   __syncwarp();
 
   int rank = 0;
-  for (int k = 0; k < rows; ++k) {
-    const auto col = plan.columns[k];
-    const double pivot = factor[col.first];
-    const bool keep = pivot > options.rank_threshold;
-    valid &= finite(pivot) && pivot >= -options.rank_threshold;
-    rank += keep;
-    if (keep) {
-      const double inv = 1 / pivot;
-      const int row = ws.pairs[col.first] % max_joint_rows;
-      const double y = rhs[row] * inv;
-      // Targets are distinct for a given pivot. Keep off-diagonal
-      // column entries intact for back substitution.
-      for (int i = col.first + 1 + lane; i < col.end; i += 32) {
-        rhs[ws.pairs[i] % max_joint_rows] -= factor[i] * y;
+  for (int k = 0; k < plan.wave_count; ++k) {
+    const auto wave = plan.waves[k];
+    bool keep = false;
+    if (lane < max_branches) {
+      const auto col = plan.columns[k * max_branches + lane];
+      if (col.end) {
+        const double pivot = factor[col.first];
+        keep = pivot > options.rank_threshold;
+        valid &= finite(pivot) && pivot >= -options.rank_threshold;
+        factor[col.first] = keep ? 1 / pivot : 0;
       }
-      for (int i = col.update_begin + lane; i < col.update_end; i += 32) {
-        const auto u = plan.updates[i];
-        factor[u.target] -= (factor[u.left] * inv) * factor[u.right];
-      }
-      // Only the diagonal is overwritten. Keep its reciprocal for
-      // back substitution so each accepted pivot needs one division.
-      __syncwarp();
-      if (lane == 0) {
-        factor[col.first] = inv;
-      }
-    } else if (lane == 0) {
-      factor[col.first] = 0;
+    }
+    rank += __popc(__ballot_sync(0xffffffffu, keep));
+    __syncwarp();
+    // All targets in a wave are distinct. The pivot columns and their
+    // RHS entries stay read-only until the next wave.
+#pragma unroll 2
+    for (int i = wave.begin + lane; i < wave.end; i += 32) {
+      const auto u = plan.updates[i];
+      factor[u.target] -= (factor[u.left] * factor[u.inverse]) * factor[u.right];
     }
     __syncwarp();
   }
-  for (int k = rows - 1; k >= 0; --k) {
-    const auto col = plan.columns[k];
-    double sum = 0;
-    for (int i = col.first + 1 + lane; i < col.end; i += 32) {
-      sum += factor[i] * rhs[ws.pairs[i] % max_joint_rows];
-    }
-    for (int shift = 16; shift; shift >>= 1) {
-      sum += __shfl_down_sync(0xffffffffu, sum, shift);
-    }
-    if (lane == 0) {
-      const int row = ws.pairs[col.first] % max_joint_rows;
-      rhs[row] = (rhs[row] - sum) * factor[col.first];
+
+  // Back substitution reverses the wave order. Each eight-lane group
+  // reduces a single column, striding over longer columns as needed.
+  constexpr int width = 32 / max_branches;
+  const int group = lane / width, local = lane % width;
+  const unsigned mask = ((1u << width) - 1) << (group * width);
+  for (int k = plan.wave_count - 1; k >= 0; --k) {
+    const auto col = plan.columns[k * max_branches + group];
+    if (col.end) {
+      double sum = 0;
+      for (int i = col.first + 1 + local; i < col.end; i += width) {
+        sum += factor[i] * rhs[ws.pairs[i] % max_joint_rows];
+      }
+      for (int shift = width / 2; shift; shift /= 2) {
+        sum += __shfl_down_sync(mask, sum, shift, width);
+      }
+      if (local == 0) {
+        rhs[col.row] = (rhs[col.row] - sum) * factor[col.first];
+      }
     }
     __syncwarp();
   }
@@ -124,7 +125,14 @@ __global__ void solve_sparse(int rows, JointSolverOptions options,
 
 static void launch_sparse(int rows, std::size_t worlds, JointSolverOptions options,
                           JointWorkspace ws, int *failure, cudaStream_t stream) {
-  const int doubles = 2 * rows + (ws.sparse.scratch ? 0 : ws.pair_count);
-  solve_sparse<<<worlds, 32, doubles * sizeof(double), stream>>>(
-      rows, options, ws, failure);
+  // Select the address space at launch so that the common path uses
+  // shared-memory instructions throughout elimination and substitution.
+  if (ws.sparse.scratch) {
+    solve_sparse<true><<<worlds, 32, rows * sizeof(double), stream>>>(
+        rows, options, ws, failure);
+  } else {
+    const int doubles = 2 * rows + ws.pair_count;
+    solve_sparse<false><<<worlds, 32, doubles * sizeof(double), stream>>>(
+        rows, options, ws, failure);
+  }
 }

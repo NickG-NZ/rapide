@@ -3,6 +3,7 @@
 #include "rapide/gpu/packing.hpp"
 #include "rapide/maximal/backend.hpp"
 #include "test/gpu_fixture.hpp"
+#include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <limits>
 #include <numbers>
@@ -231,9 +232,13 @@ TEST_CASE("Sparse elimination adds fill but residuals use physical rows only") {
   const auto plan = packed::plan_sparse(4, {0, 1, 3, 5, 6, 10, 11, 15});
   REQUIRE(plan.pairs.size() == 9);
   REQUIRE(plan.terms.size() == 12);
-  REQUIRE(plan.columns.size() == 4);
-  const auto &fill = plan.updates.at(1);
-  REQUIRE(plan.pairs.at(fill.target) == 7);
+  REQUIRE(plan.waves.size() == 4);
+  const auto fill = std::find(plan.pairs.begin(), plan.pairs.end(), 7);
+  REQUIRE(fill != plan.pairs.end());
+  const auto slot = fill - plan.pairs.begin();
+  REQUIRE(std::count_if(plan.updates.begin(),
+                        plan.updates.begin() + plan.waves[0].end,
+                        [slot](const auto &u) { return u.target == slot; }) == 1);
   for (int r = 0; r < 4; ++r) {
     REQUIRE(plan.offsets[r + 1] - plan.offsets[r] == 3);
     for (int j = plan.offsets[r]; j < plan.offsets[r + 1]; ++j) {
@@ -241,7 +246,23 @@ TEST_CASE("Sparse elimination adds fill but residuals use physical rows only") {
       const int pair = plan.pairs.at(term.slot);
       REQUIRE(((pair % 4 == r && pair / 4 == term.other) ||
                (pair / 4 == r && pair % 4 == term.other)));
-      REQUIRE(term.slot != fill.target);
+      REQUIRE(term.slot != slot);
     }
+  }
+}
+
+TEST_CASE("Sparse waves defer excess independent columns and pad idle lanes") {
+  // Nine disconnected rows have no Schur updates. With four independent
+  // pivots per wave the last wave must contain just one active column.
+  const auto plan = packed::plan_sparse(9, {0, 10, 20, 30, 40, 50, 60, 70, 80});
+  REQUIRE(plan.waves.size() == 3);
+  REQUIRE(plan.updates.empty());
+  REQUIRE(plan.columns.size() == 3 * packed::max_branches);
+  for (int i = 0; i < 9; ++i) {
+    REQUIRE(plan.columns[i].row == i);
+    REQUIRE(plan.columns[i].end == i + 1);
+  }
+  for (std::size_t i = 9; i < plan.columns.size(); ++i) {
+    REQUIRE(plan.columns[i].end == 0);
   }
 }

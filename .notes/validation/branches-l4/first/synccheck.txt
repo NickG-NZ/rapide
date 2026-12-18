@@ -1,0 +1,7 @@
+========= COMPUTE-SANITIZER
+Filters: "CUDA branch*"
+Randomness seeded to: 3809184898
+===============================================================================
+All tests passed (4282 assertions in 2 test cases)
+
+========= ERROR SUMMARY: 0 errors

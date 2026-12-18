@@ -238,6 +238,8 @@ struct BatchSimulator::Impl {
                                   cudaMemcpyHostToDevice, stream),
                   "Upload sparse joint plan");
           };
+          ws.sparse.wave_count = static_cast<int>(plan.waves.size());
+          upload(ws.sparse.waves, plan.waves);
           upload(ws.sparse.columns, plan.columns);
           upload(ws.sparse.updates, plan.updates);
           upload(ws.sparse.offsets, plan.offsets);
@@ -245,7 +247,8 @@ struct BatchSimulator::Impl {
           upload(ws.sparse.body_offsets, plan.body_offsets);
           upload(ws.sparse.endpoints, plan.endpoints);
           if (ws.pair_count + 2 * rows > 48 * 1024 / int(sizeof(double))) {
-            allocate(ws.sparse.scratch, detail::checked_product(worlds, ws.pair_count));
+            allocate(ws.sparse.scratch,
+                     detail::checked_product(worlds, ws.pair_count + rows));
           }
         } else if (options.solver != JointSolver::Eigen && !ws.compact_hinges) {
           allocate(ws.physical, detail::checked_product(entries, rows));
@@ -394,6 +397,7 @@ struct BatchSimulator::Impl {
     cudaFree(committed_contact_reports);
     cudaFree(committed_reports);
     cudaFree(ws.reports);
+    cudaFree(ws.sparse.waves);
     cudaFree(ws.sparse.columns);
     cudaFree(ws.sparse.updates);
     cudaFree(ws.sparse.offsets);

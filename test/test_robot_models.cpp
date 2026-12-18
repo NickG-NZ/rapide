@@ -1,5 +1,6 @@
 #include "examples/models/robots.hpp"
 #include "rapide/gpu/packing.hpp"
+#include "rapide/gpu/sparse_plan.hpp"
 #include "rapide/maximal/backend.hpp"
 #include <catch2/catch_test_macros.hpp>
 
@@ -38,6 +39,71 @@ TEST_CASE("Robot fixtures start assembled and advance under load") {
                                       start.bodies[i].pose.orientation));
       }
       REQUIRE(motion > .001);
+    }
+  }
+}
+
+TEST_CASE("Sparse waves cover every pivot and respect shared rows") {
+  using namespace gpu::detail;
+  struct Case {
+    const char *name;
+    int parallelism, waves;
+  };
+  for (const auto &robot : {Case{"fr3", 1, 35}, Case{"anymal_c", 4, 30},
+                            Case{"g1_arms", 2, 35}, Case{"h1", 4, 45},
+                            Case{"g1", 4, 50}}) {
+    DYNAMIC_SECTION(robot.name) {
+      const auto rows = pack_joints(examples::robot_model(robot.name));
+      const int n = static_cast<int>(rows.size());
+      std::vector<int> pairs;
+      for (int i = 0; i < n; ++i) {
+        for (int j = 0; j <= i; ++j) {
+          const auto shares = [&](int b) {
+            return b != 0 && (b == rows[j].a || b == rows[j].b);
+          };
+          if (shares(rows[i].a) || shares(rows[i].b)) {
+            pairs.push_back(i + n * j);
+          }
+        }
+      }
+      const auto plan = plan_sparse(n, pairs);
+      REQUIRE(int(plan.waves.size()) == robot.waves);
+      std::vector<int> eliminated(n);
+      int parallelism = 0;
+      for (int k = 0; k < robot.waves; ++k) {
+        std::vector<int> touched(n);
+        int active = 0;
+        for (int j = 0; j < max_branches; ++j) {
+          const auto col = plan.columns.at(k * max_branches + j);
+          if (!col.end) {
+            continue;
+          }
+          ++active;
+          REQUIRE(plan.pairs.at(col.first) == (n + 1) * col.row);
+          for (int i = col.first; i < col.end; ++i) {
+            const int row = plan.pairs.at(i) % n;
+            REQUIRE(touched.at(row) == 0);
+            REQUIRE(eliminated.at(row) == 0);
+            ++touched[row];
+          }
+          ++eliminated.at(col.row);
+        }
+        parallelism = std::max(parallelism, active);
+        const auto wave = plan.waves.at(k);
+        std::vector<int> writes(plan.pairs.size() + n);
+        for (int i = wave.begin; i < wave.end; ++i) {
+          const auto u = plan.updates.at(i);
+          REQUIRE(writes.at(u.target) == 0);
+          ++writes[u.target];
+        }
+        for (int i = wave.begin; i < wave.end; ++i) {
+          const auto u = plan.updates.at(i);
+          REQUIRE((writes.at(u.left) | writes.at(u.right) |
+                   writes.at(u.inverse)) == 0);
+        }
+      }
+      REQUIRE(parallelism == robot.parallelism);
+      REQUIRE(std::count(eliminated.begin(), eliminated.end(), 1) == n);
     }
   }
 }

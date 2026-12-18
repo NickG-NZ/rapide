@@ -237,13 +237,21 @@ handles redundant rows without adding compliance.
 From 33 through 128 rows, `Auto` selects `SparseDirect`. Two scalar
 rows can couple only if they share a moving body. At setup, the host
 uses this graph to choose a minimum-degree elimination order and plan
-the extra entries created during factorization. All worlds reuse that
-plan. Each step recomputes the numerical coefficients from the current
-body poses. One warp per world works through the sparse columns in FP64.
-It stores the factor in shared memory when it fits and uses device
-scratch space for denser graphs. The solver sets impulses for skipped
-pivots to zero and tests the complete physical system in original row
-order. A rejected solve rolls back the batch.
+the extra entries created during factorization. It then schedules waves
+of up to four independent pivots. Each pivot touches its own row and the
+remaining rows in its factor column. Pivots that touch any common row
+stay in order, including when two limbs both update a torso diagonal.
+All worlds reuse the schedule.
+
+Each step recomputes the numerical coefficients from the current poses.
+One warp per world takes the pivot reciprocals together, then distributes
+the matrix and right-hand side updates across all lanes. In reverse
+order, four groups of eight lanes perform back substitution for the
+independent columns. The factor and right-hand side use shared memory
+when they fit and device scratch space for denser graphs. All arithmetic
+remains FP64. The solver sets impulses for skipped pivots to zero and
+checks the complete physical system in original row order. A rejected
+solve rolls back the batch.
 
 The smaller PCG and direct kernels use one lane per row of `A`. PCG applies
 conjugate gradients to the diagonally scaled system. Direct uses symmetric

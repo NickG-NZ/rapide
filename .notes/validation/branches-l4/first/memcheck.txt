@@ -1,0 +1,7 @@
+========= COMPUTE-SANITIZER
+Filters: "CUDA branch*","CUDA sparse solve*","CUDA sparse joints*"
+Randomness seeded to: 2590077578
+===============================================================================
+All tests passed (5427 assertions in 4 test cases)
+
+========= ERROR SUMMARY: 0 errors

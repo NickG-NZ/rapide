@@ -16,12 +16,15 @@ struct StepStatus {
 };
 
 struct SparseWorkspace {
+  int wave_count = 0;
+  SparseWave *waves = nullptr;
   SparseColumn *columns = nullptr;
   SparseUpdate *updates = nullptr;
   int *offsets = nullptr;
   SparseTerm *terms = nullptr;
   int *body_offsets = nullptr, *endpoints = nullptr;
-  // Very dense graphs can exceed the per-block shared-memory budget.
+  // Dense graphs store the packed factor and trailing RHS in device
+  // memory when they exceed the per-block shared-memory budget.
   double *scratch = nullptr;
 };
 

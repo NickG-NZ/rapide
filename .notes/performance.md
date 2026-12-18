@@ -1,5 +1,143 @@
 # Maximal-coordinate GPU performance
 
+## Parallel branch elimination on 2026-12-18
+
+**G1 throughput improved 48.1% at 4,096 worlds and 39.9% at 65,536 worlds.**
+On the [same L4](validation/branches-l4/gpu.txt), the 4,096-world step
+fell from 3.017 to 2.037 ms. The FP64 sparse solve fell from
+2.118 to 1.148 ms. The model still uses maximal coordinates and rigid
+joints. The solver checks all 115 original equations before committing.
+
+### Matched L4 measurements
+
+Throughput is millions of world-steps/s. The baseline is commit
+`0939b08`. All executables used identical inputs on one allocation.
+The runtime-selection variant ran first, followed by the
+[parallel solver](validation/branches-l4/parallel.csv) with specialized
+memory access, then the [baseline](validation/branches-l4/baseline.csv).
+Each measurement uses the median of three 50-step trials with a 1 ms timestep
+and per-step synchronization. Ten warm-up steps, construction, resets
+and state transfers are outside the timing. These are joint-only cases
+without collision, ground contact or a control policy.
+
+| 4,096 worlds | Baseline | Parallel | Gain | Solve before, ms | Solve after, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Franka FR3 | 5.277 | 5.616 | +6.4% | 0.500 | 0.454 |
+| ANYmal C | 2.814 | 4.041 | +43.6% | 1.032 | 0.588 |
+| G1 dual arm | 2.535 | 3.676 | +45.0% | 1.132 | 0.629 |
+| Unitree H1 | 1.781 | 2.535 | +42.4% | 1.571 | 0.876 |
+| Unitree G1 | 1.358 | 2.011 | +48.1% | 2.118 | 1.148 |
+| Two-wrist payload | 1.690 | 1.991 | +17.8% | 1.128 | 0.768 |
+| Inline-four | 1.868 | 2.170 | +16.1% | 1.066 | 0.755 |
+
+The reference is the [earlier Steel 0.4.0 G1 sweep](validation/robots-l4/steel-g1/robots.csv)
+on a different L4. The ratio is Steel throughput divided by current
+Rapide throughput.
+
+| G1 worlds | Baseline | Parallel | Gain | Steel | Ratio |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 1.358 | 2.011 | +48.1% | 5.416 | 2.69× |
+| 8,192 | 1.331 | 1.936 | +45.4% | 4.589 | 2.37× |
+| 16,384 | 1.321 | 1.886 | +42.8% | 3.970 | 2.10× |
+| 32,768 | 1.311 | 1.856 | +41.6% | 3.018 | 1.63× |
+| 65,536 | 1.292 | 1.808 | +39.9% | 2.866 | 1.59× |
+
+The solve accounts for 56.2% of the final profiled G1 step at 4,096
+worlds. Prediction and Jacobian assembly take 0.267 ms, matrix assembly
+takes 0.419 ms, and impulse application and integration take 0.207 ms.
+These CUDA events come from a separate pass. The next useful measurement
+is the split between forward elimination, back substitution and residual
+validation within the solve.
+
+### What changed
+
+The host still uses minimum-degree ordering and includes fill. For each
+pivot it finds the earliest wave in which no other column touches any of
+its rows. This check includes the remaining neighbors, since two limbs
+can update the same diagonal or right-hand side at a junction. Each wave
+has at most four pivots. One warp per world computes their reciprocals,
+shares all Schur and right-hand side updates across 32 lanes, then
+traverses the waves in reverse with eight lanes per column. Factor and
+right-hand side indices fit in 16 bits even for a dense 128-row system.
+All floating-point operations and the final physical residual check
+remain FP64.
+
+The schedule is derived from the actual connectivity. G1 needs 50 waves
+for 115 pivots, H1 needs 45 for 95, ANYmal C needs 30 for 60, and the
+dual-arm fixture needs 35 for 70. The single FR3 chain still needs 35 for
+35. Its improvement comes from the kernel and data layout alone.
+
+### Choosing how to split the work
+
+Each experiment used a separate L4, with controls on the same device as
+its candidate. Each row below reports G1 throughput in millions of
+world-steps/s at 4,096 worlds. The experimental runner executed the
+candidate, a forced single-branch variant, the scalar control and the
+candidate again. Each observation is a median of three trials.
+
+| Experiment | Parallel | Forced serial | Scalar control | Parallel repeat |
+| --- | ---: | ---: | ---: | ---: |
+| [One warp per five-row panel](validation/branches-l4/panels/parallel.csv) | 1.413 | 1.392 | 1.363 | 1.416 |
+| [One warp shared across pivots](validation/branches-l4/waves/parallel.csv) | 1.980 | 1.392 | 1.358 | 1.975 |
+| [Fixed column slots per wave](validation/branches-l4/compact/parallel.csv) | 2.026 | 1.375 | 1.357 | 2.024 |
+
+The first design also slowed FR3 and ANYmal C. Sharing the warp improved
+utilization on short columns. With the compact schedule, allowing four
+pivots together raised G1 throughput by 47% over its
+[forced serial control](validation/branches-l4/compact/serial.csv).
+The production kernel uses this schedule for all sparse joint systems.
+
+An [update order experiment](validation/branches-l4/order/trials.csv)
+kept the kernels fixed and varied the update list at setup. Mode 0
+interleaved the RHS and matrix updates, mode 1 grouped the RHS updates
+first within each pivot, and mode 2 grouped them first within each wave.
+Modes 3 and 4 sorted by destination and source respectively. The run
+cycled through all five modes, then reversed the order. Mean G1 throughput
+differed from mode 0 by less than 0.3% in all cases, so the solver emits
+the updates directly in mode 0 order.
+
+The [first complete sweep](validation/branches-l4/first/parallel.csv)
+used one kernel that selected shared or device memory at runtime.
+For the final sweep the host selects a specialized kernel at launch.
+Relative to the [runtime-selection kernel](validation/branches-l4/original.csv)
+on the same GPU, this added 4.8% on G1 at 4,096 worlds and 4.6% at
+65,536. FR3 was 0.6% slower than the runtime-selection kernel. The
+specialization keeps the existing 48 KiB shared-memory limit. Large dense
+systems use a separate allocation for the factor and RHS.
+
+### Correctness checks
+
+Every final world passed the CPU maximal trajectory check. Across all
+eleven rows of the suite, maximum state error was below 1.38e-12 and
+the largest final unscaled residual was below 2.85e-14. The
+[pose comparison](validation/branches-l4/pose-delta.csv) covers 624
+final authored link frames from the five common robot trees. The largest
+rotation difference relative to the baseline was below 2.1e-15 radians.
+
+An [independent host check](validation/branches-l4/check_schedule.cpp)
+replayed the packed operations for 768 systems from 1 to 128 rows,
+including 407 with fill. The known-solution test checked for overlapping
+writes and dependencies inside each wave. The [maximum solution error](validation/branches-l4/check_schedule.txt)
+was 2.34e-15 or less.
+
+All 23 local test suites and [32 CUDA test cases](validation/branches-l4/cuda.txt)
+passed. Tests check independent writes, packed factor bounds, rank,
+individual loaded robot impulses and rollback after rejection in the last
+branch. CUDA Compute Sanitizer reported no errors in
+[memcheck](validation/branches-l4/memcheck.txt),
+[racecheck](validation/branches-l4/racecheck.txt) or
+[synccheck](validation/branches-l4/synccheck.txt) on the targeted cases.
+
+Reproduce the robot sweep with the [benchmark commands](../docs/development.md#larger-batches-and-articulated-mechanisms).
+Use the following commands with the CUDA test executable to check the
+branch kernel.
+
+```bash
+compute-sanitizer --tool memcheck --error-exitcode 7 build/Release/test_cuda 'CUDA branch*,CUDA sparse solve*,CUDA sparse joints*'
+compute-sanitizer --tool racecheck --error-exitcode 7 build/Release/test_cuda 'CUDA branch*'
+compute-sanitizer --tool synccheck --error-exitcode 7 build/Release/test_cuda 'CUDA branch*'
+```
+
 ## Large robots and world-count sweeps on 2026-12-18
 
 The 23-joint floating Unitree G1 now runs in maximal coordinates on the L4
