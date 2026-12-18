@@ -67,30 +67,43 @@ void launch_integrate(const BodyProperties *bodies, const double *state,
       bodies, state, forces, next, count, worlds, gravity, dt, failure);
 }
 
+// Store predicted velocities in the uncommitted state. Rollback only needs
+// to discard this buffer. Assembly and integration both reuse the prediction.
+__global__ void predict_bodies(const BodyProperties *bodies, const double *state,
+                               const double *forces, double *next,
+                               std::size_t count, std::size_t worlds,
+                               Vector gravity, double dt) {
+  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < count; i += std::size_t(blockDim.x) * gridDim.x) {
+    store_state(next, count, i,
+                predict(bodies[i / worlds], load_state(state, count, i),
+                        load_force(forces, count, i), gravity, dt));
+  }
+}
+
 __global__ void
 assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
-                    int rows, const double *state, const double *forces,
-                    std::size_t count, std::size_t worlds, Vector gravity,
-                    double dt, JointSolverOptions options, JointWorkspace ws) {
+                    int rows, const double *predicted, std::size_t count,
+                    std::size_t worlds, double bias, JointWorkspace ws) {
   const std::size_t stride = std::size_t(blockDim.x) * gridDim.x;
   for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-       i < worlds * rows; i += stride) {
-    const auto world = i / rows;
-    const auto &joint = joints[i % rows];
-    const auto ia = joint.a * worlds + world, ib = joint.b * worlds + world;
-    const auto a = load_state(state, count, ia),
-               b = load_state(state, count, ib);
-    const auto row = assemble_row(joint, a, b);
-    ws.rows[i] = row;
-    const auto va =
-        predict(bodies[joint.a], a, load_force(forces, count, ia), gravity, dt);
-    const auto vb =
-        predict(bodies[joint.b], b, load_force(forces, count, ib), gravity, dt);
-    ws.rhs[i] = -dot(row.angular_a, va.omega) - dot(row.linear_a, va.velocity) -
-                dot(row.angular_b, vb.omega) - dot(row.linear_b, vb.velocity) -
-                options.baumgarte_factor / dt * row.residual;
-    const double diagonal = delassus(joint, row, joint, row, bodies);
-    ws.scale[i] = diagonal > 0 ? 1 / sqrt(diagonal) : 1;
+       i < worlds * ws.joint_count; i += stride) {
+    const auto world = i % worlds, joint = i / worlds;
+    const int first = ws.offsets[joint], end = ws.offsets[joint + 1];
+    const auto &id = joints[first];
+    const auto a = load_state(predicted, count, id.a * worlds + world);
+    const auto b = load_state(predicted, count, id.b * worlds + world);
+    const auto g = joint_geometry(id, a, b, joints[end - 1].angular);
+    for (int j = first; j < end; ++j) {
+      const auto k = world * rows + j;
+      const auto row = assemble_row(joints[j], a, b, g);
+      ws.rows[k] = row;
+      ws.rhs[k] = -dot(row.angular_a, a.omega) - dot(row.linear_a, a.velocity) -
+                  dot(row.angular_b, b.omega) - dot(row.linear_b, b.velocity) -
+                  bias * row.residual;
+      const double diagonal = delassus(id, row, id, row, bodies);
+      ws.scale[k] = diagonal > 0 ? 1 / sqrt(diagonal) : 1;
+    }
   }
 }
 
@@ -99,13 +112,21 @@ __global__ void assemble_joint_matrix(const BodyProperties *bodies,
                                       std::size_t worlds, JointWorkspace ws) {
   const std::size_t stride = std::size_t(blockDim.x) * gridDim.x;
   for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-       i < worlds * rows * rows; i += stride) {
-    const auto world = i / (rows * rows);
-    const int a = i % rows, b = (i / rows) % rows;
+       i < worlds * ws.pair_count; i += stride) {
+    const auto world = i / ws.pair_count;
+    const int entry = ws.pairs[i % ws.pair_count];
+    const int a = entry % rows, b = entry / rows;
     const auto o = world * rows;
-    ws.matrix[i] =
-        ws.scale[o + a] * ws.scale[o + b] *
-        delassus(joints[a], ws.rows[o + a], joints[b], ws.rows[o + b], bodies);
+    const auto m = o * rows;
+    const double w = delassus(joints[a], ws.rows[o + a], joints[b],
+                              ws.rows[o + b], bodies);
+    const double scaled = ws.scale[o + a] * ws.scale[o + b] * w;
+    ws.matrix[m + entry] = scaled;
+    ws.matrix[m + b + rows * a] = scaled;
+    if (ws.physical) {
+      ws.physical[m + entry] = w;
+      ws.physical[m + b + rows * a] = w;
+    }
   }
 }
 
@@ -122,7 +143,7 @@ __global__ void solve_joint_impulses(const BodyProperties *bodies,
     const double largest = ws.eigenvalues[o + rows - 1];
     double coefficients[max_joint_rows] = {};
     JointSolveReport report{};
-    report.used_fallback = options.solver == JointSolver::PCG;
+    report.used_fallback = options.solver != JointSolver::Eigen;
     bool valid = ws.info[w] == 0 && finite(largest);
     for (int k = 0; k < rows; ++k) {
       const double eigenvalue = ws.eigenvalues[o + k];
@@ -231,7 +252,7 @@ __global__ void solve_joint_impulses_warp(const BodyProperties *bodies,
     if (lane == 0) {
       ws.reports[w].rank = rank;
       ws.reports[w].iterations = 0;
-      ws.reports[w].used_fallback = options.solver == JointSolver::PCG;
+      ws.reports[w].used_fallback = options.solver != JointSolver::Eigen;
       ws.reports[w].stabilization_error = error;
       if (!all_valid || error > options.velocity_tolerance) {
         atomicExch(failure, 1);
@@ -240,13 +261,60 @@ __global__ void solve_joint_impulses_warp(const BodyProperties *bodies,
   }
 }
 
-// Jacobi-preconditioned CG is ordinary CG on A = S W S. Zero start, no
-// regularization: a consistent PSD system can be solved despite redundant rows.
-// A true physical residual, not a recursive residual alone, gates acceptance.
-__global__ void solve_joint_pcg(const BodyProperties *bodies,
-                                const JointRow *joints, int rows,
-                                std::size_t worlds, JointSolverOptions options,
-                                JointWorkspace ws, int *failure) {
+// Symmetric elimination in model order. Each lane owns one row of the
+// scaled Delassus matrix. Its upper triangle survives for back substitution.
+// Zero pivots can be redundant equalities. Set their impulses to zero and
+// check every original equation, including those skipped, before committing.
+template <int capacity>
+__device__ __forceinline__ double direct_impulse(const double *matrix, int rows,
+                                                double rhs, double threshold,
+                                                int &rank, bool &valid) {
+  constexpr unsigned mask = 0xffffffffu;
+  const int lane = threadIdx.x % 32;
+  double row[capacity];
+#pragma unroll
+  for (int j = 0; j < capacity; ++j) {
+    row[j] = lane < rows && j < rows ? matrix[lane + j * rows] : 0.;
+  }
+  double inverse = 0;
+  rank = 0;
+#pragma unroll
+  for (int k = 0; k < capacity; ++k) {
+    const double column = row[k];
+    const double pivot = __shfl_sync(mask, column, k);
+    const bool keep = pivot > threshold;
+    valid = valid && finite(pivot) && pivot >= -threshold;
+    rank += keep;
+    const double reciprocal = keep ? 1. / pivot : 0.;
+    if (lane == k) {
+      inverse = reciprocal;
+    }
+    const double multiplier = lane > k ? column * reciprocal : 0.;
+    rhs -= multiplier * __shfl_sync(mask, rhs, k);
+#pragma unroll
+    for (int j = k + 1; j < capacity; ++j) {
+      row[j] -= multiplier * __shfl_sync(mask, column, j);
+    }
+  }
+#pragma unroll
+  for (int k = capacity - 1; k >= 0; --k) {
+    if (lane == k) {
+      rhs *= inverse;
+    }
+    const double x = __shfl_sync(mask, rhs, k);
+    if (lane < k) {
+      rhs -= row[k] * x;
+    }
+  }
+  return rhs;
+}
+
+// capacity == 0 selects PCG. Both paths use the original unscaled equation
+// for acceptance and leave the scaled matrix intact for eigen fallback.
+template <int capacity>
+__global__ void solve_joint_warp(int rows, std::size_t worlds,
+                                 JointSolverOptions options, JointWorkspace ws,
+                                 int *failure) {
   constexpr unsigned mask = 0xffffffffu;
   const int lane = threadIdx.x % 32;
   const std::size_t stride = std::size_t(blockDim.x / 32) * gridDim.x;
@@ -254,32 +322,39 @@ __global__ void solve_joint_pcg(const BodyProperties *bodies,
            std::size_t(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
        w < worlds; w += stride) {
     const auto o = w * rows;
-    const auto *a = ws.matrix + w * rows * rows;
+    const auto *a = ws.matrix + o * rows;
     const double scale = lane < rows ? ws.scale[o + lane] : 1;
-    const double b = lane < rows ? ws.rhs[o + lane] * scale : 0;
-    const auto cg = warp_cg(a, rows, 1, rows, b, scale,
-                            .1 * options.velocity_tolerance,
-                            options.pcg_max_iterations);
-    bool valid = cg.valid;
-    const int iterations = cg.iterations;
-    const double impulse = lane < rows ? cg.x * scale : 0;
+    const double rhs = lane < rows ? ws.rhs[o + lane] : 0;
+    bool valid = finite(scale) && scale > 0 && finite(rhs);
+    int iterations = 0, rank = -1;
+    double x;
+    if constexpr (capacity == 0) {
+      const auto cg = warp_cg(a, rows, 1, rows, rhs * scale, scale,
+                              .1 * options.velocity_tolerance,
+                              options.pcg_max_iterations);
+      valid = valid && cg.valid;
+      iterations = cg.iterations;
+      x = cg.x;
+    } else {
+      x = direct_impulse<capacity>(a, rows, rhs * scale, options.rank_threshold,
+                                   rank, valid);
+    }
+    const double impulse = lane < rows ? x * scale : 0;
     if (lane < rows) {
       ws.impulses[o + lane] = impulse;
     }
     ws.reports[w].impulses[lane] = impulse;
-    double residual = lane < rows ? -ws.rhs[o + lane] : 0;
+    double residual = -rhs;
     for (int j = 0; j < rows; ++j) {
       const double pj = __shfl_sync(mask, impulse, j);
       if (lane < rows) {
-        residual += delassus(joints[lane], ws.rows[o + lane], joints[j],
-                             ws.rows[o + j], bodies) *
-                    pj;
+        residual += ws.physical[o * rows + lane + j * rows] * pj;
       }
     }
     valid = __all_sync(mask, valid && finite(impulse) && finite(residual));
     const double error = warp_max(fabs(residual));
     if (lane == 0) {
-      ws.reports[w].rank = -1;
+      ws.reports[w].rank = rank;
       ws.reports[w].iterations = iterations;
       ws.reports[w].used_fallback = false;
       ws.reports[w].stabilization_error = error;
@@ -292,17 +367,15 @@ __global__ void solve_joint_pcg(const BodyProperties *bodies,
 
 __global__ void apply_joint_impulses(const BodyProperties *bodies,
                                      const JointRow *joints, int rows,
-                                     const double *state, const double *forces,
                                      double *next, std::size_t count,
-                                     std::size_t worlds, Vector gravity,
-                                     double dt, JointWorkspace ws,
+                                     std::size_t worlds, double dt,
+                                     JointWorkspace ws,
                                      int *failure) {
   const std::size_t stride = std::size_t(blockDim.x) * gridDim.x;
   for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
        i < count; i += stride) {
     const auto body = i / worlds, world = i % worlds;
-    auto result = predict(bodies[body], load_state(state, count, i),
-                          load_force(forces, count, i), gravity, dt);
+    auto result = load_state(next, count, i);
     if (bodies[body].inverse_mass > 0) {
       Vector angular{}, linear{};
       for (int j = 0; j < rows; ++j) {
@@ -332,49 +405,65 @@ static unsigned blocks_for(std::size_t count) {
       std::min<std::size_t>((count + 127) / 128, 65535));
 }
 
-void launch_joint_pcg(const BodyProperties *bodies, const JointRow *joints,
-                      int rows, std::size_t worlds, JointSolverOptions options,
-                      JointWorkspace ws, int *failure, cudaStream_t stream) {
-  solve_joint_pcg<<<blocks_for(worlds * 32), 128, 0, stream>>>(
-      bodies, joints, rows, worlds, options, ws, failure);
+void launch_joint_warp(int rows, std::size_t worlds, JointSolverOptions options,
+                       JointWorkspace ws, int *failure, cudaStream_t stream) {
+  const unsigned blocks = blocks_for(worlds * 32);
+  if (options.solver == JointSolver::PCG) {
+    solve_joint_warp<0><<<blocks, 128, 0, stream>>>(rows, worlds, options, ws,
+                                                    failure);
+  } else if (rows <= 16) {
+    solve_joint_warp<16><<<blocks, 128, 0, stream>>>(rows, worlds, options, ws,
+                                                     failure);
+  } else if (rows <= 24) {
+    solve_joint_warp<24><<<blocks, 128, 0, stream>>>(rows, worlds, options, ws,
+                                                     failure);
+  } else {
+    solve_joint_warp<32><<<blocks, 128, 0, stream>>>(rows, worlds, options, ws,
+                                                     failure);
+  }
 }
 
 void launch_joint_apply(const BodyProperties *bodies, const JointRow *joints,
-                        int rows, const double *state, const double *forces,
-                        double *next, std::size_t count, std::size_t worlds,
-                        Vector gravity, double dt, JointWorkspace ws,
+                        int rows, double *next, std::size_t count,
+                        std::size_t worlds, double dt, JointWorkspace ws,
                         int *failure, cudaStream_t stream) {
   apply_joint_impulses<<<blocks_for(count), 128, 0, stream>>>(
-      bodies, joints, rows, state, forces, next, count, worlds, gravity, dt, ws,
-      failure);
+      bodies, joints, rows, next, count, worlds, dt, ws, failure);
 }
 
 cudaError_t launch_joint_system(const BodyProperties *bodies,
                                 const JointRow *joints, int rows,
                                 const double *state, const double *forces,
-                                std::size_t count, std::size_t worlds,
-                                Vector gravity, double dt,
+                                double *predicted, std::size_t count,
+                                std::size_t worlds, Vector gravity, double dt,
                                 JointSolverOptions options, JointWorkspace ws,
                                 cudaStream_t stream, cudaEvent_t rows_done) {
-  assemble_joint_rows<<<blocks_for(worlds * rows), 128, 0, stream>>>(
-      bodies, joints, rows, state, forces, count, worlds, gravity, dt, options,
-      ws);
+  predict_bodies<<<blocks_for(count), 128, 0, stream>>>(
+      bodies, state, forces, predicted, count, worlds, gravity, dt);
+  assemble_joint_rows<<<blocks_for(worlds * ws.joint_count), 128, 0, stream>>>(
+      bodies, joints, rows, predicted, count, worlds,
+      options.baumgarte_factor / dt, ws);
   if (rows_done) {
     const auto status = cudaEventRecord(rows_done, stream);
     if (status != cudaSuccess) {
       return status;
     }
   }
-  assemble_joint_matrix<<<blocks_for(worlds * rows * rows), 128, 0, stream>>>(
+  // cuSOLVER overwrites the input matrix, including structural zeros.
+  const auto clear = cudaMemsetAsync(ws.matrix, 0,
+                                     worlds * rows * rows * sizeof(double), stream);
+  if (clear != cudaSuccess) {
+    return clear;
+  }
+  assemble_joint_matrix<<<blocks_for(worlds * ws.pair_count), 128, 0, stream>>>(
       bodies, joints, rows, worlds, ws);
   return cudaSuccess;
 }
 
 cudaError_t launch_joint_solution(const BodyProperties *bodies,
                                   const JointRow *joints, int rows,
-                                  const double *state, const double *forces,
                                   double *next, std::size_t count,
-                                  std::size_t worlds, Vector gravity, double dt,
+                                  std::size_t worlds, double dt,
                                   JointSolverOptions options, JointWorkspace ws,
                                   int *failure, cudaStream_t stream,
                                   cudaEvent_t impulses_done) {
@@ -392,8 +481,7 @@ cudaError_t launch_joint_solution(const BodyProperties *bodies,
     }
   }
   apply_joint_impulses<<<blocks_for(count), 128, 0, stream>>>(
-      bodies, joints, rows, state, forces, next, count, worlds, gravity, dt, ws,
-      failure);
+      bodies, joints, rows, next, count, worlds, dt, ws, failure);
   return cudaSuccess;
 }
 } // namespace rapide::gpu::detail

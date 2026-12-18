@@ -8,7 +8,12 @@ void launch_copy_pair_poses(const double *state, std::size_t count,
                             double *destination, cudaStream_t stream);
 
 struct JointWorkspace {
+  int joint_count = 0;
+  int offsets[max_joint_rows / 3 + 1] = {};
+  int pair_count = 0;
+  int *pairs = nullptr;
   RowValues *rows = nullptr;
+  double *physical = nullptr;
   double *matrix = nullptr, *eigenvalues = nullptr;
   double *rhs = nullptr, *scale = nullptr, *impulses = nullptr;
   int *info = nullptr;
@@ -18,27 +23,23 @@ struct JointWorkspace {
 cudaError_t launch_joint_system(const BodyProperties *bodies,
                                 const JointRow *joints, int rows,
                                 const double *state, const double *forces,
-                                std::size_t count, std::size_t worlds,
-                                Vector gravity, double dt,
+                                double *predicted, std::size_t count,
+                                std::size_t worlds, Vector gravity, double dt,
                                 JointSolverOptions options,
                                 JointWorkspace workspace, cudaStream_t stream,
                                 cudaEvent_t rows_done = nullptr);
 cudaError_t
 launch_joint_solution(const BodyProperties *bodies, const JointRow *joints,
-                      int rows, const double *state, const double *forces,
-                      double *next, std::size_t count, std::size_t worlds,
-                      Vector gravity, double dt, JointSolverOptions options,
+                      int rows, double *next, std::size_t count,
+                      std::size_t worlds, double dt, JointSolverOptions options,
                       JointWorkspace workspace, int *failure,
                       cudaStream_t stream, cudaEvent_t impulses_done = nullptr);
 
-void launch_joint_pcg(const BodyProperties *bodies, const JointRow *joints,
-                      int rows, std::size_t worlds, JointSolverOptions options,
-                      JointWorkspace workspace, int *failure,
-                      cudaStream_t stream);
+void launch_joint_warp(int rows, std::size_t worlds, JointSolverOptions options,
+                       JointWorkspace workspace, int *failure, cudaStream_t stream);
 void launch_joint_apply(const BodyProperties *bodies, const JointRow *joints,
-                        int rows, const double *state, const double *forces,
-                        double *next, std::size_t count, std::size_t worlds,
-                        Vector gravity, double dt, JointWorkspace workspace,
+                        int rows, double *next, std::size_t count,
+                        std::size_t worlds, double dt, JointWorkspace workspace,
                         int *failure, cudaStream_t stream);
 
 void launch_integrate(const BodyProperties *bodies, const double *state,

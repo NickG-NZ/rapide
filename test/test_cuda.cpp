@@ -118,6 +118,8 @@ TEST_CASE("CUDA batched four-bars match CPU Baumgarte with redundant rows") {
   config.baumgarte_factor = .2;
   config.reconstruction = GENERATE(gpu::ImpulseReconstruction::ThreadPerWorld,
                                    gpu::ImpulseReconstruction::WarpPerWorld);
+  config.solver = GENERATE(gpu::JointSolver::Eigen, gpu::JointSolver::Direct);
+  config.direct_fallback = false;
   gpu::BatchSimulator batch(model, worlds, 0, config);
   SolverOptions options;
   options.stabilization = ConstraintStabilization::Baumgarte;
@@ -263,7 +265,9 @@ TEST_CASE(
   gpu::JointSolverOptions config;
   config.reconstruction = GENERATE(gpu::ImpulseReconstruction::ThreadPerWorld,
                                    gpu::ImpulseReconstruction::WarpPerWorld);
-  config.solver = GENERATE(gpu::JointSolver::Eigen, gpu::JointSolver::PCG);
+  config.solver = GENERATE(gpu::JointSolver::Eigen, gpu::JointSolver::PCG,
+                           gpu::JointSolver::Direct);
+  config.direct_fallback = false;
   config.pcg_fallback = false;
   gpu::BatchSimulator batch(model, 2, 0, config);
   REQUIRE_NOTHROW(batch.step(.001));
@@ -416,7 +420,7 @@ TEST_CASE(
   }
 }
 
-TEST_CASE("CUDA PCG handles zero RHS and every joint row layout") {
+TEST_CASE("CUDA warp solvers handle zero RHS and every joint row layout") {
   for (auto type : {JointType::Ball, JointType::Fixed, JointType::Revolute,
                     JointType::Prismatic}) {
     ModelBuilder builder;
@@ -427,22 +431,23 @@ TEST_CASE("CUDA PCG handles zero RHS and every joint row layout") {
     const auto model = builder.build();
     gpu::JointSolverOptions config;
     gpu::BatchSimulator eigen(model, 3, 0, config);
-    config.solver = gpu::JointSolver::PCG;
+    config.solver = GENERATE(gpu::JointSolver::PCG, gpu::JointSolver::Direct);
+    config.direct_fallback = false;
     config.pcg_fallback = false;
-    gpu::BatchSimulator pcg(model, 3, 0, config);
-    pcg.step(.001, Vec3::Zero());
-    REQUIRE(pcg.joint_reports()[0].iterations == 0);
+    gpu::BatchSimulator warp(model, 3, 0, config);
+    warp.step(.001, Vec3::Zero());
+    REQUIRE(warp.joint_reports()[0].iterations == 0);
     std::vector<Forces> loads(3, zero_forces(model));
     loads[1][body].torque = {.1, .3, .2};
     loads[2][body].force = {.2, .1, -.3};
-    pcg.set_states(std::vector<State>(3, model.initial_state));
-    pcg.set_forces(loads);
+    warp.set_states(std::vector<State>(3, model.initial_state));
+    warp.set_forces(loads);
     eigen.set_forces(loads);
     for (int i = 0; i < 30; ++i) {
-      pcg.step(.001);
+      warp.step(.001);
       eigen.step(.001);
     }
-    const auto a = pcg.states(), b = eigen.states();
+    const auto a = warp.states(), b = eigen.states();
     for (int w = 0; w < 3; ++w) {
       REQUIRE((a[w].bodies[body].velocity - b[w].bodies[body].velocity).norm() <
               1e-8);
@@ -454,5 +459,25 @@ TEST_CASE("CUDA PCG handles zero RHS and every joint row layout") {
       REQUIRE(a[w].bodies[body].pose.orientation.angularDistance(
                   b[w].bodies[body].pose.orientation) < 1e-8);
     }
+  }
+}
+
+TEST_CASE("CUDA direct impulses satisfy every dependent row without compliance") {
+  ModelBuilder builder;
+  const auto body = builder.add_body("body", 2, Mat3::Identity());
+  builder.add_joint(JointType::Fixed, 0, body);
+  builder.add_joint(JointType::Fixed, 0, body);
+  const auto model = builder.build();
+  gpu::JointSolverOptions config;
+  config.solver = gpu::JointSolver::Direct;
+  config.direct_fallback = false;
+  gpu::BatchSimulator batch(model, 33, 0, config);
+  batch.step(.01);
+  for (const auto &r : batch.joint_reports()) {
+    REQUIRE(r.rank == 6);
+    REQUIRE_FALSE(r.used_fallback);
+    REQUIRE(r.iterations == 0);
+    REQUIRE(r.stabilization_error < 1e-13);
+    REQUIRE(std::abs(r.impulses[2] + r.impulses[8] - 2 * 9.81 * .01) < 1e-13);
   }
 }

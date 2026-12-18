@@ -5,6 +5,9 @@ without collisions and a falling box on a two-triangle floor including collision
 The box uses one explicit pair per world, without automatic pair discovery.
 A result here cannot predict a humanoid or 20-task throughput ratio.
 
+See the [follow-up measurements](../performance.md) for the faster direct
+solver and shared assembly. The tables below preserve the PCG baseline.
+
 ## Results
 
 Median world-steps/s over three trials at 4,096 worlds, synchronized per step.

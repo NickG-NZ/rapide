@@ -152,7 +152,7 @@ int main() try {
                 << median(wall) << ',' << worlds * steps * 1000. / median(wall)
                 << ",0,0,0,0,0," << difference << std::endl;
     }
-    for (int variant : {0, 1, 2, 3}) {
+    for (int variant : {0, 1, 2, 3, 4}) {
       gpu::JointSolverOptions config;
       config.baumgarte_factor = .2;
       config.reconstruction = variant == 0
@@ -161,6 +161,9 @@ int main() try {
       config.solver =
           variant >= 2 ? gpu::JointSolver::PCG : gpu::JointSolver::Eigen;
       config.pcg_fallback = variant != 3;
+      if (variant == 4) {
+        config.solver = gpu::JointSolver::Direct;
+      }
       gpu::BatchSimulator batch(model, worlds, 0, config);
       batch.set_states(initial);
       batch.set_forces(forces);
@@ -209,7 +212,9 @@ int main() try {
       difference = std::max(difference, error(profiled.states(), expected));
       const auto reports = batch.joint_reports();
       for (const auto &r : reports) {
-        if ((r.rank != 17 && !(variant >= 2 && r.rank == -1)) ||
+        if ((r.rank != 17 && !(config.solver == gpu::JointSolver::PCG &&
+                                r.rank == -1)) ||
+            (variant == 4 && r.used_fallback) ||
             r.stabilization_error > config.velocity_tolerance) {
           throw std::runtime_error("Benchmark joint diagnostics failed");
         }
@@ -218,7 +223,8 @@ int main() try {
                 << (variant == 0   ? "gpu_thread"
                     : variant == 1 ? "gpu_warp"
                     : variant == 2 ? "gpu_pcg"
-                                   : "gpu_pcg_strict")
+                    : variant == 3 ? "gpu_pcg_strict"
+                                   : "gpu_direct")
                 << ',' << steps << ',' << trials << ',' << median(wall) << ','
                 << *std::min_element(wall.begin(), wall.end()) << ','
                 << *std::max_element(wall.begin(), wall.end()) << ','

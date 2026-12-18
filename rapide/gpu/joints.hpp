@@ -10,11 +10,14 @@
 namespace rapide::gpu {
 enum class ImpulseReconstruction { ThreadPerWorld, WarpPerWorld };
 
-enum class JointSolver { Eigen, PCG };
+// Direct uses unregularized symmetric elimination. Redundant rows may have
+// different individual impulses from Eigen, with the same net body response.
+enum class JointSolver { Eigen, PCG, Direct };
 
 struct JointSolverOptions {
   double baumgarte_factor = .01;
-  // Relative eigenvalue cutoff on the diagonally scaled joint system.
+  // Relative eigenvalue cutoff for Eigen. Direct uses an absolute pivot
+  // cutoff on the unit-diagonal scaled system.
   double rank_threshold = 1e-10;
   double velocity_tolerance = 1e-8;
   ImpulseReconstruction reconstruction = ImpulseReconstruction::WarpPerWorld;
@@ -22,6 +25,7 @@ struct JointSolverOptions {
   JointSolver solver = JointSolver::Eigen;
   int pcg_max_iterations = 128;
   bool pcg_fallback = true;
+  bool direct_fallback = true;
 };
 
 struct JointSolveReport {
@@ -67,49 +71,63 @@ RAPIDE_JOINT_HD inline Vector logarithm(Quaternion q) {
   return v * (n < 1e-10 ? 2 : 2 * ::atan2(n, sign * q.w) / n);
 }
 
-RAPIDE_JOINT_HD inline Vector inverse_left(Vector e, Vector v) {
-  const double n = ::sqrt(e.squared_norm());
-  const double c =
-      n < 1e-5 ? 1. / 12 + n * n / 720 : (1 - .5 * n / ::tan(.5 * n)) / (n * n);
-  return v - e.cross(v) * .5 + e.cross(e.cross(v)) * c;
+// Pose-dependent terms shared by all rows of a physical joint.
+struct JointGeometry {
+  Quaternion qa;
+  Vector arm_a, arm_b, gap, error;
+  double coefficient;
+};
+
+RAPIDE_JOINT_HD inline JointGeometry
+joint_geometry(const JointRow &joint, const PackedBodyState &a,
+               const PackedBodyState &b, bool angular) {
+  JointGeometry g{};
+  g.qa = a.orientation * joint.frame_a;
+  g.arm_a = a.orientation.rotate(joint.arm_a);
+  g.arm_b = b.orientation.rotate(joint.arm_b);
+  g.gap = b.position + g.arm_b - a.position - g.arm_a;
+  if (angular) {
+    const auto qb = b.orientation * joint.frame_b;
+    g.error = logarithm(g.qa.conjugate() * qb);
+    const double n = ::sqrt(g.error.squared_norm());
+    g.coefficient = n < 1e-5 ? 1. / 12 + n * n / 720
+                             : (1 - .5 * n / ::tan(.5 * n)) / (n * n);
+  }
+  return g;
 }
 
-// Matches maximal::assemble_constraints, including rotating prismatic axes
-// and the principal-log orientation chart (discontinuous at pi).
-RAPIDE_JOINT_HD inline RowValues assemble_row(const JointRow &row,
-                                              const PackedBodyState &a,
-                                              const PackedBodyState &b) {
-  const auto qa = a.orientation * row.frame_a;
-  const auto qb = b.orientation * row.frame_b;
-  const auto arm_a = a.orientation.rotate(row.arm_a);
-  const auto arm_b = b.orientation.rotate(row.arm_b);
-  const auto d = b.position + arm_b - a.position - arm_a;
+RAPIDE_JOINT_HD inline RowValues
+assemble_row(const JointRow &row, const PackedBodyState &a,
+             const PackedBodyState &b, const JointGeometry &g) {
   const auto axis = basis(row.axis);
   RowValues out{};
   if (row.angular) {
-    const auto e = logarithm(qa.conjugate() * qb);
-    out.residual = dot(axis, e);
-    // A row of inverse_left(e) * R(qa)^T, expressed as a world vector.
-    Vector t{};
-    for (int k = 0; k < 3; ++k) {
-      t = t + basis(k) *
-                  dot(axis, inverse_left(e, qa.conjugate().rotate(basis(k))));
-    }
+    out.residual = dot(axis, g.error);
+    // Apply the transpose inverse left Jacobian once to this row's axis.
+    const auto cross = g.error.cross(axis);
+    const auto t = g.qa.rotate(axis + cross * .5 +
+                               g.error.cross(cross) * g.coefficient);
     out.angular_a = a.orientation.conjugate().rotate(t) * -1;
     out.angular_b = b.orientation.conjugate().rotate(t);
   } else {
-    const auto t = row.prismatic ? qa.rotate(axis) : axis;
-    out.residual = dot(t, d);
+    const auto t = row.prismatic ? g.qa.rotate(axis) : axis;
+    out.residual = dot(t, g.gap);
     out.linear_a = t * -1;
     out.linear_b = t;
-    out.angular_a = a.orientation.conjugate().rotate(t.cross(arm_a));
+    out.angular_a = a.orientation.conjugate().rotate(t.cross(g.arm_a));
     if (row.prismatic) {
-      out.angular_a =
-          out.angular_a + a.orientation.conjugate().rotate(t.cross(d));
+      out.angular_a = out.angular_a +
+                      a.orientation.conjugate().rotate(t.cross(g.gap));
     }
-    out.angular_b = b.orientation.conjugate().rotate(arm_b.cross(t));
+    out.angular_b = b.orientation.conjugate().rotate(g.arm_b.cross(t));
   }
   return out;
+}
+
+RAPIDE_JOINT_HD inline RowValues assemble_row(const JointRow &row,
+                                              const PackedBodyState &a,
+                                              const PackedBodyState &b) {
+  return assemble_row(row, a, b, joint_geometry(row, a, b, row.angular));
 }
 
 RAPIDE_JOINT_HD inline double mass_dot(const BodyProperties &body, Vector wa,

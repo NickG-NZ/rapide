@@ -9,6 +9,9 @@ public product documentation.
 - The dense joint path currently has a 32-row implementation limit.
 - Eigendecomposition is the default. Optional PCG has physical residual checks,
   explicit unknown rank, and whole-batch eigen fallback.
+- The optional [direct solver](performance.md) uses FP64 symmetric elimination,
+  checks every original row, and can also retry the batch with eigen.
+  It reached 5.87M world-steps/s on the tilted four-bar at 4,096 worlds.
 - The optional [GPU ADMM timestep](gpu-admm.md) couples joints and contacts,
   including Coulomb friction and Baumgarte stabilization, with 128 total rows.
 - A separate [native Newton narrow-phase prototype](newton-contact-prototype.md)
