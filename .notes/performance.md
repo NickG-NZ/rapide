@@ -1,5 +1,78 @@
 # Maximal-coordinate GPU performance
 
+## One status read per joint solve attempt on 2026-12-18
+
+**GPU timing pending.** The last measured L4 baseline is 9220606 at
+14.76M world-steps/s for 4,096 four-bars with MixedDirect and retries.
+The earlier 12.9 µs difference between enabled and disabled retries
+included scheduling and event overhead. The speedup from removing the
+intermediate wait still needs a paired GPU measurement.
+
+The host now queues solve and integration together. Stream ordering makes
+the completed solve flag visible to the impulse kernel. If any world
+fails, that kernel returns before modifying predicted state. The host
+reads separate solve and integration flags in one 8-byte transfer. This
+allows whole-batch retries from the same prediction and keeps an overflow
+during integration terminal. All physical equations still have to pass
+the FP64 check before the simulator commits time, state and reports.
+
+### Local checks
+
+An instrumented CPU harness counted calls to `cudaStreamSynchronize`
+inside `step` on two four-bars. The [status trace](validation/joint-retry/host-status.csv)
+also records the number and size of status transfers. The before column
+uses 9220606. The after column includes the device guard.
+
+| Step | Waits before | Waits after |
+| --- | ---: | ---: |
+| Successful PCG, Direct or MixedDirect with retries | 2 | 1 |
+| MixedDirect with one near-singular world, successful FP64 retry | 3 | 2 |
+| MixedDirect with retries disabled, success or rejection | 1 | 1 |
+
+All 22 local CTest suites passed. A temporary macOS arm64 harness ran
+[six targeted cases](validation/joint-retry/host-cases.txt) with the C++
+batch implementation, CPU substitutes for runtime calls, 32 host threads
+for warp operations and Eigen for cuSOLVER. The tests include one rejected
+world out of 257, motion in the other worlds, an integration overflow
+after a successful solve, strict rollback and dense eigen recovery.
+Clang parsed the host and device code using stand-in CUDA declarations.
+These checks leave native CUDA compilation, hardware execution and
+performance unverified.
+
+A [two-world emulation](validation/joint-retry/host-retry.csv) of the
+retry benchmark used one warmup step, one 50-step trial and one 50-step
+diagnostic pass. With either one or two near-singular starts, the batch
+retried on all 50 steps. With two ordinary starts it never retried.
+Maximum final error vs CPU was 1.65e-14 across these runs. Emulation
+timings are omitted.
+
+### Reproducing the GPU comparisons
+
+- Use the [paired benchmark patch](validation/hinge-rows-l4/paired.patch)
+  on both 9220606 and the new version, following the alternating run
+  order below. Compare PCG, Direct and MixedDirect with strict mixed as
+  a control. Profile the successful path separately from wall time.
+- For the [retry benchmark](validation/joint-retry/retry.cpp), substitute
+  the file for `examples/gpu_joint_benchmark.cpp` in a scratch build of
+  each version. This uses 4,096 planar four-bars, zero gravity, a unit
+  crank torque and 0, 1, 64 or 4,096 worlds starting at 0.002 rad. Other
+  worlds start at 0.7 rad. Each trial steps 50 times at 1 ms. An untimed
+  pass checks fallback, rank and residual every step. Each final state
+  must agree with the CPU within 1e-8.
+- Test the [angular response prototype](validation/joint-retry/shared-response.patch)
+  separately. It computes the diagonal scale in the matrix block, using
+  the same inverse-inertia products as the matrix entries. It changes
+  the work distribution from 40 endpoint threads to 20 row threads and
+  adds 160 bytes of shared memory per block. Keep the current kernel
+  until throughput measurements show a gain.
+
+In a [local assembly check](validation/joint-retry/host-assembly.csv),
+the prototype and control produced identical bytes for the 20 scales,
+20 right-hand sides and both sets of 135 matrix entries per world.
+Each of three batches had 4,096 tilted four-bars, with angles uniformly
+spaced from 1e-5 to π − 1e-5 radians. Coupler mass and inertia were scaled
+by 0.001, 1 or 1,000. This check used CPU arithmetic for the kernels.
+
 ## Hinge Jacobians and impulse application on 2026-12-18
 
 At 4,096 tilted four-bars on an NVIDIA L4, **MixedDirect reached 14.76M

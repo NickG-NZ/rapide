@@ -87,7 +87,7 @@ struct BatchSimulator::Impl {
   cudaStream_t stream = nullptr;
   detail::BodyProperties *properties = nullptr;
   double *current = nullptr, *candidate = nullptr, *forces = nullptr;
-  int *failure = nullptr;
+  detail::StepFailure *failure = nullptr;
   int rows = 0, solver_work_size = 0;
   JointSolverOptions options;
   detail::JointRow *joints = nullptr;
@@ -500,7 +500,7 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
     check_device_pointer(contacts.contacts, p.device);
   }
   p.reserve_contacts(std::max(1, p.rows + 3 * contacts.capacity));
-  check(cudaMemsetAsync(p.failure, 0, sizeof(int), p.stream),
+  check(cudaMemsetAsync(&p.failure->solve, 0, sizeof(int), p.stream),
         "Clear contact failure flag");
   p.contact_ws.previous =
       options.warm_start ? p.committed_contact_reports : nullptr;
@@ -508,11 +508,11 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
       p.properties, static_cast<int>(p.model.bodies.size()), p.joints, p.rows,
       p.current, p.forces, p.candidate, p.worlds, detail::pack_vector(gravity),
       dt, contacts, options, p.contact_ws, p.rows ? p.ws.reports : nullptr,
-      p.failure, p.stream);
+      &p.failure->solve, p.stream);
   check(cudaGetLastError(), "Launch GPU contact ADMM");
   int failed = 0;
-  check(cudaMemcpyAsync(&failed, p.failure, sizeof(int), cudaMemcpyDeviceToHost,
-                        p.stream),
+  check(cudaMemcpyAsync(&failed, &p.failure->solve, sizeof(int),
+                        cudaMemcpyDeviceToHost, p.stream),
         "Read contact convergence status");
   check(cudaStreamSynchronize(p.stream), "Finish GPU contact step");
   if (failed) {
@@ -567,8 +567,8 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
         "Invalid timestep, gravity, or accumulated time");
   }
   DeviceScope scope(p.device);
-  check(cudaMemsetAsync(p.failure, 0, sizeof(int), p.stream),
-        "Clear failure flag");
+  check(cudaMemsetAsync(p.failure, 0, sizeof(*p.failure), p.stream),
+        "Clear step status");
   if (p.rows) {
     p.mark(0);
     check(detail::launch_joint_system(p.properties, p.joints, p.rows, p.current,
@@ -579,35 +579,21 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
     p.mark(2);
     check(cudaGetLastError(), "Assemble batched joint systems");
     p.ws.clear_matrix = false;
-    bool eigen = p.options.solver == JointSolver::Eigen;
-    const bool fallback = p.options.solver == JointSolver::PCG
-                              ? p.options.pcg_fallback
-                              : p.options.direct_fallback;
-    bool retry_double = false;
-    while (!eigen) {
-      detail::launch_joint_warp(p.rows, p.worlds, p.options, p.ws, p.failure,
-                                p.stream, retry_double);
-      check(cudaGetLastError(), "Launch warp joint solver");
-      if (!fallback) {
-        break; // The final status read still gates the batch commit.
-      }
-      int failed = 0;
-      check(cudaMemcpyAsync(&failed, p.failure, sizeof(int),
-                            cudaMemcpyDeviceToHost, p.stream),
-            "Read warp solver status");
-      check(cudaStreamSynchronize(p.stream), "Check warp solver status");
-      if (!failed) {
-        break;
-      }
-      check(cudaMemsetAsync(p.failure, 0, sizeof(int), p.stream),
-            "Clear warp solver status for fallback");
-      if (p.options.solver == JointSolver::MixedDirect && !retry_double) {
-        retry_double = true;
-      } else {
-        eigen = true;
-      }
-    }
-    if (eigen) {
+  }
+
+  // Submit solve and integration together. A rejected solve leaves the
+  // prediction untouched. A failed integration is terminal for this step.
+  const bool fallback = p.options.solver == JointSolver::PCG
+                            ? p.options.pcg_fallback
+                            : p.options.direct_fallback;
+  auto solver = p.options.solver;
+  for (;;) {
+    if (!p.rows) {
+      p.mark(4);
+      detail::launch_integrate(p.properties, p.current, p.forces, p.candidate,
+                               p.count, p.worlds, detail::pack_vector(gravity),
+                               dt, &p.failure->integration, p.stream);
+    } else if (solver == JointSolver::Eigen) {
       // cuSOLVER replaces even structural zeros with eigenvectors. Restore
       // them on the next assembly, including after a rolled-back step.
       p.ws.clear_matrix = true;
@@ -629,28 +615,33 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
                 dt, p.options, p.ws, p.failure, p.stream, p.events[4]),
             "Record impulse reconstruction timing");
     } else {
+      detail::launch_joint_warp(p.rows, p.worlds, p.options, p.ws,
+                                &p.failure->solve, p.stream, solver);
+      check(cudaGetLastError(), "Launch warp joint solver");
       p.mark(3);
       p.mark(4);
       detail::launch_joint_apply(p.properties, p.joints, p.rows, p.candidate,
                                  p.count, p.worlds, dt, p.ws,
                                  p.failure, p.stream);
     }
-  } else {
-    p.mark(4);
-    detail::launch_integrate(p.properties, p.current, p.forces, p.candidate,
-                             p.count, p.worlds, detail::pack_vector(gravity),
-                             dt, p.failure, p.stream);
-  }
-  p.mark(5);
-  check(cudaGetLastError(), "Launch batched integration");
-  int failed = 0;
-  check(cudaMemcpyAsync(&failed, p.failure, sizeof(int), cudaMemcpyDeviceToHost,
-                        p.stream),
-        "Read failure flag");
-  check(cudaStreamSynchronize(p.stream), "Advance CUDA batch");
-  if (failed) {
-    throw std::runtime_error(
-        "CUDA integration or joint solve failed; batch step was not committed");
+    p.mark(5);
+    check(cudaGetLastError(), "Launch batched integration");
+    detail::StepFailure failed{};
+    check(cudaMemcpyAsync(&failed, p.failure, sizeof(failed),
+                          cudaMemcpyDeviceToHost, p.stream),
+          "Read step status");
+    check(cudaStreamSynchronize(p.stream), "Advance CUDA batch");
+    if (!failed.solve && !failed.integration) {
+      break;
+    }
+    if (failed.integration || !fallback || solver == JointSolver::Eigen) {
+      throw std::runtime_error("CUDA integration or joint solve failed; "
+                               "batch step was not committed");
+    }
+    solver = solver == JointSolver::MixedDirect ? JointSolver::Direct
+                                                : JointSolver::Eigen;
+    check(cudaMemsetAsync(p.failure, 0, sizeof(*p.failure), p.stream),
+          "Clear step status for fallback");
   }
   StepTimings timings;
   if (p.options.profile) {

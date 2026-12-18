@@ -214,8 +214,8 @@ for equations, diagnostics, defaults, and usage examples.
 
 `rapide/gpu/` steps many independent worlds of one model in parallel. The
 [batched GPU API](development.md#batched-gpu-api) covers usage. Each world's
-joint and contact solve runs on the device. A scalar failure flag gates
-retries and the final batch commit.
+joint and contact solve runs on the device. The GPU reports failure
+before the host commits the candidate states and diagnostics.
 
 ### Joint solve
 
@@ -258,8 +258,14 @@ MixedDirect uses FP32 factors and a pivot cutoff of
 `r = b - W p` in FP64, reuses the factors to solve `A x = S r` in FP32 and
 accumulates `p += S x` in FP64. Every solver must satisfy the original
 unscaled equation `max(abs(W p - b)) <= velocity_tolerance`, including
-discarded rows. If the selected solver and any enabled retries fail, the
-whole batch keeps its previous state.
+discarded rows.
+
+The host queues the solve and impulse application on the same stream.
+If any world fails the solve, the application kernel returns before
+updating any body. The host reads the solve and integration flags together
+once per attempt. A retry reuses the original predicted velocities for
+every world. Integration failure or exhausted retries leave the whole
+batch at its previous state.
 
 Corrected velocities `v_predicted + M^-1 J^T p` drive semi-implicit integration
 and angular-velocity transport. Baumgarte stabilization corrects position drift

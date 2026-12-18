@@ -519,7 +519,12 @@ __global__ void apply_joint_impulses(const BodyProperties *bodies,
                                      double *next, std::size_t count,
                                      std::size_t worlds, double dt,
                                      JointWorkspace ws,
-                                     int *failure) {
+                                     StepFailure *failure) {
+  // The solve finished earlier in this stream. On rejection leave every
+  // predicted velocity intact so the whole batch can retry the same system.
+  if (failure->solve) {
+    return;
+  }
   const std::size_t stride = std::size_t(blockDim.x) * gridDim.x;
   for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
        i < count; i += stride) {
@@ -561,7 +566,7 @@ __global__ void apply_joint_impulses(const BodyProperties *bodies,
       result = retract(result, dt);
     }
     if (!finite(result)) {
-      atomicExch(failure, 1);
+      atomicExch(&failure->integration, 1);
     }
     store_state(next, count, i, result);
   }
@@ -599,11 +604,11 @@ static void launch_direct(int rows, std::size_t worlds, JointSolverOptions optio
 
 void launch_joint_warp(int rows, std::size_t worlds, JointSolverOptions options,
                        JointWorkspace ws, int *failure, cudaStream_t stream,
-                       bool retry_double) {
-  if (options.solver == JointSolver::PCG) {
+                       JointSolver attempt) {
+  if (attempt == JointSolver::PCG) {
     solve_joint_warp<0><<<blocks_for(worlds * 32), 128, 0, stream>>>(
         rows, worlds, options, ws, failure);
-  } else if (options.solver == JointSolver::MixedDirect && !retry_double) {
+  } else if (attempt == JointSolver::MixedDirect) {
     launch_direct<float>(rows, worlds, options, ws, failure, stream);
   } else {
     launch_direct<double>(rows, worlds, options, ws, failure, stream);
@@ -613,7 +618,7 @@ void launch_joint_warp(int rows, std::size_t worlds, JointSolverOptions options,
 void launch_joint_apply(const BodyProperties *bodies, const JointRow *joints,
                         int rows, double *next, std::size_t count,
                         std::size_t worlds, double dt, JointWorkspace ws,
-                        int *failure, cudaStream_t stream) {
+                        StepFailure *failure, cudaStream_t stream) {
   const auto blocks = blocks_for(count);
   if (ws.compact_hinges) {
     apply_joint_impulses<true><<<blocks, 128, 0, stream>>>(
@@ -680,14 +685,14 @@ cudaError_t launch_joint_solution(const BodyProperties *bodies,
                                   double *next, std::size_t count,
                                   std::size_t worlds, double dt,
                                   JointSolverOptions options, JointWorkspace ws,
-                                  int *failure, cudaStream_t stream,
+                                  StepFailure *failure, cudaStream_t stream,
                                   cudaEvent_t impulses_done) {
   if (options.reconstruction == ImpulseReconstruction::WarpPerWorld) {
     solve_joint_impulses_warp<<<blocks_for(worlds * 32), 128, 0, stream>>>(
-        bodies, joints, rows, worlds, options, ws, failure);
+        bodies, joints, rows, worlds, options, ws, &failure->solve);
   } else {
     solve_joint_impulses<<<blocks_for(worlds), 128, 0, stream>>>(
-        bodies, joints, rows, worlds, options, ws, failure);
+        bodies, joints, rows, worlds, options, ws, &failure->solve);
   }
   if (impulses_done) {
     const auto status = cudaEventRecord(impulses_done, stream);

@@ -127,7 +127,7 @@ CPU backend.
 
 Body properties and field-major state/force arrays stay on the device, with
 worlds contiguous within each field so adjacent threads read adjacent values.
-A step writes candidate states to a second buffer and checks a failure flag.
+A step writes candidate states to a second buffer and checks the batch status.
 If any world produces a nonfinite state or exhausts solve retries, every world
 keeps its previous state, time and solve report. An optional constructor device
 index selects the GPU; operations restore the caller's active device.
@@ -266,7 +266,9 @@ final state download. `transfer_ms` measures those transfers. A separate
 profiled pass gives mean per-step times for row assembly, matrix assembly,
 the solve, reconstruction and body updates. For direct modes,
 `decomposition_ms` includes factorization, back substitution, any refinement,
-the residual check and enabled retry decisions. Modal also downloads
+the residual check and any failed attempts before the final solve.
+The final status transfer and synchronization count toward wall time.
+Modal also downloads
 `gpu.txt` and `cpu.txt` with the hardware used.
 
 See the [joint solver measurements](../.notes/performance.md) and the

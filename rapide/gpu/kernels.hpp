@@ -7,6 +7,13 @@ void launch_copy_pair_poses(const double *state, std::size_t count,
                             std::size_t worlds, int a, int b,
                             double *destination, cudaStream_t stream);
 
+// The apply kernel reads the completed solve status and can independently
+// report an integration failure. Both fields travel in one status transfer.
+struct StepFailure {
+  int solve;
+  int integration;
+};
+
 struct JointWorkspace {
   int joint_count = 0;
   int offsets[max_joint_rows / 3 + 1] = {};
@@ -41,16 +48,16 @@ cudaError_t
 launch_joint_solution(const BodyProperties *bodies, const JointRow *joints,
                       int rows, double *next, std::size_t count,
                       std::size_t worlds, double dt, JointSolverOptions options,
-                      JointWorkspace workspace, int *failure,
+                      JointWorkspace workspace, StepFailure *failure,
                       cudaStream_t stream, cudaEvent_t impulses_done = nullptr);
 
 void launch_joint_warp(int rows, std::size_t worlds, JointSolverOptions options,
-                       JointWorkspace workspace, int *failure, cudaStream_t stream,
-                       bool retry_double);
+                       JointWorkspace workspace, int *failure,
+                       cudaStream_t stream, JointSolver attempt);
 void launch_joint_apply(const BodyProperties *bodies, const JointRow *joints,
                         int rows, double *next, std::size_t count,
                         std::size_t worlds, double dt, JointWorkspace workspace,
-                        int *failure, cudaStream_t stream);
+                        StepFailure *failure, cudaStream_t stream);
 
 void launch_integrate(const BodyProperties *bodies, const double *state,
                       const double *forces, double *next, std::size_t count,

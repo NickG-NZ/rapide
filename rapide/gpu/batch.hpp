@@ -19,8 +19,8 @@ bool cuda_available() noexcept;
 
 /** Many independent free-body or joint-constrained worlds sharing one model.
  * Link rapide_cuda. Model properties, state, and forces remain on the selected
- * CUDA device. Host transfers are explicit, except a scalar failure flag read
- * per step. Calls are synchronous and an instance is not safe for concurrent
+ * CUDA device. Host transfers are explicit except for a status read per
+ * attempt. Calls are synchronous and an instance is not safe for concurrent
  * use. Up to 32 bilateral joint rows; velocity-level Baumgarte stabilization.
  *  Uploads do not project poses or velocities. step_with_contacts accepts
  *  device contact buffers for a coupled ADMM solve with Baumgarte correction. */

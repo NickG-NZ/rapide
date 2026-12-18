@@ -1,0 +1,5 @@
+CPU emulation of selected CUDA test cases on macOS arm64
+Filters: "CUDA joint integration overflow*","CUDA mixed direct retries*","CUDA PCG iteration exhaustion*","CUDA warp solvers reject*","CUDA compact hinges recover*","CUDA batch validates uploads*"
+Randomness seeded to: 4028847611
+===============================================================================
+All tests passed (1812 assertions in 6 test cases)

@@ -197,6 +197,49 @@ TEST_CASE("CUDA joint failure rolls back every world and its diagnostics") {
 }
 
 TEST_CASE(
+    "CUDA joint integration overflow rolls back after a successful solve") {
+  ModelBuilder builder;
+  const auto pinned = builder.add_body("pinned", 1, Mat3::Identity());
+  const auto free_body = builder.add_body("free", 1, Mat3::Identity());
+  builder.add_joint(JointType::Ball, 0, pinned);
+  const auto model = builder.build();
+  gpu::JointSolverOptions options;
+  options.solver =
+      GENERATE(gpu::JointSolver::Eigen, gpu::JointSolver::PCG,
+               gpu::JointSolver::Direct, gpu::JointSolver::MixedDirect);
+  options.profile = true;
+  gpu::BatchSimulator batch(model, 3, 0, options);
+  std::vector<State> initial(3, model.initial_state);
+  initial[0].bodies[free_body].velocity.x() = 1;
+  initial[2].bodies[free_body].velocity.x() =
+      std::numeric_limits<double>::max();
+  batch.set_states(initial);
+  batch.step(.001);
+  const auto before = batch.states();
+  const auto reports = batch.joint_reports();
+  const auto timings = batch.timings();
+
+  // The extra body never enters the joint system. Its position alone
+  // overflows during integration, after solving the pinned body.
+  REQUIRE_THROWS_AS(batch.step(2), std::runtime_error);
+  REQUIRE(batch.time() == .001);
+  REQUIRE(batch.timings().integration_ms == timings.integration_ms);
+  const auto after = batch.states();
+  const auto current = batch.joint_reports();
+  for (int w = 0; w < 3; ++w) {
+    REQUIRE(after[w].bodies[free_body].pose.position ==
+            before[w].bodies[free_body].pose.position);
+    REQUIRE(after[w].bodies[free_body].velocity ==
+            before[w].bodies[free_body].velocity);
+    REQUIRE(current[w].impulses[2] == reports[w].impulses[2]);
+    REQUIRE_FALSE(current[w].used_fallback);
+  }
+  batch.step(.001);
+  REQUIRE(batch.time() == .002);
+  REQUIRE(batch.states()[0].bodies[free_body].pose.position.x() == .002);
+}
+
+TEST_CASE(
     "CUDA joint configuration rejects invalid options and oversized models") {
   const auto mechanism = examples::build_four_bar();
   gpu::JointSolverOptions options;
@@ -649,25 +692,45 @@ TEST_CASE("CUDA mixed direct retries dropped independent pivots in double") {
   gpu::JointSolverOptions options;
   options.solver = gpu::JointSolver::MixedDirect;
   options.direct_fallback = GENERATE(true, false);
-  gpu::BatchSimulator batch(model, 3, 0, options);
+  options.profile = true;
+  constexpr int worlds = 257;
+  gpu::BatchSimulator batch(model, worlds, 0, options);
   batch.step(.01, Vec3::Zero());
   const auto before = batch.joint_reports();
-  REQUIRE_FALSE(before[2].used_fallback);
-  std::vector<Forces> loads(3, zero_forces(model));
-  loads[2][body].torque = {0, 1, 0};
+  REQUIRE_FALSE(before.back().used_fallback);
+  // Only the final world excites a dropped pivot. The other worlds rotate
+  // freely about x and must integrate exactly once, even across blocks.
+  std::vector<Forces> loads(worlds, zero_forces(model));
+  for (auto &load : loads) {
+    load[body].torque = {1, 0, 0};
+  }
+  loads.back()[body].torque = {0, 1, 0};
   batch.set_forces(loads);
   if (options.direct_fallback) {
     batch.step(.01, Vec3::Zero());
+    REQUIRE(batch.time() == .02);
     for (const auto &r : batch.joint_reports()) {
       REQUIRE(r.used_fallback);
       REQUIRE(r.rank == 5);
       REQUIRE(r.stabilization_error <= options.velocity_tolerance);
     }
-    REQUIRE(batch.states()[2].bodies[body].omega.norm() < 1e-10);
+    const auto states = batch.states();
+    REQUIRE(states.back().bodies[body].omega.norm() < 1e-10);
+    const auto expected = rotation_increment(Vec3{1e-4, 0, 0});
+    for (int w = 0; w < worlds - 1; ++w) {
+      const auto &link = states[w].bodies[body];
+      REQUIRE(std::abs(link.omega.x() - .01) < 1e-12);
+      REQUIRE(link.pose.orientation.angularDistance(expected) < 1e-12);
+    }
   } else {
     REQUIRE_THROWS_AS(batch.step(.01, Vec3::Zero()), std::runtime_error);
     REQUIRE(batch.time() == .01);
-    REQUIRE(batch.joint_reports()[2].rank == before[2].rank);
-    REQUIRE(batch.states()[2].bodies[body].omega.norm() == 0);
+    REQUIRE(batch.joint_reports().back().rank == before.back().rank);
+    for (const auto &state : batch.states()) {
+      REQUIRE(state.bodies[body].omega.norm() == 0);
+    }
   }
+  batch.set_forces(std::vector<Forces>(worlds, zero_forces(model)));
+  batch.step(.01, Vec3::Zero());
+  REQUIRE_FALSE(batch.joint_reports().back().used_fallback);
 }

@@ -1,0 +1,4 @@
+worlds,near_singular,steps,trials,retried_steps,max_state_error,max_residual
+2,0,50,1,0,1.215000324e-14,1.386359655e-16
+2,1,50,1,50,1.649447504e-14,1.150994722e-16
+2,2,50,1,50,1.649447504e-14,1.150994722e-16
