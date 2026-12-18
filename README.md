@@ -68,7 +68,7 @@ collide.
 ## Quick look
 
 Drop a moving bike 15 cm onto compliant tires and let its rear suspension settle.
-The [bike model](examples/models/bike.hpp) defines the bodies, joints, tires and shock:
+The [bike model](examples/models/bike.hpp) defines the bodies, joints, tires and shock.
 
 ```cpp
 #include "examples/models/bike.hpp"
@@ -91,48 +91,41 @@ int main() {
 }
 ```
 
-Bodies and joints are separate: create bodies with `ModelBuilder::add_body`, then
-connect any pair with `add_joint`. Closing a [four-bar linkage](docs/examples.md#four-bar-linkage-closed-loop)
-is one more joint.
-
-See the [design guide](docs/design.md) for model conventions and backends, and the
-[maximal solver documentation](rapide/maximal/README.md) for constraint assembly,
-ADMM, friction and stabilization.
+Bodies and joints are defined separately. Create bodies with `ModelBuilder::add_body`,
+then connect any pair with `add_joint`. Closing a
+[four-bar linkage](docs/examples.md#four-bar-linkage-closed-loop) takes one more joint.
 
 ## Getting started
 
-### 🧰 1. Prerequisites
+### Prerequisites
 
-Install a C++20 compiler and [uv](https://docs.astral.sh/uv/getting-started/installation/).
+- A C++20 compiler
+- [uv](https://docs.astral.sh/uv/getting-started/installation/)
+
 Conan 2 installs the native dependencies (Eigen, Coal and Catch2), pinned in `conan.lock`.
 
-### 📥 2. Get the source and tools
+### Build
 
 ```bash
 git clone git@github.com:NickG-NZ/rapide.git
 cd rapide
 uv sync --locked
 uv run --locked conan profile detect
-```
 
-### 🔨 3. Install dependencies and build
-
-```bash
 uv run --locked conan install . -pr:h=conan/profiles/release -pr:b=default --build=missing
 uv run --locked cmake --preset conan-release
 uv run --locked cmake --build --preset conan-release -j 2
 ```
 
-The first dependency install can take several minutes. See the
-[development guide](docs/development.md) for Debug builds, build options and lockfile updates.
+The first dependency install can take several minutes.
 
-### ✅ 4. Run the tests
+### Test
 
 ```bash
 uv run --locked ctest --preset conan-release --output-on-failure
 ```
 
-### 🚲 5. Run and watch a simulation
+### Run and view a simulation
 
 Record the bike drop and open it in your browser:
 
@@ -142,32 +135,32 @@ uv run --locked --group viewer python tools/viewer/view_recording.py \
   --recording /tmp/bike.json --html /tmp/bike.html --open
 ```
 
-`four_bar_rollout` and `wheel_rollout` record the same way; `motorcycle_rollout`
+`four_bar_rollout` and `wheel_rollout` record the same way, and `motorcycle_rollout`
 writes CSV. See [examples](docs/examples.md) for scenarios and output fields.
 
-### ⚡ 6. Run on an NVIDIA GPU
+### Run on an NVIDIA GPU
 
-Use [Modal](https://modal.com/) to build and run CUDA tests and batched simulations,
-including from a Mac:
+[Modal](https://modal.com/) builds and runs the CUDA tests and batched simulations on
+a cloud GPU, so you can use it from any machine, including a Mac:
 
 ```bash
 uv run --locked --group modal modal setup  # Authenticate once.
 uv run --locked --group modal modal run tools/modal_cuda.py
 ```
 
-Results download to `build/modal/`. Add `--newton` for GPU collision/contact tests,
-`--newton --benchmark` for the complete contact-pipeline benchmark, or
-`--benchmark --gpu A100` for the joint-solver GPU/CPU comparison. See
-[GPU development](docs/development.md#optional-cuda-backend) for local CUDA builds and deployment.
+Results download to `build/modal/`. Optional flags:
 
-## Development
+| Flag | Runs |
+| --- | --- |
+| `--newton` | GPU collision and contact tests |
+| `--newton --benchmark` | Full contact-pipeline benchmark |
+| `--benchmark --gpu A100` | Joint-solver GPU/CPU comparison |
 
-```bash
-uv run --locked ctest --preset conan-release --output-on-failure        # C++ tests
+## Documentation
 
-# Format (clang-format 15+, requires ripgrep)
-rg --files -0 rapide examples test -g '*.hpp' -g '*.cpp' | xargs -0 clang-format -i
-```
-
-Viewer integration tests and other workflow details are in
-[`docs/development.md`](docs/development.md) and [`docs/examples.md`](docs/examples.md).
+| Guide | Contents |
+| --- | --- |
+| [Design](docs/design.md) | Model conventions and backends |
+| [Maximal solver](rapide/maximal/README.md) | Constraint assembly, ADMM, friction and stabilization |
+| [Examples](docs/examples.md) | Scenarios, output fields and viewer workflow |
+| [Development](docs/development.md) | Debug builds, build options, lockfile updates, local CUDA builds and formatting |
