@@ -88,42 +88,98 @@ RAPIDE_JOINT_HD inline Vector basis(int axis) {
   return {axis == 0 ? 1. : 0., axis == 1 ? 1. : 0., axis == 2 ? 1. : 0.};
 }
 
-RAPIDE_JOINT_HD inline Vector logarithm(Quaternion q) {
-  q = q.normalized();
+// Hinge translation axes are fixed. Store only the two angular triples of
+// each row, with adjacent worlds contiguous in each component.
+struct HingeJacobian {
+  double *data = nullptr;
+  std::size_t worlds = 0;
+
+  RAPIDE_JOINT_HD Vector load(std::size_t world, int row, int side) const {
+    const auto i = (6 * row + 3 * side) * worlds + world;
+    return {data[i], data[i + worlds], data[i + 2 * worlds]};
+  }
+
+  RAPIDE_JOINT_HD void store(std::size_t world, int row, int side, Vector v) {
+    const auto i = (6 * row + 3 * side) * worlds + world;
+    data[i] = v.x;
+    data[i + worlds] = v.y;
+    data[i + 2 * worlds] = v.z;
+  }
+
+  // Reconstruct the full Jacobian for dense eigen retries. The bias from
+  // the pose residual is already included in the saved right-hand side.
+  RAPIDE_JOINT_HD RowValues expand(std::size_t world, int row) const {
+    const auto linear = basis(row % 5);
+    return {load(world, row, 0), linear * -1, load(world, row, 1), linear, 0};
+  }
+};
+
+// Form the body-to-world rows once for the joint's moment arms and all
+// subsequent transformations of constraint axes back into body frames.
+struct BodyRotation {
+  Vector x, y, z;
+
+  RAPIDE_JOINT_HD explicit BodyRotation(Quaternion q) {
+    const double xx = 2 * q.x, yy = 2 * q.y, zz = 2 * q.z;
+    x = {1 - (yy * q.y + zz * q.z), yy * q.x - zz * q.w, zz * q.x + yy * q.w};
+    y = {yy * q.x + zz * q.w, 1 - (xx * q.x + zz * q.z), zz * q.y - xx * q.w};
+    z = {zz * q.x - yy * q.w, zz * q.y + xx * q.w, 1 - (xx * q.x + yy * q.y)};
+  }
+
+  RAPIDE_JOINT_HD Vector to_world(Vector v) const {
+    return {dot(x, v), dot(y, v), dot(z, v)};
+  }
+
+  RAPIDE_JOINT_HD Vector to_body(Vector v) const {
+    return x * v.x + y * v.y + z * v.z;
+  }
+};
+
+// For half-angle h, cot(h) = |q.w| / norm(q.xyz). Both atan2 and
+// the ratio cancel the quaternion norm. Use the series near zero to avoid
+// cancellation in (1 - h cot(h)) / (4 h^2).
+RAPIDE_JOINT_HD inline Vector logarithm(Quaternion q, double &coefficient) {
   const double sign = q.w < 0 ? -1 : 1;
   const Vector v{sign * q.x, sign * q.y, sign * q.z};
+  const double w = sign * q.w;
   const double n = ::sqrt(v.squared_norm());
-  return v * (n < 1e-10 ? 2 : 2 * ::atan2(n, sign * q.w) / n);
+  const double half = ::atan2(n, w);
+  const double scale = n > 0 ? 2 * half / n : 2;
+  const double theta2 = 4 * half * half;
+  coefficient = theta2 < 1e-4
+                    ? 1. / 12 + theta2 * (1. / 720 + theta2 / 30240)
+                    : (1 - .5 * scale * w) / theta2;
+  return v * scale;
 }
 
 // Pose-dependent terms shared by all rows of a physical joint.
 struct JointGeometry {
+  BodyRotation a, b;
   Quaternion qa;
   Vector arm_a, arm_b, gap, error;
-  double coefficient;
+  double coefficient = 0;
+
+  RAPIDE_JOINT_HD JointGeometry(Quaternion first, Quaternion second)
+      : a(first), b(second) {}
 };
 
 RAPIDE_JOINT_HD inline JointGeometry
 joint_geometry(const JointRow &joint, const PackedBodyState &a,
                const PackedBodyState &b, bool angular) {
-  JointGeometry g{};
+  JointGeometry g(a.orientation, b.orientation);
   g.qa = a.orientation * joint.frame_a;
-  g.arm_a = a.orientation.rotate(joint.arm_a);
-  g.arm_b = b.orientation.rotate(joint.arm_b);
+  g.arm_a = g.a.to_world(joint.arm_a);
+  g.arm_b = g.b.to_world(joint.arm_b);
   g.gap = b.position + g.arm_b - a.position - g.arm_a;
   if (angular) {
     const auto qb = b.orientation * joint.frame_b;
-    g.error = logarithm(g.qa.conjugate() * qb);
-    const double n = ::sqrt(g.error.squared_norm());
-    g.coefficient = n < 1e-5 ? 1. / 12 + n * n / 720
-                             : (1 - .5 * n / ::tan(.5 * n)) / (n * n);
+    g.error = logarithm(g.qa.conjugate() * qb, g.coefficient);
   }
   return g;
 }
 
 RAPIDE_JOINT_HD inline RowValues
-assemble_row(const JointRow &row, const PackedBodyState &a,
-             const PackedBodyState &b, const JointGeometry &g) {
+assemble_row(const JointRow &row, const JointGeometry &g) {
   const auto axis = basis(row.axis);
   RowValues out{};
   if (row.angular) {
@@ -132,19 +188,18 @@ assemble_row(const JointRow &row, const PackedBodyState &a,
     const auto cross = g.error.cross(axis);
     const auto t = g.qa.rotate(axis + cross * .5 +
                                g.error.cross(cross) * g.coefficient);
-    out.angular_a = a.orientation.conjugate().rotate(t) * -1;
-    out.angular_b = b.orientation.conjugate().rotate(t);
+    out.angular_a = g.a.to_body(t) * -1;
+    out.angular_b = g.b.to_body(t);
   } else {
     const auto t = row.prismatic ? g.qa.rotate(axis) : axis;
     out.residual = dot(t, g.gap);
     out.linear_a = t * -1;
     out.linear_b = t;
-    out.angular_a = a.orientation.conjugate().rotate(t.cross(g.arm_a));
+    out.angular_a = g.a.to_body(t.cross(g.arm_a));
     if (row.prismatic) {
-      out.angular_a = out.angular_a +
-                      a.orientation.conjugate().rotate(t.cross(g.gap));
+      out.angular_a = out.angular_a + g.a.to_body(t.cross(g.gap));
     }
-    out.angular_b = b.orientation.conjugate().rotate(g.arm_b.cross(t));
+    out.angular_b = g.b.to_body(g.arm_b.cross(t));
   }
   return out;
 }
@@ -152,7 +207,7 @@ assemble_row(const JointRow &row, const PackedBodyState &a,
 RAPIDE_JOINT_HD inline RowValues assemble_row(const JointRow &row,
                                               const PackedBodyState &a,
                                               const PackedBodyState &b) {
-  return assemble_row(row, a, b, joint_geometry(row, a, b, row.angular));
+  return assemble_row(row, joint_geometry(row, a, b, row.angular));
 }
 
 RAPIDE_JOINT_HD inline double mass_dot(const BodyProperties &body, Vector wa,

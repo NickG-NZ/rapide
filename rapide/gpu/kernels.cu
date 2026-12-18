@@ -82,7 +82,7 @@ __global__ void predict_bodies(const BodyProperties *bodies, const double *state
   }
 }
 
-template <bool revolute>
+template <bool revolute, bool compact = false>
 __global__ void
 assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
                     int rows, const double *predicted, std::size_t count,
@@ -90,10 +90,11 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
   const std::size_t stride = std::size_t(blockDim.x) * gridDim.x;
   for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
        i < worlds * ws.joint_count; i += stride) {
-    // Group identical hinges by world for nearby writes. For mixed layouts
-    // keep lanes on the same joint so they take the same branches.
-    const auto world = revolute ? i / ws.joint_count : i % worlds;
-    const auto joint = revolute ? i % ws.joint_count : i / worlds;
+    // Compact rows are contiguous across worlds. The general hinge
+    // layout instead groups adjacent rows of the same world.
+    constexpr bool by_world = revolute && !compact;
+    const auto world = by_world ? i / ws.joint_count : i % worlds;
+    const auto joint = by_world ? i % ws.joint_count : i / worlds;
     const int first = revolute ? 5 * joint : ws.offsets[joint];
     const int n = revolute ? 5 : ws.offsets[joint + 1] - first;
     const auto &id = joints[first];
@@ -111,12 +112,26 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
         descriptor.angular = j >= 3;
         descriptor.axis = j % 3;
       }
-      const auto row = assemble_row(descriptor, a, b, g);
-      ws.rows[k] = row;
+      const auto row = assemble_row(descriptor, g);
+      if constexpr (compact) {
+        ws.hinges.store(world, first + j, 0, row.angular_a);
+        ws.hinges.store(world, first + j, 1, row.angular_b);
+      } else {
+        ws.rows[k] = row;
+      }
       ws.rhs[k] = -dot(row.angular_a, a.omega) - dot(row.linear_a, a.velocity) -
                   dot(row.angular_b, b.omega) - dot(row.linear_b, b.velocity) -
                   bias * row.residual;
-      const double diagonal = delassus(id, row, id, row, bodies);
+      double diagonal;
+      if constexpr (revolute) {
+        const auto &pa = bodies[id.a], &pb = bodies[id.b];
+        diagonal = dot(row.angular_a, pa.inverse_inertia * row.angular_a) +
+                   (j < 3 ? pa.inverse_mass : 0.);
+        diagonal += dot(row.angular_b, pb.inverse_inertia * row.angular_b) +
+                    (j < 3 ? pb.inverse_mass : 0.);
+      } else {
+        diagonal = delassus(id, row, id, row, bodies);
+      }
       ws.scale[k] = diagonal > 0 ? 1 / sqrt(diagonal) : 1;
     }
   }
@@ -134,9 +149,8 @@ __global__ void assemble_hinge_band(const BodyProperties *bodies,
   __shared__ int body[2 * rows];
   if (i < 2 * rows) {
     const int r = i % rows;
-    const auto &row = ws.rows[o + r];
     const int id = i < rows ? joints[r].a : joints[r].b;
-    const auto v = i < rows ? row.angular_a : row.angular_b;
+    const auto v = ws.hinges.load(blockIdx.x, r, i >= rows);
     const auto u = bodies[id].inverse_inertia * v;
     angular[i] = make_double3(v.x, v.y, v.z);
     response[i] = make_double3(u.x, u.y, u.z);
@@ -170,6 +184,15 @@ __global__ void assemble_hinge_band(const BodyProperties *bodies,
   scaled[HingeBand::entries + i] = w;
 }
 
+// Eigen retries reuse the same compact angular coefficients and recover
+// the fixed linear axes only for the rows they need.
+__device__ __forceinline__ RowValues read_joint_row(const JointWorkspace &ws,
+                                                    std::size_t world,
+                                                    int rows, int j) {
+  return ws.compact_hinges ? ws.hinges.expand(world, j)
+                           : ws.rows[world * rows + j];
+}
+
 __global__ void assemble_joint_matrix(const BodyProperties *bodies,
                                       const JointRow *joints, int rows,
                                       std::size_t worlds, JointWorkspace ws) {
@@ -181,8 +204,9 @@ __global__ void assemble_joint_matrix(const BodyProperties *bodies,
     const int a = entry % rows, b = entry / rows;
     const auto o = world * rows;
     const auto m = o * rows;
-    const double w = delassus(joints[a], ws.rows[o + a], joints[b],
-                              ws.rows[o + b], bodies);
+    const double w = delassus(joints[a], read_joint_row(ws, world, rows, a),
+                              joints[b], read_joint_row(ws, world, rows, b),
+                              bodies);
     const double scaled = ws.scale[o + a] * ws.scale[o + b] * w;
     ws.matrix[m + entry] = scaled;
     ws.matrix[m + b + rows * a] = scaled;
@@ -234,8 +258,9 @@ __global__ void solve_joint_impulses(const BodyProperties *bodies,
     for (int i = 0; i < rows; ++i) {
       double residual = -ws.rhs[o + i];
       for (int j = 0; j < rows; ++j) {
-        residual += delassus(joints[i], ws.rows[o + i], joints[j],
-                             ws.rows[o + j], bodies) *
+        residual += delassus(joints[i], read_joint_row(ws, w, rows, i),
+                             joints[j], read_joint_row(ws, w, rows, j),
+                             bodies) *
                     ws.impulses[o + j];
       }
       valid = valid && finite(residual);
@@ -300,8 +325,9 @@ __global__ void solve_joint_impulses_warp(const BodyProperties *bodies,
     for (int j = 0; j < rows; ++j) {
       const double p = __shfl_sync(mask, impulse, j);
       if (lane < rows) {
-        residual += delassus(joints[lane], ws.rows[o + lane], joints[j],
-                             ws.rows[o + j], bodies) *
+        residual += delassus(joints[lane], read_joint_row(ws, w, rows, lane),
+                             joints[j], read_joint_row(ws, w, rows, j),
+                             bodies) *
                     p;
       }
     }
@@ -487,6 +513,7 @@ __global__ void solve_joint_warp(int rows, std::size_t worlds,
   }
 }
 
+template <bool compact>
 __global__ void apply_joint_impulses(const BodyProperties *bodies,
                                      const JointRow *joints, int rows,
                                      double *next, std::size_t count,
@@ -500,15 +527,33 @@ __global__ void apply_joint_impulses(const BodyProperties *bodies,
     auto result = load_state(next, count, i);
     if (bodies[body].inverse_mass > 0) {
       Vector angular{}, linear{};
-      for (int j = 0; j < rows; ++j) {
-        const auto o = world * rows + j;
-        if (joints[j].a == body) {
-          angular = angular + ws.rows[o].angular_a * ws.impulses[o];
-          linear = linear + ws.rows[o].linear_a * ws.impulses[o];
+      if constexpr (compact) {
+        // All five rows have the same endpoints. Their first three
+        // multipliers are the signed components of the linear impulse.
+        for (int j = 0; j < HingeBand::rows; j += 5) {
+          const bool left = joints[j].a == body;
+          if (!left && joints[j].b != body) {
+            continue;
+          }
+          const auto *p = ws.impulses + world * HingeBand::rows + j;
+          const Vector impulse{p[0], p[1], p[2]};
+          linear = left ? linear - impulse : linear + impulse;
+#pragma unroll
+          for (int k = 0; k < 5; ++k) {
+            angular = angular + ws.hinges.load(world, j + k, !left) * p[k];
+          }
         }
-        if (joints[j].b == body) {
-          angular = angular + ws.rows[o].angular_b * ws.impulses[o];
-          linear = linear + ws.rows[o].linear_b * ws.impulses[o];
+      } else {
+        for (int j = 0; j < rows; ++j) {
+          const auto o = world * rows + j;
+          if (joints[j].a == body) {
+            angular = angular + ws.rows[o].angular_a * ws.impulses[o];
+            linear = linear + ws.rows[o].linear_a * ws.impulses[o];
+          }
+          if (joints[j].b == body) {
+            angular = angular + ws.rows[o].angular_b * ws.impulses[o];
+            linear = linear + ws.rows[o].linear_b * ws.impulses[o];
+          }
         }
       }
       result.omega = result.omega + bodies[body].inverse_inertia * angular;
@@ -569,8 +614,14 @@ void launch_joint_apply(const BodyProperties *bodies, const JointRow *joints,
                         int rows, double *next, std::size_t count,
                         std::size_t worlds, double dt, JointWorkspace ws,
                         int *failure, cudaStream_t stream) {
-  apply_joint_impulses<<<blocks_for(count), 128, 0, stream>>>(
-      bodies, joints, rows, next, count, worlds, dt, ws, failure);
+  const auto blocks = blocks_for(count);
+  if (ws.compact_hinges) {
+    apply_joint_impulses<true><<<blocks, 128, 0, stream>>>(
+        bodies, joints, rows, next, count, worlds, dt, ws, failure);
+  } else {
+    apply_joint_impulses<false><<<blocks, 128, 0, stream>>>(
+        bodies, joints, rows, next, count, worlds, dt, ws, failure);
+  }
 }
 
 cudaError_t launch_joint_system(const BodyProperties *bodies,
@@ -584,7 +635,10 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
       bodies, state, forces, predicted, count, worlds, gravity, dt);
   const auto blocks = blocks_for(worlds * ws.joint_count);
   const double bias = options.baumgarte_factor / dt;
-  if (ws.revolute_only) {
+  if (ws.compact_hinges) {
+    assemble_joint_rows<true, true><<<blocks, 128, 0, stream>>>(
+        bodies, joints, rows, predicted, count, worlds, bias, ws);
+  } else if (ws.revolute_only) {
     assemble_joint_rows<true><<<blocks, 128, 0, stream>>>(
         bodies, joints, rows, predicted, count, worlds, bias, ws);
   } else {
@@ -641,8 +695,8 @@ cudaError_t launch_joint_solution(const BodyProperties *bodies,
       return status;
     }
   }
-  apply_joint_impulses<<<blocks_for(count), 128, 0, stream>>>(
-      bodies, joints, rows, next, count, worlds, dt, ws, failure);
+  launch_joint_apply(bodies, joints, rows, next, count, worlds, dt, ws, failure,
+                     stream);
   return cudaSuccess;
 }
 } // namespace rapide::gpu::detail

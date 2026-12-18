@@ -532,6 +532,59 @@ TEST_CASE("CUDA direct dispatch preserves distant couplings in 20-row systems") 
   }
 }
 
+TEST_CASE("CUDA compact hinges match CPU with rotated frames and offset COMs") {
+  ModelBuilder builder;
+  for (int i = 1; i <= 4; ++i) {
+    const auto link = builder.add_body(
+        "link" + std::to_string(i), 1. + .1 * i, Vec3{1., 2., 3.}.asDiagonal(),
+        {}, {.02 * i, -.1, .15});
+    const Pose a{{.3 * i, -.2, .1}, rotation_increment(Vec3{.2, -.1 * i, .4})};
+    const Pose b{a.position,
+                 a.orientation * rotation_increment(Vec3{0, 0, .3 * i})};
+    if (i % 2 == 0) {
+      builder.add_joint(JointType::Revolute, link, link - 1, b, a);
+    } else {
+      builder.add_joint(JointType::Revolute, link - 1, link, a, b);
+    }
+  }
+  const auto model = builder.build();
+  gpu::JointSolverOptions config;
+  config.solver = GENERATE(gpu::JointSolver::Direct,
+                           gpu::JointSolver::MixedDirect);
+  config.direct_fallback = false;
+  constexpr int worlds = 33;
+  gpu::BatchSimulator batch(model, worlds, 0, config);
+  std::vector<Forces> forces(worlds, zero_forces(model));
+  for (int w = 0; w < worlds; ++w) {
+    forces[w].back().torque = {.03 * w, -.1, .2};
+  }
+  batch.set_forces(forces);
+  for (int i = 0; i < 50; ++i) {
+    batch.step(.001);
+  }
+  const auto states = batch.states();
+  const auto reports = batch.joint_reports();
+  SolverOptions options;
+  options.stabilization = ConstraintStabilization::Baumgarte;
+  options.baumgarte_joint_factor = config.baumgarte_factor;
+  for (int w = 0; w < worlds; ++w) {
+    maximal::MaximalBackend cpu;
+    cpu.setup(model, options);
+    for (int i = 0; i < 50; ++i) {
+      cpu.advance(.001, forces[w], {0, 0, -9.81});
+    }
+    REQUIRE(reports[w].rank == 20);
+    REQUIRE(reports[w].stabilization_error <= config.velocity_tolerance);
+    for (std::size_t i = 1; i < model.bodies.size(); ++i) {
+      const auto &a = states[w].bodies[i], &b = cpu.state().bodies[i];
+      REQUIRE((a.pose.position - b.pose.position).norm() < 1e-8);
+      REQUIRE(a.pose.orientation.angularDistance(b.pose.orientation) < 1e-8);
+      REQUIRE((a.velocity - b.velocity).norm() < 1e-8);
+      REQUIRE((a.omega - b.omega).norm() < 1e-8);
+    }
+  }
+}
+
 TEST_CASE("CUDA compact hinges recover after a dense eigen retry") {
   ModelBuilder builder;
   for (int i = 0; i < 5; ++i) {
@@ -546,6 +599,8 @@ TEST_CASE("CUDA compact hinges recover after a dense eigen retry") {
   options.solver = GENERATE(gpu::JointSolver::Direct,
                             gpu::JointSolver::MixedDirect);
   options.direct_fallback = GENERATE(true, false);
+  options.reconstruction = GENERATE(gpu::ImpulseReconstruction::ThreadPerWorld,
+                                    gpu::ImpulseReconstruction::WarpPerWorld);
   // Each axis has a scaled tridiagonal matrix with diagonal 1 and
   // neighbors -1/2. Force the direct solver to skip the 3/4 pivots.
   // The alternating sine load excites only the largest eigenmode.

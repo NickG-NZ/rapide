@@ -1,6 +1,134 @@
 # Maximal-coordinate GPU performance
 
-## Compact four-hinge matrices on 2026-12-18
+## Hinge Jacobians and impulse application on 2026-12-18
+
+At 4,096 tilted four-bars on an NVIDIA L4, **MixedDirect reached 14.76M
+world-steps/s** with retries enabled. The [standard benchmark](validation/hinge-rows-l4/benchmark.csv)
+on [this L4](validation/hinge-rows-l4/gpu.txt) swept 1 to 4,096 worlds.
+At the largest batch FP64 direct reached 9.42M/s and mixed with
+retries disabled reached 15.60M/s. Including one upload
+of states and forces and a final state download, mixed with retries
+enabled reached 9.98M/s.
+
+[Steel 0.4.0](validation/steel-l4/steel/four-bar.csv) reached 24.20M/s
+on a separate L4 with FP32 dynamics and graph replay, 1.64×
+the new mixed result. Rapide synchronized every step. Both engines
+kept final closure gap below 1e-4 m and crank angle error below 1e-4 rad.
+The [comparison protocol](benchmarks/steel.md) describes the three moving
+links, four spatial hinges, 1 ms step and different
+internal solvers. This comparison excludes contacts.
+
+### Paired comparison with 41787e7
+
+| Solver | Before, M world-steps/s | After, M world-steps/s | Change | After, ms/step | Max final error vs CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PCG | 3.05 | 3.08 | +1.0% | 1.330 | 1.23e-09 |
+| Direct | 8.44 | 9.41 | +11.5% | 0.435 | 2.48e-13 |
+| MixedDirect | 12.42 | 14.68 | +18.2% | 0.279 | 2.13e-10 |
+| MixedDirect, retries disabled | 13.07 | 15.57 | +19.1% | 0.263 | 2.13e-10 |
+
+The [paired run](validation/hinge-rows-l4/paired.csv) used a second
+[L4](validation/hinge-rows-l4/paired-gpu.txt) for both versions. Apply
+the [benchmark patch](validation/hinge-rows-l4/paired.patch) to both
+versions, build `gpu_joint_benchmark` with
+`CPLUS_INCLUDE_PATH=/usr/local/cuda/include` and run the binaries in
+old, new, new, old order twice. The CSV adds the `version` column.
+The harness repeats CPU references for the 129 distinct starts and loads.
+Each run warms up for 10 steps and takes the median of three synchronized
+50-step trials. Compute throughput from the mean of four median wall
+times per version, excluding transfers.
+
+| MixedDirect interval, µs per batch step | Before | After | New share |
+| --- | ---: | ---: | ---: |
+| Predict bodies, assemble rows, RHS and scales | 119.5 | 90.5 | 33.2% |
+| Form scaled and physical matrices | 67.1 | 67.4 | 24.7% |
+| Factor, solve, refine, check residual and decide retry | 85.2 | 84.5 | 31.0% |
+| Unused eigen reconstruction interval | 2.1 | 2.2 | 0.8% |
+| Apply impulses and integrate | 49.4 | 28.2 | 10.3% |
+
+Prediction and row assembly now take about as long as the solve and
+retry decision. With retries disabled, the solve interval took 71.6 µs.
+The 12.9 µs difference estimates the opportunity from avoiding a mid-step
+status read on successful steps. These are separate CUDA event profiles,
+so the difference can include scheduling and timing overhead. Throughput
+comes from synchronized wall timing with profiling off.
+
+### Changes to the kernels
+
+The five rows of each hinge share their endpoints' rotation matrices.
+The logarithm and the inverse left Jacobian use the same quaternion
+half-angle. The linear axes are fixed, so the compact path stores only
+the angular components, with adjacent worlds contiguous in memory. The
+integration kernel applies all five impulses of a hinge together.
+
+The Jacobian row buffer fell from 8.125 MiB to 3.75 MiB. For the entire
+mixed batch, the drop in free device memory from just before construction
+through warmup went from 122 to 116 MiB. This includes allocator rounding.
+We did not measure peak usage.
+
+### Accuracy
+
+The [CUDA tests](validation/hinge-rows-l4/cuda.txt) include an additional
+33-world chain with offset centers of mass, rotated attachment frames,
+alternating joint endpoint order and different loads. Both direct modes
+must match the CPU within 1e-8 after 50 steps with retries disabled.
+Forced eigen retries cover both thread and warp reconstruction after
+recovering the fixed axes. The [packing tests](validation/hinge-rows-l4/packing.txt)
+check the rotation logarithm and inverse left Jacobian at zero, either
+side of the series switch and near π for both quaternion signs.
+All 22 local CTest suites passed. Direct modes still check every original
+equation in FP64 at 1e-8. The bodies retain maximal coordinates and the
+hinge impulses remain unregularized. The default solver remains Eigen. Select
+[`JointSolver::MixedDirect`](../docs/development.md#joint-solver-options)
+for the fastest measured mode with retries.
+
+### Separating prediction and joint rows
+
+Before changing the kernels, [event probes](validation/hinge-rows-l4/breakdown.csv)
+put body prediction at **11.0 µs** and row assembly at **108.2 µs**. To
+study row costs, an extra kernel did part of the work on the predicted
+poses. The complete row kernel then overwrote the probe results before
+solving. Each line below times just that first kernel in a profiled pass.
+
+| Probe on the original four-bar | µs/step |
+| --- | ---: |
+| Full row kernel replica | 108.3 |
+| Skip diagonal and scale | 95.7 |
+| Omit Jacobian row writes, keep RHS and scales | 97.4 |
+| Keep RHS only | 73.4 |
+| Joint geometry, saving moment arms, gap, angular error and coefficient | 35.4 |
+
+Skipping scales saved about 13 µs and omitting the row writes saved about
+11 µs in isolation. Removing both saved 35 µs. These estimates overlap
+because changing the kernel changes register use, scheduling and the
+instructions the compiler can eliminate. Only the variants that do all
+the work count as throughput results.
+
+### What helped
+
+The exploratory runs disabled retries. Each sweep used one L4 and ran
+variants in forward and reverse order. The times below average both
+three-trial medians, with independent CUDA event measurements for stages.
+The `m_` and `d_` prefixes denote mixed and FP64 direct solves. The
+`probe_ms` column measures an empty event interval outside the five
+diagnostic variants.
+
+- In the [row sweep](validation/hinge-rows-l4/breakdown.csv), writing only
+  angular coefficients, specializing the hinge diagonal and reusing the
+  quaternion half-angle cut mixed row assembly to 89.0 µs from 108.2 µs.
+- In the [storage sweep](validation/hinge-rows-l4/layout.csv), the
+  `world_last` variant stored each angular component contiguously across
+  worlds. It also applied five impulses per hinge together. Application
+  and integration took 25.9 µs vs 47.1 µs for the original layout. The full
+  mixed step took 268 µs vs 313 µs. The sweep compared six layouts for
+  storing the same six doubles per row.
+- In the [rotation sweep](validation/hinge-rows-l4/geometry.csv), holding
+  the layout fixed, sharing rotation matrices across the five rows cut
+  row assembly from 87.9 to 75.3 µs. A version assuming identity joint
+  frames reached 68.6 µs on this mechanism. We kept the general transform
+  to support arbitrary attachment orientations with one implementation.
+
+## Earlier compact four-hinge matrices on 2026-12-18
 
 At 4,096 tilted four-bars on one NVIDIA L4, sharing angular responses and
 packing connected blocks increased **mixed throughput by 20.7%** and
@@ -45,11 +173,9 @@ crank angle checks. This measures a single joint-only scene. See the
 | Apply impulses and integrate | 49.5 | 49.9 | 15.5% |
 
 These are separate profiled passes. Event times can differ from synchronized
-wall time. Prediction and row assembly are now the largest mixed interval.
-Next separate prediction, hinge geometry and writing rows to device memory.
-Test reusing the diagonal response from row assembly, with the same
-end-to-end and accuracy checks. FP64 still spends half the profiled step
-in the factorization and solve interval.
+wall time. Prediction and row assembly were the largest mixed interval.
+This motivated the row measurements above. FP64 spent half the profiled
+step in the factorization and solve interval.
 
 ### Storage, retries and correctness
 

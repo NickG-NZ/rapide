@@ -220,7 +220,12 @@ retries and the final batch commit.
 ### Joint solve
 
 Each step predicts velocities and assembles joint errors and Jacobians on the
-GPU, then forms `W = J M^-1 J^T`. Diagonal scaling gives `A = S W S`, where
+GPU. Joint rows share body rotation matrices for transforming moment arms
+to world coordinates and constraint axes back to body coordinates. The
+orientation error and inverse left Jacobian share the half-angle from the
+relative quaternion. A series expansion handles small rotations.
+
+The solver forms `W = J M^-1 J^T`. Diagonal scaling gives `A = S W S`, where
 `S[i] = 1/sqrt(W[i,i])` for positive diagonal entries. The right-hand side is
 `b = -J v_predicted - baumgarte_factor * phi / dt`.
 
@@ -241,9 +246,12 @@ direct modes store just the 135 distinct coefficients of each of `W` and
 `A`. A CUDA block shares each endpoint's angular Jacobian and its product
 with the body's inverse inertia. The three translation rows use signed
 world axes, so their linear contributions reduce to signed inverse masses
-on matching axes. A warp unpacks the rows and retains the physical
-coefficients for checking the solution. An eigen retry rebuilds the dense
-matrix in the same allocation from the original rows and scales.
+on matching axes. Only the two angular triples per Jacobian row need
+storage, with adjacent worlds contiguous for each component. The first
+three impulses per hinge give the linear impulse directly. A warp retains
+the physical matrix coefficients for checking the solution. An eigen
+retry recovers the linear axes from row order and rebuilds the dense
+matrix in the same allocation.
 
 MixedDirect uses FP32 factors and a pivot cutoff of
 `max(rank_threshold, 1e-4)`. After the first back substitution it computes

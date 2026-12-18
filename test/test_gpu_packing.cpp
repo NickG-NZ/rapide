@@ -4,9 +4,32 @@
 #include "test/gpu_fixture.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <limits>
+#include <numbers>
 
 using namespace rapide;
 namespace packed = rapide::gpu::detail;
+
+TEST_CASE("GPU rotation log and inverse Jacobian match the CPU at chart edges") {
+  const Vec3 axis = Vec3{.3, -.4, .2}.normalized();
+  constexpr double pi = std::numbers::pi;
+  for (double angle : {0., 1e-13, 1e-9, 1e-5, .00999, .01001, 1.5,
+                       pi - 1e-8, pi + 1e-8}) {
+    const auto q = rotation_increment(axis * angle);
+    const Vec3 e = rotation_log(q);
+    const Mat3 expected = inverse_left_jacobian(e);
+    for (double sign : {-1., 1.}) {
+      double coefficient = 0;
+      const auto result = packed::logarithm(
+          {sign * q.w(), sign * q.x(), sign * q.y(), sign * q.z()},
+          coefficient);
+      const Vec3 actual = packed::unpack_vector(result);
+      REQUIRE((actual - e).norm() < 1e-12);
+      const Mat3 k = skew(actual);
+      const Mat3 jacobian = Mat3::Identity() - .5 * k + coefficient * k * k;
+      REQUIRE((jacobian - expected).norm() < 1e-12);
+    }
+  }
+}
 
 TEST_CASE("Hinge band maps both triangles to the same 135 ordered entries") {
   using Band = packed::HingeBand;

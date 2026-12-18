@@ -17,6 +17,7 @@ struct JointWorkspace {
   bool clear_matrix = true;
   int *pairs = nullptr;
   RowValues *rows = nullptr;
+  HingeJacobian hinges;
   double *physical = nullptr;
   double *matrix = nullptr, *eigenvalues = nullptr;
   double *rhs = nullptr, *scale = nullptr, *impulses = nullptr;

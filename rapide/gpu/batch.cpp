@@ -199,7 +199,12 @@ struct BatchSimulator::Impl {
                                 stream),
                 "Initialize physical joint matrix");
         }
-        allocate(ws.rows, entries);
+        if (ws.compact_hinges) {
+          ws.hinges.worlds = worlds;
+          allocate(ws.hinges.data, detail::checked_product(entries, 6));
+        } else {
+          allocate(ws.rows, entries);
+        }
         // Compact solves store scaled and physical entries together. Reuse
         // this allocation for dense eigen input only if a retry is needed.
         const bool can_use_eigen =
@@ -335,6 +340,7 @@ struct BatchSimulator::Impl {
     cudaFree(ws.matrix);
     cudaFree(ws.pairs);
     cudaFree(ws.physical);
+    cudaFree(ws.hinges.data);
     cudaFree(ws.rows);
     cudaFree(joints);
     cudaFree(failure);

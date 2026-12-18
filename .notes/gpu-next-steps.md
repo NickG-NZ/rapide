@@ -10,8 +10,8 @@ public product documentation.
 - Eigendecomposition is the default. Optional PCG has physical residual checks,
   explicit unknown rank, and whole-batch eigen fallback.
 - The optional [direct solvers](performance.md) check all physical rows
-  in FP64. At 4,096 tilted four-bars, Direct reached 8.41M world-steps/s
-  and MixedDirect reached 12.38M/s using FP32 factors and one correction
+  in FP64. At 4,096 tilted four-bars, Direct reached 9.42M world-steps/s
+  and MixedDirect reached 14.76M/s using FP32 factors and one correction
   from the FP64 residual. MixedDirect can retry with Direct, then Eigen.
 - The optional [GPU ADMM timestep](gpu-admm.md) couples joints and contacts,
   including Coulomb friction and Baumgarte stabilization, with 128 total rows.
@@ -24,11 +24,13 @@ public product documentation.
 
 ## Next steps
 
-- Compact assembly halved the four-bar matrix time. Separate prediction,
-  hinge geometry and row stores in the remaining 120 µs prediction and
-  row assembly interval. Measure retry rates
-  across larger batches with a wider distribution of joint angles and
-  mass ratios, especially near singularities.
+- Test deferring the mixed solver's status read to the end of successful
+  steps. The [paired run](performance.md) measured 84.5 µs for the solve
+  and retry decision vs 71.6 µs with retries disabled. Keep the FP64 checks
+  and whole-batch rollback. Measure both the common case and the cost when
+  only a few worlds need a retry. Vary angles and mass ratios near singularities.
+- Prediction and row assembly take 90.5 µs. Test sharing the angular response
+  between row scaling and matrix assembly to avoid computing it twice.
 - Follow the [GPU contact research](gpu-contact-research.md) for collision-library
   options, source examples, and the proposed contact implementation sequence.
 - Extend PCG validation to longer trajectories, more mechanisms, and changing
