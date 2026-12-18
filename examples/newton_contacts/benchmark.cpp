@@ -83,6 +83,7 @@ int main() {
           }
           batch.set_states(initial);
           ContactSolverOptions options;
+          options.sticking_predictor = true;
           options.contact_baumgarte = .2;
           options.position_slop = 1e-5;
           options.tolerance = options.impulse_tolerance = 1e-7;

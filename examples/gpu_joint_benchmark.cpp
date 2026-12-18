@@ -44,6 +44,39 @@ static double error(const std::vector<State> &a, const std::vector<State> &b) {
   return maximum;
 }
 
+// Independent 1-DOF reference for the tilted parallelogram. The two
+// rotating links each contribute 1/3 and the translating coupler 2 to the
+// effective inertia. Each trial starts at rest.
+static void check_four_bar(const std::vector<State> &states,
+                           const examples::FourBar &mechanism,
+                           const Pose &mount) {
+  const auto inverse = mount.orientation.conjugate();
+  const Vec3 gravity = inverse * Vec3{0, 0, -9.81};
+  double gap = 0, angle_error = 0;
+  for (std::size_t w = 0; w < states.size(); ++w) {
+    const auto &bodies = states[w].bodies;
+    const auto &follower = bodies[mechanism.follower].pose;
+    const Vec3 end = inverse * (follower.position - mount.position +
+                                follower.orientation * Vec3{-.5, 0, 0});
+    const Vec3 crank = inverse * (bodies[mechanism.crank].pose.position -
+                                  mount.position);
+    double angle = .5 + .003 * (w % 129), speed = 0;
+    for (int i = 0; i < steps; ++i) {
+      const double torque = .2 + .01 * (w % 129) +
+                            3 * (gravity.y() * std::cos(angle) -
+                                 gravity.x() * std::sin(angle));
+      speed += dt * torque / (8. / 3.);
+      angle += dt * speed;
+    }
+    gap = std::max(gap, (end - Vec3{2, 0, 0}).norm());
+    angle_error = std::max(
+        angle_error, std::abs(std::atan2(crank.y(), crank.x()) - angle));
+  }
+  if (gap >= 1e-4 || angle_error >= 1e-4) {
+    throw std::runtime_error("Benchmark four-bar closure or angle failed");
+  }
+}
+
 int main() try {
   if (!gpu::cuda_available()) {
     throw std::runtime_error("CUDA device required");
@@ -151,6 +184,7 @@ int main() try {
         total.push_back(elapsed_total);
         transfers.push_back(elapsed_total - elapsed);
         difference = std::max(difference, error(actual, expected));
+        check_four_bar(actual, mechanism, mount);
       }
       // Separate instrumented pass; event recording is absent from wall
       // timings.

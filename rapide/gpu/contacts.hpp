@@ -31,6 +31,9 @@ struct ContactSolverOptions {
   double penalty = 1;
   int max_iterations = 2000;
   ContactFrictionModel friction_model = ContactFrictionModel::Coulomb;
+  // Seed ADMM from up to eight CG iterations on a sticking hypothesis when
+  // at most 32 rows are active. Reported iterations count ADMM only.
+  bool sticking_predictor = false;
 };
 
 struct ContactSolveReport {

@@ -1,6 +1,6 @@
 # GPU backend working notes
 
-Updated 2026-12-03. These are implementation status and planning notes, not
+Updated 2026-12-18. These are implementation status and planning notes, not
 public product documentation.
 
 ## Current baseline
@@ -26,8 +26,10 @@ public product documentation.
   conditioning; track iteration counts and fallback frequency.
 - Extend contact trajectory validation to larger mechanisms and general mesh assets.
 - The [end-to-end contact benchmark](benchmarks/gpu-contacts.md) now measures
-  up to 4096 worlds on L4. ADMM/integration dominates; profile its kernels, then
-  evaluate warm starts and manifold reduction before changing the linear solver.
+  up to 4096 worlds on L4. The [Steel comparison](benchmarks/steel.md) covers
+  the small-system warp path, sticking predictor and joint PCG changes.
+  Profile the remaining iterative solve work, then evaluate persistent warm
+  starts and manifold reduction on mixed sliding and impact workloads.
 - Revisit the row limit and dense matrix storage as larger models are added.
 
 ## Limitations moved from the public docs (2026-12-08)

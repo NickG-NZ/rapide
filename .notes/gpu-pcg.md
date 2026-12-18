@@ -19,7 +19,8 @@ PCG uses the same assembled dense `W = J M^-1 J^T`, with its diagonal Jacobi
 preconditioner implemented by solving `S W S x = S b`, then returning `p = S x`.
 One warp handles each world. It starts from zero every timestep, adds no
 regularization, and can solve consistent positive-semidefinite systems with
-redundant rows. A fresh matrix residual drives stopping, and acceptance requires
+redundant rows. Each lane caches its scaled matrix row. A recursive residual
+flags candidate convergence, verified with a fresh matrix product. Acceptance requires
 the original physical `max(abs(W p - b))` to meet `velocity_tolerance`. Every
 32 iterations it restarts from the recomputed residual to limit roundoff drift.
 

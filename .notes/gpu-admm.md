@@ -1,6 +1,6 @@
 # GPU ADMM with Baumgarte stabilization
 
-Implementation notes, 2026-12-02.
+Implementation notes, updated 2026-12-18.
 
 ## Timestep and API
 
@@ -30,12 +30,21 @@ penetration/joint recovery, without disabling speculative contact.
 
 ## Parallel solve
 
-One 128-thread CUDA block handles each independent world. Threads assemble
-constraint rows and the dense Delassus matrix, then run scaled ADMM entirely on
-the device. The quadratic step factors the shifted matrix with cooperative
-Cholesky and reuses that factor until the adaptive penalty changes. The positive
-ADMM shift makes this matrix positive definite even with redundant physical
-constraints; this path needs no rank-revealing eigendecomposition.
+One 128-thread CUDA block per world assembles the scaled dense Delassus
+matrix and records active row counts. A separate kernel solves each world
+whose rows fit in a warp, with a padded shared-memory Cholesky factor, warp
+shuffles for triangular substitution and reductions, and no host dispatch.
+Larger systems use a full block and a global-memory factor. The positive ADMM
+shift allows redundant physical constraints. Both paths refactor when the
+adaptive penalty changes.
+
+For up to 32 rows, `ContactSolverOptions::sticking_predictor` optionally tries
+eight iterations of scaled CG on the unconstrained system before ADMM. A
+candidate must meet the linear residual target and satisfy every normal ray
+and friction cone. Incompatible, separating or sliding guesses fall back to
+the zero start. No previous-frame contact IDs are required. This option is
+off by default. The contact benchmark turns it on and includes its cost in
+the timed solve. Iteration counts refer to ADMM alone.
 
 Projection leaves bilateral multipliers unrestricted and projects contacts onto
 the nonnegative ray or circular friction cone. Coulomb friction uses the same
@@ -43,7 +52,8 @@ de Saxce correction as the CPU implementation; `ConvexCone` selects the convex
 alternative. The scaled dual update enforces agreement between the quadratic
 and projected impulses. Convergence checks physical-coordinate consensus, dual
 change, joint/normal feasibility, complementarity, and friction fixed-point
-error. A failed solve or nonfinite integration rejects the entire batch without
+error. The matrix product and physical checks run when consensus and dual
+change permit acceptance or when failure diagnostics are needed. A failed solve or nonfinite integration rejects the entire batch without
 changing committed states, time, or diagnostics.
 
 Per-world contact reports include iterations, penalty, residuals, and impulses.
@@ -76,6 +86,10 @@ explicitly download reports and final states.
 - Restitution and joint limits are not added by this change.
 
 ## Validation
+
+See [Steel comparison](benchmarks/steel.md) for the optimized kernels. The
+following run predates the warp path.
+
 
 Passed on an NVIDIA L4 through [Modal](https://modal.com/apps/nick-3/main/ap-wft8i3x7nWY25BqX6janDQ):
 

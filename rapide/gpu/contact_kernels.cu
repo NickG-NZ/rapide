@@ -1,10 +1,13 @@
 #include "rapide/gpu/contact_kernels.hpp"
+#include "rapide/gpu/warp_cg.cuh"
 #include <algorithm>
 #include <cuda_runtime.h>
 
 namespace rapide::gpu::detail {
 namespace {
 constexpr int lanes = max_contact_solver_rows;
+constexpr int warp_rows = 32;
+constexpr unsigned full_warp = 0xffffffffu;
 
 __device__ Vector cone(Vector value, double mu) {
   const double tangent = hypot(value.y, value.z);
@@ -22,11 +25,15 @@ __device__ Vector cone(Vector value, double mu) {
   return {normal, k * value.y, k * value.z};
 }
 
+template <int width>
 __device__ double maximum(double v, double *scratch) {
+  if constexpr (width == warp_rows) {
+    return warp_max(v);
+  }
   const int lane = threadIdx.x;
   scratch[lane] = v;
   __syncthreads();
-  for (int offset = lanes / 2; offset; offset /= 2) {
+  for (int offset = width / 2; offset; offset /= 2) {
     if (lane < offset) {
       scratch[lane] = fmax(scratch[lane], scratch[lane + offset]);
     }
@@ -38,55 +45,74 @@ __device__ double maximum(double v, double *scratch) {
 }
 
 __device__ bool cholesky(const double *h, double *l, int n, int stride,
-                         double shift, int *invalid) {
+                         int pitch, double shift) {
   const int row = threadIdx.x;
   for (int k = 0; k < n; ++k) {
-    if (row == k) {
-      double d = h[k * stride + k] + shift;
+    double v = 0;
+    if (row >= k && row < n) {
+      v = h[row * stride + k];
+      if (row == k) {
+        v += shift;
+      }
       for (int j = 0; j < k; ++j) {
-        d -= l[k * stride + j] * l[k * stride + j];
+        v -= l[row * pitch + j] * l[k * pitch + j];
       }
-      if (!finite(d) || d <= 0) {
-        atomicExch(invalid, 1);
+      if (row == k) {
+        l[k * pitch + k] = sqrt(v);
       }
-      l[k * stride + k] = sqrt(d);
     }
-    __syncthreads();
-    if (*invalid) {
+    if (__syncthreads_or(!finite(v) || (row == k && v <= 0))) {
       return false;
     }
     if (row > k && row < n) {
-      double v = h[row * stride + k];
-      for (int j = 0; j < k; ++j) {
-        v -= l[row * stride + j] * l[k * stride + j];
-      }
-      l[row * stride + k] = v / l[k * stride + k];
-      if (!finite(l[row * stride + k])) {
-        atomicExch(invalid, 1);
-      }
+      v /= l[k * pitch + k];
+      l[row * pitch + k] = v;
     }
-    __syncthreads();
-    if (*invalid) {
+    if (__syncthreads_or(!finite(v))) {
       return false;
     }
   }
   return true;
 }
 
-__global__ void solve_contacts(const BodyProperties *bodies, int body_count,
-                               const JointRow *joints, int nb,
-                               const double *state, const double *forces,
-                               std::size_t worlds, Vector gravity, double dt,
-                               DeviceContactBatch input,
-                               ContactSolverOptions options,
-                               ContactWorkspace ws, int *failure) {
+// Each lane owns its scalar throughout both sweeps. Broadcast the pivot
+// directly from its lane instead of synchronizing the block twice per row.
+__device__ double warp_solve(double v, const double *l, int n, int pitch) {
+  const int lane = threadIdx.x;
+  const double inverse = lane < n ? 1. / l[lane * pitch + lane] : 1.;
+  for (int k = 0; k < n; ++k) {
+    if (lane == k) {
+      v *= inverse;
+    }
+    const double pivot = __shfl_sync(full_warp, v, k);
+    if (lane > k && lane < n) {
+      v -= l[lane * pitch + k] * pivot;
+    }
+  }
+  for (int k = n - 1; k >= 0; --k) {
+    if (lane == k) {
+      v *= inverse;
+    }
+    const double pivot = __shfl_sync(full_warp, v, k);
+    if (lane < k) {
+      v -= l[k * pitch + lane] * pivot;
+    }
+  }
+  return v;
+}
+
+__global__ void assemble_contacts(const BodyProperties *bodies, int body_count,
+                                  const JointRow *joints, int nb,
+                                  const double *state, const double *forces,
+                                  std::size_t worlds, Vector gravity, double dt,
+                                  DeviceContactBatch input,
+                                  ContactSolverOptions options,
+                                  ContactWorkspace ws, int *failure) {
   const std::size_t world = blockIdx.x, base = world * ws.stride;
   const int lane = threadIdx.x;
   const std::size_t state_count = worlds * body_count;
   __shared__ int invalid, nc, n, cones;
-  __shared__ double rho;
-  __shared__ double x[lanes], z[lanes], dual[lanes], previous[lanes];
-  __shared__ double scale[lanes], rhs[lanes], residual[lanes], scratch[lanes];
+  __shared__ double scale[lanes];
   auto &report = ws.reports[world];
   if (lane == 0) {
     invalid = input.status[world] != 0;
@@ -97,7 +123,6 @@ __global__ void solve_contacts(const BodyProperties *bodies, int body_count,
     }
     report = {};
     report.status = 1;
-    rho = options.penalty;
   }
   __syncthreads();
   if (invalid) {
@@ -188,7 +213,7 @@ __global__ void solve_contacts(const BodyProperties *bodies, int body_count,
                 fmax(row.residual - options.position_slop, 0.)) /
                dt;
     }
-    rhs[lane] = value;
+    ws.rhs[base + lane] = value;
     scale[lane] =
         delassus(id, row, id, row, bodies); // diagonal, before scaling
     if (!finite(value) || !finite(scale[lane]) || scale[lane] < 0) {
@@ -203,14 +228,11 @@ __global__ void solve_contacts(const BodyProperties *bodies, int body_count,
   __syncthreads();
   if (lane < n) {
     scale[lane] = scale[lane] > 0 ? 1 / sqrt(scale[lane]) : 1;
-    rhs[lane] *= scale[lane];
-    x[lane] = z[lane] = dual[lane] = 0;
+    ws.rhs[base + lane] *= scale[lane];
     ws.scale[base + lane] = scale[lane];
-    ws.rhs[base + lane] = rhs[lane];
   }
   __syncthreads();
   double *h = ws.matrix + world * ws.stride * ws.stride;
-  double *l = ws.factor + world * ws.stride * ws.stride;
   for (int entry = lane; entry < n * n; entry += lanes) {
     const int r = entry / n, c = entry % n;
     const double value = scale[r] * scale[c] *
@@ -222,162 +244,217 @@ __global__ void solve_contacts(const BodyProperties *bodies, int body_count,
     }
   }
   __syncthreads();
+  if (lane == 0) {
+    report.status = invalid ? 2 : 0;
+    if (invalid) {
+      atomicExch(failure, 1);
+    }
+  }
+}
+
+// Route by active rows on the device. A world reserving 96 rows may only
+// need a handful this step. Each specialization owns disjoint worlds.
+template <int width>
+__global__ void solve_contacts(int nb, DeviceContactBatch input,
+                               ContactSolverOptions options,
+                               ContactWorkspace ws, int *failure) {
+  const std::size_t world = blockIdx.x, base = world * ws.stride;
+  const int lane = threadIdx.x;
+  auto &report = ws.reports[world];
+  const int n = report.rows;
+  constexpr bool small = width == warp_rows;
+  if ((n <= warp_rows) != small || report.status != 0) {
+    return;
+  }
+  const bool cones = report.cones;
   const double proximal = cones ? 1e-6 : 0;
+  const double *h = ws.matrix + world * ws.stride * ws.stride;
+  // Odd pitch avoids shared-memory bank conflicts in column accesses.
+  constexpr int padded = warp_rows + 1;
+  __shared__ double local_factor[small ? warp_rows * padded : 1];
+  double *l = small ? local_factor : ws.factor + world * ws.stride * ws.stride;
+  const int pitch = small ? padded : ws.stride;
+  __shared__ double z[width], dual[width], residual[width], scratch[width];
+  const double scale = lane < n ? ws.scale[base + lane] : 1.;
+  const double rhs = lane < n ? ws.rhs[base + lane] : 0.;
+  const bool normal = cones && lane >= nb && lane < n && (lane - nb) % 3 == 0;
+  const double mu =
+      normal ? input.contacts[world * input.capacity + (lane - nb) / 3].friction
+             : 0.;
+  double x = 0, rho = options.penalty;
+  if constexpr (small) {
+    // Try a sticking solution before starting ADMM. This is a guess only.
+    // A sliding or separating contact, singular breakdown or a large residual
+    // discards the entire guess. ADMM still checks the full physical problem.
+    if (options.sticking_predictor && n > nb) {
+      const auto cg = warp_cg(h, n, ws.stride, 1, rhs, scale,
+                              .1 * options.tolerance, 8);
+      const double t1 = __shfl_down_sync(full_warp, cg.x, 1);
+      const double t2 = __shfl_down_sync(full_warp, cg.x, 2);
+      bool admissible = cg.converged;
+      if (normal) {
+        admissible &= cg.x >= 0 && hypot(t1, t2) <= mu * cg.x;
+      } else if (!cones && lane >= nb && lane < n) {
+        admissible &= cg.x >= 0;
+      }
+      if (__all_sync(full_warp, admissible)) {
+        x = cg.x;
+      }
+    }
+  }
+  z[lane] = x;
+  dual[lane] = 0;
+  __syncthreads();
   if (lane == 0) {
     report.status = 2;
   }
-  if (invalid || !cholesky(h, l, n, ws.stride, rho + proximal, &invalid)) {
+  if (!cholesky(h, l, n, ws.stride, pitch, rho + proximal)) {
     if (lane == 0) {
       atomicExch(failure, 1);
     }
     return;
   }
+  if (lane == 0) {
+    report.status = 3;
+  }
   for (int iteration = 1; iteration <= options.max_iterations; ++iteration) {
-    if (lane == 0) {
-      report.status = 3;
+    double correction = 0;
+    if (normal && options.friction_model == ContactFrictionModel::Coulomb) {
+      correction = mu * rho * hypot(dual[lane + 1], dual[lane + 2]);
     }
-    if (lane < n) {
-      double correction = 0;
-      if (cones && lane >= nb && (lane - nb) % 3 == 0 &&
-          options.friction_model == ContactFrictionModel::Coulomb) {
-        correction =
-            input.contacts[world * input.capacity + (lane - nb) / 3].friction *
-            rho * hypot(dual[lane + 1], dual[lane + 2]);
-      }
-      residual[lane] = rhs[lane] - correction + proximal * x[lane] +
-                       rho * (z[lane] - dual[lane]);
-      previous[lane] = z[lane];
-    }
-    __syncthreads();
-    // Unconstrained quadratic step: two triangular solves, no projection here.
-    for (int k = 0; k < n; ++k) {
-      if (lane == k) {
-        residual[k] /= l[k * ws.stride + k];
-      }
+    const double v =
+        rhs - correction + proximal * x + rho * (z[lane] - dual[lane]);
+    const double previous = z[lane];
+    if constexpr (small) {
+      x = warp_solve(v, l, n, pitch);
+    } else {
+      residual[lane] = v;
       __syncthreads();
-      if (lane > k && lane < n) {
-        residual[lane] -= l[lane * ws.stride + k] * residual[k];
+      for (int k = 0; k < n; ++k) {
+        if (lane == k) {
+          residual[k] /= l[k * ws.stride + k];
+        }
+        __syncthreads();
+        if (lane > k && lane < n) {
+          residual[lane] -= l[lane * ws.stride + k] * residual[k];
+        }
+        __syncthreads();
       }
-      __syncthreads();
-    }
-    for (int k = n - 1; k >= 0; --k) {
-      if (lane == k) {
-        residual[k] /= l[k * ws.stride + k];
+      for (int k = n - 1; k >= 0; --k) {
+        if (lane == k) {
+          residual[k] /= l[k * ws.stride + k];
+        }
+        __syncthreads();
+        if (lane < k) {
+          residual[lane] -= l[k * ws.stride + lane] * residual[k];
+        }
+        __syncthreads();
       }
-      __syncthreads();
-      if (lane < k) {
-        residual[lane] -= l[k * ws.stride + lane] * residual[k];
-      }
-      __syncthreads();
+      x = residual[lane];
     }
-    if (lane < n) {
-      x[lane] = residual[lane];
-      z[lane] = x[lane] + dual[lane];
-    }
+    z[lane] = x + dual[lane];
     __syncthreads();
     if (lane >= nb && lane < n) {
       if (!cones) {
         z[lane] = fmax(0., z[lane]);
       } else if ((lane - nb) % 3 == 0) {
-        const auto p = cone(
-            {z[lane], z[lane + 1], z[lane + 2]},
-            input.contacts[world * input.capacity + (lane - nb) / 3].friction);
+        const auto p = cone({z[lane], z[lane + 1], z[lane + 2]}, mu);
         z[lane] = p.x;
         z[lane + 1] = p.y;
         z[lane + 2] = p.z;
       }
     }
     __syncthreads();
-    double primal = 0, change = 0, raw_primal = 0, raw_dual = 0;
-    if (lane < n) {
-      dual[lane] += x[lane] - z[lane];
-      double r = -rhs[lane];
-      for (int j = 0; j < n; ++j) {
-        r += h[lane * ws.stride + j] * z[j];
-      }
-      residual[lane] = r / scale[lane];
-      primal = fabs(scale[lane] * (x[lane] - z[lane]));
-      change = fabs(rho * (z[lane] - previous[lane]) / scale[lane]);
-      raw_primal = fabs(x[lane] - z[lane]);
-      raw_dual = fabs(rho * (z[lane] - previous[lane]));
-      if (!finite(r) || !finite(dual[lane]) || !finite(primal) ||
-          !finite(change)) {
-        atomicExch(&invalid, 1);
-      }
-    }
-    __syncthreads();
-    double feasibility = 0, complementarity = 0, friction = 0;
-    if (lane < nb) {
-      feasibility = fabs(residual[lane]);
-    } else if (lane < n && !cones) {
-      feasibility = fmax(0., -residual[lane]);
-      complementarity = fabs(scale[lane] * z[lane] * residual[lane]);
-    } else if (lane < n && (lane - nb) % 3 == 0) {
-      const double mu =
-          input.contacts[world * input.capacity + (lane - nb) / 3].friction;
-      const Vector p = Vector{z[lane], z[lane + 1], z[lane + 2]} * scale[lane];
-      Vector v{residual[lane], residual[lane + 1], residual[lane + 2]};
-      if (options.friction_model == ContactFrictionModel::Coulomb) {
-        v.x += mu * hypot(v.y, v.z);
-      }
-      feasibility = fmax(0., mu * hypot(v.y, v.z) - v.x);
-      complementarity = fabs(dot(p, v));
-      const auto e = p - cone(p - v, mu);
-      friction = fmax(fabs(e.x), fmax(fabs(e.y), fabs(e.z)));
-    }
-    if (!finite(feasibility) || !finite(complementarity) || !finite(friction)) {
-      atomicExch(&invalid, 1);
-    }
-    const double pe = maximum(primal, scratch), de = maximum(change, scratch);
-    const double fe = maximum(feasibility, scratch),
-                 ce = maximum(complementarity, scratch);
-    const double fre = maximum(friction, scratch);
-    if (lane == 0) {
-      report.iterations = iteration;
-      report.penalty = rho;
-      report.primal_error = pe;
-      report.dual_error = de;
-      report.feasibility_error = fe;
-      report.complementarity_error = ce;
-      report.friction_error = fre;
-    }
-    if (invalid) {
-      if (lane == 0) {
-        atomicExch(failure, 1);
-      }
-      return;
-    }
-    if (pe <= options.impulse_tolerance && de <= options.tolerance &&
-        fe <= options.tolerance && ce <= options.tolerance &&
-        fre <= options.tolerance) {
-      if (lane == 0) {
-        report.status = 0;
-      }
+    const double diff = x - z[lane];
+    dual[lane] += diff;
+    const double delta = rho * (z[lane] - previous);
+    const double primal = fabs(scale * diff), change = fabs(delta / scale);
+    const bool bad = !finite(dual[lane]) || !finite(primal) || !finite(change);
+    // Consensus and dual change are necessary for acceptance. Defer the
+    // physical matrix product and cone checks until both pass, or until
+    // failure diagnostics are needed. Never skip a possible stopping point.
+    const bool ready = __syncthreads_and(
+        primal <= options.impulse_tolerance && change <= options.tolerance);
+    const bool invalid = __syncthreads_or(bad);
+    if (ready || iteration == options.max_iterations || invalid) {
+      bool bad_residual = false;
       if (lane < n) {
-        ws.impulses[base + lane] = scale[lane] * z[lane];
-        report.impulses[lane] = ws.impulses[base + lane];
+        double r = -rhs;
+        for (int j = 0; j < n; ++j) {
+          r += h[lane * ws.stride + j] * z[j];
+        }
+        residual[lane] = r / scale;
+        bad_residual = !finite(r) || !finite(residual[lane]);
       }
-      return;
+      __syncthreads();
+      double feasibility = 0, complementarity = 0, friction = 0;
+      if (lane < nb) {
+        feasibility = fabs(residual[lane]);
+      } else if (lane < n && !cones) {
+        feasibility = fmax(0., -residual[lane]);
+        complementarity = fabs(scale * z[lane] * residual[lane]);
+      } else if (lane < n && (lane - nb) % 3 == 0) {
+        const Vector p = Vector{z[lane], z[lane + 1], z[lane + 2]} * scale;
+        Vector v{residual[lane], residual[lane + 1], residual[lane + 2]};
+        if (options.friction_model == ContactFrictionModel::Coulomb) {
+          v.x += mu * hypot(v.y, v.z);
+        }
+        feasibility = fmax(0., mu * hypot(v.y, v.z) - v.x);
+        complementarity = fabs(dot(p, v));
+        const auto e = p - cone(p - v, mu);
+        friction = fmax(fabs(e.x), fmax(fabs(e.y), fabs(e.z)));
+      }
+      const bool failed = __syncthreads_or(
+          invalid || bad_residual || !finite(feasibility) ||
+          !finite(complementarity) || !finite(friction));
+      const double pe = maximum<width>(primal, scratch),
+                   de = maximum<width>(change, scratch);
+      const double fe = maximum<width>(feasibility, scratch),
+                   ce = maximum<width>(complementarity, scratch);
+      const double fre = maximum<width>(friction, scratch);
+      if (lane == 0) {
+        report.iterations = iteration;
+        report.penalty = rho;
+        report.primal_error = pe;
+        report.dual_error = de;
+        report.feasibility_error = fe;
+        report.complementarity_error = ce;
+        report.friction_error = fre;
+      }
+      if (failed) {
+        if (lane == 0) {
+          atomicExch(failure, 1);
+        }
+        return;
+      }
+      if (pe <= options.impulse_tolerance && de <= options.tolerance &&
+          fe <= options.tolerance && ce <= options.tolerance &&
+          fre <= options.tolerance) {
+        if (lane == 0) {
+          report.status = 0;
+        }
+        if (lane < n) {
+          ws.impulses[base + lane] = scale * z[lane];
+          report.impulses[lane] = ws.impulses[base + lane];
+        }
+        return;
+      }
     }
     if (iteration % 25 == 0) {
-      const double rp = maximum(raw_primal, scratch),
-                   rd = maximum(raw_dual, scratch);
+      const double rp = maximum<width>(fabs(diff), scratch),
+                   rd = maximum<width>(fabs(delta), scratch);
       const double old = rho;
-      __syncthreads();
-      if (lane == 0) {
-        if (rp > 10 * rd) {
-          rho = fmin(2 * rho, 1e8);
-        } else if (rd > 10 * rp) {
-          rho = fmax(rho / 2, 1e-8);
-        }
+      if (rp > 10 * rd) {
+        rho = fmin(2 * rho, 1e8);
+      } else if (rd > 10 * rp) {
+        rho = fmax(rho / 2, 1e-8);
       }
-      __syncthreads();
       if (rho != old) {
         if (lane < n) {
           dual[lane] *= old / rho;
         }
         __syncthreads();
-        if (!cholesky(h, l, n, ws.stride, rho + proximal, &invalid)) {
+        if (!cholesky(h, l, n, ws.stride, pitch, rho + proximal)) {
           if (lane == 0) {
             atomicExch(failure, 1);
           }
@@ -453,9 +530,16 @@ void launch_contact_step(const BodyProperties *bodies, int body_count,
                          ContactSolverOptions options, ContactWorkspace ws,
                          JointSolveReport *joint_reports, int *failure,
                          cudaStream_t stream) {
-  solve_contacts<<<static_cast<unsigned>(worlds), lanes, 0, stream>>>(
+  const auto count = static_cast<unsigned>(worlds);
+  assemble_contacts<<<count, lanes, 0, stream>>>(
       bodies, body_count, joints, joint_rows, state, forces, worlds, gravity,
       dt, contacts, options, ws, failure);
+  solve_contacts<warp_rows><<<count, warp_rows, 0, stream>>>(
+      joint_rows, contacts, options, ws, failure);
+  if (ws.stride > warp_rows) {
+    solve_contacts<lanes><<<count, lanes, 0, stream>>>(
+        joint_rows, contacts, options, ws, failure);
+  }
   const auto blocks = static_cast<unsigned>(
       std::min<std::size_t>((worlds * body_count + 127) / 128, 65535));
   apply_contacts<<<blocks, 128, 0, stream>>>(

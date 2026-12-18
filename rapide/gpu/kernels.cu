@@ -1,4 +1,5 @@
 #include "rapide/gpu/kernels.hpp"
+#include "rapide/gpu/warp_cg.cuh"
 #include <algorithm>
 #include <cuda_runtime.h>
 
@@ -239,20 +240,6 @@ __global__ void solve_joint_impulses_warp(const BodyProperties *bodies,
   }
 }
 
-__device__ double warp_sum(double value) {
-  for (int offset = 16; offset > 0; offset /= 2) {
-    value += __shfl_down_sync(0xffffffffu, value, offset);
-  }
-  return __shfl_sync(0xffffffffu, value, 0);
-}
-
-__device__ double warp_max(double value) {
-  for (int offset = 16; offset > 0; offset /= 2) {
-    value = fmax(value, __shfl_down_sync(0xffffffffu, value, offset));
-  }
-  return __shfl_sync(0xffffffffu, value, 0);
-}
-
 // Jacobi-preconditioned CG is ordinary CG on A = S W S. Zero start, no
 // regularization: a consistent PSD system can be solved despite redundant rows.
 // A true physical residual, not a recursive residual alone, gates acceptance.
@@ -270,59 +257,12 @@ __global__ void solve_joint_pcg(const BodyProperties *bodies,
     const auto *a = ws.matrix + w * rows * rows;
     const double scale = lane < rows ? ws.scale[o + lane] : 1;
     const double b = lane < rows ? ws.rhs[o + lane] * scale : 0;
-    double x = 0, r = b, direction = r;
-    double rr = warp_sum(r * r);
-    bool valid =
-        __all_sync(mask, finite(b) && finite(scale) && scale > 0) && finite(rr);
-    int iterations = 0;
-    for (; valid && iterations < options.pcg_max_iterations;) {
-      // Recompute A*x for a reliable physical stopping condition.
-      double exact = b;
-      for (int j = 0; j < rows; ++j) {
-        const double xj = __shfl_sync(mask, x, j);
-        if (lane < rows) {
-          exact -= a[lane + j * rows] * xj;
-        }
-      }
-      if (warp_max(fabs(exact / scale)) <= .1 * options.velocity_tolerance) {
-        break;
-      }
-      double ad = 0;
-      for (int j = 0; j < rows; ++j) {
-        const double dj = __shfl_sync(mask, direction, j);
-        if (lane < rows) {
-          ad += a[lane + j * rows] * dj;
-        }
-      }
-      const double curvature = warp_sum(direction * ad);
-      if (!finite(curvature) || curvature <= 0 || rr <= 0) {
-        valid = false;
-        break;
-      }
-      const double alpha = rr / curvature;
-      x += alpha * direction;
-      r -= alpha * ad;
-      ++iterations;
-      const double next_rr = warp_sum(r * r);
-      valid = __all_sync(mask, finite(x) && finite(r)) && finite(next_rr);
-      const double beta = next_rr / rr;
-      direction = r + beta * direction;
-      rr = next_rr;
-      // Restart periodically with the true residual to control roundoff drift.
-      if (iterations % 32 == 0) {
-        r = b;
-        for (int j = 0; j < rows; ++j) {
-          const double xj = __shfl_sync(mask, x, j);
-          if (lane < rows) {
-            r -= a[lane + j * rows] * xj;
-          }
-        }
-        direction = r;
-        rr = warp_sum(r * r);
-        valid = valid && finite(rr);
-      }
-    }
-    const double impulse = lane < rows ? x * scale : 0;
+    const auto cg = warp_cg(a, rows, 1, rows, b, scale,
+                            .1 * options.velocity_tolerance,
+                            options.pcg_max_iterations);
+    bool valid = cg.valid;
+    const int iterations = cg.iterations;
+    const double impulse = lane < rows ? cg.x * scale : 0;
     if (lane < rows) {
       ws.impulses[o + lane] = impulse;
     }

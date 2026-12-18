@@ -340,3 +340,77 @@ TEST_CASE(
   batch.step_with_contacts(.01, contacts.upload());
   REQUIRE(batch.time() > time);
 }
+
+TEST_CASE("GPU ADMM routes changing active rows across the warp boundary") {
+  ModelBuilder builder;
+  const auto body = builder.add_body("body", 1, Mat3::Identity());
+  const auto model = builder.build();
+  constexpr int worlds = 4;
+  gpu::BatchSimulator batch(model, worlds);
+  Contacts contacts(worlds, 33);
+  gpu::ContactSolverOptions options;
+  const std::array rows{0, 31, 32, 33};
+  for (int step = 0; step < worlds; ++step) {
+    const auto before = batch.states();
+    for (int w = 0; w < worlds; ++w) {
+      contacts.counts[w] = rows[(w + step) % worlds];
+      for (int i = 0; i < contacts.counts[w]; ++i) {
+        contacts.set(w, i, {0, body, Vec3::Zero(), Vec3::UnitZ(), 0, 0});
+      }
+    }
+    constexpr double dt = .005;
+    batch.step_with_contacts(dt, contacts.upload(), options);
+    const auto after = batch.states();
+    const auto reports = batch.contact_reports();
+    for (int w = 0; w < worlds; ++w) {
+      const auto &r = reports[w];
+      valid(r, options);
+      REQUIRE(r.status == 0);
+      REQUIRE(r.rows == contacts.counts[w]);
+      const double free_speed = before[w].bodies[body].velocity.z() - 9.81 * dt;
+      const double expected = r.rows ? 0. : free_speed;
+      REQUIRE(std::abs(after[w].bodies[body].velocity.z() - expected) < 1e-7);
+      double impulse = 0;
+      for (int i = 0; i < gpu::max_contact_solver_rows; ++i) {
+        if (i < r.rows) {
+          REQUIRE(r.impulses[i] >= 0);
+          impulse += r.impulses[i];
+        } else {
+          REQUIRE(r.impulses[i] == 0);
+        }
+      }
+      REQUIRE(std::abs(impulse - (expected - free_speed)) < 1e-7);
+    }
+  }
+}
+
+TEST_CASE("GPU sticking predictor seeds only admissible solutions") {
+  ModelBuilder builder;
+  const auto body = builder.add_body("body", 1, Mat3::Identity());
+  const auto model = builder.build();
+  gpu::BatchSimulator batch(model, 3);
+  Contacts contacts(3, 1);
+  auto initial = std::vector<State>(3, model.initial_state);
+  // Sticking, sliding, and separating respectively.
+  initial[0].bodies[body].velocity = {.1, 0, -1};
+  initial[1].bodies[body].velocity = {2, 0, -1};
+  initial[2].bodies[body].velocity = {0, 0, 1};
+  for (int w = 0; w < 3; ++w) {
+    contacts.counts[w] = 1;
+    contacts.set(w, 0, {0, body, Vec3::Zero(), Vec3::UnitZ(), 0, .5});
+  }
+  batch.set_states(initial);
+  gpu::ContactSolverOptions options;
+  options.sticking_predictor = true;
+  batch.step_with_contacts(.01, contacts.upload(), options, Vec3::Zero());
+  const auto states = batch.states();
+  const auto reports = batch.contact_reports();
+  for (const auto &r : reports) {
+    valid(r, options);
+  }
+  REQUIRE(reports[0].iterations == 1);
+  REQUIRE(states[0].bodies[body].velocity.norm() < 1e-7);
+  const Vec3 sliding{1.5, 0, 0};
+  REQUIRE((states[1].bodies[body].velocity - sliding).norm() < 1e-7);
+  REQUIRE((states[2].bodies[body].velocity - Vec3::UnitZ()).norm() < 1e-7);
+}
