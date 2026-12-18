@@ -145,20 +145,26 @@ batch.step(.001);
 auto reports = batch.joint_reports(); // Explicit download, one per world.
 ```
 
-The joint-only `step` supports four solver choices. All check every original
-constraint against `velocity_tolerance` in double precision.
+The joint-only `step` accepts up to 128 scalar rows per world. A revolute
+or prismatic joint contributes five, a ball joint three and a fixed joint
+six. Every solver checks all original constraints against
+`velocity_tolerance` in double precision.
 
 | `JointSolver` | Method | Default retry on failure |
 | --- | --- | --- |
-| `Eigen` (default) | FP64 symmetric eigendecomposition | None |
+| `Auto` (default) | Eigen through 32 rows, SparseDirect above 32 | None |
+| `SparseDirect` | FP64 sparse symmetric elimination through 128 rows | None |
+| `Eigen` | FP64 symmetric eigendecomposition | None |
 | `Direct` | FP64 symmetric elimination | Eigen |
 | `MixedDirect` | FP32 elimination and one correction using the FP64 residual | Direct, then Eigen |
 | `PCG` | Preconditioned conjugate gradient | Eigen |
 
-A retry covers the whole batch. Set `direct_fallback = false` for either
-direct mode or `pcg_fallback = false` for PCG to reject a failed step
-immediately. Reports include `used_fallback`, impulses and the biased
-velocity residual. Direct modes report the number of retained pivots.
+Eigen, Direct, MixedDirect and PCG support up to 32 rows. A retry covers
+the whole batch. Set `direct_fallback = false` for Direct or MixedDirect,
+or `pcg_fallback = false` for PCG, to reject a failed step immediately.
+SparseDirect rejects a failed solve immediately. Reports include
+`used_fallback`, impulses and the biased velocity residual. Direct modes
+report the number of retained pivots.
 `MixedDirect` uses a scaled pivot cutoff of at least `1e-4`, so weakly
 constrained directions can change the reported rank even on an accepted
 step. Prefer FP64 when resolving these directions matters. PCG reports
@@ -177,6 +183,8 @@ contacts in one ADMM velocity solve with Coulomb friction and Baumgarte
 correction, then integrates. `DeviceContactBatch` points to world-major contact
 records on the device (body pair, world point, A-to-B normal, signed gap,
 friction), per-world counts and a status flag; nonzero status rejects the step.
+The coupled solve reserves three rows per contact slot and allows up to
+128 rows total. For example, a 115-row G1 can reserve four contact slots.
 `contact_reports()` downloads the per-world solve diagnostics.
 
 ### Single-world adapter
@@ -275,6 +283,39 @@ Modal also downloads
 
 See the [joint solver measurements](../.notes/performance.md) and the
 [original reconstruction comparison](../.notes/benchmarks/gpu-joints.md).
+
+### Larger batches and articulated mechanisms
+
+Run the following commands from the repository root with CUDA enabled.
+
+```bash
+build/Release/gpu_joint_benchmark --large > build/scale.csv
+build/Release/gpu_robot_benchmark build/poses.csv > build/robots.csv
+```
+
+The four-bar sweep uses 4,096 to 65,536 worlds. The robot benchmark uses
+4,096 worlds for each [robot fixture](../examples/models/robots/SOURCES.md),
+a two-wrist payload and an inline-four crank mechanism. It also scales the
+23-joint G1 through 65,536 worlds. The benchmarks measure passive or
+externally loaded joint dynamics without collision detection. Each run
+warms up for 10 steps and measures three 50-step trials at 1 ms, resetting
+the initial conditions before timing. Robot throughput excludes state
+transfers and includes synchronization at each step.
+
+For L4 comparisons, run Rapide and Steel in separate environments.
+
+```bash
+uv run --locked --group modal modal run tools/modal_cuda.py --robots --large --output-dir build/rapide-l4
+uv run --locked --group modal modal run tools/modal_steel.py --robots --output-dir build/steel-robots
+uv run --locked --group modal modal run tools/modal_steel.py --large --output-dir build/steel-four-bar
+uv run --locked --group modal modal run tools/modal_steel.py --robots --large --output-dir build/steel-g1
+python3 tools/compare_robot_poses.py build/rapide-l4/poses.csv build/steel-robots/poses.csv
+```
+
+The pose comparison reports the maximum displacement in metres and angular
+difference in radians over every moving link and eight initial conditions
+for each of the five shared robot trees. The Rapide run separately checks
+every final world against a CPU maximal-coordinate reference.
 
 ## Python tooling
 

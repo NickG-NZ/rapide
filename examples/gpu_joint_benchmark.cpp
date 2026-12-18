@@ -6,6 +6,7 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <string_view>
 
 using namespace rapide;
 using Clock = std::chrono::steady_clock;
@@ -77,7 +78,11 @@ static void check_four_bar(const std::vector<State> &states,
   }
 }
 
-int main() try {
+int main(int argc, char **argv) try {
+  const bool large = argc == 2 && std::string_view(argv[1]) == "--large";
+  if (argc != 1 && !large) {
+    throw std::invalid_argument("Usage: gpu_joint_benchmark [--large]");
+  }
   if (!gpu::cuda_available()) {
     throw std::runtime_error("CUDA device required");
   }
@@ -93,10 +98,19 @@ int main() try {
          "roundtrip_ms,world_steps_per_second,rows_ms,matrix_ms,decomposition_"
          "ms,reconstruction_ms,integration_ms,max_state_error,"
          "stepping_world_steps_per_second\n";
-  for (int worlds : {1, 16, 128, 1024, 4096}) {
+  const std::vector<int> sizes = large
+      ? std::vector<int>{4096, 8192, 16384, 32768, 65536}
+      : std::vector<int>{1, 16, 128, 1024, 4096};
+  for (int worlds : sizes) {
     std::vector<State> initial;
     std::vector<Forces> forces(worlds, zero_forces(model));
     for (int w = 0; w < worlds; ++w) {
+      if (large && w >= 129) {
+        const auto start = initial[w % 129];
+        initial.push_back(start);
+        forces[w] = forces[w % 129];
+        continue;
+      }
       maximal::MaximalBackend reference;
       reference.setup(model, options);
       reference.set_state(examples::build_four_bar(.5 + .003 * (w % 129), mount)
@@ -106,8 +120,25 @@ int main() try {
           mount.orientation * Vec3{0, 0, .2 + .01 * (w % 129)};
     }
     std::vector<State> expected;
+    // Only 129 initial states and loads are distinct. The large sweep
+    // checks every final world against its corresponding CPU trajectory.
+    if (large) {
+      for (int w = 0; w < 129; ++w) {
+        maximal::MaximalBackend cpu;
+        cpu.setup(model, options);
+        cpu.set_state(initial[w]);
+        for (int k = 0; k < steps; ++k) {
+          cpu.advance(dt, forces[w], {0, 0, -9.81});
+        }
+        expected.push_back(cpu.state());
+      }
+      for (int w = 129; w < worlds; ++w) {
+        const auto copy = expected[w % 129];
+        expected.push_back(copy);
+      }
+    }
     // CPU setup/state projection is excluded, as is GPU construction below.
-    for (int workers : {1, 2}) {
+    for (int workers = 1; !large && workers <= 2; ++workers) {
       std::vector<maximal::MaximalBackend> cpu(worlds);
       for (int w = 0; w < worlds; ++w) {
         cpu[w].setup(model, options);
@@ -172,6 +203,10 @@ int main() try {
         {"gpu_mixed_strict", Solver::MixedDirect, false},
     };
     for (const auto &mode : modes) {
+      if (large && mode.solver != Solver::MixedDirect &&
+          mode.solver != Solver::Direct) {
+        continue;
+      }
       gpu::JointSolverOptions config;
       config.baumgarte_factor = .2;
       config.reconstruction = mode.reconstruction;

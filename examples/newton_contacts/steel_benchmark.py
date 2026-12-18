@@ -1,5 +1,6 @@
 """Steel reference for benchmark.cpp using Steel 0.4.0 and its pinned Newton fork."""
 
+import argparse
 import csv
 import time
 
@@ -212,6 +213,9 @@ def run(worlds, mu, iterations, writer):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--large", action="store_true", help="Run the four-bar world-count sweep only")
+    args = parser.parse_args()
     wp.config.quiet = True
     wp.init()
     wp.set_device("cuda:0")
@@ -231,7 +235,11 @@ if __name__ == "__main__":
                 "passed",
             ]
         )
-        run_loop(4096, writer)
+        for worlds in ([4096, 8192, 16384, 32768, 65536] if args.large else [4096]):
+            print(f"Four-bar {worlds}", flush=True)
+            run_loop(worlds, writer)
+    if args.large:
+        raise SystemExit(0)
     with open("steel.csv", "w", newline="") as output:
         writer = csv.writer(output, lineterminator="\n")
         writer.writerow(

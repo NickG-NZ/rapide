@@ -1,4 +1,4 @@
-"""Run the 4096-world Steel reference separately from Rapide's native build."""
+"""Run the Steel reference separately from Rapide's native build."""
 
 import os
 import subprocess
@@ -24,14 +24,26 @@ image = (
         "warp-lang==1.20.0 numpy==2.5.5",
     )
 ).add_local_file(
-    root / "examples/newton_contacts/steel_benchmark.py", "/benchmark/steel_benchmark.py"
-)
+    root / "examples/newton_contacts/steel_benchmark.py", "/benchmark/newton_contacts/steel_benchmark.py"
+).add_local_file(
+    root / "examples/newton_contacts/steel_robots.py", "/benchmark/newton_contacts/steel_robots.py"
+).add_local_dir(root / "examples/models/robots", "/benchmark/models/robots")
 
 
 @app.function(image=image, gpu="L4", cpu=2, memory=8192, timeout=900)
-def benchmark():
+def benchmark(robots: bool = False, large: bool = False):
     gpu = subprocess.check_output(["nvidia-smi"], text=True)
-    subprocess.run([".venv/bin/python", "steel_benchmark.py"], check=True)
+    script = "steel_robots.py" if robots else "steel_benchmark.py"
+    command = [".venv/bin/python", f"newton_contacts/{script}"]
+    if large:
+        command.append("--large")
+    subprocess.run(command, check=True)
+    if large and not robots:
+        return {"gpu.txt": gpu, "four-bar.csv": Path("four-bar.csv").read_text(),
+                "newton.txt": revision + "\n"}
+    if robots:
+        return {"gpu.txt": gpu, "robots.csv": Path("robots.csv").read_text(),
+                "poses.csv": Path("poses.csv").read_text(), "newton.txt": revision + "\n"}
     return {
         "gpu.txt": gpu,
         "steel.csv": Path("steel.csv").read_text(),
@@ -41,10 +53,13 @@ def benchmark():
 
 
 @app.local_entrypoint()
-def main(output_dir: str = "build/modal-steel-040"):
-    artifacts = benchmark.remote()
+def main(output_dir: str = "build/modal-steel-040", robots: bool = False, large: bool = False):
+    # The CPU-side model builder materializes 1.57M links for the largest G1 batch.
+    target = benchmark.with_options(memory=24576) if large and robots else benchmark
+    artifacts = target.remote(robots, large)
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
     for name, content in artifacts.items():
         (destination / name).write_text(content)
-        print(content)
+        if name != "poses.csv":
+            print(content)

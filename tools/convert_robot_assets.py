@@ -1,0 +1,137 @@
+"""Regenerate the dynamics-only benchmark fixtures with Python and NumPy."""
+
+import argparse
+from collections import defaultdict
+from pathlib import Path
+import urllib.request
+import xml.etree.ElementTree as ET
+
+import numpy as np
+
+
+REVISION = "aec0b5b63528862ffb39235b5c6784d0d2f66ef4"
+BASE = f"https://raw.githubusercontent.com/newton-physics/newton-assets/{REVISION}"
+OUTPUT = Path(__file__).resolve().parents[1] / "examples/models/robots"
+# Name, asset, URDF, floating base.
+ROBOTS = [
+    ("fr3", "franka_emika_panda", "fr3", False),
+    ("anymal_c", "anybotics_anymal_c", "anymal", True),
+    ("g1_arms", "unitree_g1", "g1_dual_arm", False),
+    ("h1", "unitree_h1", "h1", True),
+    ("g1", "unitree_g1", "g1_23dof", True),
+]
+
+
+def origin(node):
+    T = np.eye(4)
+    xyz = node.find("origin")
+    if xyz is not None:
+        T[:3, 3] = np.fromstring(xyz.get("xyz", "0 0 0"), sep=" ")
+        angles = np.fromstring(xyz.get("rpy", "0 0 0"), sep=" ")
+        for axis, angle in zip(np.eye(3), angles, strict=True):
+            T[:3, :3] = rotation(axis, angle) @ T[:3, :3]
+    return T
+
+
+def rotation(axis, angle):
+    cross = np.cross(np.eye(3), axis)
+    return np.eye(3) + np.sin(angle) * cross + (1 - np.cos(angle)) * cross @ cross
+
+
+def quaternion(R):
+    # The symmetric matrix is 4*q*q.T in xyzw order.
+    trace = np.trace(R)
+    Q = np.empty((4, 4))
+    Q[:3, :3] = R + R.T + (1 - trace) * np.eye(3)
+    Q[3, 3] = 1 + trace
+    skew = R - R.T
+    Q[:3, 3] = Q[3, :3] = (skew[2, 1], skew[0, 2], skew[1, 0])
+    i = np.argmax(np.diag(Q))
+    return Q[i] / (2 * np.sqrt(Q[i, i]))
+
+
+def convert(source, floating):
+    robot = ET.fromstring(source)
+    links = {l.get("name"): l for l in robot.findall("link")}
+    children = defaultdict(list)
+    roots = set(links)
+    for joint in robot.findall("joint"):
+        child = joint.find("child").get("link")
+        roots.remove(child)
+        children[joint.find("parent").get("link")].append((joint, child))
+    root, = roots
+    records = []
+
+    def group(name, parent, frame, basis):
+        parts, edges = [], []
+
+        def collect(link, T):
+            inertial = links[link].find("inertial")
+            if inertial is not None:
+                mass = float(inertial.find("mass").get("value"))
+                pose = T @ origin(inertial)
+                R = pose[:3, :3]
+                tensor = inertial.find("inertia")
+                I = np.array([[float(tensor.get("i" + "".join(sorted((a, b)))))
+                               for a in "xyz"] for b in "xyz"])
+                parts.append((mass, pose[:3, 3], R @ I @ R.T))
+            for joint, child in children[link]:
+                attachment = T @ origin(joint)
+                if joint.get("type") == "fixed":
+                    collect(child, attachment)
+                elif joint.get("type") in ("revolute", "continuous"):
+                    axis = np.fromstring(joint.find("axis").get("xyz"), sep=" ")
+                    axis /= np.linalg.norm(axis)
+                    x = np.cross(np.eye(3)[np.argmin(abs(axis))], axis)
+                    x /= np.linalg.norm(x)
+                    axes = np.column_stack((x, np.cross(axis, x), axis))
+                    # Bake a bent elbow into the FR3's zero configuration.
+                    if joint.get("name") == "fr3_joint4":
+                        attachment[:3, :3] = attachment[:3, :3] @ rotation(axis, -1.5)
+                    edges.append((child, attachment, axes))
+                else:
+                    raise ValueError(joint.get("type"))
+
+        collect(name, np.eye(4))
+        if name == root and not floating:
+            index = 0  # Weld the entire base group to the world.
+        else:
+            mass = sum(m for m, _, _ in parts)
+            com = sum(m * c for m, c, _ in parts) / mass
+            inertia = np.zeros((3, 3))
+            for m, c, I in parts:
+                d = c - com
+                inertia += I + m * ((d @ d) * np.eye(3) - np.outer(d, d))
+            np.linalg.cholesky(inertia)
+            data = [mass, *com, *inertia[np.triu_indices(3)], *frame[:3, 3],
+                    *quaternion(frame[:3, :3] @ basis), *quaternion(basis)]
+            records.append(f"{name} {parent} " + " ".join(f"{x:.15g}" for x in data))
+            index = len(records)
+        for child, attachment, axes in edges:
+            group(child, index, attachment, axes)
+
+    group(root, -1, np.eye(4), np.eye(3))
+    return "\n".join(records) + "\n"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, help="Local checkout of the pinned newton-assets revision")
+    args = parser.parse_args()
+
+    def read(path):
+        if args.source:
+            return (args.source / path).read_text()
+        with urllib.request.urlopen(f"{BASE}/{path}", timeout=60) as response:
+            return response.read().decode()
+
+    OUTPUT.mkdir(exist_ok=True, parents=True)
+    for name, asset, stem, floating in ROBOTS:
+        uri = f"{asset}/urdf/{stem}.urdf"
+        (OUTPUT / f"{name}.txt").write_text(convert(read(uri), floating))
+        license_text = read(f"{asset}/LICENSE").splitlines()
+        (OUTPUT / f"{asset}.LICENSE").write_text("\n".join(s.rstrip() for s in license_text).strip() + "\n")
+
+
+if __name__ == "__main__":
+    main()

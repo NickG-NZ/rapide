@@ -1,5 +1,120 @@
 # Maximal-coordinate GPU performance
 
+## Large robots and world-count sweeps on 2026-12-18
+
+The 23-joint floating Unitree G1 now runs in maximal coordinates on the L4
+at **1.36M world-steps/s at 4,096 worlds** and **1.29M at 65,536**.
+In the matched size sweep Steel ran 3.98× and 2.22× faster respectively.
+Rapide retained 95% of its 4,096-world throughput at 65,536 worlds.
+Steel retained 53%. These are passive joint dynamics experiments without
+ground contacts, control policies or rendering.
+
+### Articulated mechanisms at 4,096 worlds
+
+Numbers are millions of world-steps/s. The ratio is Steel throughput
+divided by Rapide throughput. Bodies count moving links after fixed-link
+aggregation. The initial column is the first working sparse solver.
+The previous 32-row solver could not run these cases.
+
+| Mechanism | Bodies | Rows | Rank | Initial | Rapide | Steel | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Franka FR3 | 7 | 35 | 35 | 3.327 | 5.277 | 20.046 | 3.80× |
+| ANYmal C | 13 | 60 | 60 | 1.705 | 2.809 | 11.300 | 4.02× |
+| G1 dual arm | 14 | 70 | 70 | 1.535 | 2.532 | 11.435 | 4.52× |
+| Unitree H1 | 20 | 95 | 95 | 1.078 | 1.780 | 6.743 | 3.79× |
+| Unitree G1 | 24 | 115 | 115 | 0.833 | 1.360 | 5.272 | 3.88× |
+| G1 arms holding one payload | 15 | 76 | 76 | 1.446 | 1.713 | — | — |
+| Inline-four crank mechanism | 9 | 65 | 53 | 1.677 | 1.869 | — | — |
+
+The [five shared robot descriptions](../examples/models/robots/SOURCES.md)
+come from a pinned Newton Assets revision. Both engines read the same
+physical parameters, joint frames and eight sets of initial joint rates.
+G1, H1 and ANYmal float under gravity. The arm bases are fixed.
+The last two cases are Rapide-only closed loops. A 1 kg payload connects
+both wrists through ball joints. The engine has four slider-cranks and a
+prescribed piston force. Its 54 body velocities and 53 independent
+constraints leave one degree of freedom. There is no combustion model.
+
+[Initial run](validation/robots-l4/initial/robots.csv) ·
+[Rapide results](validation/robots-l4/rapide/robots.csv) ·
+[Steel trials](validation/robots-l4/steel/robots.csv) ·
+[Final link pose comparison](validation/robots-l4/pose-errors.csv)
+
+### Throughput versus world count
+
+G1 uses FP64 SparseDirect. Four-bar uses MixedDirect with retries enabled.
+Each pair of columns reports millions of world-steps/s followed by the
+Steel/Rapide ratio. Steel's G1 size sweep was a separate run from the
+five-robot suite, so the two 4,096-world observations differ.
+
+| Worlds | G1 Rapide | G1 Steel | Ratio | Four-bar Rapide | Four-bar Steel | Ratio |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 1.360 | 5.416 | 3.98× | 16.07 | 24.19 | 1.51× |
+| 8,192 | 1.340 | 4.589 | 3.42× | 18.08 | 31.00 | 1.71× |
+| 16,384 | 1.334 | 3.970 | 2.98× | 17.21 | 28.34 | 1.65× |
+| 32,768 | 1.324 | 3.018 | 2.28× | 16.22 | 24.89 | 1.53× |
+| 65,536 | 1.293 | 2.866 | 2.22× | 14.96 | 21.79 | 1.46× |
+
+[Rapide four-bar](validation/robots-l4/rapide/scale.csv) ·
+[Steel four-bar](validation/robots-l4/steel-four-bar/four-bar.csv) ·
+[Steel G1](validation/robots-l4/steel-g1/robots.csv)
+
+### Where the G1 time goes
+
+At 4,096 worlds the median unprofiled step fell from 4.919 to 3.013 ms
+across two L4 runs. The changes together raised throughput 63%.
+These were separate allocations, so the comparison cannot isolate the
+effect of one kernel change. Stage times are per batch step from
+separately instrumented CUDA events.
+
+| Stage | Initial ms | Final ms | Final share of profiled time |
+| --- | ---: | ---: | ---: |
+| Prediction and Jacobian rows | 0.435 | 0.266 | 8.9% |
+| Matrix assembly and scaling | 0.888 | 0.416 | 13.9% |
+| Factorization, substitution and residual | 2.733 | 2.116 | 70.4% |
+| Impulse application and integration | 0.858 | 0.206 | 6.9% |
+
+The first solver already used minimum-degree elimination and 945 physical
+entries per G1 world out of 6,670 possible lower-triangle entries. It
+needed no further fill. The optimized version reuses inverse-inertia
+products across hinge rows, stores only the angular parts of their
+Jacobians, applies only incident joint impulses to each body, encodes
+row pairs with a fixed stride and reuses pivot reciprocals.
+
+**Next target** is the serial sweep through 115 pivots. Test concurrent
+elimination of independent limb branches or small joint blocks before
+combining them at the torso. Preserve FP64 checks of every original row,
+including redundant ones. SparseDirect has no dense retry. The separate
+coupled ADMM path still budgets 128 total rows, leaving room for at most
+four frictional contact slots on G1.
+
+### Method and validation
+
+- [Reproduction commands](../docs/development.md#larger-batches-and-articulated-mechanisms)
+  use separate NVIDIA L4 allocations. Each observation is a median of
+  three 50-step trials at 1 ms after warm-up. Timing includes synchronization
+  per step and excludes construction, reset and state transfers. Use the
+  stepping column in the four-bar CSV. The round-trip column also includes
+  transfers.
+- The reference uses [Steel 0.4.0's Newton pin](https://github.com/skild-ai/steel/blob/v0.4.0/examples/pyproject.toml),
+  Warp 1.20.0, kinematic trees, one solver iteration and captured CUDA
+  graphs. Steel's four-bar uses its sparse closure solver with
+  `closure_direct_eps=1e-4`. These are matched local scenarios using the
+  two engines' respective numerical methods, independent of published
+  aggregate benchmark scores.
+- Every final Rapide world was checked against its CPU maximal trajectory.
+  Across the robot and engine suite the maximum state difference was
+  1.38e-12 or less and the maximum final unscaled equation residual was
+  below 2.85e-14. The largest final joint gap was 15.8 µm on the engine.
+  Across 624 shared final link poses sampled at 4,096 worlds the largest
+  Rapide–Steel differences were 20.6 µm and 1.14e-4 radians or less.
+  All Steel four-bar trials passed the analytic closure and angle checks.
+- [CUDA](validation/robots-l4/rapide/cuda.txt),
+  [packing](validation/robots-l4/rapide/packing.txt) and
+  [fixture](validation/robots-l4/rapide/models.txt) tests passed. Coverage
+  includes the 128-row dense boundary, inconsistent redundant rows,
+  rollback and per-row CPU impulse comparisons on 35- and 115-row chains.
+
 ## Deferred retry checks and shared hinge responses on 2026-12-18
 
 At 4,096 tilted four-bars, **MixedDirect with retries went from 14.79M

@@ -6,8 +6,12 @@ public product documentation.
 ## Current baseline
 
 - CUDA supports batched free bodies and bilateral joints with Baumgarte stabilization.
-- The dense joint path currently has a 32-row implementation limit.
-- Eigendecomposition is the default. Optional PCG has physical residual checks,
+- Auto uses Eigen through 32 rows and an FP64 sparse direct solver through
+  128 rows. The [robot suite](performance.md) covers five trees, a shared
+  payload and an inline-four with four closed loops. G1 uses 115 rows and
+  945 packed coefficients per world. A failed sparse solve rolls back
+  the batch without a dense retry.
+- Optional PCG has physical residual checks,
   explicit unknown rank, and whole-batch eigen fallback.
 - The optional [direct solvers](performance.md) check all physical rows
   in FP64. At 4,096 tilted four-bars on an L4, the standard benchmark
@@ -44,7 +48,10 @@ public product documentation.
   The [warm-start and LDLᵀ results](performance.md) cover a seven-contact
   box. Next measure mixed joint/contact mechanisms, contact reordering,
   changing loads and longer periods of sliding.
-- Revisit the row limit and dense matrix storage as larger models are added.
+- Investigate parallel elimination of independent branches on G1. Use
+  the same final-state checks and keep redundant joints rigid.
+- The 128-row coupled solve leaves only four contact slots on G1. Measure
+  foot contact with this budget before scaling to more contact points.
 
 ## Limitations moved from the public docs (2026-12-08)
 
