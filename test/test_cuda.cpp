@@ -121,7 +121,8 @@ TEST_CASE("CUDA batched four-bars match CPU Baumgarte with redundant rows") {
   config.reconstruction = GENERATE(gpu::ImpulseReconstruction::ThreadPerWorld,
                                    gpu::ImpulseReconstruction::WarpPerWorld);
   config.solver = GENERATE(gpu::JointSolver::Eigen, gpu::JointSolver::Direct,
-                           gpu::JointSolver::MixedDirect);
+                           gpu::JointSolver::MixedDirect,
+                           gpu::JointSolver::SparseDirect);
   config.direct_fallback = false;
   gpu::BatchSimulator batch(model, worlds, 0, config);
   SolverOptions options;
@@ -249,6 +250,11 @@ TEST_CASE(
   auto model = mechanism.model;
   model.joints.insert(model.joints.end(), mechanism.model.joints.begin(),
                       mechanism.model.joints.end());
+  options = {};
+  options.solver = gpu::JointSolver::MixedDirect;
+  REQUIRE_THROWS_AS(gpu::BatchSimulator(model, 1, 0, options),
+                    std::invalid_argument);
+  model.joints.assign(26, mechanism.model.joints.front());
   REQUIRE_THROWS_AS(gpu::BatchSimulator(model, 1), std::invalid_argument);
 }
 
@@ -733,4 +739,74 @@ TEST_CASE("CUDA mixed direct retries dropped independent pivots in double") {
   batch.set_forces(std::vector<Forces>(worlds, zero_forces(model)));
   batch.step(.01, Vec3::Zero());
   REQUIRE_FALSE(batch.joint_reports().back().used_fallback);
+}
+
+TEST_CASE("CUDA sparse joints match CPU across the warp boundary") {
+  const int count = GENERATE(7, 23);
+  ModelBuilder builder;
+  for (int i = 0; i < count; ++i) {
+    const auto id = builder.add_body("link" + std::to_string(i), 1 + .02 * i,
+                                     Mat3::Identity(), {}, {.01, .02, .03});
+    const Pose frame{{.01 * i, .02, -.03},
+                     rotation_increment(Vec3{.01 * i, .05, .02})};
+    builder.add_joint(JointType::Revolute, id - 1, id, frame, frame);
+  }
+  const auto model = builder.build();
+  gpu::BatchSimulator batch(model, 33);
+  std::vector<Forces> forces(33, zero_forces(model));
+  for (int i = 0; i < 33; ++i) {
+    forces[i].back().force = {.1 * i, -.6, .3};
+    forces[i].back().torque = {.1, .3, -.02};
+  }
+  batch.set_forces(forces);
+  for (int i = 0; i < 10; ++i) {
+    batch.step(.001);
+  }
+  const auto states = batch.states();
+  const auto reports = batch.joint_reports();
+  for (int w : {0, 17, 32}) {
+    SolverOptions opts;
+    opts.stabilization = ConstraintStabilization::Baumgarte;
+    opts.baumgarte_joint_factor = .01;
+    maximal::MaximalBackend cpu;
+    cpu.setup(model, opts);
+    for (int k = 0; k < 10; ++k) {
+      cpu.advance(.001, forces[w], {0, 0, -9.81});
+    }
+    REQUIRE(reports[w].rank == 5 * count);
+    REQUIRE(reports[w].stabilization_error <= 1e-8);
+    for (int r = 0; r < 5 * count; ++r) {
+      REQUIRE(std::abs(reports[w].impulses[r] -
+                       cpu.report().constraint_impulses[r]) < 1e-8);
+    }
+    for (int r = 5 * count; r < gpu::max_joint_rows; ++r) {
+      REQUIRE(reports[w].impulses[r] == 0);
+    }
+    for (int i = 1; i <= count; ++i) {
+      const auto &a = states[w].bodies[i], &b = cpu.state().bodies[i];
+      REQUIRE((a.pose.position - b.pose.position).norm() < 1e-8);
+      REQUIRE(a.pose.orientation.angularDistance(b.pose.orientation) < 1e-8);
+      REQUIRE((a.velocity - b.velocity).norm() < 1e-8);
+      REQUIRE((a.omega - b.omega).norm() < 1e-8);
+    }
+  }
+}
+
+TEST_CASE("CUDA sparse solve checks all 128 rows even for a dense graph") {
+  ModelBuilder builder;
+  const auto b = builder.add_body("link", 1, Mat3::Identity());
+  for (int i = 0; i < 25; ++i) {
+    builder.add_joint(JointType::Revolute, 0, b);
+  }
+  builder.add_joint(JointType::Ball, 0, b);
+  auto model = builder.build();
+  gpu::BatchSimulator batch(model, 2);
+  batch.step(.001);
+  REQUIRE(batch.joint_reports()[1].rank == 5);
+  REQUIRE(batch.states()[1].bodies[b].velocity.norm() < 1e-12);
+  model.joints.back().frame_a.position.z() = .1;
+  gpu::BatchSimulator inconsistent(model, 2);
+  REQUIRE_THROWS_AS(inconsistent.step(.001), std::runtime_error);
+  REQUIRE(inconsistent.time() == 0);
+  REQUIRE(inconsistent.joint_reports()[0].rank == 0);
 }

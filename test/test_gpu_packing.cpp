@@ -1,3 +1,4 @@
+#include "rapide/gpu/sparse_plan.hpp"
 #include "rapide/gpu/backend.hpp"
 #include "rapide/gpu/packing.hpp"
 #include "rapide/maximal/backend.hpp"
@@ -148,7 +149,9 @@ TEST_CASE("GPU packing rejects unsupported or malformed batches") {
                     std::invalid_argument);
   model.joints.push_back({JointType::Ball, 0, 1, {}, {}});
   REQUIRE(packed::pack_joints(model).size() == 3);
-  model.joints.assign(11, model.joints.front());
+  model.joints.assign(42, Joint{JointType::Ball, 0, 1, {}, {}});
+  REQUIRE(packed::pack_joints(model).size() == 126);
+  model.joints.push_back(model.joints.front());
   REQUIRE_THROWS_AS(packed::pack_joints(model), std::invalid_argument);
 }
 
@@ -219,6 +222,26 @@ TEST_CASE(
                            w(i, j)) < 1e-12);
         }
       }
+    }
+  }
+}
+
+TEST_CASE("Sparse elimination adds fill but residuals use physical rows only") {
+  // Four-node cycle. Eliminating node zero fills the missing edge (1,3).
+  const auto plan = packed::plan_sparse(4, {0, 1, 3, 5, 6, 10, 11, 15});
+  REQUIRE(plan.pairs.size() == 9);
+  REQUIRE(plan.terms.size() == 12);
+  REQUIRE(plan.columns.size() == 4);
+  const auto &fill = plan.updates.at(1);
+  REQUIRE(plan.pairs.at(fill.target) == 7);
+  for (int r = 0; r < 4; ++r) {
+    REQUIRE(plan.offsets[r + 1] - plan.offsets[r] == 3);
+    for (int j = plan.offsets[r]; j < plan.offsets[r + 1]; ++j) {
+      const auto &term = plan.terms.at(j);
+      const int pair = plan.pairs.at(term.slot);
+      REQUIRE(((pair % 4 == r && pair / 4 == term.other) ||
+               (pair / 4 == r && pair % 4 == term.other)));
+      REQUIRE(term.slot != fill.target);
     }
   }
 }

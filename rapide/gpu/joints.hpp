@@ -14,7 +14,11 @@ enum class ImpulseReconstruction { ThreadPerWorld, WarpPerWorld };
 // different individual impulses from Eigen, with the same net body response.
 // MixedDirect factors in float, then refines once using the double residual.
 // Body states, assembly, the physical acceptance test and integration stay FP64.
-enum class JointSolver { Eigen, PCG, Direct, MixedDirect };
+// Auto preserves Eigen through 32 rows and selects FP64 sparse elimination
+// for larger systems. Explicit warp and Eigen modes retain their 32-row cap.
+enum class JointSolver { Eigen, PCG, Direct, MixedDirect, SparseDirect, Auto };
+inline constexpr int max_joint_rows = 128;
+inline constexpr int warp_joint_rows = 32;
 
 struct JointSolverOptions {
   double baumgarte_factor = .01;
@@ -25,7 +29,7 @@ struct JointSolverOptions {
   double velocity_tolerance = 1e-8;
   ImpulseReconstruction reconstruction = ImpulseReconstruction::WarpPerWorld;
   bool profile = false;
-  JointSolver solver = JointSolver::Eigen;
+  JointSolver solver = JointSolver::Auto;
   int pcg_max_iterations = 128;
   bool pcg_fallback = true;
   // Retry a rejected MixedDirect batch with Direct, then a rejected Direct
@@ -42,11 +46,10 @@ struct JointSolveReport {
   double stabilization_error = 0;
   // Model joint order, linear rows followed by angular rows; unused tail is
   // zero.
-  double impulses[32] = {};
+  double impulses[max_joint_rows] = {};
 };
 
 namespace detail {
-inline constexpr int max_joint_rows = 32;
 
 // Four 5-row hinges with interactions only between neighboring hinges.
 // Store the lower triangle in row order: four triangles and three squares.

@@ -121,14 +121,28 @@ struct BatchSimulator::Impl {
     if ((options.solver != JointSolver::Eigen &&
          options.solver != JointSolver::PCG &&
          options.solver != JointSolver::Direct &&
-         options.solver != JointSolver::MixedDirect) ||
+         options.solver != JointSolver::MixedDirect &&
+         options.solver != JointSolver::SparseDirect &&
+         options.solver != JointSolver::Auto) ||
         options.pcg_max_iterations < 1 || options.pcg_max_iterations > 10000) {
       throw std::invalid_argument(
           "Invalid CUDA joint solver selection or PCG limit");
     }
     const auto packed_joints = detail::pack_joints(model);
     rows = static_cast<int>(packed_joints.size());
-    if (rows && detail::checked_product(worlds, rows * rows) > INT_MAX) {
+    if (options.solver == JointSolver::Auto) {
+      options.solver = rows > warp_joint_rows ? JointSolver::SparseDirect
+                                               : JointSolver::Eigen;
+    }
+    const bool sparse = options.solver == JointSolver::SparseDirect;
+    if (rows > warp_joint_rows && !sparse) {
+      throw std::invalid_argument("Use Auto or SparseDirect above 32 joint rows");
+    }
+    if (sparse) {
+      // No dense eigen retry. The physical acceptance test gates commit.
+      options.direct_fallback = false;
+    }
+    if (!sparse && rows && detail::checked_product(worlds, rows * rows) > INT_MAX) {
       throw std::length_error("CUDA joint batch exceeds cuSOLVER index range");
     }
     const auto packed_model = detail::pack_model(model);
@@ -157,6 +171,26 @@ struct BatchSimulator::Impl {
             ws.block_tridiagonal = false;
           }
         }
+      }
+    }
+    detail::SparsePlan plan;
+    if (sparse && rows) {
+      plan = detail::plan_sparse(rows, pairs);
+      pairs.swap(plan.pairs);
+      // The fixed encoding lets a warp recover both indices without
+      // integer division by a runtime row count during elimination.
+      for (int &pair : pairs) {
+        pair = pair % rows + max_joint_rows * (pair / rows);
+      }
+      plan.body_offsets.push_back(0);
+      for (std::size_t body = 0; body < model.bodies.size(); ++body) {
+        for (int r = 0; r < rows; r += ws.revolute_only ? 5 : 1) {
+          const auto &row = packed_joints[r];
+          if (row.a == int(body) || row.b == int(body)) {
+            plan.endpoints.push_back(2 * r + (row.b == int(body)));
+          }
+        }
+        plan.body_offsets.push_back(static_cast<int>(plan.endpoints.size()));
       }
     }
     ws.pair_count = static_cast<int>(pairs.size());
@@ -193,13 +227,33 @@ struct BatchSimulator::Impl {
         check(cudaMemcpyAsync(ws.pairs, pairs.data(), pairs.size() * sizeof(int),
                               cudaMemcpyHostToDevice, stream),
               "Upload joint sparsity");
-        if (options.solver != JointSolver::Eigen && !ws.compact_hinges) {
+        if (sparse) {
+          const auto upload = [&](auto *&device_data, const auto &host) {
+            if (host.empty()) {
+              return;
+            }
+            allocate(device_data, host.size());
+            check(cudaMemcpyAsync(device_data, host.data(),
+                                  host.size() * sizeof(*device_data),
+                                  cudaMemcpyHostToDevice, stream),
+                  "Upload sparse joint plan");
+          };
+          upload(ws.sparse.columns, plan.columns);
+          upload(ws.sparse.updates, plan.updates);
+          upload(ws.sparse.offsets, plan.offsets);
+          upload(ws.sparse.terms, plan.terms);
+          upload(ws.sparse.body_offsets, plan.body_offsets);
+          upload(ws.sparse.endpoints, plan.endpoints);
+          if (ws.pair_count + 2 * rows > 48 * 1024 / int(sizeof(double))) {
+            allocate(ws.sparse.scratch, detail::checked_product(worlds, ws.pair_count));
+          }
+        } else if (options.solver != JointSolver::Eigen && !ws.compact_hinges) {
           allocate(ws.physical, detail::checked_product(entries, rows));
           check(cudaMemsetAsync(ws.physical, 0, entries * rows * sizeof(double),
                                 stream),
                 "Initialize physical joint matrix");
         }
-        if (ws.compact_hinges) {
+        if (ws.compact_hinges || (sparse && ws.revolute_only)) {
           ws.hinges.worlds = worlds;
           allocate(ws.hinges.data, detail::checked_product(entries, 6));
         } else {
@@ -209,16 +263,20 @@ struct BatchSimulator::Impl {
         // this allocation for dense eigen input only if a retry is needed.
         const bool can_use_eigen =
             options.solver == JointSolver::Eigen ||
-            (direct ? options.direct_fallback : options.pcg_fallback);
+            (!sparse && (direct ? options.direct_fallback : options.pcg_fallback));
         const int stride = ws.compact_hinges && !can_use_eigen
                                ? 2 * detail::HingeBand::entries
                                : rows * rows;
-        allocate(ws.matrix, detail::checked_product(worlds, stride));
+        allocate(ws.matrix, detail::checked_product(
+                                worlds, sparse ? ws.pair_count : stride));
         allocate(ws.rhs, entries);
         allocate(ws.scale, entries);
         allocate(ws.impulses, entries);
         allocate(ws.reports, worlds);
         allocate(committed_reports, worlds);
+        check(cudaMemsetAsync(ws.reports, 0, worlds * sizeof(JointSolveReport),
+                              stream),
+              "Zero unused impulse slots");
         check(cudaMemsetAsync(committed_reports, 0,
                               worlds * sizeof(JointSolveReport), stream),
               "Zero joint reports");
@@ -332,6 +390,13 @@ struct BatchSimulator::Impl {
     cudaFree(committed_contact_reports);
     cudaFree(committed_reports);
     cudaFree(ws.reports);
+    cudaFree(ws.sparse.columns);
+    cudaFree(ws.sparse.updates);
+    cudaFree(ws.sparse.offsets);
+    cudaFree(ws.sparse.terms);
+    cudaFree(ws.sparse.body_offsets);
+    cudaFree(ws.sparse.endpoints);
+    cudaFree(ws.sparse.scratch);
     cudaFree(ws.info);
     cudaFree(ws.impulses);
     cudaFree(ws.scale);

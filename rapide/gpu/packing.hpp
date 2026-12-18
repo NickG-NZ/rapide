@@ -82,7 +82,7 @@ inline std::vector<JointRow> pack_joints(const Model &model) {
     }
     if (out.size() > max_joint_rows) {
       throw std::invalid_argument(
-          "CUDA joint solver supports at most 32 scalar rows per world");
+          "CUDA joint solver supports at most 128 scalar rows per world");
     }
   }
   return out;

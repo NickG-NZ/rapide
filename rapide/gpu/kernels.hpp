@@ -1,5 +1,5 @@
 #pragma once
-#include "rapide/gpu/joints.hpp"
+#include "rapide/gpu/sparse_plan.hpp"
 #include <cuda_runtime_api.h>
 
 namespace rapide::gpu::detail {
@@ -14,7 +14,18 @@ struct StepFailure {
   int integration;
 };
 
+struct SparseWorkspace {
+  SparseColumn *columns = nullptr;
+  SparseUpdate *updates = nullptr;
+  int *offsets = nullptr;
+  SparseTerm *terms = nullptr;
+  int *body_offsets = nullptr, *endpoints = nullptr;
+  // Very dense graphs can exceed the per-block shared-memory budget.
+  double *scratch = nullptr;
+};
+
 struct JointWorkspace {
+  SparseWorkspace sparse;
   int joint_count = 0;
   int offsets[max_joint_rows / 3 + 1] = {};
   int pair_count = 0;

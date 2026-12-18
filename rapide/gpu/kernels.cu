@@ -144,15 +144,17 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
 
 // One block per world. Each endpoint's angular response is shared across
 // all entries involving that row, including the diagonal block.
-__global__ void assemble_hinge_band(const BodyProperties *bodies,
-                                    const JointRow *joints, JointWorkspace ws) {
-  constexpr int rows = HingeBand::rows;
+template <bool sparse>
+__global__ void assemble_hinges(const BodyProperties *bodies,
+                                const JointRow *joints, JointWorkspace ws) {
+  constexpr int capacity = sparse ? max_joint_rows : HingeBand::rows;
+  const int rows = sparse ? 5 * ws.joint_count : HingeBand::rows;
   const int i = threadIdx.x;
-  const auto o = blockIdx.x * rows;
-  __shared__ double3 angular[2 * rows], response[2 * rows];
-  __shared__ double inverse_mass[2 * rows];
-  __shared__ int body[2 * rows];
-  __shared__ double scale[rows];
+  const auto o = std::size_t(blockIdx.x) * rows;
+  __shared__ double3 angular[2 * capacity], response[2 * capacity];
+  __shared__ double inverse_mass[2 * capacity];
+  __shared__ int body[2 * capacity];
+  __shared__ double scale[capacity];
   if (i < rows) {
     double diagonal = 0;
 #pragma unroll
@@ -172,30 +174,34 @@ __global__ void assemble_hinge_band(const BodyProperties *bodies,
     ws.scale[o + i] = scale[i];
   }
   __syncthreads();
-  if (i >= HingeBand::entries) {
-    return;
-  }
-  const int pair = ws.pairs[i];
-  const int a = pair % rows, b = pair / rows;
-  // Hinge translation rows are signed world basis vectors. Their dot
-  // product vanishes unless both constrain the same translation axis.
-  const bool same_axis = a % 5 < 3 && a % 5 == b % 5;
-  double w = 0;
+  const int entries = sparse ? ws.pair_count : HingeBand::entries;
+  for (int slot = i; slot < entries; slot += blockDim.x) {
+    const int pair = ws.pairs[slot];
+    const int a = pair % capacity, b = pair / capacity;
+    // Hinge translation rows are signed world basis vectors. Their dot
+    // product vanishes unless both constrain the same translation axis.
+    const bool same_axis = a % 5 < 3 && a % 5 == b % 5;
+    double w = 0;
 #pragma unroll
-  for (int s = 0; s < 2; ++s) {
+    for (int s = 0; s < 2; ++s) {
 #pragma unroll
-    for (int t = 0; t < 2; ++t) {
-      const int p = a + s * rows, q = b + t * rows;
-      if (body[p] == body[q]) {
-        const auto v = angular[p], u = response[q];
-        const double linear = s == t ? inverse_mass[p] : -inverse_mass[p];
-        w += (v.x * u.x + v.y * u.y + v.z * u.z) + (same_axis ? linear : 0.);
+      for (int t = 0; t < 2; ++t) {
+        const int p = a + s * rows, q = b + t * rows;
+        if (body[p] == body[q]) {
+          const auto v = angular[p], u = response[q];
+          const double linear = s == t ? inverse_mass[p] : -inverse_mass[p];
+          w += (v.x * u.x + v.y * u.y + v.z * u.z) + (same_axis ? linear : 0.);
+        }
       }
     }
+    if constexpr (sparse) {
+      ws.matrix[std::size_t(blockIdx.x) * entries + slot] = w;
+    } else {
+      auto *scaled = ws.matrix + blockIdx.x * (2 * HingeBand::entries);
+      scaled[slot] = scale[a] * scale[b] * w;
+      scaled[HingeBand::entries + slot] = w;
+    }
   }
-  auto *scaled = ws.matrix + blockIdx.x * (2 * HingeBand::entries);
-  scaled[i] = scale[a] * scale[b] * w;
-  scaled[HingeBand::entries + i] = w;
 }
 
 // Eigen retries reuse the same compact angular coefficients and recover
@@ -242,7 +248,7 @@ __global__ void solve_joint_impulses(const BodyProperties *bodies,
     const auto o = w * rows;
     const auto *vectors = ws.matrix + w * rows * rows;
     const double largest = ws.eigenvalues[o + rows - 1];
-    double coefficients[max_joint_rows] = {};
+    double coefficients[warp_joint_rows] = {};
     JointSolveReport report{};
     report.used_fallback = options.solver != JointSolver::Eigen;
     bool valid = ws.info[w] == 0 && finite(largest);
@@ -363,6 +369,8 @@ __global__ void solve_joint_impulses_warp(const BodyProperties *bodies,
     }
   }
 }
+
+#include "rapide/gpu/sparse.cuh"
 
 // Apply the original, unscaled equations, including any dependent rows.
 // All 32 lanes participate in the broadcasts even for a partial system.
@@ -527,7 +535,7 @@ __global__ void solve_joint_warp(int rows, std::size_t worlds,
   }
 }
 
-template <bool compact>
+template <bool compact, bool sparse = false>
 __global__ void apply_joint_impulses(const BodyProperties *bodies,
                                      const JointRow *joints, int rows,
                                      double *next, std::size_t count,
@@ -549,18 +557,33 @@ __global__ void apply_joint_impulses(const BodyProperties *bodies,
       if constexpr (compact) {
         // All five rows have the same endpoints. Their first three
         // multipliers are the signed components of the linear impulse.
-        for (int j = 0; j < HingeBand::rows; j += 5) {
-          const bool left = joints[j].a == body;
-          if (!left && joints[j].b != body) {
-            continue;
+        const int begin = sparse ? ws.sparse.body_offsets[body] : 0;
+        const int end = sparse ? ws.sparse.body_offsets[body + 1] : HingeBand::rows / 5;
+        for (int k = begin; k < end; ++k) {
+          const int endpoint = sparse ? ws.sparse.endpoints[k] : 0;
+          const int j = sparse ? endpoint / 2 : 5 * k;
+          const bool left = sparse ? !(endpoint & 1) : joints[j].a == body;
+          if constexpr (!sparse) {
+            if (!left && joints[j].b != body) {
+              continue;
+            }
           }
-          const auto *p = ws.impulses + world * HingeBand::rows + j;
+          const auto *p = ws.impulses + world * (sparse ? rows : HingeBand::rows) + j;
           const Vector impulse{p[0], p[1], p[2]};
           linear = left ? linear - impulse : linear + impulse;
 #pragma unroll
           for (int k = 0; k < 5; ++k) {
             angular = angular + ws.hinges.load(world, j + k, !left) * p[k];
           }
+        }
+      } else if constexpr (sparse) {
+        for (int k = ws.sparse.body_offsets[body]; k < ws.sparse.body_offsets[body + 1]; ++k) {
+          const int endpoint = ws.sparse.endpoints[k];
+          const auto o = world * rows + endpoint / 2;
+          const auto &row = ws.rows[o];
+          const bool left = !(endpoint & 1);
+          angular = angular + (left ? row.angular_a : row.angular_b) * ws.impulses[o];
+          linear = linear + (left ? row.linear_a : row.linear_b) * ws.impulses[o];
         }
       } else {
         for (int j = 0; j < rows; ++j) {
@@ -619,7 +642,9 @@ static void launch_direct(int rows, std::size_t worlds, JointSolverOptions optio
 void launch_joint_warp(int rows, std::size_t worlds, JointSolverOptions options,
                        JointWorkspace ws, int *failure, cudaStream_t stream,
                        JointSolver attempt) {
-  if (attempt == JointSolver::PCG) {
+  if (attempt == JointSolver::SparseDirect) {
+    launch_sparse(rows, worlds, options, ws, failure, stream);
+  } else if (attempt == JointSolver::PCG) {
     solve_joint_warp<0><<<blocks_for(worlds * 32), 128, 0, stream>>>(
         rows, worlds, options, ws, failure);
   } else if (attempt == JointSolver::MixedDirect) {
@@ -634,7 +659,13 @@ void launch_joint_apply(const BodyProperties *bodies, const JointRow *joints,
                         std::size_t worlds, double dt, JointWorkspace ws,
                         StepFailure *failure, cudaStream_t stream) {
   const auto blocks = blocks_for(count);
-  if (ws.compact_hinges) {
+  if (ws.sparse.columns && ws.revolute_only) {
+    apply_joint_impulses<true, true><<<blocks, 128, 0, stream>>>(
+        bodies, joints, rows, next, count, worlds, dt, ws, failure);
+  } else if (ws.sparse.columns) {
+    apply_joint_impulses<false, true><<<blocks, 128, 0, stream>>>(
+        bodies, joints, rows, next, count, worlds, dt, ws, failure);
+  } else if (ws.compact_hinges) {
     apply_joint_impulses<true><<<blocks, 128, 0, stream>>>(
         bodies, joints, rows, next, count, worlds, dt, ws, failure);
   } else {
@@ -654,7 +685,7 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
       bodies, state, forces, predicted, count, worlds, gravity, dt);
   const auto blocks = blocks_for(worlds * ws.joint_count);
   const double bias = options.baumgarte_factor / dt;
-  if (ws.compact_hinges) {
+  if (ws.hinges.data) {
     assemble_joint_rows<true, true><<<blocks, 128, 0, stream>>>(
         bodies, joints, rows, predicted, count, worlds, bias, ws);
   } else if (ws.revolute_only) {
@@ -670,9 +701,18 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
       return status;
     }
   }
+  if (ws.sparse.columns && ws.revolute_only) {
+    assemble_hinges<true><<<worlds, 256, 0, stream>>>(bodies, joints, ws);
+    return cudaSuccess;
+  }
+  if (ws.sparse.columns) {
+    assemble_sparse<<<blocks_for(worlds * ws.pair_count), 128, 0, stream>>>(
+        bodies, joints, rows, worlds, ws);
+    return cudaSuccess;
+  }
   if (ws.compact_hinges) {
     constexpr int threads = ((HingeBand::entries + 31) / 32) * 32;
-    assemble_hinge_band<<<worlds, threads, 0, stream>>>(bodies, joints, ws);
+    assemble_hinges<false><<<worlds, threads, 0, stream>>>(bodies, joints, ws);
     return cudaSuccess;
   }
   return launch_dense_joint_matrix(bodies, joints, rows, worlds, ws, stream);

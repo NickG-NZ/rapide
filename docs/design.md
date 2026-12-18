@@ -229,31 +229,44 @@ The solver forms `W = J M^-1 J^T`. Diagonal scaling gives `A = S W S`, where
 `S[i] = 1/sqrt(W[i,i])` for positive diagonal entries. The right-hand side is
 `b = -J v_predicted - baumgarte_factor * phi / dt`.
 
-The default solver uses cuSOLVER's batched Jacobi symmetric eigendecomposition
-in double precision. It retains eigenvalues above
+For up to 32 rows, `Auto` selects cuSOLVER's batched Jacobi symmetric
+eigendecomposition in double precision. It retains eigenvalues above
 `rank_threshold * largest_eigenvalue` when computing `p = S A^+ S b`. This
 handles redundant rows without adding compliance.
 
-The warp solvers use one lane per row of `A`. PCG applies conjugate gradients
-to the diagonally scaled system. Direct uses symmetric elimination in model
-order and sets the impulse of each skipped pivot to zero. This can distribute
-impulses differently among redundant rows. For 20 rows, the model's moving
-body connections determine whether elimination can skip blocks outside a
-block tridiagonal pattern of four 5×5 blocks.
+From 33 through 128 rows, `Auto` selects `SparseDirect`. Two scalar
+rows can couple only if they share a moving body. At setup, the host
+uses this graph to choose a minimum-degree elimination order and plan
+the extra entries created during factorization. All worlds reuse that
+plan. Each step recomputes the numerical coefficients from the current
+body poses. One warp per world works through the sparse columns in FP64.
+It stores the factor in shared memory when it fits and uses device
+scratch space for denser graphs. The solver sets impulses for skipped
+pivots to zero and tests the complete physical system in original row
+order. A rejected solve rolls back the batch.
 
-For four revolute joints with the full block tridiagonal pattern, both
-direct modes store just the 135 distinct coefficients of each of `W` and
-`A`. One CUDA thread per row applies each body's inverse inertia to its
-angular Jacobian vector. The thread computes the diagonal scale from
-these products and shares both the products and the scale with the
-block assembling the matrix. The three translation rows use signed
-world axes, so their linear contributions reduce to signed inverse masses
-on matching axes. Only the two angular triples per Jacobian row need
-storage, with adjacent worlds contiguous for each component. The first
-three impulses per hinge give the linear impulse directly. A warp retains
-the physical matrix coefficients for checking the solution. An eigen
-retry recovers the linear axes from row order and rebuilds the dense
-matrix in the same allocation.
+The smaller PCG and direct kernels use one lane per row of `A`. PCG applies
+conjugate gradients to the diagonally scaled system. Direct uses symmetric
+elimination in model order and sets the impulse of each skipped pivot to
+zero. This can distribute impulses differently among redundant rows. For 20
+rows, the model's moving body connections determine whether elimination can
+skip blocks outside a block tridiagonal pattern of four 5×5 blocks.
+
+For four revolute joints with the full block tridiagonal pattern, Direct and
+MixedDirect store just the 135 distinct coefficients of each of `W` and `A`.
+These modes and the all-revolute sparse path share the following assembly
+procedure. One CUDA thread per row applies each body's inverse inertia to
+its angular Jacobian vector. The thread computes the diagonal scale from
+these products and shares both the products and the scale with the block
+assembling the matrix. The three translation rows use signed world axes, so
+their linear contributions reduce to signed inverse masses on matching axes.
+Only the two angular triples per Jacobian row need storage, with adjacent
+worlds contiguous for each component. The first three impulses per hinge
+give the linear impulse directly. The sparse path groups incident hinges by
+body so the impulse update visits only connected joints. The four-hinge
+kernel retains the physical matrix coefficients in the warp for checking the
+solution. An eigen retry recovers the linear axes from row order and
+rebuilds the dense matrix in the same allocation.
 
 MixedDirect uses FP32 factors and a pivot cutoff of
 `max(rank_threshold, 1e-4)`. After the first back substitution it computes
