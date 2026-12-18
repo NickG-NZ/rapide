@@ -14,20 +14,22 @@
 
 ## Overview
 
-**rapide** is a multibody simulator for robots and mechanical systems.
-Model passive and actuated mechanisms with any arrangement of joints, from
-branched chains to closed-loop linkages. Combine motors, dampers and frictional
-contact with energy storage elements such as springs and flywheels.
+**rapide** is a massively parallel multibody simulator for robots and
+mechanical systems. It solves closed-loop linkages, suspensions and drivetrains
+with joints that stay rigid and contact that stays stable, across thousands of
+worlds on a single GPU.
 
 ### Design goal
 
 **Combine the efficiency of articulated-body dynamics with the flexibility
 and constraint accuracy of maximal-coordinate simulation.**
 
-We aim to simulate thousands of worlds in parallel on a GPU while enforcing
-rigid joints without artificial compliance and resolving joint and contact
-impulses accurately. Simulations should remain stable even when bodies of
-very different masses collide.
+GPU simulators that reach this scale usually get their speed by softening
+constraints: joints stretch, closed loops drift, and heavy bodies sink into
+light ones. rapide aims to match that throughput without the compromise. It
+enforces rigid joints without artificial compliance, resolves joint and contact
+impulses accurately, and stays stable when bodies of very different masses
+collide.
 
 ### Features
 
