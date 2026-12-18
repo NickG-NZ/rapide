@@ -12,12 +12,15 @@ enum class ImpulseReconstruction { ThreadPerWorld, WarpPerWorld };
 
 // Direct uses unregularized symmetric elimination. Redundant rows may have
 // different individual impulses from Eigen, with the same net body response.
-enum class JointSolver { Eigen, PCG, Direct };
+// MixedDirect factors in float, then refines once using the double residual.
+// Body states, assembly, the physical acceptance test and integration stay FP64.
+enum class JointSolver { Eigen, PCG, Direct, MixedDirect };
 
 struct JointSolverOptions {
   double baumgarte_factor = .01;
   // Relative eigenvalue cutoff for Eigen. Direct uses an absolute pivot
-  // cutoff on the unit-diagonal scaled system.
+  // cutoff on the unit-diagonal scaled system. MixedDirect floors the FP32
+  // pivot cutoff at 1e-4 to handle rounding in dependent rows.
   double rank_threshold = 1e-10;
   double velocity_tolerance = 1e-8;
   ImpulseReconstruction reconstruction = ImpulseReconstruction::WarpPerWorld;
@@ -25,11 +28,14 @@ struct JointSolverOptions {
   JointSolver solver = JointSolver::Eigen;
   int pcg_max_iterations = 128;
   bool pcg_fallback = true;
+  // Retry a rejected MixedDirect batch with Direct, then a rejected Direct
+  // batch with Eigen. Disabling this rejects the step on the first failure.
   bool direct_fallback = true;
 };
 
 struct JointSolveReport {
-  // PCG does not estimate rank: -1 on a successful PCG solve.
+  // Accepted pivots for direct solves, including the FP32 cutoff for
+  // MixedDirect. PCG does not estimate rank and reports -1 on success.
   int rank = 0;
   int iterations = 0;
   bool used_fallback = false;

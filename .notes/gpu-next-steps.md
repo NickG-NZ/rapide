@@ -9,9 +9,10 @@ public product documentation.
 - The dense joint path currently has a 32-row implementation limit.
 - Eigendecomposition is the default. Optional PCG has physical residual checks,
   explicit unknown rank, and whole-batch eigen fallback.
-- The optional [direct solver](performance.md) uses FP64 symmetric elimination,
-  checks every original row, and can also retry the batch with eigen.
-  It reached 5.87M world-steps/s on the tilted four-bar at 4,096 worlds.
+- The optional [direct solvers](performance.md) check all physical rows
+  in FP64. At 4,096 tilted four-bars, Direct reached 7.31M world-steps/s
+  and MixedDirect reached 10.28M/s using FP32 factors and one correction
+  from the FP64 residual. MixedDirect can retry with Direct, then Eigen.
 - The optional [GPU ADMM timestep](gpu-admm.md) couples joints and contacts,
   including Coulomb friction and Baumgarte stabilization, with 128 total rows.
 - A separate [native Newton narrow-phase prototype](newton-contact-prototype.md)
@@ -23,6 +24,10 @@ public product documentation.
 
 ## Next steps
 
+- Joint assembly takes most of the mixed four-bar step. Try compact
+  connected blocks for assembly and residual checks. Measure retry rates
+  across larger batches with a wider distribution of joint angles and
+  mass ratios, especially near singularities.
 - Follow the [GPU contact research](gpu-contact-research.md) for collision-library
   options, source examples, and the proposed contact implementation sequence.
 - Extend PCG validation to longer trajectories, more mechanisms, and changing

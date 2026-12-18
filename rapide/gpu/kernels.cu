@@ -2,6 +2,7 @@
 #include "rapide/gpu/warp_cg.cuh"
 #include <algorithm>
 #include <cuda_runtime.h>
+#include <type_traits>
 
 namespace rapide::gpu::detail {
 __global__ void copy_pair_poses(const double *state, std::size_t count,
@@ -81,6 +82,7 @@ __global__ void predict_bodies(const BodyProperties *bodies, const double *state
   }
 }
 
+template <bool revolute>
 __global__ void
 assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
                     int rows, const double *predicted, std::size_t count,
@@ -88,15 +90,28 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
   const std::size_t stride = std::size_t(blockDim.x) * gridDim.x;
   for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
        i < worlds * ws.joint_count; i += stride) {
-    const auto world = i % worlds, joint = i / worlds;
-    const int first = ws.offsets[joint], end = ws.offsets[joint + 1];
+    // Group identical hinges by world for nearby writes. For mixed layouts
+    // keep lanes on the same joint so they take the same branches.
+    const auto world = revolute ? i / ws.joint_count : i % worlds;
+    const auto joint = revolute ? i % ws.joint_count : i / worlds;
+    const int first = revolute ? 5 * joint : ws.offsets[joint];
+    const int n = revolute ? 5 : ws.offsets[joint + 1] - first;
     const auto &id = joints[first];
     const auto a = load_state(predicted, count, id.a * worlds + world);
     const auto b = load_state(predicted, count, id.b * worlds + world);
-    const auto g = joint_geometry(id, a, b, joints[end - 1].angular);
-    for (int j = first; j < end; ++j) {
-      const auto k = world * rows + j;
-      const auto row = assemble_row(joints[j], a, b, g);
+    const bool angular = revolute || joints[first + n - 1].angular;
+    const auto g = joint_geometry(id, a, b, angular);
+#pragma unroll
+    for (int j = 0; j < n; ++j) {
+      const auto k = world * rows + first + j;
+      auto descriptor = joints[first + j];
+      if constexpr (revolute) {
+        // Three translation axes followed by the first two rotation axes.
+        descriptor.prismatic = false;
+        descriptor.angular = j >= 3;
+        descriptor.axis = j % 3;
+      }
+      const auto row = assemble_row(descriptor, a, b, g);
       ws.rows[k] = row;
       ws.rhs[k] = -dot(row.angular_a, a.omega) - dot(row.linear_a, a.velocity) -
                   dot(row.angular_b, b.omega) - dot(row.linear_b, b.velocity) -
@@ -261,57 +276,99 @@ __global__ void solve_joint_impulses_warp(const BodyProperties *bodies,
   }
 }
 
-// Symmetric elimination in model order. Each lane owns one row of the
-// scaled Delassus matrix. Its upper triangle survives for back substitution.
-// Zero pivots can be redundant equalities. Set their impulses to zero and
-// check every original equation, including those skipped, before committing.
-template <int capacity>
-__device__ __forceinline__ double direct_impulse(const double *matrix, int rows,
-                                                double rhs, double threshold,
-                                                int &rank, bool &valid) {
+// Apply the original, unscaled equations, including any dependent rows.
+// All 32 lanes participate in the broadcasts even for a partial system.
+__device__ __forceinline__ double
+physical_residual(const double *physical, int rows, double impulse, double rhs) {
+  const int lane = threadIdx.x % 32;
+  double residual = -rhs;
+  for (int j = 0; j < rows; ++j) {
+    const double pj = __shfl_sync(0xffffffffu, impulse, j);
+    if (lane < rows) {
+      residual += physical[lane + j * rows] * pj;
+    }
+  }
+  return residual;
+}
+
+// Each lane owns a row. Keep the upper triangle for back substitution.
+// The FP32 path also saves lower multipliers to solve for a correction.
+template <int capacity, bool banded, class Scalar>
+__device__ __forceinline__ double direct_impulse(
+    const double *matrix, const double *physical, int rows, double rhs,
+    double scale, double threshold, int &rank, bool &valid) {
+  static_assert(!banded || capacity == 20);
+  constexpr bool mixed = std::is_same_v<Scalar, float>;
   constexpr unsigned mask = 0xffffffffu;
   const int lane = threadIdx.x % 32;
-  double row[capacity];
+  Scalar row[capacity];
 #pragma unroll
   for (int j = 0; j < capacity; ++j) {
-    row[j] = lane < rows && j < rows ? matrix[lane + j * rows] : 0.;
+    row[j] = lane < rows && j < rows ? Scalar(matrix[lane + j * rows]) : 0;
   }
-  double inverse = 0;
+  const Scalar cutoff = mixed ? fmax(threshold, 1e-4) : threshold;
+  Scalar value = rhs * scale;
+  Scalar inverse = 0;
   rank = 0;
 #pragma unroll
   for (int k = 0; k < capacity; ++k) {
-    const double column = row[k];
-    const double pivot = __shfl_sync(mask, column, k);
-    const bool keep = pivot > threshold;
-    valid = valid && finite(pivot) && pivot >= -threshold;
+    const Scalar column = row[k];
+    const Scalar pivot = __shfl_sync(mask, column, k);
+    const bool keep = pivot > cutoff;
+    valid = valid && finite(pivot) && pivot >= -cutoff;
     rank += keep;
-    const double reciprocal = keep ? 1. / pivot : 0.;
+    const Scalar reciprocal = keep ? Scalar(1) / pivot : 0;
     if (lane == k) {
       inverse = reciprocal;
     }
-    const double multiplier = lane > k ? column * reciprocal : 0.;
-    rhs -= multiplier * __shfl_sync(mask, rhs, k);
+    const Scalar multiplier = lane > k ? column * reciprocal : 0;
+    value -= multiplier * __shfl_sync(mask, value, k);
+    if constexpr (mixed) {
+      if (lane > k) {
+        row[k] = multiplier;
+      }
+    }
 #pragma unroll
     for (int j = k + 1; j < capacity; ++j) {
-      row[j] -= multiplier * __shfl_sync(mask, column, j);
+      // Eliminating from the end of a block tridiagonal chain preserves
+      // the band. Each pivot touches only its own and the next block.
+      if (!banded || j < 5 * (k / 5 + 2)) {
+        row[j] -= multiplier * __shfl_sync(mask, column, j);
+      }
     }
   }
+  double impulse = 0;
 #pragma unroll
-  for (int k = capacity - 1; k >= 0; --k) {
-    if (lane == k) {
-      rhs *= inverse;
+  for (int pass = 0; pass < (mixed ? 2 : 1); ++pass) {
+    if (pass != 0) {
+      value = -physical_residual(physical, rows, impulse, rhs) * scale;
+#pragma unroll
+      for (int k = 0; k < capacity; ++k) {
+        const Scalar delta = __shfl_sync(mask, value, k);
+        if (lane > k) {
+          value -= row[k] * delta;
+        }
+      }
     }
-    const double x = __shfl_sync(mask, rhs, k);
-    if (lane < k) {
-      rhs -= row[k] * x;
+#pragma unroll
+    for (int k = capacity - 1; k >= 0; --k) {
+      if (lane == k) {
+        value *= inverse;
+      }
+      const Scalar x = __shfl_sync(mask, value, k);
+      if (lane < k) {
+        value -= row[k] * x;
+      }
+    }
+    if (lane < rows) {
+      impulse += double(value) * scale;
     }
   }
-  return rhs;
+  return impulse;
 }
 
-// capacity == 0 selects PCG. Both paths use the original unscaled equation
-// for acceptance and leave the scaled matrix intact for eigen fallback.
-template <int capacity>
+// capacity == 0 selects PCG. All paths preserve the scaled matrix for retry.
+template <int capacity, bool banded = false, class Scalar = double>
 __global__ void solve_joint_warp(int rows, std::size_t worlds,
                                  JointSolverOptions options, JointWorkspace ws,
                                  int *failure) {
@@ -323,40 +380,35 @@ __global__ void solve_joint_warp(int rows, std::size_t worlds,
        w < worlds; w += stride) {
     const auto o = w * rows;
     const auto *a = ws.matrix + o * rows;
+    const auto *physical = ws.physical + o * rows;
     const double scale = lane < rows ? ws.scale[o + lane] : 1;
     const double rhs = lane < rows ? ws.rhs[o + lane] : 0;
     bool valid = finite(scale) && scale > 0 && finite(rhs);
     int iterations = 0, rank = -1;
-    double x;
+    double impulse;
     if constexpr (capacity == 0) {
       const auto cg = warp_cg(a, rows, 1, rows, rhs * scale, scale,
                               .1 * options.velocity_tolerance,
                               options.pcg_max_iterations);
       valid = valid && cg.valid;
       iterations = cg.iterations;
-      x = cg.x;
+      impulse = lane < rows ? cg.x * scale : 0;
     } else {
-      x = direct_impulse<capacity>(a, rows, rhs * scale, options.rank_threshold,
-                                   rank, valid);
+      impulse = direct_impulse<capacity, banded, Scalar>(
+          a, physical, rows, rhs, scale, options.rank_threshold, rank, valid);
     }
-    const double impulse = lane < rows ? x * scale : 0;
     if (lane < rows) {
       ws.impulses[o + lane] = impulse;
     }
     ws.reports[w].impulses[lane] = impulse;
-    double residual = -rhs;
-    for (int j = 0; j < rows; ++j) {
-      const double pj = __shfl_sync(mask, impulse, j);
-      if (lane < rows) {
-        residual += ws.physical[o * rows + lane + j * rows] * pj;
-      }
-    }
+    const double residual = physical_residual(physical, rows, impulse, rhs);
     valid = __all_sync(mask, valid && finite(impulse) && finite(residual));
     const double error = warp_max(fabs(residual));
     if (lane == 0) {
       ws.reports[w].rank = rank;
       ws.reports[w].iterations = iterations;
-      ws.reports[w].used_fallback = false;
+      ws.reports[w].used_fallback = options.solver == JointSolver::MixedDirect &&
+                                    std::is_same_v<Scalar, double>;
       ws.reports[w].stabilization_error = error;
       if (!valid || error > options.velocity_tolerance) {
         atomicExch(failure, 1);
@@ -405,21 +457,38 @@ static unsigned blocks_for(std::size_t count) {
       std::min<std::size_t>((count + 127) / 128, 65535));
 }
 
-void launch_joint_warp(int rows, std::size_t worlds, JointSolverOptions options,
-                       JointWorkspace ws, int *failure, cudaStream_t stream) {
+template <class Scalar>
+static void launch_direct(int rows, std::size_t worlds, JointSolverOptions options,
+                          JointWorkspace ws, int *failure, cudaStream_t stream) {
   const unsigned blocks = blocks_for(worlds * 32);
-  if (options.solver == JointSolver::PCG) {
-    solve_joint_warp<0><<<blocks, 128, 0, stream>>>(rows, worlds, options, ws,
-                                                    failure);
-  } else if (rows <= 16) {
-    solve_joint_warp<16><<<blocks, 128, 0, stream>>>(rows, worlds, options, ws,
-                                                     failure);
+  if (rows <= 16) {
+    solve_joint_warp<16, false, Scalar><<<blocks, 128, 0, stream>>>(
+        rows, worlds, options, ws, failure);
+  } else if (rows == 20 && ws.block_tridiagonal) {
+    solve_joint_warp<20, true, Scalar><<<blocks, 128, 0, stream>>>(
+        20, worlds, options, ws, failure);
+  } else if (rows == 20) {
+    solve_joint_warp<20, false, Scalar><<<blocks, 128, 0, stream>>>(
+        20, worlds, options, ws, failure);
   } else if (rows <= 24) {
-    solve_joint_warp<24><<<blocks, 128, 0, stream>>>(rows, worlds, options, ws,
-                                                     failure);
+    solve_joint_warp<24, false, Scalar><<<blocks, 128, 0, stream>>>(
+        rows, worlds, options, ws, failure);
   } else {
-    solve_joint_warp<32><<<blocks, 128, 0, stream>>>(rows, worlds, options, ws,
-                                                     failure);
+    solve_joint_warp<32, false, Scalar><<<blocks, 128, 0, stream>>>(
+        rows, worlds, options, ws, failure);
+  }
+}
+
+void launch_joint_warp(int rows, std::size_t worlds, JointSolverOptions options,
+                       JointWorkspace ws, int *failure, cudaStream_t stream,
+                       bool retry_double) {
+  if (options.solver == JointSolver::PCG) {
+    solve_joint_warp<0><<<blocks_for(worlds * 32), 128, 0, stream>>>(
+        rows, worlds, options, ws, failure);
+  } else if (options.solver == JointSolver::MixedDirect && !retry_double) {
+    launch_direct<float>(rows, worlds, options, ws, failure, stream);
+  } else {
+    launch_direct<double>(rows, worlds, options, ws, failure, stream);
   }
 }
 
@@ -440,20 +509,27 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
                                 cudaStream_t stream, cudaEvent_t rows_done) {
   predict_bodies<<<blocks_for(count), 128, 0, stream>>>(
       bodies, state, forces, predicted, count, worlds, gravity, dt);
-  assemble_joint_rows<<<blocks_for(worlds * ws.joint_count), 128, 0, stream>>>(
-      bodies, joints, rows, predicted, count, worlds,
-      options.baumgarte_factor / dt, ws);
+  const auto blocks = blocks_for(worlds * ws.joint_count);
+  const double bias = options.baumgarte_factor / dt;
+  if (ws.revolute_only) {
+    assemble_joint_rows<true><<<blocks, 128, 0, stream>>>(
+        bodies, joints, rows, predicted, count, worlds, bias, ws);
+  } else {
+    assemble_joint_rows<false><<<blocks, 128, 0, stream>>>(
+        bodies, joints, rows, predicted, count, worlds, bias, ws);
+  }
   if (rows_done) {
     const auto status = cudaEventRecord(rows_done, stream);
     if (status != cudaSuccess) {
       return status;
     }
   }
-  // cuSOLVER overwrites the input matrix, including structural zeros.
-  const auto clear = cudaMemsetAsync(ws.matrix, 0,
-                                     worlds * rows * rows * sizeof(double), stream);
-  if (clear != cudaSuccess) {
-    return clear;
+  if (ws.clear_matrix) {
+    const auto clear = cudaMemsetAsync(
+        ws.matrix, 0, worlds * rows * rows * sizeof(double), stream);
+    if (clear != cudaSuccess) {
+      return clear;
+    }
   }
   assemble_joint_matrix<<<blocks_for(worlds * ws.pair_count), 128, 0, stream>>>(
       bodies, joints, rows, worlds, ws);

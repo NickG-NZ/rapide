@@ -1,0 +1,6 @@
+band32 rejected CUDA integration or joint solve failed; batch step was not committed
+refined32 rejected CUDA integration or joint solve failed; batch step was not committed
+fused32_refine rejected CUDA integration or joint solve failed; batch step was not committed
+fused32_refine rejected CUDA integration or joint solve failed; batch step was not committed
+refined32 rejected CUDA integration or joint solve failed; batch step was not committed
+band32 rejected CUDA integration or joint solve failed; batch step was not committed

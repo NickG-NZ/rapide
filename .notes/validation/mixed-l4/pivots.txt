@@ -1,0 +1,10 @@
+failure: style 0 refined 0 world 481 rank 17 minpivot -2.81203e-07 valid 1 residual 1.43591e-07
+failure: style 0 refined 0 world 312 rank 17 minpivot -2.71615e-06 valid 1 residual 1.74253e-07
+failure: style 0 refined 0 world 601 rank 17 minpivot -4.03529e-06 valid 1 residual 1.83313e-07
+failure: style 0 refined 0 world 492 rank 17 minpivot -9.1156e-06 valid 1 residual 4.28795e-07
+failure: style 0 refined 1 world 482 rank 17 minpivot -2.13812e-05 valid 0 residual 9.39584e-11
+failure: style 0 refined 1 world 614 rank 17 minpivot -1.71093e-05 valid 0 residual 7.55619e-11
+failure: style 0 refined 1 world 374 rank 17 minpivot -2.34823e-05 valid 0 residual 1.72338e-10
+failure: style 0 refined 1 world 122 rank 17 minpivot -1.09889e-05 valid 0 residual 2.11032e-11
+band32 rejected CUDA integration or joint solve failed; batch step was not committed
+refined32 rejected CUDA integration or joint solve failed; batch step was not committed

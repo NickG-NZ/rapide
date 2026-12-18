@@ -120,7 +120,8 @@ struct BatchSimulator::Impl {
     }
     if ((options.solver != JointSolver::Eigen &&
          options.solver != JointSolver::PCG &&
-         options.solver != JointSolver::Direct) ||
+         options.solver != JointSolver::Direct &&
+         options.solver != JointSolver::MixedDirect) ||
         options.pcg_max_iterations < 1 || options.pcg_max_iterations > 10000) {
       throw std::invalid_argument(
           "Invalid CUDA joint solver selection or PCG limit");
@@ -133,10 +134,15 @@ struct BatchSimulator::Impl {
     const auto packed_model = detail::pack_model(model);
     // At least three rows per joint. The plan is shared by all worlds.
     for (const auto &joint : model.joints) {
+      ws.revolute_only &= joint.type == JointType::Revolute;
       const int end = ws.offsets[ws.joint_count] +
                       maximal::JointConstraints(joint.type).rows();
       ws.offsets[++ws.joint_count] = end;
     }
+    // The 20-row specialization groups consecutive rows into four blocks
+    // of five. Verify the sparsity of the actual model, including any hub
+    // or moving base that might couple non-neighboring blocks.
+    ws.block_tridiagonal = rows == 20;
     std::vector<int> pairs;
     for (int i = 0; i < rows; ++i) {
       const auto &x = packed_joints[i];
@@ -147,6 +153,9 @@ struct BatchSimulator::Impl {
         };
         if (i == j || shared(x.a) || shared(x.b)) {
           pairs.push_back(i + rows * j);
+          if (i / 5 > j / 5 + 1) {
+            ws.block_tridiagonal = false;
+          }
         }
       }
     }
@@ -544,26 +553,39 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
           "Record joint row timing");
     p.mark(2);
     check(cudaGetLastError(), "Assemble batched joint systems");
+    p.ws.clear_matrix = false;
     bool eigen = p.options.solver == JointSolver::Eigen;
-    if (!eigen) {
+    const bool fallback = p.options.solver == JointSolver::PCG
+                              ? p.options.pcg_fallback
+                              : p.options.direct_fallback;
+    bool retry_double = false;
+    while (!eigen) {
       detail::launch_joint_warp(p.rows, p.worlds, p.options, p.ws, p.failure,
-                                p.stream);
+                                p.stream, retry_double);
       check(cudaGetLastError(), "Launch warp joint solver");
-      if (p.options.solver == JointSolver::PCG ? p.options.pcg_fallback
-                                                : p.options.direct_fallback) {
-        int failed = 0;
-        check(cudaMemcpyAsync(&failed, p.failure, sizeof(int),
-                              cudaMemcpyDeviceToHost, p.stream),
-              "Read warp solver status");
-        check(cudaStreamSynchronize(p.stream), "Check warp solver status");
-        eigen = failed != 0;
-        if (eigen) {
-          check(cudaMemsetAsync(p.failure, 0, sizeof(int), p.stream),
-                "Clear warp solver status for fallback");
-        }
+      if (!fallback) {
+        break; // The final status read still gates the batch commit.
+      }
+      int failed = 0;
+      check(cudaMemcpyAsync(&failed, p.failure, sizeof(int),
+                            cudaMemcpyDeviceToHost, p.stream),
+            "Read warp solver status");
+      check(cudaStreamSynchronize(p.stream), "Check warp solver status");
+      if (!failed) {
+        break;
+      }
+      check(cudaMemsetAsync(p.failure, 0, sizeof(int), p.stream),
+            "Clear warp solver status for fallback");
+      if (p.options.solver == JointSolver::MixedDirect && !retry_double) {
+        retry_double = true;
+      } else {
+        eigen = true;
       }
     }
     if (eigen) {
+      // cuSOLVER replaces even structural zeros with eigenvectors. Restore
+      // them on the next assembly, including after a rolled-back step.
+      p.ws.clear_matrix = true;
       check(cusolverDnDsyevjBatched(
                 p.solver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER,
                 p.rows, p.ws.matrix, p.rows, p.ws.eigenvalues, p.solver_work,

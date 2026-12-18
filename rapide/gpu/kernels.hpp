@@ -11,6 +11,9 @@ struct JointWorkspace {
   int joint_count = 0;
   int offsets[max_joint_rows / 3 + 1] = {};
   int pair_count = 0;
+  bool revolute_only = true;
+  bool block_tridiagonal = false;
+  bool clear_matrix = true;
   int *pairs = nullptr;
   RowValues *rows = nullptr;
   double *physical = nullptr;
@@ -36,7 +39,8 @@ launch_joint_solution(const BodyProperties *bodies, const JointRow *joints,
                       cudaStream_t stream, cudaEvent_t impulses_done = nullptr);
 
 void launch_joint_warp(int rows, std::size_t worlds, JointSolverOptions options,
-                       JointWorkspace workspace, int *failure, cudaStream_t stream);
+                       JointWorkspace workspace, int *failure, cudaStream_t stream,
+                       bool retry_double);
 void launch_joint_apply(const BodyProperties *bodies, const JointRow *joints,
                         int rows, double *next, std::size_t count,
                         std::size_t worlds, double dt, JointWorkspace workspace,

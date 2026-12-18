@@ -212,10 +212,10 @@ for equations, diagnostics, defaults, and usage examples.
 
 ## GPU backend
 
-`rapide/gpu/` steps many independent worlds of one model in parallel; the
+`rapide/gpu/` steps many independent worlds of one model in parallel. The
 [batched GPU API](development.md#batched-gpu-api) covers usage. Each world's
-joint and contact solve runs on the device, and only a scalar failure flag is
-read back per step.
+joint and contact solve runs on the device. A scalar failure flag gates
+retries and the final batch commit.
 
 ### Joint solve
 
@@ -224,12 +224,25 @@ GPU, then forms `W = J M^-1 J^T`. Diagonal scaling gives `A = S W S`, where
 `S[i] = 1/sqrt(W[i,i])` for positive diagonal entries. The right-hand side is
 `b = -J v_predicted - baumgarte_factor * phi / dt`.
 
-The solver uses cuSOLVER's batched Jacobi symmetric eigendecomposition in double
-precision. Eigenvalues above `rank_threshold * largest_eigenvalue` are retained;
-the remaining modes are dropped when computing `p = S A^+ S b`. This handles
-redundant rows without adding compliance. Every solve must satisfy the original unscaled equation
-`max(abs(W p - b)) <= velocity_tolerance`, including discarded modes. A failed
-eigendecomposition or incompatible equality rejects the whole batch step.
+The default solver uses cuSOLVER's batched Jacobi symmetric eigendecomposition
+in double precision. It retains eigenvalues above
+`rank_threshold * largest_eigenvalue` when computing `p = S A^+ S b`. This
+handles redundant rows without adding compliance.
+
+The warp solvers use one lane per row of `A`. PCG applies conjugate gradients
+to the diagonally scaled system. Direct uses symmetric elimination in model
+order and sets the impulse of each skipped pivot to zero. This can distribute
+impulses differently among redundant rows. For 20 rows, the model's moving
+body connections determine whether elimination can skip blocks outside a
+block tridiagonal pattern of four 5×5 blocks.
+
+MixedDirect uses FP32 factors and a pivot cutoff of
+`max(rank_threshold, 1e-4)`. After the first back substitution it computes
+`r = b - W p` in FP64, reuses the factors to solve `A x = S r` in FP32 and
+accumulates `p += S x` in FP64. Every solver must satisfy the original
+unscaled equation `max(abs(W p - b)) <= velocity_tolerance`, including
+discarded rows. If the selected solver and any enabled retries fail, the
+whole batch keeps its previous state.
 
 Corrected velocities `v_predicted + M^-1 J^T p` drive semi-implicit integration
 and angular-velocity transport. Baumgarte stabilization corrects position drift

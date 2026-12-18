@@ -121,13 +121,14 @@ auto final_states = batch.states(); // Explicit device-to-host transfer.
 All worlds share one immutable model; poses, velocities and applied loads are
 independent. Forces persist until `set_forces` replaces them. `set_states`
 replaces the whole batch (validated, not projected) without resetting time or
-forces. The backend uses double precision and the same semi-implicit
-integration and angular-velocity transport as the maximal CPU backend.
+forces. State, joint assembly and integration use double precision. The
+semi-implicit integration and angular-velocity transport match the maximal
+CPU backend.
 
 Body properties and field-major state/force arrays stay on the device, with
 worlds contiguous within each field so adjacent threads read adjacent values.
-A step writes candidate states to a second buffer and reads back one failure
-flag: if any world produces a nonfinite state or fails its solve, every world
+A step writes candidate states to a second buffer and checks a failure flag.
+If any world produces a nonfinite state or exhausts solve retries, every world
 keeps its previous state, time and solve report. An optional constructor device
 index selects the GPU; operations restore the caller's active device.
 
@@ -135,6 +136,7 @@ index selects the GPU; operations restore the caller's active device.
 
 ```cpp
 rapide::gpu::JointSolverOptions options;
+options.solver = rapide::gpu::JointSolver::MixedDirect;
 options.baumgarte_factor = .2;
 options.rank_threshold = 1e-10;
 options.velocity_tolerance = 1e-8;
@@ -143,11 +145,30 @@ batch.step(.001);
 auto reports = batch.joint_reports(); // Explicit download, one per world.
 ```
 
-Reports include rank, impulses and the biased velocity residual.
-`JointSolverOptions::reconstruction` selects thread- or warp-per-world impulse
-reconstruction (warp by default), and `JointSolverOptions::profile` enables
-per-stage CUDA-event timings through `timings()`. The
-[GPU backend design](design.md#gpu-backend) derives the solve.
+The joint-only `step` supports four solver choices. All check every original
+constraint against `velocity_tolerance` in double precision.
+
+| `JointSolver` | Method | Default retry on failure |
+| --- | --- | --- |
+| `Eigen` (default) | FP64 symmetric eigendecomposition | None |
+| `Direct` | FP64 symmetric elimination | Eigen |
+| `MixedDirect` | FP32 elimination and one correction using the FP64 residual | Direct, then Eigen |
+| `PCG` | Preconditioned conjugate gradient | Eigen |
+
+A retry covers the whole batch. Set `direct_fallback = false` for either
+direct mode or `pcg_fallback = false` for PCG to reject a failed step
+immediately. Reports include `used_fallback`, impulses and the biased
+velocity residual. Direct modes report the number of retained pivots.
+`MixedDirect` uses a scaled pivot cutoff of at least `1e-4`, so weakly
+constrained directions can change the reported rank even on an accepted
+step. Prefer FP64 when resolving these directions matters. PCG reports
+rank `-1` on success.
+
+`JointSolverOptions::reconstruction` selects thread- or warp-per-world
+impulse reconstruction for Eigen (warp by default).
+`JointSolverOptions::profile` enables per-stage CUDA-event timings through
+`timings()`. The [GPU backend design](design.md#gpu-backend) derives the
+solve.
 
 ### Contacts
 
@@ -230,21 +251,26 @@ uv run --locked --group modal modal run tools/modal_cuda.py --benchmark --output
 uv run --locked --group modal modal run tools/modal_cuda.py --benchmark --gpu A100 --output-dir build/modal-benchmark-a100
 ```
 
-The benchmark steps spatial four-bars (20 rows, rank 17) in double precision
-with a 1 ms timestep, sweeping 1, 16, 128, 1,024 and 4,096 worlds against the
-CPU maximal backend with one and two workers. Each mode warms up for 10 steps
-and then runs three 50-step trials from the same initial states; every trial
-must match the CPU trajectories within `1e-8`.
+The benchmark steps spatial four-bars (20 rows, rank 17) at 1 ms, sweeping
+1, 16, 128, 1,024 and 4,096 worlds against the CPU maximal backend with one
+and two workers. It compares the FP64 solvers with `MixedDirect`. Modes
+ending in `_strict` disable retries. Each mode warms up for 10 steps and
+then runs three 50-step trials from the same initial states. Every final
+body state must match the CPU result within `1e-8`. A separate reference
+with one degree of freedom checks crank angle and loop closure.
 
-`benchmark.csv` reports the median, minimum and maximum trial times:
-`wall_ms` for the stepping calls, `transfer_ms` for one full upload and
-download, `roundtrip_ms` for the whole trial, and, from a separate profiled
-pass, mean per-step stage times for row assembly, matrix assembly,
-decomposition, reconstruction and body updates. Modal also downloads
+In `benchmark.csv`, `stepping_world_steps_per_second` uses the median
+`wall_ms` for the stepping calls. The original `world_steps_per_second`
+uses `roundtrip_ms`, including one upload of states and forces and one
+final state download. `transfer_ms` measures those transfers. A separate
+profiled pass gives mean per-step times for row assembly, matrix assembly,
+the solve, reconstruction and body updates. For direct modes,
+`decomposition_ms` includes factorization, back substitution, any refinement,
+the residual check and enabled retry decisions. Modal also downloads
 `gpu.txt` and `cpu.txt` with the hardware used.
 
-Recorded measurements are in
-[the benchmark results](../.notes/benchmarks/gpu-joints.md).
+See the [joint solver measurements](../.notes/performance.md) and the
+[original reconstruction comparison](../.notes/benchmarks/gpu-joints.md).
 
 ## Python tooling
 

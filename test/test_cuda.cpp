@@ -7,6 +7,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <iostream>
 #include <limits>
+#include <string>
 
 using namespace rapide;
 
@@ -118,7 +119,8 @@ TEST_CASE("CUDA batched four-bars match CPU Baumgarte with redundant rows") {
   config.baumgarte_factor = .2;
   config.reconstruction = GENERATE(gpu::ImpulseReconstruction::ThreadPerWorld,
                                    gpu::ImpulseReconstruction::WarpPerWorld);
-  config.solver = GENERATE(gpu::JointSolver::Eigen, gpu::JointSolver::Direct);
+  config.solver = GENERATE(gpu::JointSolver::Eigen, gpu::JointSolver::Direct,
+                           gpu::JointSolver::MixedDirect);
   config.direct_fallback = false;
   gpu::BatchSimulator batch(model, worlds, 0, config);
   SolverOptions options;
@@ -266,7 +268,7 @@ TEST_CASE(
   config.reconstruction = GENERATE(gpu::ImpulseReconstruction::ThreadPerWorld,
                                    gpu::ImpulseReconstruction::WarpPerWorld);
   config.solver = GENERATE(gpu::JointSolver::Eigen, gpu::JointSolver::PCG,
-                           gpu::JointSolver::Direct);
+                           gpu::JointSolver::Direct, gpu::JointSolver::MixedDirect);
   config.direct_fallback = false;
   config.pcg_fallback = false;
   gpu::BatchSimulator batch(model, 2, 0, config);
@@ -345,8 +347,9 @@ TEST_CASE("CUDA warp solvers agree with eigen solves across redundant and "
     gpu::JointSolverOptions config;
     config.baumgarte_factor = .2;
     gpu::BatchSimulator reference(model, 33, 0, config);
-    config.solver = GENERATE(gpu::JointSolver::PCG, gpu::JointSolver::Direct);
-    config.direct_fallback = false;
+    config.solver = GENERATE(gpu::JointSolver::PCG, gpu::JointSolver::Direct,
+                             gpu::JointSolver::MixedDirect);
+    config.direct_fallback = config.solver == gpu::JointSolver::MixedDirect;
     config.pcg_fallback = false;
     gpu::BatchSimulator warp(model, 33, 0, config);
     std::vector<Forces> forces(33, zero_forces(model));
@@ -373,7 +376,9 @@ TEST_CASE("CUDA warp solvers agree with eigen solves across redundant and "
       }
       const auto &report = reports[w];
       REQUIRE(report.rank == (config.solver == gpu::JointSolver::PCG ? -1 : 17));
-      REQUIRE_FALSE(report.used_fallback);
+      if (!config.direct_fallback || angle == .7) {
+        REQUIRE_FALSE(report.used_fallback);
+      }
       REQUIRE(report.stabilization_error <= config.velocity_tolerance);
     }
   }
@@ -389,6 +394,11 @@ TEST_CASE("CUDA PCG iteration exhaustion falls back or rolls back explicitly") {
   std::vector<Forces> forces(3, zero_forces(model));
   forces[2][mechanism.crank].torque = {.1, .3, .7};
   fallback.set_forces(forces);
+  REQUIRE_NOTHROW(fallback.step(.001));
+  REQUIRE(fallback.joint_reports()[2].used_fallback);
+  REQUIRE(fallback.joint_reports()[2].rank == 17);
+  // Eigen overwrites the structural zeros. The next assembly must restore
+  // them before either PCG or another eigen solve reads the matrix.
   REQUIRE_NOTHROW(fallback.step(.001));
   REQUIRE(fallback.joint_reports()[2].used_fallback);
   REQUIRE(fallback.joint_reports()[2].rank == 17);
@@ -413,7 +423,8 @@ TEST_CASE("CUDA warp solvers reject inconsistent redundant equalities "
   const auto model = builder.build();
   for (bool fallback : {false, true}) {
     gpu::JointSolverOptions options;
-    options.solver = GENERATE(gpu::JointSolver::PCG, gpu::JointSolver::Direct);
+    options.solver = GENERATE(gpu::JointSolver::PCG, gpu::JointSolver::Direct,
+                              gpu::JointSolver::MixedDirect);
     options.direct_fallback = fallback;
     options.pcg_fallback = fallback;
     gpu::BatchSimulator batch(model, 2, 0, options);
@@ -434,7 +445,8 @@ TEST_CASE("CUDA warp solvers handle zero RHS and every joint row layout") {
     const auto model = builder.build();
     gpu::JointSolverOptions config;
     gpu::BatchSimulator eigen(model, 3, 0, config);
-    config.solver = GENERATE(gpu::JointSolver::PCG, gpu::JointSolver::Direct);
+    config.solver = GENERATE(gpu::JointSolver::PCG, gpu::JointSolver::Direct,
+                             gpu::JointSolver::MixedDirect);
     config.direct_fallback = false;
     config.pcg_fallback = false;
     gpu::BatchSimulator warp(model, 3, 0, config);
@@ -482,5 +494,73 @@ TEST_CASE("CUDA direct impulses satisfy every dependent row without compliance")
     REQUIRE(r.iterations == 0);
     REQUIRE(r.stabilization_error < 1e-13);
     REQUIRE(std::abs(r.impulses[2] + r.impulses[8] - 2 * 9.81 * .01) < 1e-13);
+  }
+}
+
+TEST_CASE("CUDA direct dispatch preserves distant couplings in 20-row systems") {
+  // All four hinges share the moving hub. They have the same row count as a
+  // four-bar, but eliminating a row can update every later block.
+  ModelBuilder builder;
+  const auto hub = builder.add_body("hub", 2, Mat3::Identity());
+  for (int i = 0; i < 4; ++i) {
+    const auto link =
+        builder.add_body("link" + std::to_string(i), 1, Mat3::Identity());
+    builder.add_joint(JointType::Revolute, hub, link);
+  }
+  const auto model = builder.build();
+  gpu::JointSolverOptions options;
+  options.solver = GENERATE(gpu::JointSolver::Direct,
+                            gpu::JointSolver::MixedDirect);
+  options.direct_fallback = false;
+  gpu::BatchSimulator batch(model, 33, 0, options);
+  std::vector<Forces> loads(33, zero_forces(model));
+  for (int i = 0; i < 33; ++i) {
+    loads[i].back().force = {1. + i, 0, 0};
+  }
+  batch.set_forces(loads);
+  batch.step(.001, Vec3::Zero());
+  const auto states = batch.states();
+  const auto reports = batch.joint_reports();
+  for (int i = 0; i < 33; ++i) {
+    REQUIRE(reports[i].rank == 20);
+    REQUIRE(reports[i].stabilization_error <= options.velocity_tolerance);
+    const Vec3 expected{.001 * (1. + i) / 6, 0, 0};
+    for (std::size_t b = 1; b < model.bodies.size(); ++b) {
+      REQUIRE((states[i].bodies[b].velocity - expected).norm() < 1e-12);
+    }
+  }
+}
+
+TEST_CASE("CUDA mixed direct retries dropped independent pivots in double") {
+  ModelBuilder builder;
+  const auto body = builder.add_body("body", 1, Mat3::Identity());
+  builder.add_joint(JointType::Ball, 0, body);
+  // The two anchors constrain two rotations with scaled pivots near 2.5e-5.
+  const Pose offset{{.005, 0, 0}};
+  builder.add_joint(JointType::Ball, 0, body, offset, offset);
+  const auto model = builder.build();
+  gpu::JointSolverOptions options;
+  options.solver = gpu::JointSolver::MixedDirect;
+  options.direct_fallback = GENERATE(true, false);
+  gpu::BatchSimulator batch(model, 3, 0, options);
+  batch.step(.01, Vec3::Zero());
+  const auto before = batch.joint_reports();
+  REQUIRE_FALSE(before[2].used_fallback);
+  std::vector<Forces> loads(3, zero_forces(model));
+  loads[2][body].torque = {0, 1, 0};
+  batch.set_forces(loads);
+  if (options.direct_fallback) {
+    batch.step(.01, Vec3::Zero());
+    for (const auto &r : batch.joint_reports()) {
+      REQUIRE(r.used_fallback);
+      REQUIRE(r.rank == 5);
+      REQUIRE(r.stabilization_error <= options.velocity_tolerance);
+    }
+    REQUIRE(batch.states()[2].bodies[body].omega.norm() < 1e-10);
+  } else {
+    REQUIRE_THROWS_AS(batch.step(.01, Vec3::Zero()), std::runtime_error);
+    REQUIRE(batch.time() == .01);
+    REQUIRE(batch.joint_reports()[2].rank == before[2].rank);
+    REQUIRE(batch.states()[2].bodies[body].omega.norm() == 0);
   }
 }

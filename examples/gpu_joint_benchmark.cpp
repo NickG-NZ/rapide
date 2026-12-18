@@ -91,7 +91,8 @@ int main() try {
   std::cout
       << "worlds,mode,steps,trials,wall_ms,min_wall_ms,max_wall_ms,transfer_ms,"
          "roundtrip_ms,world_steps_per_second,rows_ms,matrix_ms,decomposition_"
-         "ms,reconstruction_ms,integration_ms,max_state_error\n";
+         "ms,reconstruction_ms,integration_ms,max_state_error,"
+         "stepping_world_steps_per_second\n";
   for (int worlds : {1, 16, 128, 1024, 4096}) {
     std::vector<State> initial;
     std::vector<Forces> forces(worlds, zero_forces(model));
@@ -150,20 +151,32 @@ int main() try {
                 << *std::min_element(wall.begin(), wall.end()) << ','
                 << *std::max_element(wall.begin(), wall.end()) << ",0,"
                 << median(wall) << ',' << worlds * steps * 1000. / median(wall)
-                << ",0,0,0,0,0," << difference << std::endl;
+                << ",0,0,0,0,0," << difference << ','
+                << worlds * steps * 1000. / median(wall) << std::endl;
     }
-    for (int variant : {0, 1, 2, 3, 4}) {
+    using Solver = gpu::JointSolver;
+    using Reconstruction = gpu::ImpulseReconstruction;
+    struct Mode {
+      const char *name;
+      Solver solver;
+      bool fallback = true;
+      Reconstruction reconstruction = Reconstruction::WarpPerWorld;
+    };
+    constexpr Mode modes[] = {
+        {"gpu_thread", Solver::Eigen, true, Reconstruction::ThreadPerWorld},
+        {"gpu_warp", Solver::Eigen},
+        {"gpu_pcg", Solver::PCG},
+        {"gpu_pcg_strict", Solver::PCG, false},
+        {"gpu_direct", Solver::Direct},
+        {"gpu_mixed", Solver::MixedDirect},
+        {"gpu_mixed_strict", Solver::MixedDirect, false},
+    };
+    for (const auto &mode : modes) {
       gpu::JointSolverOptions config;
       config.baumgarte_factor = .2;
-      config.reconstruction = variant == 0
-                                  ? gpu::ImpulseReconstruction::ThreadPerWorld
-                                  : gpu::ImpulseReconstruction::WarpPerWorld;
-      config.solver =
-          variant >= 2 ? gpu::JointSolver::PCG : gpu::JointSolver::Eigen;
-      config.pcg_fallback = variant != 3;
-      if (variant == 4) {
-        config.solver = gpu::JointSolver::Direct;
-      }
+      config.reconstruction = mode.reconstruction;
+      config.solver = mode.solver;
+      config.pcg_fallback = config.direct_fallback = mode.fallback;
       gpu::BatchSimulator batch(model, worlds, 0, config);
       batch.set_states(initial);
       batch.set_forces(forces);
@@ -214,18 +227,13 @@ int main() try {
       for (const auto &r : reports) {
         if ((r.rank != 17 && !(config.solver == gpu::JointSolver::PCG &&
                                 r.rank == -1)) ||
-            (variant == 4 && r.used_fallback) ||
+            (mode.solver != Solver::PCG && r.used_fallback) ||
             r.stabilization_error > config.velocity_tolerance) {
           throw std::runtime_error("Benchmark joint diagnostics failed");
         }
       }
-      std::cout << worlds << ','
-                << (variant == 0   ? "gpu_thread"
-                    : variant == 1 ? "gpu_warp"
-                    : variant == 2 ? "gpu_pcg"
-                    : variant == 3 ? "gpu_pcg_strict"
-                                   : "gpu_direct")
-                << ',' << steps << ',' << trials << ',' << median(wall) << ','
+      std::cout << worlds << ',' << mode.name << ',' << steps << ',' << trials
+                << ',' << median(wall) << ','
                 << *std::min_element(wall.begin(), wall.end()) << ','
                 << *std::max_element(wall.begin(), wall.end()) << ','
                 << median(transfers) << ',' << median(total) << ','
@@ -233,7 +241,8 @@ int main() try {
       for (auto value : stage) {
         std::cout << ',' << value / steps;
       }
-      std::cout << ',' << difference << std::endl;
+      std::cout << ',' << difference << ','
+                << worlds * steps * 1000. / median(wall) << std::endl;
     }
   }
 } catch (const std::exception &e) {

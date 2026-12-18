@@ -1,6 +1,109 @@
 # Maximal-coordinate GPU performance
 
-## Rigid joint results on 2026-12-18
+## Guarded direct solves and mixed precision on 2026-12-18
+
+At 4,096 tilted four-bars on an NVIDIA L4, **MixedDirect reached
+10.28M world-steps/s** with retries enabled. That is 1.75×
+the earlier FP64 direct baseline and 1.41× the new FP64 direct mode.
+Steel 0.4.0 was 2.35× faster on this joint-only workload. The default
+remains Eigen. Select `gpu::JointSolver::MixedDirect` in
+[`JointSolverOptions`](../docs/development.md#joint-solver-options)
+to use the mixed path.
+
+| Tilted four-bar, 1 ms timestep | Batch ms/step | World-steps/s | Steel / Rapide | Max final state error vs CPU |
+| --- | ---: | ---: | ---: | ---: |
+| [Earlier FP64 direct](validation/direct-l4/benchmark.csv) | 0.697 | 5,872,920 | 4.12× | 2.62e-13 |
+| FP64 direct | 0.560 | 7,312,079 | 3.31× | 2.62e-13 |
+| Mixed direct | 0.398 | 10,284,073 | 2.35× | 2.13e-10 |
+| Mixed direct, retries disabled | 0.382 | 10,730,106 | 2.26× | 2.13e-10 |
+| [Steel 0.4.0, direct loop](validation/steel-l4/steel/four-bar.csv) | 0.169 | 24,199,802 | 1× | — |
+
+[Rapide measurements](validation/mixed-l4/benchmark.csv) use the median
+of three 50-step runs after 10 warmup steps. Each step synchronizes.
+`stepping_world_steps_per_second` excludes transfers. Including a state
+and force upload and a final state download, mixed throughput was
+8.44M/s. The three new modes ran on [one L4](validation/mixed-l4/gpu.txt).
+The baseline and Steel used separate L4 instances. Steel used FP32, three
+tree hinges, one closure and CUDA graph replay. Both engines passed the
+same final closure and crank-angle checks. This comparison covers one
+mechanism and excludes contacts. See the [benchmark protocol](benchmarks/steel.md)
+for how it differs from Skild's published metrics.
+
+### Where the time goes
+
+| CUDA interval per batch step | FP64 direct, ms | Mixed direct, ms | Mixed share |
+| --- | ---: | ---: | ---: |
+| Predict bodies, assemble rows, RHS and scales | 0.1205 | 0.1204 | 30.7% |
+| Assemble the constraint matrix | 0.1347 | 0.1346 | 34.3% |
+| Factor, solve, refine if mixed, check residual and decide retry | 0.2441 | 0.0859 | 21.9% |
+| Unused eigen reconstruction interval | 0.0021 | 0.0021 | 0.5% |
+| Apply impulses and integrate | 0.0499 | 0.0495 | 12.6% |
+
+Assembly accounts for **65.0%** of profiled mixed time. The matrix is
+the largest single interval. Row and matrix assembly alone take 0.255 ms
+against Steel's entire 0.169 ms step. These stages come from a separate
+instrumented pass and can include host launch gaps. Next test packing
+only connected 5×5 blocks through assembly and residual evaluation. Compare
+the full synchronized step with both CPU and closure checks enabled.
+
+### Accuracy and retries
+
+Body poses and twists stay independent. The new direct schedule checks
+which rows share moving bodies before skipping off-band updates. A 20-row
+hub with four attached links still uses dense elimination. All-revolute
+models can unroll the five rows per hinge independently of this choice.
+
+MixedDirect factors and solves in FP32, then solves once more with the
+same factors for the correction from the FP64 residual. Assembly, state,
+impulse accumulation, integration and the final check on **every** unscaled
+equation stay FP64. No compliance is added. The FP32 scaled pivot cutoff
+has a 1e-4 floor. A weak independent direction can be omitted when its
+residual is already within tolerance, so rank and individual impulses
+can differ from FP64. A failed check retries the batch with FP64 direct,
+then Eigen. An exhausted retry chain or failed strict step rolls back.
+
+The [CUDA suite](validation/mixed-l4/cuda.txt) covered 300 steps with 129
+four-bars and retries disabled, a 20-row moving hub, a weak-pivot case
+that required a full-batch FP64 retry, and rollback for incompatible rows.
+A separate 50-step test compared against Eigen down to a 1e-4 rad starting
+angle with retries enabled for mixed precision. The benchmark verified
+rank 17 and no final-step retry on the direct paths. The strict mixed
+run completed every step with retries disabled. The [packing tests](validation/mixed-l4/packing.txt)
+and all 22 local CTest suites passed.
+
+### Which changes helped
+
+Each experiment ran on an L4 with retries disabled. Timings below are
+for complete 4,096-world steps, excluding transfers. For each paired
+comparison, we averaged the two median wall times from the forward and
+reverse orders on the same GPU. Each median covers three 50-step trials.
+The [pivot experiment](validation/mixed-l4/pivots.csv) ran the successful
+mixed mode once for three trials. The scratch benchmarks reused the 129
+distinct CPU references across the repeated starts and loads.
+
+| Experiment | Control, ms | Candidate, ms | Decision |
+| --- | ---: | ---: | --- |
+| [20 rows and block elimination](validation/mixed-l4/fusion.csv) vs 24-row FP64 kernel | 0.677 | 0.564 | Use the guarded 20-row schedule |
+| Fuse FP64 matrix assembly and elimination | 0.564 | 0.581 | Keep separate kernels |
+| [Mixed with one correction](validation/mixed-l4/storage.csv) vs banded FP64 | 0.578 | 0.402 | Offer mixed precision explicitly |
+| Fuse matrix assembly with mixed solve | 0.402 | 0.425 | Keep separate kernels |
+| Keep only the unscaled matrix, rescale during mixed solve | 0.402 | 0.411 | Keep both matrices |
+| Preserve structural zeros between mixed steps | 0.402 | 0.390 | Clear initially and after any eigen attempt |
+| [Unroll hinge rows and group by world](validation/mixed-l4/hinges.csv) | 0.393 | 0.382 | Apply to all-revolute batches |
+| Add a warp per 5×5 matrix block to that hinge kernel | 0.382 | 0.377 | Leave experimental for a roughly 1% gain |
+
+Unrefined FP32 [failed the velocity check](validation/mixed-l4/fusion.txt).
+A [sample of rejected worlds](validation/mixed-l4/pivots.txt) shows a
+4.29e-7 residual. After one correction, sampled residuals were below
+1.73e-10, but rounding on redundant rows produced scaled pivots as
+negative as −2.35e-5. Raising the FP32 pivot cutoff from 1e-5 to 1e-4
+allowed all 50 steps to pass at 10.16M/s. The final physical tolerance
+stayed at 1e-8. The [first production run](validation/mixed-l4/before-hinges-benchmark.csv)
+without the hinge assembly change reached 9.90M/s with retries enabled.
+The scratch CSV throughput fields include transfers. Derive stepping
+throughput from `204800000 / wall_ms` for these 4,096-world runs.
+
+## Earlier FP64 joint results on 2026-12-18
 
 At 4,096 worlds, the new FP64 direct solver reached **5.87 million
 world-steps/s** on the tilted four-bar. That is 3.55× the previous PCG
@@ -49,16 +152,16 @@ and solving still matter for closing the remaining gap.
 
 ### Four-bar kernel experiment on 2026-12-18
 
-**The current direct path spends most of its time in elimination and
+**The earlier direct path spent most of its time in elimination and
 back-substitution.** A four-bar-specific kernel improved throughput by
-20% in a diagnostic build of 7919466. Production dispatch is unchanged.
+20% in a diagnostic build of 7919466. This experiment preceded production dispatch.
 
 | 4,096 worlds on one L4 | Solve and checks, ms | Full step, ms | World-steps/s | Steel / Rapide |
 | --- | ---: | ---: | ---: | ---: |
-| Current 24-row kernel | 0.355 | 0.695 | 5,897,599 | 4.10× |
+| Earlier 24-row kernel | 0.355 | 0.695 | 5,897,599 | 4.10× |
 | Exact 20-row kernel | 0.288 | 0.624 | 6,563,882 | 3.69× |
 | 20 rows with four-bar sparsity | 0.242 | 0.579 | 7,074,245 | 3.42× |
-| Current 24-row kernel, fallback disabled | 0.343 | 0.677 | 6,047,707 | 4.00× |
+| Earlier 24-row kernel, fallback disabled | 0.343 | 0.677 | 6,047,707 | 4.00× |
 
 Each hinge has five rows. In model order, only neighboring hinges share
 a moving body. The fixed chassis contributes zero inverse mass. The four
@@ -68,7 +171,7 @@ loop, only update columns through the end of the next block. This reduces
 the number of inner-loop column updates per warp from 276 with padding to
 190 at exact size and 115 with the block pattern. The solver still processes
 all 20 equations and checks every physical residual, including dependent
-rows. A production version must select the schedule using model connectivity.
+rows. Production now selects the schedule using model connectivity.
 The row count alone is insufficient.
 
 **Separating the solve costs.** A diagnostic pass launched two kernels on
@@ -83,10 +186,10 @@ unused diagnostics. The difference between the 0.355 ms solve interval and
 0.343 ms checked kernel is consistent with about 0.012 ms for fallback
 coordination. Disabling fallback only gained 2.5% in wall throughput.
 
-**Next bottleneck.** On the specialized path, prediction and row assembly
+**Bottleneck in this experiment.** On the specialized path, prediction and row assembly
 took 0.132 ms, matrix assembly 0.147 ms, solve and checks 0.242 ms, and
 application and integration 0.049 ms. Combined assembly now exceeds the
-solve. Even removing the whole solve interval from the current 0.695 ms
+solve. Even removing the whole solve interval from the original 0.695 ms
 step leaves 0.340 ms, twice Steel's 0.169 ms. Test forming only the connected
 blocks and solving in the same kernel, with a physical residual from the
 body impulses. The two dense 20×20 FP64 buffers occupy 25 MiB together at
