@@ -142,7 +142,7 @@ struct BatchSimulator::Impl {
     // The 20-row specialization groups consecutive rows into four blocks
     // of five. Verify the sparsity of the actual model, including any hub
     // or moving base that might couple non-neighboring blocks.
-    ws.block_tridiagonal = rows == 20;
+    ws.block_tridiagonal = rows == detail::HingeBand::rows;
     std::vector<int> pairs;
     for (int i = 0; i < rows; ++i) {
       const auto &x = packed_joints[i];
@@ -160,6 +160,11 @@ struct BatchSimulator::Impl {
       }
     }
     ws.pair_count = static_cast<int>(pairs.size());
+    const bool direct = options.solver == JointSolver::Direct ||
+                        options.solver == JointSolver::MixedDirect;
+    // A full band makes the order in pairs exactly HingeBand::index.
+    ws.compact_hinges = direct && ws.revolute_only && ws.block_tridiagonal &&
+                        ws.pair_count == detail::HingeBand::entries;
     const std::vector<State> initial(worlds, model.initial_state);
     const auto packed_state = detail::pack_states(model, initial);
     int devices = 0;
@@ -188,19 +193,25 @@ struct BatchSimulator::Impl {
         check(cudaMemcpyAsync(ws.pairs, pairs.data(), pairs.size() * sizeof(int),
                               cudaMemcpyHostToDevice, stream),
               "Upload joint sparsity");
-        if (options.solver != JointSolver::Eigen) {
+        if (options.solver != JointSolver::Eigen && !ws.compact_hinges) {
           allocate(ws.physical, detail::checked_product(entries, rows));
           check(cudaMemsetAsync(ws.physical, 0, entries * rows * sizeof(double),
                                 stream),
                 "Initialize physical joint matrix");
         }
         allocate(ws.rows, entries);
-        allocate(ws.matrix, detail::checked_product(entries, rows));
-        allocate(ws.eigenvalues, entries);
+        // Compact solves store scaled and physical entries together. Reuse
+        // this allocation for dense eigen input only if a retry is needed.
+        const bool can_use_eigen =
+            options.solver == JointSolver::Eigen ||
+            (direct ? options.direct_fallback : options.pcg_fallback);
+        const int stride = ws.compact_hinges && !can_use_eigen
+                               ? 2 * detail::HingeBand::entries
+                               : rows * rows;
+        allocate(ws.matrix, detail::checked_product(worlds, stride));
         allocate(ws.rhs, entries);
         allocate(ws.scale, entries);
         allocate(ws.impulses, entries);
-        allocate(ws.info, worlds);
         allocate(ws.reports, worlds);
         allocate(committed_reports, worlds);
         check(cudaMemsetAsync(committed_reports, 0,
@@ -210,21 +221,11 @@ struct BatchSimulator::Impl {
                               rows * sizeof(detail::JointRow),
                               cudaMemcpyHostToDevice, stream),
               "Upload joint rows");
-        check(cusolverDnCreate(&solver), "Create cuSOLVER");
-        check(cusolverDnSetStream(solver, stream), "Set cuSOLVER stream");
-        check(cusolverDnCreateSyevjInfo(&solver_params),
-              "Create eigensolver parameters");
-        check(cusolverDnXsyevjSetTolerance(solver_params, 1e-14),
-              "Set eigensolver tolerance");
-        check(cusolverDnXsyevjSetMaxSweeps(solver_params, 100),
-              "Set eigensolver sweep limit");
-        check(cusolverDnXsyevjSetSortEig(solver_params, 1), "Sort eigenvalues");
-        check(cusolverDnDsyevjBatched_bufferSize(
-                  solver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER,
-                  rows, ws.matrix, rows, ws.eigenvalues, &solver_work_size,
-                  solver_params, static_cast<int>(worlds)),
-              "Size batched eigensolver");
-        allocate(solver_work, solver_work_size);
+        if (can_use_eigen) {
+          allocate(ws.eigenvalues, entries);
+          allocate(ws.info, worlds);
+          setup_eigen();
+        }
       }
       check(
           cudaMemcpyAsync(properties, packed_model.data(),
@@ -244,6 +245,24 @@ struct BatchSimulator::Impl {
       release();
       throw;
     }
+  }
+
+  void setup_eigen() {
+    check(cusolverDnCreate(&solver), "Create cuSOLVER");
+    check(cusolverDnSetStream(solver, stream), "Set cuSOLVER stream");
+    check(cusolverDnCreateSyevjInfo(&solver_params),
+          "Create eigensolver parameters");
+    check(cusolverDnXsyevjSetTolerance(solver_params, 1e-14),
+          "Set eigensolver tolerance");
+    check(cusolverDnXsyevjSetMaxSweeps(solver_params, 100),
+          "Set eigensolver sweep limit");
+    check(cusolverDnXsyevjSetSortEig(solver_params, 1), "Sort eigenvalues");
+    check(cusolverDnDsyevjBatched_bufferSize(
+              solver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER,
+              rows, ws.matrix, rows, ws.eigenvalues, &solver_work_size,
+              solver_params, static_cast<int>(worlds)),
+          "Size batched eigensolver");
+    allocate(solver_work, solver_work_size);
   }
 
   void mark(int index) {
@@ -586,6 +605,12 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
       // cuSOLVER replaces even structural zeros with eigenvectors. Restore
       // them on the next assembly, including after a rolled-back step.
       p.ws.clear_matrix = true;
+      if (p.ws.compact_hinges) {
+        check(detail::launch_dense_joint_matrix(p.properties, p.joints, p.rows,
+                                                p.worlds, p.ws, p.stream),
+              "Rebuild dense matrix for eigen retry");
+        check(cudaGetLastError(), "Assemble eigen retry matrix");
+      }
       check(cusolverDnDsyevjBatched(
                 p.solver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER,
                 p.rows, p.ws.matrix, p.rows, p.ws.eigenvalues, p.solver_work,

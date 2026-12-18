@@ -13,6 +13,7 @@ struct JointWorkspace {
   int pair_count = 0;
   bool revolute_only = true;
   bool block_tridiagonal = false;
+  bool compact_hinges = false;
   bool clear_matrix = true;
   int *pairs = nullptr;
   RowValues *rows = nullptr;
@@ -31,6 +32,10 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
                                 JointSolverOptions options,
                                 JointWorkspace workspace, cudaStream_t stream,
                                 cudaEvent_t rows_done = nullptr);
+cudaError_t launch_dense_joint_matrix(const BodyProperties *bodies,
+                                      const JointRow *joints, int rows,
+                                      std::size_t worlds, JointWorkspace ws,
+                                      cudaStream_t stream);
 cudaError_t
 launch_joint_solution(const BodyProperties *bodies, const JointRow *joints,
                       int rows, double *next, std::size_t count,

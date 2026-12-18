@@ -236,6 +236,15 @@ impulses differently among redundant rows. For 20 rows, the model's moving
 body connections determine whether elimination can skip blocks outside a
 block tridiagonal pattern of four 5×5 blocks.
 
+For four revolute joints with the full block tridiagonal pattern, both
+direct modes store just the 135 distinct coefficients of each of `W` and
+`A`. A CUDA block shares each endpoint's angular Jacobian and its product
+with the body's inverse inertia. The three translation rows use signed
+world axes, so their linear contributions reduce to signed inverse masses
+on matching axes. A warp unpacks the rows and retains the physical
+coefficients for checking the solution. An eigen retry rebuilds the dense
+matrix in the same allocation from the original rows and scales.
+
 MixedDirect uses FP32 factors and a pivot cutoff of
 `max(rank_threshold, 1e-4)`. After the first back substitution it computes
 `r = b - W p` in FP64, reuses the factors to solve `A x = S r` in FP32 and

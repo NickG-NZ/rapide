@@ -10,8 +10,8 @@ public product documentation.
 - Eigendecomposition is the default. Optional PCG has physical residual checks,
   explicit unknown rank, and whole-batch eigen fallback.
 - The optional [direct solvers](performance.md) check all physical rows
-  in FP64. At 4,096 tilted four-bars, Direct reached 7.31M world-steps/s
-  and MixedDirect reached 10.28M/s using FP32 factors and one correction
+  in FP64. At 4,096 tilted four-bars, Direct reached 8.41M world-steps/s
+  and MixedDirect reached 12.38M/s using FP32 factors and one correction
   from the FP64 residual. MixedDirect can retry with Direct, then Eigen.
 - The optional [GPU ADMM timestep](gpu-admm.md) couples joints and contacts,
   including Coulomb friction and Baumgarte stabilization, with 128 total rows.
@@ -24,8 +24,9 @@ public product documentation.
 
 ## Next steps
 
-- Joint assembly takes most of the mixed four-bar step. Try compact
-  connected blocks for assembly and residual checks. Measure retry rates
+- Compact assembly halved the four-bar matrix time. Separate prediction,
+  hinge geometry and row stores in the remaining 120 µs prediction and
+  row assembly interval. Measure retry rates
   across larger batches with a wider distribution of joint angles and
   mass ratios, especially near singularities.
 - Follow the [GPU contact research](gpu-contact-research.md) for collision-library
@@ -48,7 +49,7 @@ Removed from `docs/development.md` because they describe implementation status:
 - The dense joint solve has a 32 scalar row limit per world, for bounded
   per-world reconstruction storage (a backend limit, not a cuSOLVER limit).
   Matrix storage scales quadratically with rows and linearly with worlds;
-  eigen workspaces are still allocated when PCG is selected.
+  eigen workspaces are allocated for PCG when retries are enabled.
 - The single-world `CudaBackend` adapter rejects hard-contact callbacks; GPU
   contacts are only available through `BatchSimulator::step_with_contacts`
   with caller-supplied device contact buffers (see [GPU ADMM](gpu-admm.md)).

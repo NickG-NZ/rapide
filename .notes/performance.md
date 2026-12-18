@@ -1,6 +1,123 @@
 # Maximal-coordinate GPU performance
 
-## Guarded direct solves and mixed precision on 2026-12-18
+## Compact four-hinge matrices on 2026-12-18
+
+At 4,096 tilted four-bars on one NVIDIA L4, sharing angular responses and
+packing connected blocks increased **mixed throughput by 20.7%** and
+**FP64 direct throughput by 15.1%**. Mixed matrix assembly fell from
+134.2 to 66.7 µs per step. Both modes still use independent body state,
+unregularized joint impulses and an FP64 check of all 20 physical equations
+against 1e-8. The solver selection is unchanged. Use
+[`JointSolver::MixedDirect`](../docs/development.md#joint-solver-options)
+for the fastest mode with retries.
+
+| Paired runs, 1 ms timestep | Dense, M world-steps/s | Compact, M world-steps/s | Compact ms/step | Max error vs CPU |
+| --- | ---: | ---: | ---: | ---: |
+| Direct | 7.35 | 8.46 | 0.484 | 2.62e-13 |
+| MixedDirect | 10.28 | 12.41 | 0.330 | 2.13e-10 |
+| MixedDirect, retries disabled | 10.75 | 13.20 | 0.310 | 2.13e-10 |
+
+For the [paired comparison](validation/hinge-band-l4/paired.csv) a
+[benchmark patch](validation/hinge-band-l4/paired.patch) toggled only
+the compact path in the same binary on [one L4](validation/hinge-band-l4/paired-gpu.txt).
+Each mode ran dense, compact, compact, dense, repeated twice. Rates use the
+mean of the four median stepping times per layout, excluding transfers.
+The dense control retains the 20-row banded factorization from 63031aa.
+CPU references for the 129 distinct starting configurations and loads
+repeat across the batch. Build the patched benchmark with
+`CPLUS_INCLUDE_PATH=/usr/local/cuda/include` for the memory probe.
+
+The earlier [Steel 0.4.0 direct loop result](validation/steel-l4/steel/four-bar.csv)
+was 24.20M/s on a separate L4, **1.95×** the paired MixedDirect result
+with retries enabled. Steel ran in FP32 with graph replay, three tree
+hinges and a loop constraint. Both engines passed the common closure and
+crank angle checks. This measures a single joint-only scene. See the
+[protocol](benchmarks/steel.md) for the differences from Skild's metrics.
+
+### Where the time goes
+
+| MixedDirect CUDA interval, µs/step | Dense | Compact | Compact share |
+| --- | ---: | ---: | ---: |
+| Predict and assemble rows, RHS and scales | 119.4 | 119.9 | 37.3% |
+| Assemble matrices | 134.2 | 66.7 | 20.7% |
+| Factor, solve, refine, check residual and decide retry | 85.2 | 82.8 | 25.8% |
+| Unused eigen reconstruction interval | 2.2 | 2.2 | 0.7% |
+| Apply impulses and integrate | 49.5 | 49.9 | 15.5% |
+
+These are separate profiled passes. Event times can differ from synchronized
+wall time. Prediction and row assembly are now the largest mixed interval.
+Next separate prediction, hinge geometry and writing rows to device memory.
+Test reusing the diagonal response from row assembly, with the same
+end-to-end and accuracy checks. FP64 still spends half the profiled step
+in the factorization and solve interval.
+
+### Storage, retries and correctness
+
+Direct modes select compact storage for four hinges with the full block
+tridiagonal pattern of shared moving bodies in model order. A moving hub,
+a missing neighbor connection or a different joint layout keeps the general path.
+The compact kernel writes 135 scaled and 135 physical doubles per world,
+8.44 MiB total at 4,096 worlds. With retries enabled it reserves 12.5 MiB
+to fit a dense eigen input, down from two 12.5 MiB buffers. On eigen retry
+the original rows and scales rebuild that input in place. Strict modes
+skip eigensolver setup and workspace allocation.
+
+The [paired CSV](validation/hinge-band-l4/paired.csv) records the change
+in free device memory from just before batch construction to the end of
+warmup. It fell from 136 to 122 MiB with retries and from 54 to 36 MiB
+for strict mixed precision. This includes other
+batch allocations and allocator rounding. It does not measure peak usage.
+Both strict controls in this comparison omit the eigen workspace.
+
+The [unpatched benchmark](validation/hinge-band-l4/benchmark.csv) on
+[a separate L4](validation/hinge-band-l4/gpu.txt) swept 1 to 4,096 worlds.
+Each run used 10 warmup steps and three synchronized 50-step trials.
+At 4,096 worlds, median stepping rates were 8.41M/s for FP64, 12.38M/s
+for mixed precision and 13.04M/s for strict mixed precision. Including
+one upload and final download, mixed reached 9.90M/s. All trials matched
+the CPU within 1e-8. Direct modes reported rank 17 and no final-step retry.
+The strict run would reject a failed solve at any step.
+
+All 22 local CTest suites, [packing tests](validation/hinge-band-l4/packing.txt)
+and [24 CUDA cases](validation/hinge-band-l4/cuda.txt) passed. The new
+checks cover every packed address and inactive warp lane, two consecutive
+forced eigen retries in a five-link chain, strict rollback and a return
+to a successful compact step after either outcome.
+
+### Storage and assembly experiments
+
+Packing by itself did little for throughput. Reusing the angular response
+of each joint endpoint accounted for most of the gain. One CUDA block
+computes 40 inverse-inertia products per world and shares them across
+the 135 distinct matrix entries. Hinge translation rows are signed unit
+axes, so matching axes determine the linear contribution. Each solve warp
+keeps the unscaled rows for refinement and the final FP64 residual.
+
+| Experimental variant at 4,096 worlds | Mixed ms/step | FP64 ms/step |
+| --- | ---: | ---: |
+| [Storage sweep](validation/hinge-band-l4/compact.csv), dense control | 0.383 | 0.540 |
+| Only 135 unscaled entries, rescale in solve | 0.400 | 0.555 |
+| Both sets of 135 entries, original assembly | 0.384 | 0.537 |
+| [Assembly sweep](validation/hinge-band-l4/tiles.csv), dense control | 0.383 | 0.543 |
+| 135 entries per matrix, simplify linear terms | 0.363 | 0.515 |
+| Also share angular responses | 0.318 | 0.472 |
+| [Scale placement sweep](validation/hinge-band-l4/reuse.csv), shared with dense output | 0.314 | 0.477 |
+| Shared with 135 entries per matrix | 0.317 | 0.469 |
+| Move scaling into matrix assembly, 250 entries per matrix | 0.314 | 0.470 |
+
+The dense and 250-entry alternatives gained less than 1% over 135 entries
+in mixed precision and needed larger buffers. These experiments disabled
+retries and used the mean of the two median step times from forward and
+reverse variant orders on one L4 per sweep. In the CSVs, `m_` and `d_`
+denote mixed and FP64 direct, respectively. Numeric suffixes count slots
+per matrix. `single` stores only physical entries, `dual` stores both,
+`axis` simplifies hinge linear terms and `tile` shares angular responses.
+`lazy` moves diagonal computation out of row assembly, `scale` computes
+both matrices inside the block and `plain` retains general linear dot
+products. Use `204800000 / wall_ms` for stepping throughput in these
+sweeps. The original throughput field includes transfers.
+
+## Earlier mixed-precision results on 2026-12-18
 
 At 4,096 tilted four-bars on an NVIDIA L4, **MixedDirect reached
 10.28M world-steps/s** with retries enabled. That is 1.75×
@@ -29,7 +146,7 @@ same final closure and crank-angle checks. This comparison covers one
 mechanism and excludes contacts. See the [benchmark protocol](benchmarks/steel.md)
 for how it differs from Skild's published metrics.
 
-### Where the time goes
+### Where the time went before compact assembly
 
 | CUDA interval per batch step | FP64 direct, ms | Mixed direct, ms | Mixed share |
 | --- | ---: | ---: | ---: |
@@ -42,9 +159,8 @@ for how it differs from Skild's published metrics.
 Assembly accounts for **65.0%** of profiled mixed time. The matrix is
 the largest single interval. Row and matrix assembly alone take 0.255 ms
 against Steel's entire 0.169 ms step. These stages come from a separate
-instrumented pass and can include host launch gaps. Next test packing
-only connected 5×5 blocks through assembly and residual evaluation. Compare
-the full synchronized step with both CPU and closure checks enabled.
+instrumented pass and can include host launch gaps. This motivated the compact assembly
+experiment above.
 
 ### Accuracy and retries
 

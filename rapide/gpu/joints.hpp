@@ -48,6 +48,25 @@ struct JointSolveReport {
 namespace detail {
 inline constexpr int max_joint_rows = 32;
 
+// Four 5-row hinges with interactions only between neighboring hinges.
+// Store the lower triangle in row order: four triangles and three squares.
+struct HingeBand {
+  static constexpr int rows = 20;
+  static constexpr int entries = 4 * 15 + 3 * 25;
+
+  // Map either half to its lower entry. Off-band coefficients are zero.
+  RAPIDE_JOINT_HD static constexpr int index(int a, int b) {
+    const int i = a > b ? a : b, j = a > b ? b : a;
+    const int block = i / 5, local = i % 5;
+    const int first = block == 0 ? 0 : 5 * (block - 1);
+    if (i >= rows || j < first) {
+      return -1;
+    }
+    const int prior = block == 0 ? 0 : 15 + 40 * (block - 1) + 5 * local;
+    return prior + local * (local + 1) / 2 + j - first;
+  }
+};
+
 // One descriptor per scalar constraint, with attachment offsets from the COM.
 struct JointRow {
   int a, b, axis;

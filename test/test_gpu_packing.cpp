@@ -8,6 +8,24 @@
 using namespace rapide;
 namespace packed = rapide::gpu::detail;
 
+TEST_CASE("Hinge band maps both triangles to the same 135 ordered entries") {
+  using Band = packed::HingeBand;
+  int next = 0;
+  for (int i = 0; i < Band::rows; ++i) {
+    for (int j = 0; j <= i; ++j) {
+      const int expected = i / 5 - j / 5 <= 1 ? next++ : -1;
+      REQUIRE(Band::index(i, j) == expected);
+      REQUIRE(Band::index(j, i) == expected);
+    }
+  }
+  REQUIRE(next == Band::entries);
+  for (int lane = Band::rows; lane < 32; ++lane) {
+    for (int j = 0; j < Band::rows; ++j) {
+      REQUIRE(Band::index(lane, j) == -1);
+    }
+  }
+}
+
 TEST_CASE("GPU packing preserves world body and coordinate conventions") {
   const auto model = test_gpu::model();
   const auto states = test_gpu::states(model, 3);

@@ -5,6 +5,7 @@
 #include <catch2/catch_session.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <cmath>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -528,6 +529,57 @@ TEST_CASE("CUDA direct dispatch preserves distant couplings in 20-row systems") 
     for (std::size_t b = 1; b < model.bodies.size(); ++b) {
       REQUIRE((states[i].bodies[b].velocity - expected).norm() < 1e-12);
     }
+  }
+}
+
+TEST_CASE("CUDA compact hinges recover after a dense eigen retry") {
+  ModelBuilder builder;
+  for (int i = 0; i < 5; ++i) {
+    const auto link =
+        builder.add_body("link" + std::to_string(i), 1, Mat3::Identity());
+    if (i > 0) {
+      builder.add_joint(JointType::Revolute, link - 1, link);
+    }
+  }
+  const auto model = builder.build();
+  gpu::JointSolverOptions options;
+  options.solver = GENERATE(gpu::JointSolver::Direct,
+                            gpu::JointSolver::MixedDirect);
+  options.direct_fallback = GENERATE(true, false);
+  // Each axis has a scaled tridiagonal matrix with diagonal 1 and
+  // neighbors -1/2. Force the direct solver to skip the 3/4 pivots.
+  // The alternating sine load excites only the largest eigenmode.
+  options.rank_threshold = .9;
+  gpu::BatchSimulator batch(model, 3, 0, options);
+  std::vector<Forces> loads(3, zero_forces(model));
+  const double ratio = (1 + std::sqrt(5.)) / 2;
+  const double mode[] = {1., -ratio, ratio, -1.};
+  for (int i = 0; i < 4; ++i) {
+    loads[2][i + 1].force.x() -= mode[i];
+    loads[2][i + 2].force.x() += mode[i];
+  }
+  batch.set_forces(loads);
+  if (options.direct_fallback) {
+    for (int step = 0; step < 2; ++step) {
+      batch.step(.001, Vec3::Zero());
+      for (const auto &report : batch.joint_reports()) {
+        REQUIRE(report.used_fallback);
+        REQUIRE(report.rank == 5);
+        REQUIRE(report.stabilization_error <= options.velocity_tolerance);
+      }
+    }
+  } else {
+    REQUIRE_THROWS_AS(batch.step(.001, Vec3::Zero()), std::runtime_error);
+    REQUIRE(batch.time() == 0);
+  }
+  // A fresh packed step must be independent of overwritten eigenvectors
+  // and of the uncommitted candidate after a strict solve failure.
+  batch.set_forces(std::vector<Forces>(3, zero_forces(model)));
+  batch.step(.001, Vec3::Zero());
+  REQUIRE_FALSE(batch.joint_reports()[2].used_fallback);
+  const auto states = batch.states();
+  for (const auto &body : states[2].bodies) {
+    REQUIRE(body.velocity.norm() < 1e-12);
   }
 }
 

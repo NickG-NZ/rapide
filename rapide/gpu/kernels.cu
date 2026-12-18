@@ -122,6 +122,54 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
   }
 }
 
+// One block per world. Each endpoint's angular response is shared across
+// all entries involving that row, including the diagonal block.
+__global__ void assemble_hinge_band(const BodyProperties *bodies,
+                                    const JointRow *joints, JointWorkspace ws) {
+  constexpr int rows = HingeBand::rows;
+  const int i = threadIdx.x;
+  const auto o = blockIdx.x * rows;
+  __shared__ double3 angular[2 * rows], response[2 * rows];
+  __shared__ double inverse_mass[2 * rows];
+  __shared__ int body[2 * rows];
+  if (i < 2 * rows) {
+    const int r = i % rows;
+    const auto &row = ws.rows[o + r];
+    const int id = i < rows ? joints[r].a : joints[r].b;
+    const auto v = i < rows ? row.angular_a : row.angular_b;
+    const auto u = bodies[id].inverse_inertia * v;
+    angular[i] = make_double3(v.x, v.y, v.z);
+    response[i] = make_double3(u.x, u.y, u.z);
+    inverse_mass[i] = bodies[id].inverse_mass;
+    body[i] = id;
+  }
+  __syncthreads();
+  if (i >= HingeBand::entries) {
+    return;
+  }
+  const int pair = ws.pairs[i];
+  const int a = pair % rows, b = pair / rows;
+  // Hinge translation rows are signed world basis vectors. Their dot
+  // product vanishes unless both constrain the same translation axis.
+  const bool same_axis = a % 5 < 3 && a % 5 == b % 5;
+  double w = 0;
+#pragma unroll
+  for (int s = 0; s < 2; ++s) {
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+      const int p = a + s * rows, q = b + t * rows;
+      if (body[p] == body[q]) {
+        const auto v = angular[p], u = response[q];
+        const double linear = s == t ? inverse_mass[p] : -inverse_mass[p];
+        w += (v.x * u.x + v.y * u.y + v.z * u.z) + (same_axis ? linear : 0.);
+      }
+    }
+  }
+  auto *scaled = ws.matrix + blockIdx.x * (2 * HingeBand::entries);
+  scaled[i] = ws.scale[o + a] * ws.scale[o + b] * w;
+  scaled[HingeBand::entries + i] = w;
+}
+
 __global__ void assemble_joint_matrix(const BodyProperties *bodies,
                                       const JointRow *joints, int rows,
                                       std::size_t worlds, JointWorkspace ws) {
@@ -293,18 +341,26 @@ physical_residual(const double *physical, int rows, double impulse, double rhs) 
 
 // Each lane owns a row. Keep the upper triangle for back substitution.
 // The FP32 path also saves lower multipliers to solve for a correction.
-template <int capacity, bool banded, class Scalar>
+template <int capacity, bool banded, class Scalar, bool packed>
 __device__ __forceinline__ double direct_impulse(
     const double *matrix, const double *physical, int rows, double rhs,
-    double scale, double threshold, int &rank, bool &valid) {
+    double scale, double threshold, int &rank, bool &valid, double &residual) {
   static_assert(!banded || capacity == 20);
+  static_assert(!packed || banded);
   constexpr bool mixed = std::is_same_v<Scalar, float>;
   constexpr unsigned mask = 0xffffffffu;
   const int lane = threadIdx.x % 32;
   Scalar row[capacity];
+  double original[capacity];
 #pragma unroll
   for (int j = 0; j < capacity; ++j) {
-    row[j] = lane < rows && j < rows ? Scalar(matrix[lane + j * rows]) : 0;
+    if constexpr (packed) {
+      const int index = HingeBand::index(lane, j);
+      row[j] = index >= 0 ? Scalar(matrix[index]) : 0;
+      original[j] = index >= 0 ? physical[index] : 0;
+    } else {
+      row[j] = lane < rows && j < rows ? Scalar(matrix[lane + j * rows]) : 0;
+    }
   }
   const Scalar cutoff = mixed ? fmax(threshold, 1e-4) : threshold;
   Scalar value = rhs * scale;
@@ -341,7 +397,7 @@ __device__ __forceinline__ double direct_impulse(
 #pragma unroll
   for (int pass = 0; pass < (mixed ? 2 : 1); ++pass) {
     if (pass != 0) {
-      value = -physical_residual(physical, rows, impulse, rhs) * scale;
+      value = -residual * scale;
 #pragma unroll
       for (int k = 0; k < capacity; ++k) {
         const Scalar delta = __shfl_sync(mask, value, k);
@@ -363,12 +419,23 @@ __device__ __forceinline__ double direct_impulse(
     if (lane < rows) {
       impulse += double(value) * scale;
     }
+    if constexpr (packed) {
+      // Decode the band once, then reuse it for refinement and acceptance.
+      residual = -rhs;
+#pragma unroll
+      for (int j = 0; j < capacity; ++j) {
+        residual += original[j] * __shfl_sync(mask, impulse, j);
+      }
+    } else {
+      residual = physical_residual(physical, rows, impulse, rhs);
+    }
   }
   return impulse;
 }
 
 // capacity == 0 selects PCG. All paths preserve the scaled matrix for retry.
-template <int capacity, bool banded = false, class Scalar = double>
+template <int capacity, bool banded = false, class Scalar = double,
+          bool packed = false>
 __global__ void solve_joint_warp(int rows, std::size_t worlds,
                                  JointSolverOptions options, JointWorkspace ws,
                                  int *failure) {
@@ -379,13 +446,15 @@ __global__ void solve_joint_warp(int rows, std::size_t worlds,
            std::size_t(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
        w < worlds; w += stride) {
     const auto o = w * rows;
-    const auto *a = ws.matrix + o * rows;
-    const auto *physical = ws.physical + o * rows;
+    const auto *a =
+        ws.matrix + (packed ? w * (2 * HingeBand::entries) : o * rows);
+    const auto *physical =
+        packed ? a + HingeBand::entries : ws.physical + o * rows;
     const double scale = lane < rows ? ws.scale[o + lane] : 1;
     const double rhs = lane < rows ? ws.rhs[o + lane] : 0;
     bool valid = finite(scale) && scale > 0 && finite(rhs);
     int iterations = 0, rank = -1;
-    double impulse;
+    double impulse, residual;
     if constexpr (capacity == 0) {
       const auto cg = warp_cg(a, rows, 1, rows, rhs * scale, scale,
                               .1 * options.velocity_tolerance,
@@ -393,15 +462,16 @@ __global__ void solve_joint_warp(int rows, std::size_t worlds,
       valid = valid && cg.valid;
       iterations = cg.iterations;
       impulse = lane < rows ? cg.x * scale : 0;
+      residual = physical_residual(physical, rows, impulse, rhs);
     } else {
-      impulse = direct_impulse<capacity, banded, Scalar>(
-          a, physical, rows, rhs, scale, options.rank_threshold, rank, valid);
+      impulse = direct_impulse<capacity, banded, Scalar, packed>(
+          a, physical, rows, rhs, scale, options.rank_threshold, rank, valid,
+          residual);
     }
     if (lane < rows) {
       ws.impulses[o + lane] = impulse;
     }
     ws.reports[w].impulses[lane] = impulse;
-    const double residual = physical_residual(physical, rows, impulse, rhs);
     valid = __all_sync(mask, valid && finite(impulse) && finite(residual));
     const double error = warp_max(fabs(residual));
     if (lane == 0) {
@@ -464,6 +534,9 @@ static void launch_direct(int rows, std::size_t worlds, JointSolverOptions optio
   if (rows <= 16) {
     solve_joint_warp<16, false, Scalar><<<blocks, 128, 0, stream>>>(
         rows, worlds, options, ws, failure);
+  } else if (ws.compact_hinges) {
+    solve_joint_warp<20, true, Scalar, true><<<blocks, 128, 0, stream>>>(
+        20, worlds, options, ws, failure);
   } else if (rows == 20 && ws.block_tridiagonal) {
     solve_joint_warp<20, true, Scalar><<<blocks, 128, 0, stream>>>(
         20, worlds, options, ws, failure);
@@ -524,6 +597,18 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
       return status;
     }
   }
+  if (ws.compact_hinges) {
+    constexpr int threads = ((HingeBand::entries + 31) / 32) * 32;
+    assemble_hinge_band<<<worlds, threads, 0, stream>>>(bodies, joints, ws);
+    return cudaSuccess;
+  }
+  return launch_dense_joint_matrix(bodies, joints, rows, worlds, ws, stream);
+}
+
+cudaError_t launch_dense_joint_matrix(const BodyProperties *bodies,
+                                      const JointRow *joints, int rows,
+                                      std::size_t worlds, JointWorkspace ws,
+                                      cudaStream_t stream) {
   if (ws.clear_matrix) {
     const auto clear = cudaMemsetAsync(
         ws.matrix, 0, worlds * rows * rows * sizeof(double), stream);
