@@ -1,0 +1,49 @@
+Test project build/Release
+      Start  1: robot_bike
+ 1/22 Test  #1: robot_bike .......................   Passed    4.31 sec
+      Start  2: se3
+ 2/22 Test  #2: se3 ..............................   Passed    0.00 sec
+      Start  3: spatial
+ 3/22 Test  #3: spatial ..........................   Passed    0.00 sec
+      Start  4: aba
+ 4/22 Test  #4: aba ..............................   Passed    0.00 sec
+      Start  5: tire
+ 5/22 Test  #5: tire .............................   Passed    0.00 sec
+      Start  6: maximal
+ 6/22 Test  #6: maximal ..........................   Passed    0.28 sec
+      Start  7: planar_tire
+ 7/22 Test  #7: planar_tire ......................   Passed    0.01 sec
+      Start  8: loop_tire
+ 8/22 Test  #8: loop_tire ........................   Passed    0.03 sec
+      Start  9: implicit_loop_friction
+ 9/22 Test  #9: implicit_loop_friction ...........   Passed    0.00 sec
+      Start 10: bike
+10/22 Test #10: bike .............................   Passed    0.21 sec
+      Start 11: suspension_bike
+11/22 Test #11: suspension_bike ..................   Passed    0.01 sec
+      Start 12: integration
+12/22 Test #12: integration ......................   Passed    0.00 sec
+      Start 13: backends
+13/22 Test #13: backends .........................   Passed    0.01 sec
+      Start 14: hard_contact
+14/22 Test #14: hard_contact .....................   Passed    0.02 sec
+      Start 15: friction
+15/22 Test #15: friction .........................   Passed    0.03 sec
+      Start 16: baumgarte
+16/22 Test #16: baumgarte ........................   Passed    0.02 sec
+      Start 17: gpu_packing
+17/22 Test #17: gpu_packing ......................   Passed    0.01 sec
+      Start 18: deformable
+18/22 Test #18: deformable .......................   Passed    4.89 sec
+      Start 19: deformable_contact
+19/22 Test #19: deformable_contact ...............   Passed    2.87 sec
+      Start 20: loop_terrain
+20/22 Test #20: loop_terrain .....................   Passed    3.39 sec
+      Start 21: collision
+21/22 Test #21: collision ........................   Passed    0.03 sec
+      Start 22: manifold
+22/22 Test #22: manifold .........................   Passed    0.42 sec
+
+100% tests passed out of 22
+
+Total Test time (real) =  16.57 sec

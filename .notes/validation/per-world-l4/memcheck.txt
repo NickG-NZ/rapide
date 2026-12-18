@@ -1,0 +1,7 @@
+========= COMPUTE-SANITIZER
+Filters: "CUDA sparse*","CUDA selective*","CUDA compact hinges recover*","CUDA PCG iteration*","CUDA joint integration overflow*"
+Randomness seeded to: 4012315791
+===============================================================================
+All tests passed (530183 assertions in 5 test cases)
+
+========= ERROR SUMMARY: 0 errors

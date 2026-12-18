@@ -115,6 +115,175 @@ four frictional contact slots on G1.
   includes the 128-row dense boundary, inconsistent redundant rows,
   rollback and per-row CPU impulse comparisons on 35- and 115-row chains.
 
+## Per-world joint retries on 2026-12-18
+
+**One near-singular four-bar in 4,096 now costs 8.7 µs per step.** The
+previous penalty was 245.3 µs. With one rejection, throughput rose from
+8.17M to **15.26M world-steps/s** on the [same NVIDIA L4](validation/per-world-l4/gpu.txt).
+That retains 96.8% of the new no-retry rate. With no retries the new
+path took 3.6 µs longer than the baseline, a 1.4% throughput loss.
+
+### Matched 4,096-world results
+
+The [raw trials](validation/per-world-l4/retry.csv) compare `2ea60f6`
+with the original fallback build `00de748`, measured before rebasing
+onto the 128-row solver changes. Rates are in millions of world-steps
+per second.
+All four matched pairs met the targets for 0, 1, 64 and 4,096 rejections
+(15.7M, 15M, 14M and 8M/s respectively).
+
+| Worlds rejected | Before, M/s | After, M/s | Before, µs/step | After, µs/step | Rate change |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 15.99 | 15.77 | 256.2 | 259.8 | −1.4% |
+| 1 | 8.17 | 15.26 | 501.6 | 268.5 | +86.8% |
+| 16 | 8.17 | 15.23 | 501.4 | 268.9 | +86.4% |
+| 41 | 8.16 | 15.27 | 501.8 | 268.2 | +87.1% |
+| 64 | 8.16 | 15.27 | 502.2 | 268.3 | +87.2% |
+| 410 | 8.16 | 14.39 | 501.8 | 284.6 | +76.3% |
+| 2,048 | 8.16 | 10.93 | 502.0 | 374.7 | +34.0% |
+| 4,096 | 8.16 | 8.40 | 501.7 | 487.7 | +2.9% |
+
+One through 64 rejections cost about the same. The FP64 work fits in a
+small parallel launch. At 10%, 50% and 100% rejected, the incremental
+costs rose to 24.8, 114.9 and 227.9 µs. At full rejection the new path
+still saves a host round trip and an impulse application launch that
+would have exited early.
+
+### Scaling with rejection count
+
+Each column gives the number or fraction of worlds that failed MixedDirect.
+Values are millions of world-steps per second. The [CSV](validation/per-world-l4/retry.csv)
+also gives exact counts, wall times, memory use and accuracy for each case.
+
+| Worlds | Build | 0 | 1 | 16 | 64 | 1% | 10% | 50% | 100% |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | Before | 15.99 | 8.17 | 8.17 | 8.16 | 8.16 | 8.16 | 8.16 | 8.16 |
+| 4,096 | After | 15.77 | 15.26 | 15.23 | 15.27 | 15.27 | 14.39 | 10.93 | 8.40 |
+| 8,192 | Before | 17.93 | 8.85 | 8.85 | 8.81 | 8.79 | 8.84 | 8.85 | 8.88 |
+| 8,192 | After | 17.89 | 17.55 | 17.35 | 17.31 | 17.32 | 16.15 | 11.86 | 8.94 |
+| 16,384 | Before | 17.41 | 8.94 | 8.96 | 8.95 | 8.95 | 8.94 | 8.94 | 8.92 |
+| 16,384 | After | 17.18 | 16.85 | 16.83 | 16.89 | 16.81 | 15.59 | 11.70 | 8.88 |
+| 32,768 | Before | 16.37 | 8.66 | 8.68 | 8.69 | 8.67 | 8.67 | 8.64 | 8.67 |
+| 32,768 | After | 16.43 | 16.29 | 16.29 | 16.36 | 16.18 | 15.14 | 11.48 | 8.59 |
+| 65,536 | Before | 15.10 | 8.38 | 8.38 | 8.37 | 8.37 | 8.36 | 8.35 | 8.35 |
+| 65,536 | After | 15.05 | 15.02 | 15.06 | 15.12 | 15.04 | 14.12 | 10.80 | 8.28 |
+
+With one rejection the new solver retained 96.8–99.8% of its no-retry
+rate. At 65,536 worlds the step took 4,363.7 µs with one rejection
+and 4,354.0 µs with none. The small reversals at 16 and 64 rejections
+are within the variation between trials. At 100% rejection, throughput
+fell 0.5–0.9% below the baseline for the three largest sizes. A smaller
+retry grid favors batches with few rejections.
+
+**Retry frequency.** The healthy batches required no retries in 50
+diagnostic steps. Every other case retried on all 50 steps. With N
+near-singular starts the new solver retried exactly N worlds in FP64
+Direct per step. The baseline retried every world. For one rejection
+among 4,096, that is 50 Direct world solves across the pass, down from
+204,800. Neither version invoked Eigen on this workload. The Eigen path
+is exercised separately in the CUDA tests.
+
+**Accuracy.** Both builds reported rank 17 throughout. The maximum
+physical residual across all reported steps was 1.81e-16 and the
+maximum final state error against CPU was 4.20e-14 for both builds.
+All 20 original equations, including the three dependent rows, retained
+the 1e-8 FP64 acceptance test. The rigid constraints have no compliance
+or diagonal shift.
+
+**Device memory.** The drop in free GPU memory was identical for both
+builds at the resolution of `cudaMemGetInfo`. In ascending batch size
+it was 116, 192, 340, 624 and 1,192 MiB. This measures the change from
+just before construction through warmup, after initializing CUDA and
+cuSOLVER with a one-world simulator. It includes allocator rounding and
+does not measure peak memory. One additional 32-bit index per world
+costs 16–256 KiB. The first queue reuses existing storage, and there
+are no per-step allocations for retries.
+
+### Choosing the FP64 launch
+
+MixedDirect now submits a bounded FP64 kernel on the same stream. Each
+warp reads the queue length on the device. An empty queue costs a kernel
+launch and performs no FP64 solves. Direct and PCG leave only their
+rejections for cuSOLVER. An Eigen retry is the only path that adds another
+synchronized status read. The [solver design](../docs/design.md#gpu-backend)
+describes the mapping back to each world's original impulses and report.
+
+The [first sweep](validation/per-world-l4/initial.csv) on an
+[L4](validation/per-world-l4/initial-gpu.txt) used four warps per retry
+block, capped at 1,024 blocks. With 4,096 worlds it took 270 µs for
+one rejection but 299 µs for 64, missing the 14M/s target for 64.
+The first 64 rejected worlds occupied just 16 blocks.
+
+A separate [launch sweep](validation/per-world-l4/launch.csv) on
+[one L4](validation/per-world-l4/launch-gpu.txt) tested nine thread and
+block limits in forward and reverse order. With one warp per block, the
+same 64 worlds occupied 64 blocks. The 512-block limit kept the empty
+launch short. Longer queues use a grid-stride loop. Times here average
+the two three-trial medians for each configuration. The full-batch case
+shows the tradeoff in choosing a smaller grid.
+
+| Threads × max blocks | No retries, µs | 1 retry, µs | 64 retries, µs | 4,096 retries, µs |
+| --- | ---: | ---: | ---: | ---: |
+| 128 × 1,024 | 260.0 | 268.4 | 294.4 | 480.4 |
+| 64 × 1,024 | 258.2 | 267.7 | 277.8 | 480.4 |
+| **32 × 512** | **258.5** | **268.3** | **268.4** | **488.0** |
+
+### Protocol and checks
+
+The [Modal runner](validation/joint-retry/modal_retry.py) uses the
+repository's CUDA image and links the same [benchmark](validation/joint-retry/retry.cpp)
+against the checked-out library and the four baseline joint
+solver files from `2ea60f6`. Run it from the repository root with access
+to Modal and the baseline Git revision. The run uses billed L4 time.
+
+```sh
+uv run --locked --group modal modal run .notes/validation/joint-retry/modal_retry.py --output-dir build/retry-l4
+```
+
+Each world has a planar four-bar with three moving bodies and four spatial
+hinges. Gravity is zero and the crank torque is 1 N·m. The last N worlds
+start at 0.002 rad and the others at 0.7 rad. The step is 1 ms with
+Baumgarte factor 0.2. Percentage counts round to the nearest integer.
+Each case warms up for 10 steps. Each of three timed trials resets the
+initial states and measures 50 synchronized steps with data resident on
+the GPU. Uploads, final downloads and the diagnostic pass are outside
+these intervals. The CSV records all three wall times in ms and derives
+the per-step time and rate from their median. At 4,096 worlds the two
+binaries alternate order over four matched pairs. The tables use the
+mean of the four median times and compute throughput from that mean.
+Each larger batch size uses one pair.
+
+An untimed 50-step pass checks every world's fallback flag, rank and
+maximum unscaled FP64 residual on every step. For MixedDirect, each
+`used_fallback` marks one Direct retry. A linker wrapper counts systems
+actually passed to cuSOLVER. The `direct_steps` and `eigen_steps` columns
+count steps with at least one retry at that level. The corresponding
+`*_world_steps` columns sum the numbers of worlds retried.
+The two distinct inputs have independent CPU maximal-coordinate
+trajectories. Every trial and the diagnostic pass compare every body's
+final position, orientation, linear velocity and angular velocity with
+the matching CPU result.
+
+The [CUDA suite](validation/per-world-l4/cuda.txt) passed 591,356 assertions
+in 28 cases on the benchmark device. All [seven packing cases](validation/per-world-l4/packing.txt)
+passed. Tests compare accepted impulses and diagnostics with strict
+single-world GPU runs and compare resulting motion against independent
+CPU worlds. Both Eigen reconstruction layouts handle noncontiguous
+retries. Tests also exercise strict rejection, two consecutive failed
+steps, subsequent recovery and overflow after successful solves.
+
+All [22 local CTest suites](validation/per-world-l4/ctest.txt) passed.
+[CUDA Compute Sanitizer](validation/per-world-l4/memcheck.txt) reported
+zero memory errors on a [separate L4](validation/per-world-l4/memcheck-gpu.txt).
+The five tests covered the 4,099-world sparse and full retries, compact
+hinge recovery, PCG iteration exhaustion, integration overflow and a
+67-world batch with three different final solvers. Reproduce the memory
+check in the CUDA image with the following command.
+
+```sh
+compute-sanitizer --tool memcheck --error-exitcode 7 build/Release/test_cuda 'CUDA sparse*,CUDA selective*,CUDA compact hinges recover*,CUDA PCG iteration*,CUDA joint integration overflow*'
+```
+
 ## Deferred retry checks and shared hinge responses on 2026-12-18
 
 At 4,096 tilted four-bars, **MixedDirect with retries went from 14.79M
@@ -172,7 +341,7 @@ matrix. The block stores 20 scales in 160 additional shared bytes.
 
 In the [retry measurements](validation/joint-retry-l4/retry.csv), a single
 near-singular four-bar requiring FP64 every step took almost as long as
-4,096 such mechanisms. The current retry solves the entire batch in FP64.
+4,096 such mechanisms. That version retried the entire batch in FP64.
 These cases measure the cost when a retry is needed, independent of how
 often it occurs in a typical simulation.
 
@@ -185,9 +354,7 @@ often it occurs in a typical simulation.
 
 Every checked report had rank 17. The largest unscaled residual was
 1.81e-16 and the largest final state error against CPU was 4.20e-14.
-Next measure retrying only the rejected worlds. Preserve all-row
-validation and atomic batch commit. Check the impact on per-world
-fallback reporting, rank and impulses before changing retry semantics.
+The per-world measurements above revisit this case with selective retries.
 
 ### Execution and validation
 
@@ -249,8 +416,9 @@ by the mean of the six median times in seconds.
 - Apply the [paired benchmark patch](validation/hinge-rows-l4/paired.patch)
   to each build. Compile with `CPLUS_INCLUDE_PATH=/usr/local/cuda/include`.
   The CPU reference repeats across 129 distinct starts and loads.
-- Build the [retry benchmark](validation/joint-retry/retry.cpp) as a
-  separate executable linked like `gpu_joint_benchmark`. It uses 4,096
+- Build the original retry benchmark from
+  `git show 2ea60f6:.notes/validation/joint-retry/retry.cpp` as a separate
+  executable linked like `gpu_joint_benchmark`. It uses 4,096
   planar four-bars, zero gravity and a unit crank torque. Near-singular
   worlds start at 0.002 rad and the others at 0.7 rad. An untimed pass
   checks fallback, rank and residual every step. Each final state must
