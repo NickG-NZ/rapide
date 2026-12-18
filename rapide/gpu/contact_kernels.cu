@@ -75,24 +75,75 @@ __device__ bool cholesky(const double *h, double *l, int n, int stride,
   return true;
 }
 
-// Each lane owns its scalar throughout both sweeps. Broadcast the pivot
-// directly from its lane instead of synchronizing the block twice per row.
+// The positive ADMM shift makes the small system positive definite.
+// Eliminate one column per shuffle sweep, keeping each lane's trailing
+// row in registers. Store the unit-lower factor off diagonal and D^-1
+// on the diagonal so repeated right hand sides need no divisions.
+template <int capacity>
+__device__ __forceinline__ bool warp_ldlt(const double *h, double *l, int n,
+                                           int stride, int pitch, double shift) {
+  const int lane = threadIdx.x;
+  double row[capacity];
+#pragma unroll
+  for (int j = 0; j < capacity; ++j) {
+    row[j] = lane < n && j < n ? h[lane * stride + j] : 0.;
+    if (j == lane) {
+      row[j] += lane < n ? shift : 1.;
+    }
+  }
+  bool valid = true;
+#pragma unroll
+  for (int k = 0; k < capacity; ++k) {
+    const double column = row[k];
+    const double pivot = __shfl_sync(full_warp, column, k);
+    const double inverse = 1. / pivot;
+    const double factor = column * inverse;
+    valid = valid && pivot > 0 && finite(inverse) && finite(factor);
+    l[lane * pitch + k] = lane == k ? inverse : factor;
+#pragma unroll
+    for (int j = k + 1; j < capacity; ++j) {
+      row[j] -= factor * __shfl_sync(full_warp, column, j);
+    }
+  }
+  __syncwarp();
+  return __all_sync(full_warp, valid);
+}
+
+template <int width>
+__device__ bool factor_system(const double *h, double *l, int n, int stride,
+                              int pitch, double shift) {
+  if constexpr (width == warp_rows) {
+    if (n == 0) {
+      return true;
+    }
+    if (n <= 8) {
+      return warp_ldlt<8>(h, l, n, stride, pitch, shift);
+    }
+    if (n <= 16) {
+      return warp_ldlt<16>(h, l, n, stride, pitch, shift);
+    }
+    if (n <= 24) {
+      return warp_ldlt<24>(h, l, n, stride, pitch, shift);
+    }
+    return warp_ldlt<32>(h, l, n, stride, pitch, shift);
+  } else {
+    return cholesky(h, l, n, stride, pitch, shift);
+  }
+}
+
+// Solve L D L^T x = v with a scalar per lane.
 __device__ double warp_solve(double v, const double *l, int n, int pitch) {
   const int lane = threadIdx.x;
-  const double inverse = lane < n ? 1. / l[lane * pitch + lane] : 1.;
   for (int k = 0; k < n; ++k) {
-    if (lane == k) {
-      v *= inverse;
-    }
     const double pivot = __shfl_sync(full_warp, v, k);
     if (lane > k && lane < n) {
       v -= l[lane * pitch + k] * pivot;
     }
   }
+  if (lane < n) {
+    v *= l[lane * pitch + lane];
+  }
   for (int k = n - 1; k >= 0; --k) {
-    if (lane == k) {
-      v *= inverse;
-    }
     const double pivot = __shfl_sync(full_warp, v, k);
     if (lane < k) {
       v -= l[k * pitch + lane] * pivot;
@@ -121,9 +172,14 @@ __global__ void assemble_contacts(const BodyProperties *bodies, int body_count,
     if (nc < 0 || nc > input.capacity) {
       invalid = 1;
     }
-    report = {};
     report.status = 1;
+    report.rows = report.contacts = report.iterations = 0;
+    report.cones = false;
+    report.primal_error = report.dual_error = report.feasibility_error = 0;
+    report.complementarity_error = report.friction_error = report.penalty = 0;
   }
+  // One lane per impulse, including slots left over from a larger manifold.
+  report.impulses[lane] = 0;
   __syncthreads();
   if (invalid) {
     if (lane == 0) {
@@ -233,12 +289,17 @@ __global__ void assemble_contacts(const BodyProperties *bodies, int body_count,
   }
   __syncthreads();
   double *h = ws.matrix + world * ws.stride * ws.stride;
-  for (int entry = lane; entry < n * n; entry += lanes) {
-    const int r = entry / n, c = entry % n;
+  // The lower triangles of rows r and n-1-r have n+1 entries together.
+  // Pack each pair consecutively, with the longer row in reverse order.
+  for (int entry = lane; entry < n * (n + 1) / 2; entry += lanes) {
+    const int first = entry / (n + 1), index = entry % (n + 1);
+    const int r = index <= first ? first : n - 1 - first;
+    const int c = index <= first ? index : n - index;
     const double value = scale[r] * scale[c] *
                          delassus(ws.ids[base + r], ws.rows[base + r],
                                   ws.ids[base + c], ws.rows[base + c], bodies);
     h[r * ws.stride + c] = value;
+    h[c * ws.stride + r] = value;
     if (!finite(value)) {
       atomicExch(&invalid, 1);
     }
@@ -282,8 +343,8 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
       normal ? input.contacts[world * input.capacity + (lane - nb) / 3].friction
              : 0.;
   double x = 0, rho = options.penalty, u = 0;
+  bool seeded = false;
   if constexpr (small) {
-    bool seeded = false;
     if (ws.previous && n > nb && ws.previous[world].rows == n &&
         ws.previous[world].cones == cones) {
       // Compute the scaled dual from the current stationarity equation.
@@ -347,18 +408,24 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
   dual[lane] = u;
   __syncthreads();
   if (lane == 0) {
-    report.status = 2;
-  }
-  if (!cholesky(h, l, n, ws.stride, pitch, rho + proximal)) {
-    if (lane == 0) {
-      atomicExch(failure, 1);
-    }
-    return;
-  }
-  if (lane == 0) {
     report.status = 3;
   }
+  bool need_factor = true;
   for (int iteration = 1; iteration <= options.max_iterations; ++iteration) {
+    // With the stationarity dual above, x = z already solves the first
+    // shifted system. Project and check it before spending time factoring.
+    // An approximate CG seed must still go through the linear solve.
+    const bool reuse = small && seeded && iteration == 1;
+    if (need_factor && !reuse) {
+      if (!factor_system<width>(h, l, n, ws.stride, pitch, rho + proximal)) {
+        if (lane == 0) {
+          report.status = 2;
+          atomicExch(failure, 1);
+        }
+        return;
+      }
+      need_factor = false;
+    }
     double correction = 0;
     if (normal && options.friction_model == ContactFrictionModel::Coulomb) {
       correction = mu * rho * hypot(dual[lane + 1], dual[lane + 2]);
@@ -367,7 +434,9 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
         rhs - correction + proximal * x + rho * (z[lane] - dual[lane]);
     const double previous = z[lane];
     if constexpr (small) {
-      x = warp_solve(v, l, n, pitch);
+      if (!reuse) {
+        x = warp_solve(v, l, n, pitch);
+      }
     } else {
       residual[lane] = v;
       __syncthreads();
@@ -495,12 +564,7 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
           dual[lane] *= old / rho;
         }
         __syncthreads();
-        if (!cholesky(h, l, n, ws.stride, pitch, rho + proximal)) {
-          if (lane == 0) {
-            atomicExch(failure, 1);
-          }
-          return;
-        }
+        need_factor = true;
       }
     }
   }

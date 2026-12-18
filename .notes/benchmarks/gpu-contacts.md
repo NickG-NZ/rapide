@@ -2,6 +2,9 @@
 
 2026-12-03. Working performance measurements, not a general speedup claim.
 
+The [4,096-world follow-up](../performance.md) includes the optional
+warm start. The measurements below preserve the original baseline.
+
 ## Reproduction
 
 ```sh

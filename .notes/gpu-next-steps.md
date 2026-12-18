@@ -31,8 +31,9 @@ public product documentation.
 - The [end-to-end contact benchmark](benchmarks/gpu-contacts.md) now measures
   up to 4096 worlds on L4. The [Steel comparison](benchmarks/steel.md) covers
   the small-system warp path, sticking predictor and joint PCG changes.
-  Measure the optional [contact warm start](performance.md) on L4,
-  then evaluate manifold reduction on sliding and impact workloads.
+  The [warm-start and LDLᵀ results](performance.md) cover a seven-contact
+  box. Next measure mixed joint/contact mechanisms, contact reordering,
+  changing loads and longer periods of sliding.
 - Revisit the row limit and dense matrix storage as larger models are added.
 
 ## Limitations moved from the public docs (2026-12-08)
@@ -54,8 +55,9 @@ Removed from `docs/development.md` because they describe implementation status:
 - The adapter uploads loads and downloads state every step, requires Baumgarte
   mode for joint models, and computes final pose/velocity diagnostics on the
   CPU. There is no post-step position projection on the GPU.
-- The GPU rank cutoff is spectral, unlike the CPU rank-revealing QR
-  threshold, so rank decisions can differ near a singularity.
+- GPU eigen uses a spectral cutoff, GPU direct counts retained pivots
+  and CPU maximal uses rank-revealing QR. Rank decisions can differ near
+  a singularity.
 - The PCG option is documented in [GPU PCG joint solver](gpu-pcg.md).
 - The Modal image builds with Coal disabled because the CUDA tests do not use
   the CPU collision pipeline.

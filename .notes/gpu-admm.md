@@ -7,7 +7,7 @@ Implementation notes, updated 2026-12-18.
 `BatchSimulator::step_with_contacts(dt, contacts, options, gravity)` performs
 force prediction, coupled joint/contact velocity correction, and pose
 integration. It does not run least-squares position projection. The existing
-joint-only `step()` and its eigen/PCG choices remain available.
+joint-only `step()` supports eigen, PCG and direct elimination.
 
 `DeviceContactBatch` contains CUDA pointers to world-major contact records,
 per-world counts and status, and a shared capacity. Each record carries two
@@ -30,13 +30,16 @@ penetration/joint recovery, without disabling speculative contact.
 
 ## Parallel solve
 
-One 128-thread CUDA block per world assembles the scaled dense Delassus
-matrix and records active row counts. A separate kernel solves each world
-whose rows fit in a warp, with a padded shared-memory Cholesky factor, warp
-shuffles for triangular substitution and reductions, and no host dispatch.
-Larger systems use a full block and a global-memory factor. The positive ADMM
-shift allows redundant physical constraints. Both paths refactor when the
-adaptive penalty changes.
+One 128-thread CUDA block per world assembles one triangle of the scaled
+dense Delassus matrix and mirrors it. It clears one impulse slot per
+thread and records active row counts. A separate kernel solves each world
+whose rows fit in a warp. The warp factors the shifted system as L D Lᵀ,
+using 8, 16, 24 or 32 columns of register storage per lane. The unit-lower
+factor and inverse diagonal stay in padded shared memory, so each new RHS
+needs only shuffles, multiplies and additions. Larger systems use a full
+block and a global-memory Cholesky factor. The positive ADMM shift allows
+redundant physical constraints. Both paths refactor when the adaptive
+penalty changes.
 
 For up to 32 rows, `ContactSolverOptions::sticking_predictor` optionally tries
 eight iterations of scaled CG on the unconstrained system before ADMM. A
@@ -45,6 +48,23 @@ and friction cone. Incompatible, separating or sliding guesses fall back to
 the zero start. No previous-frame contact IDs are required. This option is
 off by default. The contact benchmark turns it on and includes its cost in
 the timed solve. Iteration counts refer to ADMM alone.
+
+With `ContactSolverOptions::warm_start` enabled, the warp first tries the
+last committed impulses for a matching number and layout of rows. It divides
+the impulses by the new scales to get `z`, computes `g = H z − rhs` in the
+new system, and applies the Coulomb normal correction where appropriate.
+The initial scaled dual is `−g / ρ`. Reject the guess if projecting
+`z − g / ρ` changes any component of `z` by more than 1% of its largest
+absolute component. In that case the standard sticking predictor or zero
+start applies. This threshold only selects the initial guess. The usual
+physical tolerances govern acceptance. A new contact order can make a slot
+a poor predictor even when the number of rows matches.
+
+For this initial dual, the first shifted system already has solution
+`x = z`. Substituting the dual cancels the RHS and friction bias and
+leaves `(H + (ρ + proximal) I) z` on the right. Delay factorization until
+the second iteration if needed. The first projection, dual update and
+convergence checks still run. CG seeds always use the linear solve.
 
 Projection leaves bilateral multipliers unrestricted and projects contacts onto
 the nonnegative ray or circular friction cone. Coulomb friction uses the same
@@ -75,11 +95,11 @@ explicitly download reports and final states.
 - The shared model still permits at most 32 bilateral rows. The contact solver
   allows 128 total rows, reserving three rows per contact capacity even when a
   particular world has zero friction. Counts may vary between worlds.
-- Dense matrices and synchronization-heavy triangular solves are a correctness
-  baseline. Profile many-world workloads before claiming acceleration or choosing
-  cuSOLVER, iterative, or sparse replacements.
-- There is no persistent warm start or cross-timestep factor cache. The contact
-  path does not populate the existing joint-only stage timing counters.
+- The dense buffers scale with the square of the reserved row count.
+  Measure larger contact sets and mixed joint/contact scenes separately.
+- The optional warm start reuses impulses. Each step computes new matrix
+  entries. The contact path has no cross-timestep factor cache and does
+  not populate the joint-only stage timing counters.
 - Newton geometry remains float32 with origin/scale normalization; dynamics and
   ADMM use doubles. Broad phase, shape-local transforms, persistent feature IDs,
   and cross-triangle manifold reduction remain separate work.
@@ -87,8 +107,9 @@ explicitly download reports and final states.
 
 ## Validation
 
-See [Steel comparison](benchmarks/steel.md) for the optimized kernels. The
-following run predates the warp path.
+See the [warm-start comparison](performance.md) and the earlier
+[Steel comparison](benchmarks/steel.md). The following run predates the
+warp path.
 
 
 Passed on an NVIDIA L4 through [Modal](https://modal.com/apps/nick-3/main/ap-wft8i3x7nWY25BqX6janDQ):

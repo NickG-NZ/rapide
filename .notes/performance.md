@@ -75,39 +75,98 @@ through velocity, so finite timesteps still allow some drift.
   starting conditions and CPU parity to 1e-8. The joint-only row limit
   remains 32. Coupled contact steps still use iterative ADMM.
 
+## Contact results on 2026-12-18
 
-## Contact warm starts and additional checks
+At 4,096 worlds, the frictional box reached **2.07 million world-steps/s**,
+14.58× the cold baseline at 44e09f6. Steel 0.4.0 reached 3.20M/s on a
+separate L4, a gap of **1.54×**. Both passed the final resting height and
+velocity checks. This meets the 10× goal on the box and on the four-bar
+above. These workloads isolate different work. Neither exercises a robot
+with both loop closures and intermittent ground contact.
 
-The last measured frictional box result is still **142,062 world-steps/s**
-on L4, 22.49× behind Steel. At 4,096 worlds it would need at least
-319,510 world-steps/s, or about 12.82 ms per batch, to meet the 10× goal.
-The direct joint timings above exclude contacts.
+| 4,096 worlds, friction 0.6 | Cold steps/s | Warm steps/s | Warm batch ms/step | Steel / warm |
+| --- | ---: | ---: | ---: | ---: |
+| [Baseline](validation/contact-warm-l4/cold.csv), [warm start](validation/contact-warm-l4/warm.csv) | 142,060 | 1,693,340 | 2.419 | 1.89× |
+| [Defer factorization](validation/contact-warm-l4/deferred-cold.csv), [warm](validation/contact-warm-l4/deferred-warm.csv) | 142,091 | 1,747,832 | 2.343 | 1.83× |
+| [Add warp LDLᵀ](validation/contact-warm-l4/ldl-cold.csv), [warm](validation/contact-warm-l4/ldl-warm.csv) | 192,117 | 1,957,259 | 2.093 | 1.63× |
+| [Add symmetric assembly and parallel report clearing](validation/contact-warm-l4/assembly-cold.csv), [warm](validation/contact-warm-l4/assembly-warm.csv) | 193,053 | 2,070,699 | 1.978 | 1.54× |
 
-The new optional `ContactSolverOptions::warm_start` uses impulses from the
-last committed contact solve when the active layout matches and fits a warp.
-It rescales by the current diagonal, recomputes the dual from the current
-matrix, RHS and friction correction, and checks how much a projection moves
-the guess. A discrepancy above 1% of the largest scaled impulse rejects the
-guess and leaves the existing initialization path in place. This is a
-heuristic for row slots, without geometric feature tracking. The solver
-still tests consensus, dual change, feasibility, complementarity and friction
-on the current problem. The default is off.
+- **Matched comparison.** The final warm and cold trials ran consecutively
+  on the [same L4](validation/contact-warm-l4/assembly-gpu.txt), warm first.
+  Reusing the previous impulses alone improved throughput by 10.73× in
+  the final build. The three warm trials spanned 2.035M–2.071M/s.
+  Across builds the L4 instances differed. The initial warm and cold
+  trials also ran on separate instances. Small changes warrant repetition.
+- **Frictionless sliding.** The final build reached 1,930,210 steps/s warm
+  and 568,852 cold. The preceding build reached 1,958,817 warm. The final
+  assembly change gained 5.8% with friction and lost 1.5% without friction
+  by the observed medians. The frictionless trial ranges overlap. The
+  [Steel trials](validation/steel-l4/steel/steel.csv) without friction
+  missed the vertical-speed limit, so there is no qualifying ratio.
+- **Time per step.** In the median frictional trial, pose export took
+  0.016 ms, collision and packing 0.197 ms, and assembly, solve and
+  integration together 1.765 ms. The last interval is 89.2% of wall time.
+  These are synchronous host intervals. They do not separate individual
+  device kernels.
 
-The following checks ran locally on CPU threads emulating a warp with
-barriers and shuffles. They exercise the solver arithmetic only. The
-additional CUDA tests and contact benchmark still need a GPU run.
+### What changed
 
-- [Direct solver check](validation/host-check/loop.txt). Ran 50 steps at
-  each of three angles and crank torques 0.10, 0.26 and 0.42, using the
-  packed geometry and an independent CPU eigensolve. At 0.0001 rad the
-  largest final position, linear velocity or angular velocity difference was
-  2.43e-12. All steps retained rank 17 and passed the unscaled residual test.
-- [Contact check](validation/host-check/contacts.txt). For a single contact
-  with unit diagonal, tested frictionless rest, frictional rest and sliding
-  at 0.2 m/s. Each converged in one iteration from the previous impulse
-  at 1e-8 tolerance. A changed load with a one-iteration budget failed as
-  expected (status 3). Separation returned zero impulse. This test does
-  not measure the iteration count of Newton's seven-contact box.
+Set `ContactSolverOptions::warm_start` and `sticking_predictor` to true to
+use the measured configuration. Both are opt-in. The predictor was on for
+both columns. Cold means no impulse history. The joint-only direct solver
+does not participate in `step_with_contacts`.
+
+1. Reuse the last committed impulses for a matching contact layout of at
+   most 32 rows. Recompute the dual using the current matrix and friction
+   model. Reject a poor guess via a projection check. Slot order is a
+   heuristic, so changing contacts can reduce the gain.
+2. A seed with that dual already solves the first shifted linear system.
+   Defer factorization until another iteration is needed. Projection and
+   all physical checks still run. A small change of load in the regression
+   suite forces more iterations.
+3. Factor each small shifted system using FP64 LDLᵀ with register storage
+   and warp shuffles. Reuse the lower factor and inverse diagonal for
+   successive right-hand sides. Larger systems retain Cholesky. The shift
+   belongs to the ADMM iteration. The physical residual still checks the
+   original constraints.
+4. Evaluate each symmetric matrix entry once and mirror it. At seven
+   frictional contacts this cuts pairwise evaluations from 441 to 231.
+   Clear unused impulse slots using all 128 threads in the block.
+
+### Accuracy and iteration counts
+
+A separate diagnostic pass used the same 17 initial heights and both
+friction settings in 4,096 worlds, with 20 warmup and 200 measured steps.
+After each measured step it downloaded reports and states, averaged
+iterations across worlds and took the largest reported errors. Those
+transfers were excluded from the throughput runs. See the final
+[cold trace](validation/contact-warm-l4/assembly-cold-trace.csv) and
+[warm trace](validation/contact-warm-l4/assembly-warm-trace.csv).
+
+| Mean ADMM iterations per world | Cold | Warm |
+| --- | ---: | ---: |
+| Friction 0.6, all 200 steps | 225.32 | 7.36 |
+| Friction 0.6, first 20 steps including impact | 128.80 | 34.78 |
+| Friction 0.6, remaining 180 steps | 236.04 | 4.32 |
+| Frictionless, all 200 steps | 173.07 | 33.02 |
+
+The warm frictional run peaked at 454 iterations near impact. After the
+first 20 measured steps every world took five or fewer iterations. This
+explains why a scene dominated by repeated impacts may see less benefit.
+The maximum warm frictional feasibility, complementarity and friction
+errors were 9.73e-8, 2.76e-8 and 9.999e-8 or less, all within 1e-7.
+In all final frictional timing trials with history, the worst final
+height error was under 9.81 µm, normal speed under 2.55e-8 m/s and
+horizontal speed under 1.59e-8 m/s.
+
+The [CUDA suite](validation/contact-warm-l4/assembly-cuda.txt) passed
+49,509 assertions in 21 cases, including warm-start rollback, changing
+loads, near-singular mechanisms and the 8/16/24/32 row boundaries.
+[Newton contact integration](validation/contact-warm-l4/assembly-admm.txt)
+and [geometry tests](validation/contact-warm-l4/assembly-complex.txt) passed.
+The [box protocol](benchmarks/gpu-contacts.md) retains the two-triangle
+floor, single explicit collision pair, 5 ms timestep, 10 µm slop and
+1e-7 impulse and residual tolerances.
 
 For the L4 comparison, run the two commands on the same revision. The
 benchmark CSV identifies the setting in the final column. The runner
@@ -117,6 +176,12 @@ uploads build inputs to Modal and uses billed GPU time.
 uv run --locked --group modal modal run tools/modal_cuda.py --newton --benchmark --output-dir build/modal-cold
 uv run --locked --group modal modal run tools/modal_cuda.py --newton --benchmark --warm-start --output-dir build/modal-warm
 ```
+
+The [earlier CPU emulation](validation/host-check/contacts.txt) exercised
+the arithmetic of a single contact. The [near-singular loop check](validation/host-check/loop.txt)
+compared the direct solver against an independent CPU eigensolve over 50
+steps, with a maximum position or velocity difference of 2.43e-12 at
+0.0001 rad. The L4 tests above now exercise these cases on device.
 
 ## Earlier PCG baseline and the instantaneous solve estimate
 

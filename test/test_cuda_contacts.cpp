@@ -345,11 +345,11 @@ TEST_CASE("GPU ADMM routes changing active rows across the warp boundary") {
   ModelBuilder builder;
   const auto body = builder.add_body("body", 1, Mat3::Identity());
   const auto model = builder.build();
-  constexpr int worlds = 4;
+  constexpr std::array rows{0, 1, 8, 9, 16, 17, 24, 25, 31, 32, 33};
+  constexpr int worlds = rows.size();
   gpu::BatchSimulator batch(model, worlds);
   Contacts contacts(worlds, 33);
   gpu::ContactSolverOptions options;
-  const std::array rows{0, 31, 32, 33};
   for (int step = 0; step < worlds; ++step) {
     const auto before = batch.states();
     for (int w = 0; w < worlds; ++w) {
@@ -456,10 +456,20 @@ TEST_CASE("GPU contact warm starts recheck contacts and honor rollback") {
     REQUIRE(std::abs(batch.states()[0].bodies[body].velocity.x() - expected) <
             1e-8);
 
-    // Same layout, but the surface is now separating.
+    // A small load change passes the warm-start screen but still requires
+    // a factorization and further iterations to satisfy the current problem.
     const auto next_center = batch.states()[0].bodies[body].pose.position;
-    contacts.set(0, 0, {0, body, next_center, Vec3::UnitZ(), .05, mu});
+    contacts.set(0, 0, {0, body, next_center, Vec3::UnitZ(), 0, mu});
     options.max_iterations = 2000;
+    batch.step_with_contacts(.005, contacts.upload(), options, {0, 0, -9.82});
+    const auto changed = batch.contact_reports()[0];
+    valid(changed, options);
+    REQUIRE(changed.iterations > 1);
+    REQUIRE(std::abs(changed.impulses[0] - .005 * 9.82) < 3e-8);
+
+    // Same layout, but the surface is now separating.
+    const auto moved = batch.states()[0].bodies[body].pose.position;
+    contacts.set(0, 0, {0, body, moved, Vec3::UnitZ(), .05, mu});
     batch.step_with_contacts(.005, contacts.upload(), options);
     const auto separated = batch.contact_reports()[0];
     valid(separated, options);
