@@ -71,6 +71,44 @@ Pinned vertices are removed from the unknowns and placed at their targets
 before each solve, so scripted motion (a hand moving a corner) enters as a
 boundary condition.
 
+### Optional aerodynamic drag
+
+Set `ShellOptions::air_drag` to model pressure on a thin sheet moving through
+still air or uniform wind. The default coefficient is zero. For example,
+the following settings give a steady breeze along the world x axis.
+
+```cpp
+rapide::deformable::ShellOptions options;
+options.air_drag.coefficient = 1.2;          // example dimensionless Cd
+options.air_drag.density = 1.2;              // kg/m³
+options.air_drag.velocity = {2., 0., 0.};   // m/s
+```
+
+The coefficient is an input to calibrate for a particular sheet. Changing
+`sim.options().air_drag` takes effect on the next `step`. Zero density also
+disables drag. Static equilibrium solves ignore airflow.
+
+For each triangle, use its current area $A$ and unit normal $n$ at the start
+of the step. Give each corner a third of the area. The relative normal
+speed at a corner is $s = n \cdot (v_{n+1} - u)$ for air velocity $u$.
+The corner force is
+
+$$
+F = -\frac{\rho C_d A}{6} |s|s\,n .
+$$
+
+This applies the [quadratic drag law](https://www1.grc.nasa.gov/beginners-guide-to-aeronautics/drag-equation/)
+to normal flow. Reversing the winding leaves the force unchanged. Tangential
+motion produces no force, and the power relative to the air is nonpositive.
+The approximation treats faces independently and omits shielding by other
+layers, wakes, added air mass and skin friction.
+
+`drag.hpp` adds $h\rho C_d A |s|^3 / 18$ per corner to the incremental
+potential. Holding the geometry fixed while solving for the end velocity
+gives a positive semidefinite 3×3 Hessian contribution at each vertex. The
+Newton, Newton-CG and block solvers use the same term in their derivatives
+and line searches. The elastic energy in `ShellStepReport` excludes drag.
+
 ## 2. Stretching: the membrane energy
 
 Each triangle stores its rest shape in its own plane: the 2×2 matrix $D_m$

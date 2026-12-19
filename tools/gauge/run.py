@@ -88,9 +88,9 @@ def recording(data, task):
     return edges[: stop[0]], truth[: stop[0]], gap[: stop[0]]
 
 
-def predict(binary, edges, material, cells, substeps):
+def predict(binary, edges, material, cells, substeps, drag=0.0):
     sides = edges.shape[1] // 2
-    params = (sides, cells, substeps, len(edges), 30, *material)
+    params = (sides, cells, substeps, len(edges), 30, *material, drag)
     payload = " ".join(map(str, params)) + "\n"
     payload += " ".join(map(str, (edges / 1000).flatten()))
     result = subprocess.run(
@@ -153,7 +153,9 @@ def trial(args, materials, key, n):
         # Shift both moving pins by the same distance along the rod axis.
         edges[:, :2] += (args.slide_mm / 400) * (edges[:, 1:2] - edges[:, :1])
     material = (density, mu, lam, bend * args.bend_scale)
-    prediction = predict(args.binary, edges, material, args.cells, args.substeps)
+    prediction = predict(
+        args.binary, edges, material, args.cells, args.substeps, args.drag
+    )
     np.savez_compressed(
         args.out / f"{key}-{n}.npz",
         prediction=prediction,
@@ -169,6 +171,7 @@ def trial(args, materials, key, n):
         substeps=args.substeps,
         slide_mm=args.slide_mm,
         bend_scale=args.bend_scale,
+        drag=args.drag,
         **metrics(prediction, truth, edges),
     )
 
@@ -196,6 +199,12 @@ def main():
     )
     parser.add_argument(
         "--bend-scale", type=float, default=1.0, help="sensitivity to bending stiffness"
+    )
+    parser.add_argument(
+        "--drag",
+        type=float,
+        default=0.0,
+        help="dimensionless normal drag coefficient in still air (1.2 kg/m³)",
     )
     args = parser.parse_args()
     meta = json.loads(

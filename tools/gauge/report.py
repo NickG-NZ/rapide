@@ -76,9 +76,13 @@ def marker_rms(residual):
     return np.sqrt(np.mean(np.sum(residual**2, axis=-1)))
 
 
-def summarize(folder, reference=None):
+def summarize(folder, reference=None, first_trial=1):
     with (folder / "trials.csv").open() as stream:
-        rows = list(csv.DictReader(stream))
+        rows = [
+            row for row in csv.DictReader(stream) if int(row["trial"]) >= first_trial
+        ]
+    if not rows:
+        raise ValueError("No trials to summarize")
     bending = rows[0]["task"] == "bending"
     loaded = {}
     for row in rows:
@@ -124,9 +128,20 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--reference", type=Path)
+    parser.add_argument(
+        "--first-trial",
+        type=int,
+        default=1,
+        help="exclude earlier calibration trials of each fabric",
+    )
     args = parser.parse_args()
-    results = list(summarize(args.folder, args.reference))
-    with (args.folder / "summary.csv").open("w", newline="") as stream:
+    results = list(summarize(args.folder, args.reference, args.first_trial))
+    name = (
+        "summary.csv"
+        if args.first_trial == 1
+        else f"summary-from-{args.first_trial}.csv"
+    )
+    with (args.folder / name).open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=results[0], lineterminator="\n")
         writer.writeheader()
         writer.writerows(results)

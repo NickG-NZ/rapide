@@ -116,6 +116,17 @@ class Replay(unittest.TestCase):
         np.testing.assert_allclose(result, baseline(edges), atol=0.3)
         np.testing.assert_allclose(result[0], result[-1], atol=0.001)
 
+    def test_drag_changes_motion_but_not_initial_equilibrium(self):
+        edges = np.array([[[-200, 0, 500], [200, 0, 500]]] * 6)
+        edges[:, :, 1] = np.arange(6)[:, None] * 25
+        material = (0.15, 500, 200, 2e-5)
+        vacuum = predict(BINARY, edges, material, 8, 4)
+        air = predict(BINARY, edges, material, 8, 4, drag=1.2)
+        np.testing.assert_array_equal(air[0], vacuum[0])
+        self.assertGreater(np.linalg.norm(air[-1] - vacuum[-1]), 1)
+        with self.assertRaises(RuntimeError):
+            predict(BINARY, edges, material, 8, 4, drag=-1)
+
     def test_sag_under_gravity(self):
         edges = np.array(
             [[[0, -200, 0], [0, 200, 0], [395, -200, 0], [395, 200, 0]]] * 2
