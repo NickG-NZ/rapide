@@ -30,20 +30,33 @@ penetration/joint recovery, without disabling speculative contact.
 
 ## Parallel solve
 
-A 160-thread CUDA block per world assembles the scaled Delassus matrix,
-clears unused impulse slots and records active row counts. The sparse plan
-skips structural zeros in the joint block. Both halves of the contact
-border are populated because the contact set may change each step.
+A 160-thread CUDA block per world clears unused impulse slots and records
+active row counts. For more than 32 joint rows, the default
+`eliminate_joints` mode tries the
+[Schur complement](../docs/design.md#contact-solve). These batches use the
+joint-only prediction and assembly kernels. For hinges they share the
+five-row geometry calculation, the compact angular Jacobian and the
+inverse-inertia products. The contact kernel scales the packed joint
+coefficients and adds the contact rows. Impulse application follows the
+same per-body incidence list as the joint-only solver.
 
-For more than 32 joint rows, the default `eliminate_joints` mode tries the
-[Schur complement](../docs/design.md#contact-solve). The first warp
-factors the joint block in FP64 while the other three load contact columns.
-Then one warp per branch handles each wave of triangular solves. The
-working set is the packed factor plus one free RHS and up to 32 contact
-columns per joint row. If these need more than 48 KiB of shared memory,
-the batch uses full ADMM. A world with a deficient joint block or more
-than 32 active contact rows also uses full ADMM. A failed numerical check
-aborts the batch. The solver never accepts a reduced residual alone.
+For each contact column, the first and last incident joint rows on the
+moving bodies bound the nonzeros. This includes both endpoints and any
+holes in the range. The kernel recomputes both halves of the coupling
+inside those bounds on each step. The reduced path treats missing entries
+as zeros. The full ADMM fallback writes those zeros explicitly, even when
+the previous contact in that slot belonged to a different link.
+
+A single warp per world factors the packed joint matrix and transforms
+the free RHS. A second kernel uses one warp per independent branch to
+solve for the contact responses. It skips zero updates in the forward
+sweep. In reverse, the first spare lane takes the free RHS. At exactly
+32 contact rows lane zero handles two columns. The factor, free RHS
+and up to 32 contact columns must fit in 48 KiB of shared memory.
+When space allows, a byte per coefficient caches its destination row.
+Larger working sets use full ADMM. A deficient pivot or more than 32
+active contact rows also routes that world to full ADMM. The original
+physical residuals gate commit. A failed check aborts the batch.
 
 The warp path handles up to 32 rows after any elimination. The warp
 factors the shifted system as L D Lᵀ,

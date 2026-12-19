@@ -1,5 +1,6 @@
 #include "rapide/gpu/contact_kernels.hpp"
 #include "rapide/gpu/sparse_factor.cuh"
+#include "rapide/gpu/sparse_impulse.cuh"
 #include "rapide/gpu/warp_cg.cuh"
 #include <algorithm>
 #include <cuda_runtime.h>
@@ -151,22 +152,56 @@ __device__ double warp_solve(double v, const double *l, int n, int pitch) {
   return v;
 }
 
-__global__ void assemble_contacts(
-    const BodyProperties *bodies, int body_count, const JointRow *joints,
-    int nb, const double *state, const double *forces, std::size_t worlds,
-    Vector gravity, double dt, DeviceContactBatch input,
-    ContactSolverOptions options, ContactWorkspace ws, const int *pairs,
-    int pair_count, double *packed, int *failure) {
+// The host groups incident rows in model order. All-hinge plans store
+// just the first row of each five-row block. A span can include holes,
+// e.g. between two contacting limbs, but can never exclude a coupling.
+__device__ ContactEndpoints contact_span(int a, int b, int nb,
+                                         const BodyProperties *bodies,
+                                         SparseWorkspace plan, int width) {
+  ContactEndpoints ids{a, b, nb, 0};
+#pragma unroll
+  for (int side = 0; side < 2; ++side) {
+    const int body = side == 0 ? a : b;
+    if (bodies[body].inverse_mass > 0) {
+      const int begin = plan.body_offsets[body],
+                end = plan.body_offsets[body + 1];
+      if (begin < end) {
+        ids.first = min(ids.first, plan.endpoints[begin] / 2);
+        ids.end = max(ids.end, plan.endpoints[end - 1] / 2 + width);
+      }
+    }
+  }
+  if (ids.end == 0) {
+    ids.first = 0;
+  }
+  return ids;
+}
+
+// Prepared batches reuse the same body predictions, joint Jacobians and
+// sparse matrix as a joint-only step. Each contact adds only its incident
+// joint coefficients and the contact-contact triangle.
+template <bool prepared>
+__global__ void
+assemble_contacts(const BodyProperties *bodies, int body_count,
+                  const JointRow *joints, int nb, const double *state,
+                  const double *forces, std::size_t worlds, Vector gravity,
+                  double dt, DeviceContactBatch input,
+                  ContactSolverOptions options, ContactWorkspace ws,
+                  JointWorkspace jw, int *failure) {
+  const bool sparse = prepared || jw.sparse.wave_count != 0;
+  const int pair_count = sparse ? jw.pair_count : 0;
   const std::size_t world = blockIdx.x, base = world * ws.stride;
   const int lane = threadIdx.x;
   const std::size_t state_count = worlds * body_count;
-  __shared__ int invalid, nc, n, cones;
+  __shared__ int invalid, nc, n, cones, longest;
   __shared__ double scale[lanes];
+
   auto &report = ws.reports[world];
   if (lane == 0) {
     invalid = input.status[world] != 0;
     nc = input.counts[world];
     cones = 0;
+    longest = 0;
     if (nc < 0 || nc > input.capacity) {
       invalid = 1;
     }
@@ -216,10 +251,17 @@ __global__ void assemble_contacts(
     }
     return;
   }
-  if (lane < n) {
+  if (prepared && lane < nb) {
+    const auto i = world * nb + lane;
+    scale[lane] = jw.scale[i];
+    ws.rhs[base + lane] = jw.rhs[i];
+    if (!(scale[lane] > 0) || !finite(scale[lane]) || !finite(jw.rhs[i])) {
+      atomicExch(&invalid, 1);
+    }
+  } else if (lane < n) {
     JointRow id{};
     RowValues row{};
-    if (lane < nb) {
+    if (!prepared && lane < nb) {
       id = joints[lane];
       row = assemble_row(id,
                          load_state(state, state_count, id.a * worlds + world),
@@ -249,13 +291,23 @@ __global__ void assemble_contacts(
           (c.point - b.position).cross(direction));
       row.residual = component == 0 ? c.gap : 0;
     }
-    ws.ids[base + lane] = id;
+    ContactEndpoints endpoints{id.a, id.b, 0, nb};
+    if constexpr (prepared) {
+      endpoints = contact_span(id.a, id.b, nb, bodies, jw.sparse,
+                               jw.revolute_only ? 5 : 1);
+      atomicMax(&longest, endpoints.end - endpoints.first);
+    }
+    ws.ids[base + lane] = endpoints;
     ws.rows[base + lane] = row;
     const auto ia = id.a * worlds + world, ib = id.b * worlds + world;
-    const auto a = predict(bodies[id.a], load_state(state, state_count, ia),
-                           load_force(forces, state_count, ia), gravity, dt);
-    const auto b = predict(bodies[id.b], load_state(state, state_count, ib),
-                           load_force(forces, state_count, ib), gravity, dt);
+    auto a = load_state(state, state_count, ia);
+    auto b = load_state(state, state_count, ib);
+    if constexpr (!prepared) {
+      a = predict(bodies[id.a], a, load_force(forces, state_count, ia), gravity,
+                  dt);
+      b = predict(bodies[id.b], b, load_force(forces, state_count, ib), gravity,
+                  dt);
+    }
     double value = -dot(row.angular_a, a.omega) -
                    dot(row.linear_a, a.velocity) - dot(row.angular_b, b.omega) -
                    dot(row.linear_b, b.velocity);
@@ -268,8 +320,7 @@ __global__ void assemble_contacts(
                dt;
     }
     ws.rhs[base + lane] = value;
-    scale[lane] =
-        delassus(id, row, id, row, bodies); // diagonal, before scaling
+    scale[lane] = delassus(id, row, id, row, bodies);
     if (!finite(value) || !finite(scale[lane]) || scale[lane] < 0) {
       atomicExch(&invalid, 1);
     }
@@ -281,27 +332,40 @@ __global__ void assemble_contacts(
   }
   __syncthreads();
   if (lane < n) {
-    scale[lane] = scale[lane] > 0 ? 1 / sqrt(scale[lane]) : 1;
+    if (!prepared || lane >= nb) {
+      scale[lane] = scale[lane] > 0 ? 1 / sqrt(scale[lane]) : 1;
+    }
     ws.rhs[base + lane] *= scale[lane];
     ws.scale[base + lane] = scale[lane];
   }
   __syncthreads();
   double *h = ws.matrix + world * ws.stride * ws.stride;
   // With a sparse joint plan, visit only packed joint pairs and the
-  // contact border. The fixed structural zeros were cleared on allocation.
-  const int skip = pairs ? nb : 0;
+  // contact border. Structural zeros of the joint block are fixed for
+  // the whole batch. Contact spans can change on every step.
+  const int skip = sparse ? nb : 0;
   const int tail = n - skip;
-  const int border = tail * skip;
+  // Pad spans within this world to the longest incident range. Empty
+  // spans have no work. Outside the range, both triangles are implicit zero.
+  const int pitch = prepared ? longest : skip;
+  const int border = tail * pitch;
   const int entries = pair_count + border + tail * (tail + 1) / 2;
   for (int entry = lane; entry < entries; entry += lanes) {
     int r, c;
     if (entry < pair_count) {
-      const int pair = pairs[entry];
+      const int pair = jw.pairs[entry];
       r = pair % max_joint_rows;
       c = pair / max_joint_rows;
     } else if (entry < pair_count + border) {
-      r = nb + (entry - pair_count) / nb;
-      c = (entry - pair_count) % nb;
+      r = nb + (entry - pair_count) / pitch;
+      c = (entry - pair_count) % pitch;
+      if constexpr (prepared) {
+        const auto span = ws.ids[base + r];
+        c += span.first;
+        if (c >= span.end) {
+          continue;
+        }
+      }
     } else {
       // Lower triangles of rows r and tail-1-r have tail+1 entries together.
       const int i = entry - pair_count - border;
@@ -309,11 +373,22 @@ __global__ void assemble_contacts(
       r = skip + (index <= first ? first : tail - 1 - first);
       c = skip + (index <= first ? index : tail - index);
     }
-    const double value = scale[r] * scale[c] *
-                         delassus(ws.ids[base + r], ws.rows[base + r],
-                                  ws.ids[base + c], ws.rows[base + c], bodies);
-    if (packed && entry < pair_count) {
-      packed[world * pair_count + entry] = value;
+    double w;
+    if (prepared && entry < pair_count) {
+      w = jw.matrix[world * pair_count + entry];
+    } else if (prepared && c < nb) {
+      const auto axis = jw.revolute_only ? jw.hinges.expand(world, c)
+                                         : jw.rows[world * nb + c];
+      const auto &joint = joints[c];
+      const ContactEndpoints id{joint.a, joint.b, 0, nb};
+      w = delassus(ws.ids[base + r], ws.rows[base + r], id, axis, bodies);
+    } else {
+      w = delassus(ws.ids[base + r], ws.rows[base + r], ws.ids[base + c],
+                   ws.rows[base + c], bodies);
+    }
+    const double value = scale[r] * scale[c] * w;
+    if (prepared && entry < pair_count) {
+      jw.matrix[world * pair_count + entry] = value;
     } else {
       h[r * ws.stride + c] = value;
       h[c * ws.stride + r] = value;
@@ -619,8 +694,8 @@ __global__ void apply_contacts(const BodyProperties *bodies, int body_count,
                                int nb, const double *state,
                                const double *forces, double *next,
                                std::size_t worlds, Vector gravity, double dt,
-                               ContactWorkspace ws,
-                               JointSolveReport *joint_reports, int *failure) {
+                               ContactWorkspace ws, JointWorkspace jw,
+                               bool prepared, int *failure) {
   if (*failure) {
     return;
   }
@@ -629,11 +704,22 @@ __global__ void apply_contacts(const BodyProperties *bodies, int body_count,
        i < count; i += std::size_t(blockDim.x) * gridDim.x) {
     const auto body = i / worlds, world = i % worlds, base = world * ws.stride;
     auto &report = ws.reports[world];
-    auto result = predict(bodies[body], load_state(state, count, i),
-                          load_force(forces, count, i), gravity, dt);
+    auto result = prepared ? load_state(next, count, i)
+                           : predict(bodies[body], load_state(state, count, i),
+                                     load_force(forces, count, i), gravity, dt);
     if (bodies[body].inverse_mass > 0) {
       Vector angular{}, linear{};
-      for (int j = 0; j < report.rows; ++j) {
+      if (prepared) {
+        const double *p = ws.impulses + base;
+        if (jw.revolute_only) {
+          accumulate_joint_impulses<true>(jw, world, body, nb, p, angular,
+                                          linear);
+        } else {
+          accumulate_joint_impulses<false>(jw, world, body, nb, p, angular,
+                                           linear);
+        }
+      }
+      for (int j = prepared ? nb : 0; j < report.rows; ++j) {
         const auto &id = ws.ids[base + j];
         const auto &row = ws.rows[base + j];
         const double impulse = ws.impulses[base + j];
@@ -655,7 +741,7 @@ __global__ void apply_contacts(const BodyProperties *bodies, int body_count,
       atomicExch(&report.status, 4);
     }
     store_state(next, count, i, result);
-    if (body == 0 && joint_reports) {
+    if (body == 0 && jw.reports) {
       JointSolveReport out{};
       out.rank = -1;
       out.iterations = report.iterations;
@@ -663,7 +749,7 @@ __global__ void apply_contacts(const BodyProperties *bodies, int body_count,
         out.impulses[j] = report.impulses[j];
       }
       out.stabilization_error = report.feasibility_error;
-      joint_reports[world] = out;
+      jw.reports[world] = out;
     }
   }
 }
@@ -684,21 +770,45 @@ cudaError_t launch_contact_step(
   }
   const auto count = static_cast<unsigned>(worlds);
   const int columns = std::min(ws.stride - joint_rows, warp_rows);
+  constexpr std::size_t shared_limit = 48 * 1024;
   const auto bytes =
       (jw.pair_count + joint_rows * (columns + 1)) * sizeof(double);
   const bool eliminate = options.eliminate_joints && joint_rows > warp_rows &&
-                         jw.sparse.wave_count && bytes <= 48 * 1024;
-  assemble_contacts<<<count, lanes, 0, stream>>>(
-      bodies, body_count, joints, joint_rows, state, forces, worlds, gravity,
-      dt, contacts, options, ws, jw.sparse.wave_count ? jw.pairs : nullptr,
-      jw.sparse.wave_count ? jw.pair_count : 0, eliminate ? jw.matrix : nullptr,
-      failure);
+                         jw.sparse.wave_count && bytes <= shared_limit;
+  if (eliminate) {
+    JointSolverOptions config;
+    config.baumgarte_factor = options.joint_baumgarte;
+    status = launch_joint_system(bodies, joints, joint_rows, state, forces,
+                                 next, worlds * body_count, worlds, gravity, dt,
+                                 config, jw, stream);
+    if (status != cudaSuccess) {
+      return status;
+    }
+    assemble_contacts<true><<<count, lanes, 0, stream>>>(
+        bodies, body_count, joints, joint_rows, next, forces, worlds, gravity,
+        dt, contacts, options, ws, jw, failure);
+  } else {
+    assemble_contacts<false><<<count, lanes, 0, stream>>>(
+        bodies, body_count, joints, joint_rows, state, forces, worlds, gravity,
+        dt, contacts, options, ws, jw, failure);
+  }
   if ((status = mark(1)) != cudaSuccess) {
     return status;
   }
   if (eliminate) {
-    eliminate_contacts<<<count, warp_rows * max_branches, bytes, stream>>>(
+    const auto factor_bytes = (jw.pair_count + joint_rows) * sizeof(double);
+    factor_contact_joints<<<count, warp_rows, factor_bytes, stream>>>(
         joint_rows, jw, ws);
+    const auto with_rows = bytes + jw.pair_count * sizeof(unsigned char);
+    if (with_rows <= shared_limit) {
+      eliminate_contacts<true>
+          <<<count, warp_rows * max_branches, with_rows, stream>>>(joint_rows,
+                                                                   jw, ws);
+    } else {
+      eliminate_contacts<false>
+          <<<count, warp_rows * max_branches, bytes, stream>>>(joint_rows, jw,
+                                                               ws);
+    }
   }
   if ((status = mark(2)) != cudaSuccess) {
     return status;
@@ -723,7 +833,7 @@ cudaError_t launch_contact_step(
       std::min<std::size_t>((worlds * body_count + 127) / 128, 65535));
   apply_contacts<<<blocks, 128, 0, stream>>>(
       bodies, body_count, joint_rows, state, forces, next, worlds, gravity, dt,
-      ws, jw.reports, failure);
+      ws, jw, eliminate, failure);
   return mark(5);
 }
 } // namespace rapide::gpu::detail

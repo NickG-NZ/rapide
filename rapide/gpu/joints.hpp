@@ -218,8 +218,9 @@ RAPIDE_JOINT_HD inline double mass_dot(const BodyProperties &body, Vector wa,
   return dot(wa, body.inverse_inertia * wb) + body.inverse_mass * dot(va, vb);
 }
 
-RAPIDE_JOINT_HD inline double delassus(const JointRow &a, const RowValues &ja,
-                                       const JointRow &b, const RowValues &jb,
+template <class Endpoints>
+RAPIDE_JOINT_HD inline double delassus(const Endpoints &a, const RowValues &ja,
+                                       const Endpoints &b, const RowValues &jb,
                                        const BodyProperties *bodies) {
   double value = 0;
   if (a.a == b.a) {

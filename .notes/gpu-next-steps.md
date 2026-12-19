@@ -53,9 +53,10 @@ public product documentation.
   back substitution and residual check before specializing the short
   columns of the G1 limb chains.
 - The [foot-contact suite](performance.md) covers passive support and landing.
-  G1 spends 5.44 ms forming the reduced system at 4,096 worlds. Exploit
-  foot-to-joint sparsity there. For H1 landing and ANYmal C, tune the
-  reduced contact iterations first.
+  G1 support spends 1.51 ms in assembly and 3.39 ms forming the reduced
+  system at 4,096 worlds. Evaluate sharing basis responses across points
+  attached to the same foot. For H1 and ANYmal C, tune the reduced
+  contact iterations first.
   Add controlled alternating support with a reproducible torque trace.
   Track peak penetration, slip and load transfer over a full gait cycle.
 

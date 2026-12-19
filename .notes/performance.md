@@ -1,5 +1,151 @@
 # Maximal-coordinate GPU performance
 
+## Faster assembly and joint elimination with foot contacts on 2026-12-18
+
+**G1 support rose from 264k to 499k world-steps/s at 4,096 worlds.
+Assembly plus joint elimination fell from 9.81 to 4.90 ms per batch.**
+
+### End-to-end throughput
+
+Millions of world-steps per second, median of three 50-step trials on
+[one L4](validation/foot-assembly-l4/gpu.txt). The same allocation ran
+the [previous executable](validation/foot-assembly-l4/baseline.csv)
+from `2ad1874` followed by the
+[revised executable](validation/foot-assembly-l4/final.csv).
+Each workload uses 4,096 worlds, a 1 ms step and synchronized wall time
+including foot detection and integration. The previous run's
+[Steel 0.4.0 trials](validation/feet-l4/steel.csv) used a separate L4.
+Steel uses fixed iteration counts. Rapide uses FP64, warm starting, an
+initial penalty of 0.03 and 1e-8 stopping tolerances throughout.
+
+| Workload | Before | After | Gain | Steel 12 | Steel 32 | Steel 12 / Rapide | Steel 32 / Rapide |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 0.264 | 0.499 | +88.8% | 1.467 | 0.955 | 2.94× | 1.92× |
+| G1 landing | 0.282 | 0.534 | +89.1% | 1.764 | 1.159 | 3.30× | 2.17× |
+| ANYmal C support | 0.529 | 0.735 | +38.9% | 3.688 | 2.261 | 5.01× | 3.07× |
+| ANYmal C landing | 0.567 | 0.799 | +40.8% | 4.196 | 2.685 | 5.25× | 3.36× |
+| H1 support | 0.255 | 0.397 | +55.8% | 1.706 | 1.016 | 4.30× | 2.56× |
+| H1 landing | 0.246 | 0.361 | +46.6% | 2.082 | 1.252 | 5.77× | 3.47× |
+
+These are the [same passive support and landing cases](#frictional-foot-contacts-on-2026-12-18).
+The landing interval includes flight. G1 and ANYmal C use their source foot
+spheres. H1 uses four spheres per sole in both engines. None of the
+workloads includes a walking controller or self-collision.
+
+### G1 support profile
+
+Milliseconds per 4,096-world batch. The five solver stages use CUDA
+events in a separate replay. Detection includes device pose export.
+The measured wall time also includes host synchronization.
+
+| Stage | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Detection | 0.06 | 0.06 | -1.7% |
+| Assembly | 3.85 | 1.51 | -60.9% |
+| Joint elimination | 5.95 | 3.39 | -43.0% |
+| ADMM | 1.58 | 1.46 | -7.4% |
+| Recovery and verification | 1.67 | 0.97 | -42.0% |
+| Impulse application and integration | 1.50 | 0.36 | -75.9% |
+| **Full step, wall time** | **15.50** | **8.21** | **-47.0%** |
+
+Joint elimination still takes 41% of the G1 support step. Four points on
+each foot share the same five incident joint rows. The next experiment
+could solve for five basis responses per foot instead of twelve contact
+columns, then measure the cost of combining them for each contact.
+
+### Stage timings across robots
+
+Milliseconds per 4,096-world batch after the change. Wall time includes
+detection and synchronization. The profiled stages come from a separate
+replay and need not sum to the wall time.
+
+| Workload | Assembly | Elimination | ADMM | Recovery | Application | Wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 1.51 | 3.39 | 1.46 | 0.97 | 0.36 | 8.21 |
+| G1 landing | 1.41 | 3.05 | 1.64 | 0.84 | 0.34 | 7.67 |
+| ANYmal C support | 0.77 | 1.21 | 2.80 | 0.50 | 0.20 | 5.57 |
+| ANYmal C landing | 0.71 | 1.11 | 2.62 | 0.44 | 0.20 | 5.13 |
+| H1 support | 1.30 | 2.92 | 4.55 | 0.86 | 0.31 | 10.32 |
+| H1 landing | 1.19 | 2.62 | 6.38 | 0.74 | 0.29 | 11.35 |
+
+ADMM now dominates both ANYmal C and H1 workloads. H1 landing spends
+more time in ADMM alone than G1 landing spends in assembly and elimination
+combined. Test the sticking predictor on the reduced system and measure
+its behavior at touchdown and during sliding.
+
+### Changes and checks
+
+- Contact steps eligible for joint elimination now reuse the joint-only
+  prediction, Jacobians, sparse matrix assembly and per-body impulse
+  accumulation. A hinge shares its geometry across five rows.
+- Each contact caches the range of incident joint rows on both moving
+  bodies. On G1 each foot attaches through a single hinge, so each
+  contact column needs 5 of 115 possible entries. That takes the coupling
+  block from 2,760 entries to 120. The inverse response still spans the
+  robot. The Schur product and residual check skip only structural zeros.
+- A separate warp factors the joint block before the wider triangular
+  solves reserve shared memory. Forward substitution skips exactly zero
+  updates. In reverse, a spare lane handles the free response. The
+  [solver design](../docs/design.md#contact-solve) describes the fallback
+  and physical checks.
+- The [experiment log](validation/foot-assembly-l4/experiments.csv)
+  pairs each candidate with its comparison executable in the same run.
+  `span` narrowed the Schur product and cached row products. `fused`
+  combined the factor and forward pass, which had little effect on wall
+  time and increased G1 elimination time. We continued from `span`.
+  `border` skipped writes and reads of missing coupling entries.
+  `prepare` reused joint-only kernels, replacing the temporary row cache.
+  `unroll` changed the triangular sweeps and `split` separated factorization.
+  `plan` cached the pivot schedule and row indices. Each pair used a
+  separate L4 allocation, so only compare binaries within one run.
+
+A [separate L4 run](validation/foot-assembly-l4/cache-gpu.txt) compared
+the [previous executable](validation/foot-assembly-l4/cache-baseline.csv),
+the [row cache](validation/foot-assembly-l4/rows.csv),
+a [version without a schedule cache](validation/foot-assembly-l4/uncached.csv)
+and a [version caching the schedule and row indices](validation/foot-assembly-l4/plan.csv).
+G1 support improved from 284k to 528k world-steps/s on that allocation.
+Elimination took 3.58 ms without caching, 3.82 ms with the full schedule
+and 3.36 ms with just the row indices. Storing the row indices costs
+945 extra bytes of shared memory per G1 block. The full cache was faster
+for H1 support at 2.67 versus 2.93 ms.
+The row-only version improved on uncached elimination in all six cases
+without a robot-specific selection rule. It uses the uncached path if the
+indices would exceed the 48 KiB limit.
+
+### Validation
+
+Every measured step met the original 1e-8 physical acceptance tests.
+Across the six cases the final mean root x and z coordinates changed
+by at most 2.6e-13 m. The minimum sole gap and sampled maximum joint
+gap changed by less than 2e-16 m. The mean total normal impulse at the
+final step changed by less than 2e-9 N·s. These comparisons cover
+aggregate motion and loading. Individual contact forces can differ.
+
+The [CUDA suite](validation/foot-assembly-l4/cuda.txt) includes CPU
+comparisons for contacts moving between links, two moving endpoints,
+noncontiguous incident joints, unattached bodies and transitions between
+32 and 33 active contact rows. The [joint-only sweep](validation/foot-assembly-l4/joints.csv)
+checks the shared implementation against the CPU through 65,536 G1 worlds.
+See also the [model](validation/foot-assembly-l4/models.txt) and
+[packing](validation/foot-assembly-l4/packing.txt) tests.
+
+The first initialization check flagged 19 reads during report downloads.
+Kernels set fields individually, leaving padding in the scratch report
+buffer uninitialized. Both report buffers are now cleared at allocation,
+outside the timed steps. This was the only change after the cache comparison.
+
+Compute Sanitizer reported no errors in the six contact elimination
+tests for [memory access](validation/foot-assembly-l4/memcheck.txt),
+[initialization](validation/foot-assembly-l4/initcheck.txt),
+[races](validation/foot-assembly-l4/racecheck.txt) or
+[synchronization](validation/foot-assembly-l4/synccheck.txt).
+
+Reproduce with the [foot benchmark commands](../docs/development.md#gpu-foot-contact-benchmarks).
+Use separate build trees for `2ad1874` and the revised source, with
+the same CUDA architecture and build options. Run both executables on a
+single GPU before comparing their CSVs.
+
 ## Frictional foot contacts on 2026-12-18
 
 **All six passive foot-contact cases are within a factor of ten of Steel.

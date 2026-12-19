@@ -1,0 +1,32 @@
+#pragma once
+#include "rapide/gpu/kernels.hpp"
+
+namespace rapide::gpu::detail {
+// Joint-only and coupled steps share the incidence list and Jacobians,
+// but keep their impulses in buffers with different world strides.
+template <bool hinges>
+__device__ inline void
+accumulate_joint_impulses(const JointWorkspace &ws, std::size_t world,
+                          std::size_t body, int rows, const double *impulses,
+                          Vector &angular, Vector &linear) {
+  for (int k = ws.sparse.body_offsets[body];
+       k < ws.sparse.body_offsets[body + 1]; ++k) {
+    const int endpoint = ws.sparse.endpoints[k];
+    const int j = endpoint / 2;
+    const bool left = !(endpoint & 1);
+    const auto *p = impulses + j;
+    if constexpr (hinges) {
+      const Vector impulse{p[0], p[1], p[2]};
+      linear = left ? linear - impulse : linear + impulse;
+#pragma unroll
+      for (int t = 0; t < 5; ++t) {
+        angular = angular + ws.hinges.load(world, j + t, !left) * p[t];
+      }
+    } else {
+      const auto &row = ws.rows[world * rows + j];
+      angular = angular + (left ? row.angular_a : row.angular_b) * p[0];
+      linear = linear + (left ? row.linear_a : row.linear_b) * p[0];
+    }
+  }
+}
+} // namespace rapide::gpu::detail

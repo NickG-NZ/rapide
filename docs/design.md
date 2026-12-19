@@ -338,9 +338,20 @@ the joint impulse is `y − X p` in the scaled system. The solver checks the
 original physical equations, including the friction law, after recovery.
 No compliance is added to the joints.
 
-The reduced path uses one warp per independent branch in a wave and
-one lane per contact column. A deficient pivot, excess shared-memory
-requirement or more than 32 active contact rows selects full-system ADMM.
+The reduced path shares prediction, joint row assembly, sparse matrix
+assembly and impulse application with the joint-only solver. A contact
+can couple directly only to joint rows that share one of its moving
+bodies. The first and last such rows bound the entries of each column
+of `B`. Contact assembly, the Schur product and the physical residual
+check use those bounds. The response `X` can still reach the entire
+mechanism, so both triangular solves retain all joint rows.
+
+One warp per world factors the joint block. A separate kernel solves the
+response columns with one warp per independent branch in a wave and one
+lane per contact column. A deficient pivot, excess shared-memory requirement
+or more than 32 active contact rows selects full-system ADMM. Before a
+world switches to the full system, the solver fills missing entries with
+zeros so an old contact cannot affect a new one.
 The full solve leaves joint multipliers free. Both paths project contact
 impulses onto friction cones and apply the Coulomb correction unless
 `ContactFrictionModel::ConvexCone` is selected. Problems of up to 32 rows

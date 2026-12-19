@@ -1,4 +1,5 @@
 #include "rapide/gpu/sparse_factor.cuh"
+#include "rapide/gpu/sparse_impulse.cuh"
 #include "rapide/gpu/kernels.hpp"
 #include "rapide/gpu/warp_cg.cuh"
 #include <algorithm>
@@ -572,36 +573,24 @@ __global__ void apply_joint_impulses(const BodyProperties *bodies,
     auto result = load_state(next, count, i);
     if (bodies[body].inverse_mass > 0) {
       Vector angular{}, linear{};
-      if constexpr (compact) {
-        // All five rows have the same endpoints. Their first three
-        // multipliers are the signed components of the linear impulse.
-        const int begin = sparse ? ws.sparse.body_offsets[body] : 0;
-        const int end = sparse ? ws.sparse.body_offsets[body + 1] : HingeBand::rows / 5;
-        for (int k = begin; k < end; ++k) {
-          const int endpoint = sparse ? ws.sparse.endpoints[k] : 0;
-          const int j = sparse ? endpoint / 2 : 5 * k;
-          const bool left = sparse ? !(endpoint & 1) : joints[j].a == body;
-          if constexpr (!sparse) {
-            if (!left && joints[j].b != body) {
-              continue;
-            }
+      if constexpr (sparse) {
+        accumulate_joint_impulses<compact>(ws, world, body, rows,
+                                           ws.impulses + world * rows,
+                                           angular, linear);
+      } else if constexpr (compact) {
+        // The compact four-hinge layout has no sparse incidence list.
+        for (int j = 0; j < HingeBand::rows; j += 5) {
+          const bool left = joints[j].a == body;
+          if (!left && joints[j].b != body) {
+            continue;
           }
-          const auto *p = ws.impulses + world * (sparse ? rows : HingeBand::rows) + j;
+          const auto *p = ws.impulses + world * HingeBand::rows + j;
           const Vector impulse{p[0], p[1], p[2]};
           linear = left ? linear - impulse : linear + impulse;
 #pragma unroll
           for (int k = 0; k < 5; ++k) {
             angular = angular + ws.hinges.load(world, j + k, !left) * p[k];
           }
-        }
-      } else if constexpr (sparse) {
-        for (int k = ws.sparse.body_offsets[body]; k < ws.sparse.body_offsets[body + 1]; ++k) {
-          const int endpoint = ws.sparse.endpoints[k];
-          const auto o = world * rows + endpoint / 2;
-          const auto &row = ws.rows[o];
-          const bool left = !(endpoint & 1);
-          angular = angular + (left ? row.angular_a : row.angular_b) * ws.impulses[o];
-          linear = linear + (left ? row.linear_a : row.linear_b) * ws.impulses[o];
         }
       } else {
         for (int j = 0; j < rows; ++j) {

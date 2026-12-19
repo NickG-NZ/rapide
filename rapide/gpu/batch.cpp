@@ -354,8 +354,8 @@ struct BatchSimulator::Impl {
       allocate(next.rows, entries);
       allocate(next.matrix, matrix_entries);
       if (ws.sparse.wave_count) {
-        // Missing joint pairs are permanent zeros for this model. Each step
-        // rewrites every contact pair and all packed joint coefficients.
+        // Missing joint pairs are permanent zeros. The contact kernel
+        // supplies any additional zeros needed for full-system ADMM.
         check(cudaMemsetAsync(next.matrix, 0, matrix_entries * sizeof(double),
                               stream), "Clear contact matrix structural zeros");
       }
@@ -364,6 +364,10 @@ struct BatchSimulator::Impl {
       allocate(next.scale, entries);
       allocate(next.impulses, entries);
       allocate(next.reports, worlds);
+      // Both buffers can be downloaded after a swap. Kernels write the
+      // fields individually, so initialize padding as well at allocation.
+      check(cudaMemsetAsync(next.reports, 0, worlds * sizeof(ContactSolveReport),
+                            stream), "Initialize scratch contact reports");
       if (!committed_contact_reports) {
         allocate(committed_contact_reports, worlds);
         check(cudaMemset(committed_contact_reports, 0,

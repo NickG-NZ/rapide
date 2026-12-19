@@ -1,6 +1,6 @@
-// Materialize the joint block only for worlds using full ADMM. The fixed
-// structural zeros were cleared when reserving the contact workspace.
-__device__ void expand_joints(JointWorkspace jw, ContactWorkspace ws) {
+// Rebuild the dense matrix for full ADMM. The structural zeros within
+// the joint block were cleared when reserving the contact workspace.
+__device__ void expand_joints(int nb, JointWorkspace jw, ContactWorkspace ws) {
   const auto world = std::size_t(blockIdx.x);
   double *h = ws.matrix + world * ws.stride * ws.stride;
   for (int i = threadIdx.x; i < jw.pair_count; i += blockDim.x) {
@@ -9,84 +9,122 @@ __device__ void expand_joints(JointWorkspace jw, ContactWorkspace ws) {
     const double v = jw.matrix[world * jw.pair_count + i];
     h[r * ws.stride + c] = h[c * ws.stride + r] = v;
   }
+  // Dense ADMM needs explicit zeros, even where an earlier contact used
+  // the same slot on another body.
+  const int m = ws.reports[world].rows - nb;
+  for (int i = threadIdx.x; i < nb * m; i += blockDim.x) {
+    const int r = nb + i / nb, c = i % nb;
+    const auto span = ws.ids[world * ws.stride + r];
+    if (c < span.first || c >= span.end) {
+      h[r * ws.stride + c] = h[c * ws.stride + r] = 0.;
+    }
+  }
 }
 
-// Included in contact_kernels.cu. In scaled coordinates write the system as
-// [ A B ; B' C ] with bilateral rows first. Factor A once, then form
-// C - B' A^-1 B and c - B' A^-1 b. ADMM operates only on live contact rows.
-// On a deficient pivot leave the original full system for the shifted solver.
+// Factor without reserving shared storage for the response columns.
+// Each resident warp works on a different world. The second kernel
+// reuses the same scratch range once it has loaded the factor.
+__global__ void factor_contact_joints(int nb, JointWorkspace jw,
+                                      ContactWorkspace ws) {
+  extern __shared__ double factor[];
+  const auto world = std::size_t(blockIdx.x), base = world * ws.stride;
+  auto &report = ws.reports[world];
+  const int lane = threadIdx.x;
+  if (report.status) {
+    return;
+  }
+  if (report.rows - nb > warp_rows) {
+    expand_joints(nb, jw, ws);
+    return;
+  }
+  for (int i = lane; i < jw.pair_count; i += warp_rows) {
+    factor[i] = jw.matrix[world * jw.pair_count + i];
+  }
+  for (int i = lane; i < nb; i += warp_rows) {
+    factor[jw.pair_count + i] = ws.rhs[base + i];
+  }
+  __syncwarp();
+  bool valid = true;
+  const int rank = factor_sparse(jw.sparse, factor, 1e-10, valid);
+  if (!__all_sync(full_warp, valid && rank == nb)) {
+    expand_joints(nb, jw, ws);
+    return;
+  }
+  for (int i = lane; i < jw.pair_count + nb; i += warp_rows) {
+    ws.factor[base * ws.stride + i] = factor[i];
+  }
+  if (lane == 0) {
+    report.eliminated_joints = true;
+  }
+}
+
+// In scaled coordinates write the system as [ A B ; B' C ]. Form
+// C - B' A^-1 B and c - B' A^-1 b with a warp per independent branch.
+template <bool cache_rows>
 __global__ void eliminate_contacts(int nb, JointWorkspace jw,
                                    ContactWorkspace ws) {
   extern __shared__ double factor[];
   const auto world = std::size_t(blockIdx.x), base = world * ws.stride;
-  auto &report = ws.reports[world];
-  const int m = report.rows - nb, lane = threadIdx.x;
-  if (report.status) {
+  const auto &report = ws.reports[world];
+  if (!report.eliminated_joints) {
     return;
   }
-  if (m > warp_rows) {
-    expand_joints(jw, ws);
-    return;
-  }
-  const int stride = ws.stride;
+  const int stride = ws.stride, m = report.rows - nb, lane = threadIdx.x;
   const double *h = ws.matrix + base * stride;
   const double *rhs = ws.rhs + base;
   double *b = factor + jw.pair_count;
   double *x = b + nb;
-  // The first warp factors the joint block. The other warps load the
-  // contact columns while it works. Each warp then takes one independent
-  // branch per wave, with one RHS per lane.
   const int branch = lane / warp_rows, j = lane % warp_rows;
   const auto plan = jw.sparse;
-  bool valid = true;
-  if (branch == 0) {
-    for (int i = lane; i < jw.pair_count; i += warp_rows) {
-      factor[i] = jw.matrix[world * jw.pair_count + i];
-    }
-    for (int i = lane; i < nb; i += warp_rows) {
-      b[i] = rhs[i];
-    }
-    __syncwarp();
-    const int rank = factor_sparse(plan, factor, 1e-10, valid);
-    valid &= rank == nb;
-  } else {
-    for (int i = lane - warp_rows; i < nb * m; i += blockDim.x - warp_rows) {
-      x[i] = h[(i / m) * stride + nb + i % m];
+  // Both sweeps repeatedly look up the row of each coefficient.
+  // Keep just that byte in shared memory when the block has room.
+  auto *target = reinterpret_cast<unsigned char *>(x + nb * m);
+  if constexpr (cache_rows) {
+    static_assert(max_joint_rows <= 256);
+    for (int i = lane; i < jw.pair_count; i += blockDim.x) {
+      target[i] = jw.pairs[i] % max_joint_rows;
     }
   }
-  if (!__syncthreads_and(valid)) {
-    expand_joints(jw, ws);
-    return;
+  for (int i = lane; i < jw.pair_count + nb; i += blockDim.x) {
+    factor[i] = ws.factor[base * stride + i];
   }
+  for (int i = lane; i < nb * m; i += blockDim.x) {
+    const int r = i / m, c = nb + i % m;
+    const auto span = ws.ids[base + c];
+    x[i] = r >= span.first && r < span.end ? h[r * stride + c] : 0.;
+  }
+  __syncthreads();
   for (int k = 0; k < plan.wave_count; ++k) {
     const auto col = plan.columns[k * max_branches + branch];
     if (col.end && j < m) {
-      const double value = x[col.row * m + j] * factor[col.first];
-      for (int i = col.first + 1; i < col.end; ++i) {
-        x[(jw.pairs[i] % max_joint_rows) * m + j] -= factor[i] * value;
+      const double v = x[col.row * m + j];
+      // Limbs outside the contact path can have an entirely zero column.
+      if (v != 0.) {
+        const double value = v * factor[col.first];
+#pragma unroll 4
+        for (int i = col.first + 1; i < col.end; ++i) {
+          const int r = cache_rows ? target[i] : jw.pairs[i] % max_joint_rows;
+          x[r * m + j] -= factor[i] * value;
+        }
       }
     }
     __syncthreads();
   }
+  // Assign the free response its own lane whenever possible. For 32
+  // active rows lane zero handles both columns before the wave barrier.
   for (int k = plan.wave_count - 1; k >= 0; --k) {
     const auto col = plan.columns[k * max_branches + branch];
-    if (col.end && (j < m || j == 0)) {
-      double v = j < m ? x[col.row * m + j] : 0.;
-      double y = j == 0 ? b[col.row] : 0.;
-      for (int i = col.first + 1; i < col.end; ++i) {
-        const int r = jw.pairs[i] % max_joint_rows;
-        if (j < m) {
-          v -= factor[i] * x[r * m + j];
+    if (col.end) {
+      for (int c = j; c <= m; c += warp_rows) {
+        double *column = c == m ? b : x + c;
+        const int pitch = c == m ? 1 : m;
+        double v = column[col.row * pitch];
+#pragma unroll 4
+        for (int i = col.first + 1; i < col.end; ++i) {
+          const int r = cache_rows ? target[i] : jw.pairs[i] % max_joint_rows;
+          v -= factor[i] * column[r * pitch];
         }
-        if (j == 0) {
-          y -= factor[i] * b[r];
-        }
-      }
-      if (j < m) {
-        x[col.row * m + j] = v * factor[col.first];
-      }
-      if (j == 0) {
-        b[col.row] = y * factor[col.first];
+        column[col.row * pitch] = v * factor[col.first];
       }
     }
     __syncthreads();
@@ -102,13 +140,11 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
   for (int i = lane; i < m * (m + 1); i += blockDim.x) {
     const int row = nb + i / (m + 1), c = i % (m + 1);
     double v = c == m ? rhs[row] : h[row * stride + nb + c];
-    for (int r = 0; r < nb; ++r) {
+    const auto span = ws.ids[base + row];
+    for (int r = span.first; r < span.end; ++r) {
       v -= h[row * stride + r] * (c == m ? b[r] : x[r * m + c]);
     }
     response[row * stride + c] = v;
-  }
-  if (lane == 0) {
-    report.eliminated_joints = true;
   }
 }
 
@@ -125,8 +161,10 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
   }
   const int n = report.rows, m = n - nb, lane = threadIdx.x;
   __shared__ double z[lanes], residual[lanes], scratch[lanes];
+  __shared__ ContactEndpoints spans[warp_rows];
   const double scale = lane < n ? ws.scale[base + lane] : 1.;
   if (lane >= nb && lane < n) {
+    spans[lane - nb] = ws.ids[base + lane];
     z[lane] = report.impulses[lane] / scale;
   }
   __syncthreads();
@@ -151,9 +189,19 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
         const auto t = plan.terms[i];
         v += jw.matrix[world * jw.pair_count + t.slot] * z[t.other];
       }
-    }
-    for (int j = lane < nb ? nb : 0; j < n; ++j) {
-      v += h[j * ws.stride] * z[j];
+      for (int j = 0; j < m; ++j) {
+        if (lane >= spans[j].first && lane < spans[j].end) {
+          v += h[(nb + j) * ws.stride] * z[nb + j];
+        }
+      }
+    } else {
+      const auto span = spans[lane - nb];
+      for (int j = span.first; j < span.end; ++j) {
+        v += h[j * ws.stride] * z[j];
+      }
+      for (int j = nb; j < n; ++j) {
+        v += h[j * ws.stride] * z[j];
+      }
     }
     residual[lane] = v / scale;
   }

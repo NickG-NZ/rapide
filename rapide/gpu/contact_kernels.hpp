@@ -3,9 +3,16 @@
 #include "rapide/gpu/kernels.hpp"
 
 namespace rapide::gpu::detail {
+// Only the body IDs survive assembly. For contact rows, [first,end)
+// bounds all joint rows incident on either moving endpoint.
+struct ContactEndpoints {
+  int a, b;
+  int first, end;
+};
+
 struct ContactWorkspace {
   int stride = 0;
-  JointRow *ids = nullptr;
+  ContactEndpoints *ids = nullptr;
   RowValues *rows = nullptr;
   double *matrix = nullptr, *factor = nullptr, *rhs = nullptr;
   double *scale = nullptr, *impulses = nullptr;
