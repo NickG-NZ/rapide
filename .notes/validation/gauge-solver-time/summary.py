@@ -1,13 +1,17 @@
 """Check repeatability and report step-weighted costs from times.csv."""
 
 import csv
+import sys
 from collections import defaultdict
 from math import sqrt
 from pathlib import Path
 from statistics import median
 
 groups = defaultdict(list)
-with Path(__file__).with_name("times.csv").open() as f:
+source = (
+    Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).with_name("times.csv")
+)
+with source.open() as f:
     for r in csv.DictReader(f):
         groups[r["task"], r["mode"], r["fabric"]].append(r)
 assert len(groups) == 36

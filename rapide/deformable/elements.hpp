@@ -1,7 +1,9 @@
 #pragma once
 #include "rapide/math/linalg.hpp"
 #include <Eigen/Eigenvalues>
+#include <algorithm>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 
 /** Per-element shell energies with gradients and PSD Hessians. Every function
@@ -29,8 +31,42 @@ project_psd(const Eigen::Matrix<double, N, N> &matrix) {
          solver.eigenvectors().transpose();
 }
 
-/** Thickness-integrated St. Venant-Kirchhoff membrane, energy per rest area
- *  mu |E|^2 + lambda/2 tr(E)^2 with Green strain E = (F^T F - I)/2. */
+/** Plane-stress stiffness in orthogonal warp (1) and weft (2) axes.
+ *  All four entries are in N/m. The shear modulus multiplies 2 E12. */
+struct OrthotropicStiffness {
+  double c11 = 0, c22 = 0, c12 = 0, shear = 0;
+
+  void validate() const {
+    // Positive definite normal block. Divide by the larger diagonal to
+    // avoid overflowing the determinant for large finite stiffnesses.
+    if (!(c11 > 0 && c22 > 0 && shear > 0) || !std::isfinite(c11) ||
+        !std::isfinite(c22) || !std::isfinite(c12) || !std::isfinite(shear) ||
+        !(std::min(c11, c22) > c12 * (c12 / std::max(c11, c22)))) {
+      throw std::invalid_argument("Invalid orthotropic membrane stiffness");
+    }
+  }
+
+  /** Uniaxial stiffnesses in N/m. nu12 is the negative transverse strain
+   *  divided by axial strain under uniaxial warp loading. */
+  static OrthotropicStiffness from_moduli(double warp, double weft, double nu12,
+                                          double shear) {
+    if (!(warp > 0 && weft > 0)) {
+      throw std::invalid_argument("Invalid axial stiffness");
+    }
+    const double nu21 = nu12 * weft / warp;
+    const double d = 1 - nu12 * nu21;
+    if (!(d > 0)) {
+      throw std::invalid_argument("Invalid orthotropic Poisson ratio");
+    }
+    OrthotropicStiffness c{warp / d, weft / d, nu12 * weft / d, shear};
+    c.validate();
+    return c;
+  }
+};
+
+/** Thickness-integrated St. Venant-Kirchhoff membrane with Green strain
+ *  E = (F^T F - I)/2. The default is isotropic with energy per rest area
+ *  mu |E|^2 + lambda/2 tr(E)^2. */
 struct StVKMembrane {
   double mu = 0, lambda = 0;
 
@@ -39,11 +75,18 @@ struct StVKMembrane {
   double damping_weight = 0;
   Eigen::Matrix2d previous_strain = Eigen::Matrix2d::Zero();
 
+  std::optional<OrthotropicStiffness> orthotropic = std::nullopt;
+
   static Eigen::Matrix2d strain(const Mat32 &f) {
     return .5 * (f.transpose() * f - Eigen::Matrix2d::Identity());
   }
 
   double strain_energy(const Eigen::Matrix2d &e) const {
+    if (orthotropic) {
+      const auto &c = *orthotropic;
+      return .5 * (c.c11 * e(0, 0) * e(0, 0) + c.c22 * e(1, 1) * e(1, 1)) +
+             c.c12 * e(0, 0) * e(1, 1) + 2 * c.shear * e(0, 1) * e(0, 1);
+    }
     return mu * e.squaredNorm() + .5 * lambda * e.trace() * e.trace();
   }
 
@@ -57,6 +100,14 @@ struct StVKMembrane {
   }
 
   Eigen::Matrix2d elasticity(const Eigen::Matrix2d &e) const {
+    if (orthotropic) {
+      const auto &c = *orthotropic;
+      Eigen::Matrix2d s;
+      s(0, 0) = c.c11 * e(0, 0) + c.c12 * e(1, 1);
+      s(1, 1) = c.c12 * e(0, 0) + c.c22 * e(1, 1);
+      s(0, 1) = s(1, 0) = 2 * c.shear * e(0, 1);
+      return s;
+    }
     return 2 * mu * e + lambda * e.trace() * Eigen::Matrix2d::Identity();
   }
 
@@ -91,12 +142,30 @@ struct TriangleRest {
 };
 
 inline TriangleRest triangle_rest(const Vec3 &x0, const Vec3 &x1,
-                                  const Vec3 &x2) {
+                                  const Vec3 &x2, const Vec3 *warp = nullptr) {
   const Vec3 e1 = x1 - x0, e2 = x2 - x0;
   const Vec3 normal = e1.cross(e2);
   const double doubled_area = normal.norm();
   if (!(doubled_area > 1e-14 * std::max(1., e1.squaredNorm() + e2.squaredNorm()))) {
     throw std::invalid_argument("Degenerate rest triangle");
+  }
+  if (warp) {
+    // Resolve the fabric axes once, independent of the first edge or
+    // diagonal. The two columns of F then follow warp and weft.
+    const Vec3 n = normal / doubled_area;
+    const double scale = warp->cwiseAbs().maxCoeff();
+    if (!warp->allFinite() || !(scale > 0)) {
+      throw std::invalid_argument("Invalid warp direction");
+    }
+    const Vec3 direction = *warp / scale;
+    const Vec3 weft = n.cross(direction);
+    if (!(weft.norm() > 1e-12 * direction.norm())) {
+      throw std::invalid_argument("Warp needs a finite tangential direction");
+    }
+    const Vec3 t2 = weft.normalized(), t1 = t2.cross(n);
+    Eigen::Matrix2d dm;
+    dm << e1.dot(t1), e2.dot(t1), e1.dot(t2), e2.dot(t2);
+    return {dm.inverse(), .5 * doubled_area};
   }
   const Vec3 t1 = e1.normalized();
   const Vec3 t2 = normal.normalized().cross(t1);
@@ -146,7 +215,7 @@ inline Mat32 edge_variation(int vertex, int axis) {
  *
  *  With `clamp_compression`, a positive semidefinite approximation instead:
  *  the stress differential is dP = dF S + F dS(dE), and dF : F dS =
- *  dE : C : dE >= 0 for mu, lambda >= 0, so only dF : dF S = tr(S dF^T dF)
+ *  dE : C : dE >= 0 for either material, so only dF : dF S = tr(S dF^T dF)
  *  can be negative, exactly when the 2x2 second Piola-Kirchhoff stress S has
  *  a negative eigenvalue (compression). Clamping those eigenvalues to zero
  *  makes the Hessian PSD at the cost of a closed-form 2x2 eigensolve, and

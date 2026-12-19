@@ -153,6 +153,24 @@ class Replay(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             predict(BINARY, edges, material, 8, 4, membrane_damping_time=-0.01)
 
+    def test_independent_shear_on_a_skewed_sheet(self):
+        edges = np.array(
+            [[[0, -200, 0], [0, 200, 0], [400, -200, 0], [400, 200, 0]]] * 4
+        )
+        edges[1:, 2:, 1] += 10
+        args = (BINARY, edges, (0.15, 500, 200, 2e-5), 8, 4)
+        reference = predict(*args)
+        same = predict(*args, shear_modulus=500)
+        np.testing.assert_allclose(same, reference, atol=1e-7, rtol=0)
+        soft = predict(*args, shear_modulus=10)
+        self.assertGreater(np.linalg.norm(soft[-1] - reference[-1]), 0.1)
+        damped = predict(*args, membrane_damping_time=0.01, shear_modulus=10)
+        np.testing.assert_array_equal(soft[0], damped[0])
+        self.assertGreater(np.linalg.norm(soft[1] - damped[1]), 0.01)
+        for invalid in (0, -1, float("inf"), float("nan")):
+            with self.assertRaises(RuntimeError):
+                predict(*args, shear_modulus=invalid)
+
     def test_sag_under_gravity(self):
         edges = np.array(
             [[[0, -200, 0], [0, 200, 0], [395, -200, 0], [395, 200, 0]]] * 2

@@ -53,7 +53,10 @@ void replay(int sides, int n, int substeps, int frames, double fps,
   ShellOptions options;
   options.max_newton_iterations = 300;
   options.air_drag = air;
-  ShellSimulator sim(Shell(mesh, material), initial, options);
+  // In the flat pattern x runs along the sheet and y along each rod.
+  ShellSimulator sim(material.orthotropic ? Shell(mesh, material, Vec3::UnitX())
+                                          : Shell(mesh, material),
+                     initial, options);
   for (int j = 0; j <= n; ++j) {
     sim.pin(index(0, j));
     if (bending) {
@@ -108,16 +111,16 @@ int main(int argc, char **argv) {
     double fps;
     AirDrag air;
     ShellMaterial material;
-    if (argc == 3 || argc == 4) {
+    if (argc >= 3 && argc <= 5) {
       air.added_mass_ratio = std::stod(argv[1]);
       air.normal_damping_rate = std::stod(argv[2]);
-      if (argc == 4) {
+      if (argc >= 4) {
         material.membrane_damping_time = std::stod(argv[3]);
       }
     } else if (argc != 1) {
       throw std::invalid_argument(
           "Usage: gauge_cloth [added_mass_ratio normal_damping_rate "
-          "[membrane_damping_time]]");
+          "[membrane_damping_time [shear_modulus]]]");
     }
     if (!(std::cin >> sides >> n >> substeps >> frames >> fps >>
           material.area_density >> material.stretch_mu >>
@@ -126,6 +129,9 @@ int main(int argc, char **argv) {
         (sides != 1 && sides != 2) || n < 8 || n > 256 || n % 8 ||
         substeps < 1 || frames < 1 || !(fps > 0)) {
       throw std::runtime_error("Invalid GAUGE replay parameters");
+    }
+    if (argc == 5) {
+      material = material.with_shear_modulus(std::stod(argv[4]));
     }
     replay(sides, n, substeps, frames, fps, material, air);
     return 0;

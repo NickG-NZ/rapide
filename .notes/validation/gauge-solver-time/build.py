@@ -16,11 +16,12 @@ def replace(source, before, after):
     return source.replace(before, after)
 
 
-def compile_replay(directional):
-    out = BUILD / ("directional" if directional else "baseline")
+def compile_replay(directional, out=None, source=SRC):
+    if out is None:
+        out = BUILD / ("directional" if directional else "baseline")
     out.mkdir(exist_ok=True, parents=True)
     replay = replace(
-        SRC.read_text(),
+        source.read_text(),
         "#include <array>",
         """#include <array>
 #include <chrono>""",

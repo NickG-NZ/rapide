@@ -58,6 +58,16 @@ TEST_CASE("Equilateral sheets have unit-ratio edges and consistent normals") {
 TEST_CASE("Compression-clamped membrane Hessian is PSD and exact in tension") {
   StVKMembrane membrane{1.3, .7};
   SECTION("elastic") {}
+  SECTION("orthotropic") {
+    membrane = {};
+    membrane.orthotropic = OrthotropicStiffness{3.2, 1.8, .3, .2};
+  }
+  SECTION("damped orthotropic") {
+    membrane = {};
+    membrane.orthotropic = OrthotropicStiffness{3.2, 1.8, .3, .2};
+    membrane.damping_weight = 1.7;
+    membrane.previous_strain << .1, -.04, -.04, .08;
+  }
   SECTION("viscous") {
     membrane.damping_weight = 1.7;
     membrane.previous_strain << .1, -.04, -.04, .08;
@@ -88,6 +98,16 @@ TEST_CASE("Compression-clamped membrane Hessian is PSD and exact in tension") {
 TEST_CASE("Element gradients and Hessians match finite differences") {
   StVKMembrane membrane{1.3, .7};
   SECTION("elastic") {}
+  SECTION("orthotropic") {
+    membrane = {};
+    membrane.orthotropic = OrthotropicStiffness{3.2, 1.8, .3, .2};
+  }
+  SECTION("damped orthotropic") {
+    membrane = {};
+    membrane.orthotropic = OrthotropicStiffness{3.2, 1.8, .3, .2};
+    membrane.damping_weight = 1.7;
+    membrane.previous_strain << .1, -.04, -.04, .08;
+  }
   SECTION("viscous") {
     membrane.damping_weight = 1.7;
     membrane.previous_strain << .1, -.04, -.04, .08;
@@ -164,6 +184,120 @@ TEST_CASE("Uniform stretch matches the analytic StVK energy") {
   REQUIRE(shell.energy(x) == Approx(2 * density));
   REQUIRE(shell.bending_energy(x) == Approx(0).margin(1e-14));
   REQUIRE(shell.masses().sum() == Approx(2 * material.area_density));
+}
+
+TEST_CASE("Independent warp, weft and shear reproduce material tests") {
+  const double warp = 600, weft = 150, nu12 = .32, shear = 3;
+  StVKMembrane law;
+  law.orthotropic = OrthotropicStiffness::from_moduli(warp, weft, nu12, shear);
+  const double e = .03, nu21 = nu12 * weft / warp;
+  Eigen::Matrix2d strain;
+  strain << e, 0, 0, -nu12 * e;
+  const auto along = law.elasticity(strain);
+  REQUIRE(along(0, 0) == Approx(warp * e));
+  REQUIRE(std::abs(along(1, 1)) < 1e-13);
+  strain << -nu21 * e, 0, 0, e;
+  const auto across = law.elasticity(strain);
+  REQUIRE(std::abs(across(0, 0)) < 1e-13);
+  REQUIRE(across(1, 1) == Approx(weft * e));
+
+  // Change the angle between unit-length yarns without stretching either.
+  const double gamma = .4;
+  Mat32 f;
+  f << 1, gamma, 0, std::sqrt(1 - gamma * gamma), 0, 0;
+  REQUIRE(law.energy_density(f) == Approx(.5 * shear * gamma * gamma));
+  REQUIRE(law.second_piola(f)(0, 1) == Approx(shear * gamma));
+}
+
+TEST_CASE("Warp axes follow the rest pattern across triangles and rotations") {
+  auto mesh = rectangle_sheet(1, 1, 2, 2);
+  ShellMaterial fabric{.15, 0, 0, 2e-5};
+  fabric.orthotropic = OrthotropicStiffness{600, 150, 35, 3};
+  auto x = mesh.vertices;
+  x.row(0) *= 1.2;
+  const double e = .5 * (1.2 * 1.2 - 1);
+  const Shell along(mesh, fabric, Vec3::UnitX());
+  const Shell across(mesh, fabric, Vec3::UnitY());
+  REQUIRE(along.energy(x) == Approx(.5 * 600 * e * e));
+  REQUIRE(across.energy(x) == Approx(.5 * 150 * e * e));
+
+  std::vector<Vec3> axes(mesh.triangles.size(), Vec3::UnitX());
+  for (size_t i = 1; i < axes.size(); i += 2) {
+    axes[i] = Vec3::UnitY();
+  }
+  const Shell mixed(mesh, fabric, axes);
+  REQUIRE(mixed.energy(x) == Approx(.5 * (along.energy(x) + across.energy(x))));
+
+  // The same mesh folded and strained, with rotated rest coordinates,
+  // reversed face winding, rescaled axes and an out-of-plane component.
+  const auto y = perturbed(mesh.vertices, .07, 38);
+  const Mat3 rotation =
+      Eigen::AngleAxisd(.8, Vec3{2, 1, -3}.normalized()).toRotationMatrix();
+  mesh.vertices = rotation * mesh.vertices;
+  for (size_t i = 0; i < axes.size(); ++i) {
+    std::swap(mesh.triangles[i][0], mesh.triangles[i][2]);
+    axes[i] = rotation * (-3 * axes[i] + Vec3::UnitZ());
+  }
+  const Shell turned(mesh, fabric, axes);
+  REQUIRE(turned.energy(mesh.vertices) == Approx(0).margin(1e-20));
+  REQUIRE(turned.energy(y) == Approx(mixed.energy(y)).epsilon(1e-11));
+  const Eigen::Matrix3Xd z = (rotation * y).colwise() + Vec3{.3, .7, -.1};
+  REQUIRE(turned.energy(z) == Approx(mixed.energy(y)).epsilon(1e-11));
+  REQUIRE(turned.gradient(z).isApprox(rotation * mixed.gradient(y), 1e-11));
+}
+
+TEST_CASE("Independent shear recovers the isotropic law in arbitrary axes") {
+  const auto mesh = equilateral_sheet(.5, .5, .1);
+  auto material = cloth();
+  material.membrane_damping_time = .01;
+  const auto same = material.with_shear_modulus(material.stretch_mu);
+  const Shell original(mesh, material);
+  const Shell aligned(mesh, same, Vec3{.7, -.4, 0});
+  const auto x = perturbed(mesh.vertices, .015, 5);
+  const auto y = perturbed(x, .004, 8);
+  std::vector<StVKMembrane> a, b;
+  original.prepare_membranes(x, .005, a);
+  aligned.prepare_membranes(x, .005, b);
+  REQUIRE(aligned.energy(y, b) == Approx(original.energy(y, a)).epsilon(1e-11));
+  REQUIRE(aligned.gradient(y, b).isApprox(original.gradient(y, a), 1e-11));
+  REQUIRE(aligned.masses().isApprox(original.masses()));
+  const auto soft = same.with_shear_modulus(1);
+  REQUIRE(soft.orthotropic->c11 == same.orthotropic->c11);
+  REQUIRE(soft.orthotropic->shear == 1);
+  REQUIRE(soft.membrane_damping_time == material.membrane_damping_time);
+  REQUIRE(Shell(mesh, soft, Vec3::UnitX()).energy(x) < original.energy(x));
+}
+
+TEST_CASE("Orthotropic shells require stable moduli and usable warp axes") {
+  const auto mesh = rectangle_sheet(1, 1, 1, 1);
+  const auto material = cloth().with_shear_modulus(4);
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  REQUIRE_THROWS_AS(Shell(mesh, material), std::invalid_argument);
+  for (const Vec3 &axis :
+       std::array<Vec3, 5>{Vec3::Zero(), Vec3::UnitZ(), Vec3{1e-15, 0, 1},
+                           Vec3{inf, 0, 0}, Vec3{0, nan, 0}}) {
+    REQUIRE_THROWS_AS(Shell(mesh, material, axis), std::invalid_argument);
+  }
+  std::vector<Vec3> directions(3, Vec3::UnitX());
+  REQUIRE_THROWS_AS(Shell(mesh, material, directions), std::invalid_argument);
+  directions.resize(2);
+  directions[1] = Vec3::UnitZ();
+  REQUIRE_THROWS_AS(Shell(mesh, material, directions), std::invalid_argument);
+  for (double invalid : {-1., 0., inf, nan}) {
+    REQUIRE_THROWS_AS(cloth().with_shear_modulus(invalid),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(OrthotropicStiffness::from_moduli(1, invalid, .2, 1),
+                      std::invalid_argument);
+  }
+  REQUIRE_THROWS_AS(OrthotropicStiffness::from_moduli(1, 4, .5, 1),
+                    std::invalid_argument);
+  auto bad = material;
+  bad.orthotropic = OrthotropicStiffness{1, 4, -2, 1};
+  REQUIRE_THROWS_AS(bad.validate(), std::invalid_argument);
+  bad = material;
+  bad.stretch_mu = 1;
+  REQUIRE_THROWS_AS(bad.validate(), std::invalid_argument);
 }
 
 TEST_CASE("Shell energy is invariant under rigid motion") {
@@ -304,7 +438,15 @@ TEST_CASE("Membrane relaxation converges to the small strain decay rate") {
 TEST_CASE(
     "Damped membranes agree across solvers and preserve elastic reports") {
   const auto mesh = rectangle_sheet(.3, .2, 3, 2);
-  const Shell shell(mesh, {.3, 60, 20, 1e-4, .02});
+  ShellMaterial material{.3, 60, 20, 1e-4, .02};
+  SECTION("isotropic") {}
+  SECTION("orthotropic") {
+    material = {.3, 0, 0, 1e-4, .02};
+    material.orthotropic = OrthotropicStiffness::from_moduli(120, 65, .25, 4);
+  }
+  const Shell shell = material.orthotropic
+                          ? Shell(mesh, material, Vec3{1, .3, 0})
+                          : Shell(mesh, material);
   Eigen::Matrix3Xd reference;
   for (int mode = 0; mode < 5; ++mode) {
     ShellOptions options;

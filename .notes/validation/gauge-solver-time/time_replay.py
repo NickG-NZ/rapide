@@ -15,7 +15,7 @@ BUILD = Path("build/gauge-time")
 MODES = ["baseline", "control", "measured"]
 
 
-def replay(task, key, fit, mode):
+def replay(task, key, fit, mode, production=False):
     path = CACHE / task
     material = json.loads((path / "metadata.json").read_bytes())["assets"]["textile"][
         "material"
@@ -27,14 +27,21 @@ def replay(task, key, fit, mode):
     shear = material["shear stiffness"] if mode == "measured" else mu
     header = [edges.shape[1] // 2, 8, 4, len(edges), 30, *params, cd]
     executable = "baseline"
-    if mode != "baseline":
+    extra = []
+    if production and mode != "baseline":
+        # Compare the default and opt-in paths of the same binary against
+        # the pre-change executable. The control keeps the isotropic law.
+        executable = "production"
+        if mode == "measured":
+            extra = ["0", str(shear)]
+    elif mode != "baseline":
         executable = "directional"
         header.extend([2 * mu + lam, shear])
     payload = (
         " ".join(map(str, header)) + "\n" + " ".join(map(str, (edges / 1000).flatten()))
     )
     result = subprocess.run(
-        [BUILD / executable / "replay", str(ratio), str(rate)],
+        [BUILD / executable / "replay", str(ratio), str(rate), *extra],
         check=False,
         capture_output=True,
         input=payload,
@@ -61,18 +68,18 @@ def replay(task, key, fit, mode):
     }, p
 
 
-def main():
+def main(out_dir=OUT, production=False):
     fit, _ = settings()
     for mode in MODES:
-        replay("flinging", "oxford", fit["oxford"], mode)
-    with (OUT / "times.csv").open("w", newline="") as out:
+        replay("flinging", "oxford", fit["oxford"], mode, production)
+    with (out_dir / "times.csv").open("w", newline="") as out:
         writer = None
         for rep in range(3):
             for task in ("flinging", "bending"):
                 for i, key in enumerate(FABRICS):
                     offset = (i + rep) % 3
                     results = {
-                        m: replay(task, key, fit[key], m)
+                        m: replay(task, key, fit[key], m, production)
                         for m in MODES[offset:] + MODES[:offset]
                     }
                     print(rep + 1, task, key, flush=True)
