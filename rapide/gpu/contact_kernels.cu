@@ -193,7 +193,8 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
                   ContactSolverOptions options, ContactWorkspace ws,
                   JointWorkspace jw, int *failure) {
   const bool sparse = prepared || jw.sparse.wave_count != 0;
-  const int pair_count = sparse ? jw.pair_count : 0;
+  // Prepared assembly already produced the scaled, packed joint block.
+  const int pair_count = sparse && !prepared ? jw.pair_count : 0;
   const std::size_t world = blockIdx.x, base = world * ws.stride;
   const int lane = threadIdx.x;
   const std::size_t state_count = worlds * body_count;
@@ -378,9 +379,7 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
       c = skip + (index <= first ? index : tail - index);
     }
     double w;
-    if (prepared && entry < pair_count) {
-      w = jw.matrix[world * pair_count + entry];
-    } else if (prepared && c < nb) {
+    if (prepared && c < nb) {
       const auto axis = jw.revolute_only ? jw.hinges.expand(world, c)
                                          : jw.rows[world * nb + c];
       const auto &joint = joints[c];
@@ -391,12 +390,8 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
                    ws.rows[base + c], bodies);
     }
     const double value = scale[r] * scale[c] * w;
-    if (prepared && entry < pair_count) {
-      jw.matrix[world * pair_count + entry] = value;
-    } else {
-      h[r * ws.stride + c] = value;
-      h[c * ws.stride + r] = value;
-    }
+    h[r * ws.stride + c] = value;
+    h[c * ws.stride + r] = value;
     if (!finite(value)) {
       atomicExch(&invalid, 1);
     }
@@ -838,6 +833,7 @@ cudaError_t launch_contact_step(
   const bool eliminate = options.eliminate_joints && joint_rows > warp_rows &&
                          jw.sparse.wave_count && bytes <= shared_limit;
   if (eliminate) {
+    jw.sparse.scale_matrix = true;
     JointSolverOptions config;
     config.baumgarte_factor = options.joint_baumgarte;
     status = launch_joint_system(bodies, joints, joint_rows, state, forces,
@@ -860,7 +856,7 @@ cudaError_t launch_contact_step(
   if (eliminate) {
     const auto factor_bytes = (jw.pair_count + joint_rows) * sizeof(double);
     factor_contact_joints<<<count, warp_rows, factor_bytes, stream>>>(
-        joint_rows, jw, ws);
+        joint_rows, jw, ws, failure);
     // Choose per world on device. A separate launch lets the compact
     // path reserve shared memory for only the ten basis columns.
     if (jw.revolute_only && columns > HingeBasis::columns) {

@@ -6,6 +6,7 @@
 #include "rapide/maximal/state.hpp"
 #include <array>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <cuda_runtime_api.h>
 #include <limits>
 
@@ -534,6 +535,84 @@ TEST_CASE(
     REQUIRE(batch.timings().matrix_ms == timing.matrix_ms);
     REQUIRE(batch.contact_reports()[1].iterations == reports[1].iterations);
     compare(batch.states()[1], actual[1]);
+  }
+}
+
+TEST_CASE("GPU joint elimination switches between scaled and physical blocks") {
+  for (bool mixed : {false, true}) {
+    ModelBuilder builder;
+    for (int i = 0; i < 7; ++i) {
+      const auto a =
+          builder.add_body("a" + std::to_string(i), 3., Mat3::Identity());
+      const auto b = builder.add_body("b" + std::to_string(i), 2.,
+                                      Vec3{.2, .3, .4}.asDiagonal());
+      const Pose anchor{{.07, -.02, .01}};
+      builder.add_joint(mixed && i == 0 ? JointType::Fixed
+                                        : JointType::Revolute,
+                        a, b, anchor, anchor);
+    }
+    const auto model = builder.build();
+    gpu::JointSolverOptions joints;
+    gpu::ContactSolverOptions options;
+    joints.baumgarte_factor = options.joint_baumgarte;
+    gpu::BatchSimulator batch(model, 1, 0, joints);
+    Contacts contacts(1, 1);
+    const HardContact point{0, 2, {.04, -.03, 0}, Vec3::UnitZ(), 0., .6};
+    contacts.set(0, 0, point);
+    contacts.counts[0] = 1;
+    auto state = model.initial_state;
+    state.bodies[1].velocity = {.04, 0., -.15};
+    batch.set_states(std::vector<State>{state});
+    auto forces = zero_forces(model);
+    forces[1].force = {2., 0., -5.};
+    batch.set_forces(std::vector<Forces>{forces});
+    // Reuse the same buffers through reduced, joint-only and full ADMM
+    // steps. The joint-only solver scales its own copy of the matrix.
+    for (int step = 0; step < 5; ++step) {
+      CAPTURE(mixed, step);
+      std::vector<HardContact> active;
+      if (step % 2 == 0) {
+        active.push_back(point);
+        options.eliminate_joints = step != 2;
+        batch.step_with_contacts(.001, contacts.upload(), options);
+        const auto report = batch.contact_reports()[0];
+        REQUIRE(report.eliminated_joints == options.eliminate_joints);
+        valid(report, options);
+      } else {
+        batch.step(.001);
+      }
+      const auto expected =
+          reference(model, state, forces, active, .001, options);
+      state = batch.states()[0];
+      compare(state, expected);
+    }
+  }
+}
+
+TEST_CASE("GPU joint elimination rejects a nonfinite scaled coefficient") {
+  // The reciprocal mass rounds to 2^-1024. Each individual row scale
+  // is finite, but multiplying two translation scales overflows.
+  ModelBuilder builder;
+  for (int i = 0; i < 7; ++i) {
+    const auto body = builder.add_body(
+        std::to_string(i), i ? 1. : std::numeric_limits<double>::max(),
+        Mat3::Identity());
+    builder.add_joint(JointType::Revolute, 0, body);
+  }
+  const auto model = builder.build();
+  gpu::BatchSimulator batch(model, 1);
+  Contacts contacts(1, 33);
+  for (int i = 0; i < 33; ++i) {
+    contacts.set(0, i, {0, 2, Vec3::Zero(), Vec3::UnitZ(), .001, 0.});
+  }
+  for (const int count : {1, 33}) {
+    CAPTURE(count);
+    contacts.counts[0] = count;
+    REQUIRE_THROWS_WITH(
+        batch.step_with_contacts(.001, contacts.upload()),
+        Catch::Matchers::ContainsSubstring("world=0, status=2, iterations=0"));
+    REQUIRE(batch.time() == 0.);
+    compare(batch.states()[0], model.initial_state);
   }
 }
 

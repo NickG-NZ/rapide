@@ -339,12 +339,14 @@ original physical equations, including the friction law, after recovery.
 No compliance is added to the joints.
 
 The reduced path shares prediction, joint row assembly, sparse matrix
-assembly and impulse application with the joint-only solver. A contact
-can couple directly only to joint rows that share one of its moving
-bodies. The first and last such rows bound the entries of each column
-of `B`. Contact assembly, the Schur product and the physical residual
-check use those bounds. The response `X` can still reach the entire
-mechanism, so both triangular solves retain all joint rows.
+assembly and impulse application with the joint-only solver. For contact
+steps, sparse assembly scales each joint coefficient before writing the
+packed matrix. Joint-only steps retain the physical coefficients for
+residual checks. A contact can couple directly only to joint rows that
+share one of its moving bodies. The first and last such rows bound the
+entries of each column of `B`. Contact assembly, the Schur product and the
+physical residual check use those bounds. The response `X` can still reach
+the entire mechanism, so both triangular solves retain all joint rows.
 
 Several contact points can share the same hinge. When each column of
 `B` touches just one of at most two hinges, the solver can write

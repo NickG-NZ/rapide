@@ -18,6 +18,7 @@ struct StepStatus {
 struct SparseWorkspace {
   int wave_count = 0;
   bool response_panels = false;
+  bool scale_matrix = false; // Set on the contact launch's workspace copy.
   SparseWave *waves = nullptr;
   SparseColumn *columns = nullptr;
   SparseUpdate *updates = nullptr;

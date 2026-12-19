@@ -36,9 +36,12 @@ active row counts. For more than 32 joint rows, the default
 [Schur complement](../docs/design.md#contact-solve). These batches use the
 joint-only prediction and assembly kernels. For hinges they share the
 five-row geometry calculation, the compact angular Jacobian and the
-inverse-inertia products. The contact kernel scales the packed joint
-coefficients and adds the contact rows. Impulse application follows the
-same per-body incidence list as the joint-only solver.
+inverse-inertia products. The contact launch requests scaled entries from
+the sparse matrix kernel. It writes `D[i] * D[j] * W[i,j]` directly for
+both hinge and mixed-joint models. Joint-only steps still store physical
+entries for their residual checks. The contact kernel scales the joint
+RHS and adds the contact rows. Impulse application follows the same
+per-body incidence list as the joint-only solver.
 
 For each contact column, the first and last incident joint rows on the
 moving bodies bound the nonzeros. This includes both endpoints and any
@@ -47,8 +50,11 @@ inside those bounds on each step. The reduced path treats missing entries
 as zeros. The full ADMM fallback writes those zeros explicitly, even when
 the previous contact in that slot belonged to a different link.
 
-A single warp per world factors the packed joint matrix and transforms
-the free RHS. A second kernel solves the contact responses on up to
+A single warp per world checks the packed joint entries as it loads them,
+factors the matrix and transforms the free RHS. If the world needs full
+ADMM, the warp checks the original entries while expanding them into
+dense storage. A nonfinite entry fails the step before ADMM starts.
+A second kernel solves the contact responses on up to
 four independent branches. It skips zero updates in the forward
 sweep. In reverse, the first spare lane takes the free RHS. At exactly
 32 contact rows lane zero handles two columns. The factor, free RHS

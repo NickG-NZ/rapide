@@ -1,13 +1,23 @@
 // Rebuild the dense matrix for full ADMM. The structural zeros within
 // the joint block were cleared when reserving the contact workspace.
-__device__ void expand_joints(int nb, JointWorkspace jw, ContactWorkspace ws) {
+__device__ void expand_joints(int nb, JointWorkspace jw, ContactWorkspace ws,
+                              int *failure) {
   const auto world = std::size_t(blockIdx.x);
   double *h = ws.matrix + world * ws.stride * ws.stride;
+  bool valid = true;
   for (int i = threadIdx.x; i < jw.pair_count; i += blockDim.x) {
     const int pair = jw.pairs[i];
     const int r = pair % max_joint_rows, c = pair / max_joint_rows;
     const double v = jw.matrix[world * jw.pair_count + i];
     h[r * ws.stride + c] = h[c * ws.stride + r] = v;
+    valid &= finite(v);
+  }
+  if (!__all_sync(full_warp, valid)) {
+    if (threadIdx.x == 0) {
+      ws.reports[world].status = 2;
+      atomicExch(failure, 1);
+    }
+    return;
   }
   // Dense ADMM needs explicit zeros, even where an earlier contact used
   // the same slot on another body.
@@ -25,7 +35,7 @@ __device__ void expand_joints(int nb, JointWorkspace jw, ContactWorkspace ws) {
 // Each resident warp works on a different world. The second kernel
 // reuses the same scratch range once it has loaded the factor.
 __global__ void factor_contact_joints(int nb, JointWorkspace jw,
-                                      ContactWorkspace ws) {
+                                      ContactWorkspace ws, int *failure) {
   extern __shared__ double factor[];
   const auto world = std::size_t(blockIdx.x), base = world * ws.stride;
   auto &report = ws.reports[world];
@@ -34,20 +44,24 @@ __global__ void factor_contact_joints(int nb, JointWorkspace jw,
     return;
   }
   if (report.rows - nb > warp_rows) {
-    expand_joints(nb, jw, ws);
+    expand_joints(nb, jw, ws, failure);
     return;
   }
+  // Validate packed entries during the existing load. The full solver
+  // checks them during expansion, including when a pivot is rejected.
+  bool valid = true;
   for (int i = lane; i < jw.pair_count; i += warp_rows) {
-    factor[i] = jw.matrix[world * jw.pair_count + i];
+    const double v = jw.matrix[world * jw.pair_count + i];
+    factor[i] = v;
+    valid &= finite(v);
   }
   for (int i = lane; i < nb; i += warp_rows) {
     factor[jw.pair_count + i] = ws.rhs[base + i];
   }
   __syncwarp();
-  bool valid = true;
   const int rank = factor_sparse(jw.sparse, factor, 1e-10, valid);
   if (!__all_sync(full_warp, valid && rank == nb)) {
-    expand_joints(nb, jw, ws);
+    expand_joints(nb, jw, ws, failure);
     return;
   }
   for (int i = lane; i < jw.pair_count + nb; i += warp_rows) {

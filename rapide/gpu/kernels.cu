@@ -197,7 +197,10 @@ __global__ void assemble_hinges(const BodyProperties *bodies,
       }
     }
     if constexpr (sparse) {
-      ws.matrix[std::size_t(blockIdx.x) * entries + slot] = w;
+      // Scale once while the row factors are still in shared memory.
+      // The joint-only solver needs physical entries for its residuals.
+      ws.matrix[std::size_t(blockIdx.x) * entries + slot] =
+          ws.sparse.scale_matrix ? scale[a] * scale[b] * w : w;
     } else {
       auto *scaled = ws.matrix + blockIdx.x * (2 * HingeBand::entries);
       scaled[slot] = scale[a] * scale[b] * w;

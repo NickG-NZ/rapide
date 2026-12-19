@@ -1,5 +1,131 @@
 # Maximal-coordinate GPU performance
 
+## Scaling during sparse joint assembly on 2026-12-18
+
+**G1 gained 3.1–4.5% and H1 gained 1.4–2.9% over 50 steps on two
+L4s. ANYmal C saw no consistent GPU time saving.** The contact solver
+now skips a read and a write of every packed joint coefficient. G1
+has 945 of these per world. At 4,096 worlds in FP64 that
+removes 59.1 MiB of explicit loads and stores per batch, before caching.
+The [joint kernel](../rapide/gpu/kernels.cu) multiplies by both row scales
+in the same order as before, while they are still in shared memory for
+hinge models. [Mixed joints](../rapide/gpu/sparse.cuh) use the scales
+from row assembly. Joint-only steps still write the unscaled coefficients
+for physical residuals. All paths retain maximal coordinates and rigid
+bilateral constraints.
+
+### Paired foot-contact benchmarks
+
+The [baseline](validation/fused-assembly-l4/baseline.csv) at `e697283`
+and [fused build](validation/fused-assembly-l4/final.csv) ran back to back
+on [one L4](validation/fused-assembly-l4/gpu.txt). The 200-step pair ran
+in the opposite order, [fused](validation/fused-assembly-l4/extended.csv)
+then [baseline](validation/fused-assembly-l4/baseline-extended.csv).
+The [benchmark](../examples/gpu_foot_benchmark.cpp) uses 4,096 worlds,
+FP64, 1 ms steps, warm starts, an initial penalty of 0.03, a 2,000-iteration
+limit and 1e-8 tolerances. The joint stabilization factor is 0.01 for
+50 steps and 0.2 for 200. Each model runs passive support and an oblique
+landing with eight initial heights. G1 and H1 have eight foot points
+each. ANYmal C has four.
+
+Throughput is the median of three trials in millions of world-steps/s
+after ten warmup steps. Each trial resets the initial state. Wall time
+includes detection through integration and synchronization. Assembly
+is timed in a separate replay. Both times are ms per 4,096-world step.
+The last column gives the throughput change from [a second L4](validation/fused-assembly-l4/reverse-gpu.txt)
+with both pairs reversed. It ran the [new build](validation/fused-assembly-l4/reverse-final.csv)
+first for [50 steps](validation/fused-assembly-l4/reverse-baseline.csv)
+and the [baseline](validation/fused-assembly-l4/reverse-baseline-extended.csv)
+first for [200 steps](validation/fused-assembly-l4/reverse-extended.csv).
+
+| Workload | Steps | Before | After | Gain | Wall ms | Assembly ms | Repeat gain |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 50 | 0.742 | 0.765 | +3.10% | 5.521 → 5.355 | 1.488 → 1.311 | +4.03% |
+| G1 landing | 50 | 0.767 | 0.793 | +3.34% | 5.338 → 5.165 | 1.392 → 1.204 | +4.47% |
+| ANYmal C support | 50 | 1.308 | 1.307 | -0.05% | 3.132 → 3.134 | 0.784 → 0.768 | +0.86% |
+| ANYmal C landing | 50 | 1.375 | 1.375 | -0.01% | 2.978 → 2.979 | 0.712 → 0.699 | +0.87% |
+| H1 support | 50 | 0.754 | 0.772 | +2.43% | 5.432 → 5.303 | 1.297 → 1.166 | +2.87% |
+| H1 landing | 50 | 0.779 | 0.790 | +1.39% | 5.257 → 5.185 | 1.189 → 1.068 | +2.61% |
+| G1 support | 200 | 0.712 | 0.750 | +5.42% | 5.755 → 5.460 | 1.515 → 1.306 | +1.46% |
+| G1 landing | 200 | 0.713 | 0.756 | +5.94% | 5.743 → 5.421 | 1.494 → 1.269 | +2.63% |
+| ANYmal C support | 200 | 1.257 | 1.292 | +2.80% | 3.259 → 3.170 | 0.775 → 0.760 | +0.27% |
+| ANYmal C landing | 200 | 1.063 | 1.081 | +1.65% | 3.852 → 3.790 | 0.760 → 0.744 | +0.21% |
+| H1 support | 200 | 0.745 | 0.772 | +3.66% | 5.497 → 5.303 | 1.292 → 1.160 | +3.44% |
+| H1 landing | 200 | 0.476 | 0.485 | +1.90% | 8.608 → 8.448 | 1.265 → 1.135 | +2.20% |
+
+The 200-step wall times varied more between runs, particularly for G1.
+For G1 support, assembly fell by 0.21 ms on the first L4 and 0.18 ms
+on the second. The total throughput gain varied from 5.42% to 1.46%.
+For ANYmal C the largest apparent gain was 2.80%, but the sum of
+profiled GPU stages was unchanged to 0.001 ms in that case. Treat its
+throughput as flat.
+
+The [archived Steel 0.4.0 measurements](validation/feet-l4/steel.csv)
+on another L4 reached 1.25–1.95× the new 50-step throughput at 32 fixed
+iterations and 1.92–3.05× at 12. This is a historical comparison across
+different solver accuracy controls. No new Steel timings were taken.
+
+### Where the time went
+
+The [previous](validation/response-panels-l4/assembly.csv) and
+[new](validation/fused-assembly-l4/assembly.csv) 50-step CUDA event
+traces use separate L4 allocations. The [new trace](validation/fused-assembly-l4/profile-gpu.txt)
+isolates the four kernels in assembly. Times are mean ms per batch.
+Use the paired runs above for end-to-end gains.
+
+| Workload | Prediction | Joint rows | Joint matrix | Contact assembly |
+| --- | ---: | ---: | ---: | ---: |
+| G1 support | 0.043 | 0.221 | 0.415 → 0.450 | 0.810 → 0.594 |
+| G1 landing | 0.043 | 0.222 | 0.415 → 0.450 | 0.712 → 0.486 |
+| ANYmal C support | 0.028 | 0.121 | 0.208 → 0.231 | 0.424 → 0.391 |
+| ANYmal C landing | 0.028 | 0.121 | 0.208 → 0.231 | 0.355 → 0.320 |
+| H1 support | 0.038 | 0.188 | 0.328 → 0.362 | 0.739 → 0.579 |
+| H1 landing | 0.038 | 0.189 | 0.328 → 0.361 | 0.632 → 0.478 |
+
+On G1 support the matrix kernel costs an extra 0.035 ms and the contact
+kernel saves 0.216 ms. The first paired run puts joint elimination at
+2.02 ms, still the largest stage, followed by assembly at 1.31 ms.
+For ANYmal C support the 0.016 ms assembly saving and 0.017 ms increase
+in elimination cancel. The largest single remaining cost on the long
+H1 landing is ADMM, 4.43 ms out of 8.45 ms. It averages 29 iterations
+with a peak of 553. Profile the slow steps during load transfer to see
+which changes in the loaded foot points cause long solves.
+
+### Experiments and validation
+
+The [trial data](validation/fused-assembly-l4/experiments.csv) compare
+variants within each allocation. The [hinges](validation/fused-assembly-l4/hinges-gpu.txt)
+variant checked coefficient finiteness in a separate specialization
+of the hinge kernel. The [all](validation/fused-assembly-l4/all-gpu.txt)
+variant checks during factor loading or dense expansion, supports mixed
+joints and gets similar assembly times on the three hinge models. This
+is the selected implementation. The [cache](validation/fused-assembly-l4/cache-gpu.txt)
+variant also staged contact rows and endpoint indices in shared memory
+for up to 32 contact rows. It changed assembly by less than 0.004 ms
+in every workload, so the extra code was dropped.
+
+All 12 combinations of workload and duration matched at CSV precision
+for every recorded field other than timings and throughput across both
+executables and both allocations. This includes mean and peak iteration
+counts, root motion, normal impulse, sole gap, sampled joint closure and
+maximum residual. The largest residual was 9.99994e-9 and the largest
+final joint gap was 3.73e-5 m. The benchmark samples joint closure on
+the first eight worlds.
+
+The [CUDA suite](validation/fused-assembly-l4/cuda.txt) passed 43 cases.
+New tests alternate reduced contact, joint-only and full contact solves
+on the same simulator for hinge and mixed-joint models. Another test
+forces overflow of a scaled coefficient with finite row scales. With
+one and 33 contact rows it reports failure before iteration and preserves
+the original state and time. The [model](validation/fused-assembly-l4/models.txt)
+and [packing](validation/fused-assembly-l4/packing.txt) suites passed
+three and ten cases respectively. All 23 local CTest cases passed.
+All ten joint elimination cases passed [memcheck](validation/fused-assembly-l4/memcheck.txt),
+[initcheck](validation/fused-assembly-l4/initcheck.txt),
+[synccheck](validation/fused-assembly-l4/synccheck.txt) and
+[racecheck](validation/fused-assembly-l4/racecheck.txt) on a
+[separate L4](validation/fused-assembly-l4/sanitizer-gpu.txt).
+
 ## Five-row response solves on 2026-12-18
 
 **G1 gained 6.9–7.3% end to end, H1 gained 5.2–5.9% and ANYmal C

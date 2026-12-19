@@ -1,5 +1,5 @@
 // Included inside rapide::gpu::detail in kernels.cu.
-// One copy of each physical coefficient. Fill entries start at zero because
+// One copy of each joint coefficient. Fill entries start at zero because
 // the two rows have no moving endpoint in common.
 __global__ void assemble_sparse(const BodyProperties *bodies,
                                 const JointRow *joints, int rows,
@@ -10,8 +10,11 @@ __global__ void assemble_sparse(const BodyProperties *bodies,
     const int pair = ws.pairs[i % ws.pair_count];
     const int a = pair % max_joint_rows, b = pair / max_joint_rows;
     const auto offset = (i / ws.pair_count) * rows;
-    ws.matrix[i] = delassus(joints[a], ws.rows[offset + a], joints[b],
-                            ws.rows[offset + b], bodies);
+    const double w = delassus(joints[a], ws.rows[offset + a], joints[b],
+                              ws.rows[offset + b], bodies);
+    ws.matrix[i] = ws.sparse.scale_matrix
+                       ? ws.scale[offset + a] * ws.scale[offset + b] * w
+                       : w;
   }
 }
 
