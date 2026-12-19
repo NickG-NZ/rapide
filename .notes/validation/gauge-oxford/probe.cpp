@@ -30,7 +30,7 @@ Tip read_tip() {
   return points;
 }
 
-void replay() {
+void replay(int argc, char **argv) {
   int frames, substeps;
   ShellMaterial mat;
   ShellOptions options;
@@ -71,7 +71,14 @@ void replay() {
   options.max_newton_iterations = 300;
   options.contact_distance = .0006;
   options.contact_stiffness = 1000;
-  ShellSimulator sim(Shell(mesh, mat), x, options);
+  if (argc == 2) {
+    mat = mat.with_shear_modulus(std::stod(argv[1]));
+  } else if (argc != 1) {
+    throw std::invalid_argument("Usage: probe [shear_modulus]");
+  }
+  ShellSimulator sim(mat.orthotropic ? Shell(mesh, mat, Vec3::UnitY())
+                                     : Shell(mesh, mat),
+                     x, options);
   for (int j = 0; j <= cells; ++j) {
     for (int i = 0; i <= cells; ++i) {
       if (!i || !j || i == cells || j == cells) {
@@ -126,9 +133,9 @@ void replay() {
 }
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
   try {
-    replay();
+    replay(argc, argv);
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

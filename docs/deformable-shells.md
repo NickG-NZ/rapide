@@ -146,7 +146,7 @@ $$
 \varepsilon = \tfrac12\left(F^\mathsf{T} F - I\right) \qquad (2\times 2),
 $$
 
-and the St. Venant–Kirchhoff energy of a triangle with rest area $A$ is
+and the isotropic St. Venant–Kirchhoff energy of a triangle with rest area $A$ is
 
 $$
 E_\text{membrane} = A\left(\mu\,\lVert\varepsilon\rVert_F^2
@@ -177,6 +177,59 @@ vertices. `membrane_hessian` is the exact 9×9 second derivative.
 > scene a 3 cm mesh froze as a 16 cm pile; at 1.5 cm it collapsed to 4 cm as
 > expected. Use edge lengths that are small compared with the folds you want.
 
+### Woven materials
+
+An orthotropic membrane can stretch differently along warp and weft and
+has an independent in-plane shear modulus. Specify the two uniaxial
+stiffnesses and shear in N/m. The dimensionless Poisson ratio $\nu_{12}$
+is the negative weft strain divided by the warp strain in a uniaxial warp
+test with free transverse edges. The following values are illustrative.
+
+```cpp
+using namespace rapide::deformable;
+auto mesh = rectangle_sheet(0.5, 0.4, 10, 8);
+ShellMaterial fabric{.area_density = 0.15, .bending_stiffness = 2e-5};
+fabric.orthotropic = OrthotropicStiffness::from_moduli(
+    600., 150., 0.32, 3.);  // warp, weft, nu12, shear
+Shell sheet(mesh, fabric, rapide::Vec3::UnitX());
+```
+
+When only one stretch response is known, keep the axial stiffness and
+Poisson coupling of an isotropic material and replace its shear modulus.
+
+```cpp
+ShellMaterial base{0.15, 2000., 500., 2e-5};
+Shell woven(mesh, base.with_shear_modulus(120.), rapide::Vec3::UnitX());
+```
+
+The third argument to `Shell` is a warp direction in the **rest mesh**.
+Supply one vector for the whole sheet or a `std::span<const rapide::Vec3>`
+with one vector per triangle in mesh order. The constructor projects each
+vector into its triangle plane, normalizes it, and takes the perpendicular
+in that plane as the weft. These axes define the rows of $D_m$ and remain
+attached to the material as it deforms. Each direction must be finite,
+nonzero and have a tangential component larger than $10^{-12}$ times its
+length. The shell consumes the directions at construction. Isotropic
+materials need no directions.
+
+With $K_1$ and $K_2$ the axial stiffnesses and $G$ the shear modulus, set
+$\nu_{21}=\nu_{12}K_2/K_1$ and $d=1-\nu_{12}\nu_{21}$. The normal stiffness
+entries are $C_{11}=K_1/d$, $C_{22}=K_2/d$ and $C_{12}=\nu_{12}K_2/d$.
+The energy per rest area in the material axes is
+
+$$
+W(\varepsilon) = \tfrac12 C_{11}\varepsilon_{11}^2
+ + C_{12}\varepsilon_{11}\varepsilon_{22}
+ + \tfrac12 C_{22}\varepsilon_{22}^2 + 2G\varepsilon_{12}^2.
+$$
+
+You can also set `OrthotropicStiffness{c11, c22, c12, shear}` directly.
+The normal block must be positive definite and shear strictly positive.
+Leave `stretch_mu` and `stretch_lambda` at zero when setting
+`orthotropic` directly. Choosing $C_{11}=C_{22}=2\mu+\lambda$,
+$C_{12}=\lambda$ and $G=\mu$ recovers the isotropic law. The hinge model
+still uses a single bending stiffness.
+
 ### Optional internal damping
 
 `ShellMaterial::membrane_damping_time` sets the ratio of in-plane
@@ -189,10 +242,9 @@ rapide::deformable::ShellMaterial sheet{0.15, 2000., 500., 2e-5};
 sheet.membrane_damping_time = 0.001;
 ```
 
-For each triangle let $W(E)=\mu\lVert E\rVert_F^2+
-\tfrac{\lambda}{2}(\operatorname{tr} E)^2$. The implicit Kelvin–Voigt
-model contributes the following term to the incremental potential, in
-addition to the ordinary elastic energy.
+Let $W$ be the selected isotropic or orthotropic strain energy per rest
+area. The implicit Kelvin–Voigt model adds the following term to the
+incremental potential alongside the ordinary elastic energy.
 
 $$
 A_{rest}\,\frac{\tau}{h} W(\varepsilon_{n+1}-\varepsilon_n)
@@ -461,7 +513,9 @@ count (`count_self_intersections`) after every step.
 - **Derivatives:** every element gradient and Hessian against finite
   differences, and distance jets in every closest-feature region.
 - **Physics:**
-  - uniform stretch against the analytic StVK energy;
+  - uniform stretch against the analytic StVK energy
+  - independent warp, weft and shear loads, frame orientation and the
+    isotropic limit
   - invariance to rigid motion;
   - cylinder bending against plate theory;
   - a clamped plate against cantilever theory, with first-order convergence

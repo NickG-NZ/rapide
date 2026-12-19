@@ -98,16 +98,24 @@ def predict(
     added_mass_ratio=0.0,
     normal_damping_rate=0.0,
     membrane_damping_time=0.0,
+    shear_modulus=None,
 ):
     sides = edges.shape[1] // 2
     params = (sides, cells, substeps, len(edges), 30, *material, drag)
     payload = " ".join(map(str, params)) + "\n"
     payload += " ".join(map(str, (edges / 1000).flatten()))
     command = [binary]
-    if added_mass_ratio or normal_damping_rate or membrane_damping_time:
+    if (
+        added_mass_ratio
+        or normal_damping_rate
+        or membrane_damping_time
+        or shear_modulus is not None
+    ):
         command.extend([str(added_mass_ratio), str(normal_damping_rate)])
-        if membrane_damping_time:
+        if membrane_damping_time or shear_modulus is not None:
             command.append(str(membrane_damping_time))
+        if shear_modulus is not None:
+            command.append(str(shear_modulus))
     result = subprocess.run(
         command, check=False, input=payload, text=True, capture_output=True
     )
@@ -168,6 +176,7 @@ def trial(args, materials, key, n):
         # Shift both moving pins by the same distance along the rod axis.
         edges[:, :2] += (args.slide_mm / 400) * (edges[:, 1:2] - edges[:, :1])
     material = (density, mu, lam, bend * args.bend_scale)
+    shear = materials[key]["shear stiffness"] if args.measured_shear else None
     prediction = predict(
         args.binary,
         edges,
@@ -178,6 +187,7 @@ def trial(args, materials, key, n):
         args.added_mass_ratio,
         args.normal_damping_rate,
         args.membrane_damping_time,
+        shear,
     )
     np.savez_compressed(
         args.out / f"{key}-{n}.npz",
@@ -198,6 +208,8 @@ def trial(args, materials, key, n):
         added_mass_ratio=args.added_mass_ratio,
         normal_damping_rate=args.normal_damping_rate,
         membrane_damping_time=args.membrane_damping_time,
+        measured_shear=args.measured_shear,
+        shear_modulus=mu if shear is None else shear,
         **metrics(prediction, truth, edges),
     )
 
@@ -249,6 +261,11 @@ def main():
         type=float,
         default=0.0,
         help="in-plane Kelvin-Voigt viscosity divided by stiffness (s)",
+    )
+    parser.add_argument(
+        "--measured-shear",
+        action="store_true",
+        help="use recorded shear stiffness independently of the stretch stiffness",
     )
     args = parser.parse_args()
     meta = json.loads(

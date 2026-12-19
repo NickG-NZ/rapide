@@ -3,6 +3,7 @@
 #include "rapide/deformable/mesh.hpp"
 #include <Eigen/SparseCore>
 #include <algorithm>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -17,6 +18,26 @@ struct ShellMaterial {
   /** Kelvin-Voigt membrane viscosity divided by stiffness (seconds).
    *  Zero gives a purely elastic membrane. */
   double membrane_damping_time = 0;
+
+  /** Alternative to the two isotropic stretch parameters. Requires
+   *  rest-space warp directions when constructing the shell. */
+  std::optional<OrthotropicStiffness> orthotropic = std::nullopt;
+
+  /** Keep axial response and coupling while replacing the shear modulus. */
+  ShellMaterial with_shear_modulus(double shear) const {
+    validate();
+    ShellMaterial result = *this;
+    if (result.orthotropic) {
+      result.orthotropic->shear = shear;
+    } else {
+      const double axial = 2 * stretch_mu + stretch_lambda;
+      result.orthotropic =
+          OrthotropicStiffness{axial, axial, stretch_lambda, shear};
+      result.stretch_mu = result.stretch_lambda = 0;
+    }
+    result.validate();
+    return result;
+  }
 
   /** Isotropic Kirchhoff plate of thickness t: plane-stress Lame parameters
    *  times t and D = E t^3 / (12 (1 - nu^2)). */
@@ -33,6 +54,12 @@ struct ShellMaterial {
   }
 
   void validate() const {
+    if (orthotropic) {
+      if (stretch_mu != 0 || stretch_lambda != 0) {
+        throw std::invalid_argument("Specify only one membrane stiffness law");
+      }
+      orthotropic->validate();
+    }
     if (!std::isfinite(area_density) || area_density <= 0 ||
         !std::isfinite(stretch_mu) || stretch_mu < 0 ||
         !std::isfinite(stretch_lambda) || stretch_lambda < 0 ||
@@ -52,21 +79,38 @@ public:
     int local;
   };
 
-  Shell(const TriangleMesh &rest, const ShellMaterial &material)
+  /** A single rest-space warp direction projected into every face. */
+  Shell(const TriangleMesh &rest, const ShellMaterial &material,
+        const Vec3 &warp)
+      : Shell(rest, material, std::span<const Vec3>(&warp, 1)) {}
+
+  /** Supply one rest-space warp direction or one per triangle, in mesh
+   *  order. Directions are consumed during construction only. */
+  Shell(const TriangleMesh &rest, const ShellMaterial &material,
+        std::span<const Vec3> warp = {})
       : material_(material), triangles_(rest.triangles),
         hinges_(hinge_stencils(rest)) {
     rest.validate();
     material.validate();
+    if (warp.empty() && material.orthotropic) {
+      throw std::invalid_argument("Orthotropic shells require warp directions");
+    }
+    if (!warp.empty() && warp.size() != 1 && warp.size() != triangles_.size()) {
+      throw std::invalid_argument("Warp direction count does not match mesh");
+    }
     membrane_ = {material.stretch_mu, material.stretch_lambda};
+    membrane_.orthotropic = material.orthotropic;
     const int n = rest.vertex_count();
     masses_ = Eigen::VectorXd::Zero(n);
     triangle_incidence_.resize(n);
     hinge_incidence_.resize(n);
     for (size_t t = 0; t < triangles_.size(); ++t) {
       const auto &tri = triangles_[t];
+      const Vec3 *axis =
+          warp.empty() ? nullptr : &warp[warp.size() == 1 ? 0 : t];
       triangle_rest_.push_back(triangle_rest(rest.vertices.col(tri[0]),
                                              rest.vertices.col(tri[1]),
-                                             rest.vertices.col(tri[2])));
+                                             rest.vertices.col(tri[2]), axis));
       for (int k = 0; k < 3; ++k) {
         masses_(tri[k]) +=
             material.area_density * triangle_rest_.back().area / 3;
