@@ -349,10 +349,11 @@ TEST_CASE("GPU ADMM routes changing active rows across the warp boundary") {
   ModelBuilder builder;
   const auto body = builder.add_body("body", 1, Mat3::Identity());
   const auto model = builder.build();
-  constexpr std::array rows{0, 1, 8, 9, 16, 17, 24, 25, 31, 32, 33};
+  constexpr std::array rows{0, 1, 8, 9, 16, 17, 24, 25, 31, 32, 33,
+                            gpu::max_contact_solver_rows};
   constexpr int worlds = rows.size();
   gpu::BatchSimulator batch(model, worlds);
-  Contacts contacts(worlds, 33);
+  Contacts contacts(worlds, rows.back() + 1);
   gpu::ContactSolverOptions options;
   for (int step = 0; step < worlds; ++step) {
     const auto before = batch.states();
@@ -386,6 +387,12 @@ TEST_CASE("GPU ADMM routes changing active rows across the warp boundary") {
       REQUIRE(std::abs(impulse - (expected - free_speed)) < 1e-7);
     }
   }
+  const double time = batch.time();
+  contacts.counts[0] = rows.back() + 1;
+  contacts.set(0, rows.back(), {0, body, Vec3::Zero(), Vec3::UnitZ(), 0, 0});
+  REQUIRE_THROWS_WITH(batch.step_with_contacts(.005, contacts.upload(), options),
+                      Catch::Matchers::ContainsSubstring("world=0, status=1"));
+  REQUIRE(batch.time() == time);
 }
 
 TEST_CASE("GPU sticking predictor seeds only admissible solutions") {
@@ -434,7 +441,7 @@ TEST_CASE("GPU contact warm starts recheck contacts and honor rollback") {
     initial.bodies[body].velocity.x() = speed;
     batch.set_states(std::vector<State>{initial});
     gpu::ContactSolverOptions options;
-    options.warm_start = true;
+    REQUIRE(options.warm_start);
     options.tolerance = options.impulse_tolerance = 1e-11;
     batch.step_with_contacts(.005, contacts.upload(), options);
     const auto cold = batch.contact_reports()[0];
@@ -450,6 +457,10 @@ TEST_CASE("GPU contact warm starts recheck contacts and honor rollback") {
                                                Vec3{0, 0, -20}),
                       std::runtime_error);
     REQUIRE(batch.contact_reports()[0].impulses[0] == cold.impulses[0]);
+    options.warm_start = false;
+    REQUIRE_THROWS_AS(batch.step_with_contacts(.005, contacts.upload(), options),
+                      std::runtime_error);
+    options.warm_start = true;
     batch.step_with_contacts(.005, contacts.upload(), options);
     const auto warm = batch.contact_reports()[0];
     valid(warm, options);
@@ -666,25 +677,28 @@ TEST_CASE("GPU joint elimination declines a rank-deficient joint block") {
   valid(report, {});
 }
 
-TEST_CASE("GPU joint elimination supports all eight G1 foot contacts") {
+TEST_CASE("GPU joint elimination preserves every G1 foot impulse") {
+  const int points = GENERATE(8, 11, 16, 22, 32);
   const auto model = examples::robot_model("g1");
   const auto feet = examples::robot_feet("g1");
   const auto state = examples::foot_start(model, feet, false, 0);
   gpu::BatchSimulator batch(model, 2);
   batch.set_states(std::array{state, state});
-  Contacts contacts(2, 8);
-  for (const auto &s : feet.spheres) {
+  // Reserve more collision slots than fit in a solve. Only active rows
+  // count, including when a tangent pair straddles a tile boundary.
+  Contacts contacts(2, 64);
+  for (int i = 0; i < points; ++i) {
+    const auto &s = feet.spheres[i % 8];
     Vec3 p = world_point(model, state, s.body, s.center);
     p.z() -= s.radius;
     contacts.set(0, contacts.counts[0]++,
                  {0, s.body, p, Vec3::UnitZ(), p.z(), .6});
   }
   gpu::ContactSolverOptions options;
-  options.penalty = .03;
   batch.step_with_contacts(.001, contacts.upload(), options);
   const auto reports = batch.contact_reports();
   const auto states = batch.states();
-  REQUIRE(reports[0].rows == 139);
+  REQUIRE(reports[0].rows == 115 + 3 * points);
   REQUIRE(reports[1].rows == 115);
   for (int w = 0; w < 2; ++w) {
     const auto &r = reports[w];
@@ -710,10 +724,23 @@ TEST_CASE("GPU joint elimination supports all eight G1 foot contacts") {
     REQUIRE((c.jacobian * maximal::velocities(model, states[w]))
                 .lpNorm<Eigen::Infinity>() < 1e-8);
   }
-  auto too_many = contacts.upload();
-  too_many.capacity = 16;
-  REQUIRE_THROWS_AS(batch.step_with_contacts(.001, too_many),
-                    std::invalid_argument);
+  // One overflowing world rolls back the whole batch, including history.
+  for (int i = 0; i < 37; ++i) {
+    contacts.host[contacts.capacity + i] = contacts.host[i % points];
+  }
+  contacts.counts[1] = 37;
+  REQUIRE_THROWS_WITH(batch.step_with_contacts(.001, contacts.upload()),
+                      Catch::Matchers::ContainsSubstring("world=1, status=1"));
+  REQUIRE(batch.time() == .001);
+  const auto after = batch.states();
+  const auto committed = batch.contact_reports();
+  for (int w = 0; w < 2; ++w) {
+    compare(after[w], states[w], 1e-15);
+    REQUIRE(committed[w].rows == reports[w].rows);
+    REQUIRE(std::equal(std::begin(reports[w].impulses),
+                       std::end(reports[w].impulses),
+                       std::begin(committed[w].impulses)));
+  }
 }
 
 TEST_CASE("GPU joint elimination routes contact counts per world") {
@@ -724,10 +751,11 @@ TEST_CASE("GPU joint elimination routes contact counts per world") {
   }
   const auto body = builder.add_body("free", 1, Mat3::Identity());
   gpu::BatchSimulator batch(builder.build(), 2);
-  Contacts contacts(2, 11);
-  for (int step = 0; step < 2; ++step) {
+  Contacts contacts(2, 33);
+  constexpr int sizes[] = {10, 11, 32, 33, 10};
+  for (int step = 0; step < 4; ++step) {
     for (int w = 0; w < 2; ++w) {
-      contacts.counts[w] = 10 + (step + w) % 2;
+      contacts.counts[w] = sizes[step + w];
       for (int j = 0; j < contacts.counts[w]; ++j) {
         contacts.set(w, j, {0, body, Vec3::Zero(), Vec3::UnitZ(), 0, .6});
       }
@@ -737,7 +765,7 @@ TEST_CASE("GPU joint elimination routes contact counts per world") {
     const auto states = batch.states();
     for (int w = 0; w < 2; ++w) {
       valid(reports[w], {});
-      REQUIRE(reports[w].eliminated_joints == (contacts.counts[w] == 10));
+      REQUIRE(reports[w].eliminated_joints == (contacts.counts[w] <= 32));
       REQUIRE(states[w].bodies[body].velocity.norm() < 1e-8);
       REQUIRE(states[w].bodies[1].velocity.norm() < 1e-8);
     }
@@ -761,7 +789,8 @@ TEST_CASE("GPU joint elimination tracks changing contacts on both endpoints") {
   const auto model = builder.build();
   constexpr int worlds = 4;
   gpu::BatchSimulator batch(model, worlds);
-  Contacts contacts(worlds, 2);
+  const bool wide = GENERATE(false, true);
+  Contacts contacts(worlds, wide ? 22 : 2);
   gpu::ContactSolverOptions options;
   options.tolerance = options.impulse_tolerance = 1e-9;
   for (int step = 0; step < 3; ++step) {
@@ -786,12 +815,18 @@ TEST_CASE("GPU joint elimination tracks changing contacts on both endpoints") {
         cs.push_back({0, free, Vec3::Zero(), Vec3::UnitZ(), 0, mu});
         break;
       }
+      expected.push_back(
+          reference(model, states[w], zero_forces(model), cs, .001, options));
+      // Separate the two moving contacts across tiles with unloaded rows.
+      // The free body's closing speed is below the 1 m/s gap bias.
+      if (wide) {
+        cs.insert(cs.begin() + 1, 22 - cs.size(),
+                  HardContact{0, free, Vec3::Zero(), Vec3::UnitZ(), .001, 0.});
+      }
       contacts.counts[w] = cs.size();
       for (int j = 0; j < contacts.counts[w]; ++j) {
         contacts.set(w, j, cs[j]);
       }
-      expected.push_back(
-          reference(model, states[w], zero_forces(model), cs, .001, options));
     }
     batch.set_states(states);
     batch.step_with_contacts(.001, contacts.upload(), options);
@@ -805,7 +840,7 @@ TEST_CASE("GPU joint elimination tracks changing contacts on both endpoints") {
   }
 }
 
-TEST_CASE("GPU joint elimination retains every column at warp capacity") {
+TEST_CASE("GPU joint elimination retains the last column of each tile") {
   // Six fixed joints take the scalar path. Seven independent hinges
   // take the panel path and cannot use the compact two-hinge basis.
   for (const bool panels : {false, true}) {
@@ -822,22 +857,28 @@ TEST_CASE("GPU joint elimination retains every column at warp capacity") {
     builder.add_joint(kind, a, b);
     const auto model = builder.build();
     gpu::BatchSimulator batch(model, 2);
-    Contacts contacts(2, 33);
+    Contacts contacts(2, 97);
     const auto forces = zero_forces(model);
     gpu::ContactSolverOptions options;
-    for (int step = 0; step < 2; ++step) {
+    constexpr int sizes[] = {32, 33, 64, 65, 96, 97, 32};
+    for (int step = 0; step < 6; ++step) {
       auto states = std::vector<State>(2, model.initial_state);
       std::vector<State> expected;
       for (int w = 0; w < 2; ++w) {
         states[w].bodies[a].velocity.z() = -.1;
-        // Frictionless contacts use one row each. A change from 32 to 33
+        // Frictionless contacts use one row each. A change from 96 to 97
         // switches to dense ADMM. Move the endpoint too, so stale coupling
         // coefficients from the other pair must be cleared in the fallback.
-        contacts.counts[w] = 32 + (w + step) % 2;
+        contacts.counts[w] = sizes[w + step];
+        const int loaded = contacts.counts[w] - 1;
         std::vector<HardContact> cs;
         for (int i = 0; i < contacts.counts[w]; ++i) {
-          const int body = (i == 31 || contacts.counts[w] == 32) ? b : 1;
-          const double gap = i == 31 ? 0. : .001;
+          // Distribute unloaded contacts over the other links. Keep a
+          // few on b until the switch to the full system at 97 rows.
+          const int body = i == loaded || (loaded < 96 && i % 8 == 0)
+                               ? b
+                               : 1 + i % (joints - 1);
+          const double gap = i == loaded ? 0. : .001;
           cs.push_back({0, body, {.05, .03, 0}, Vec3::UnitZ(), gap, 0.});
           contacts.set(w, i, cs.back());
         }
@@ -850,9 +891,12 @@ TEST_CASE("GPU joint elimination retains every column at warp capacity") {
       const auto actual = batch.states();
       for (int w = 0; w < 2; ++w) {
         valid(solves[w], options);
-        REQUIRE(solves[w].eliminated_joints == (contacts.counts[w] == 32));
-        REQUIRE(solves[w].impulses[solves[w].rows - contacts.counts[w] + 31] >
-                .2);
+        REQUIRE(solves[w].eliminated_joints == (contacts.counts[w] <= 96));
+        REQUIRE(solves[w].impulses[solves[w].rows - 1] > .2);
+        for (int j = solves[w].rows - contacts.counts[w];
+             j < solves[w].rows - 1; ++j) {
+          REQUIRE(solves[w].impulses[j] == 0.);
+        }
         compare(actual[w], expected[w]);
       }
     }
@@ -1064,8 +1108,7 @@ TEST_CASE(
   REQUIRE(states.size() == worlds);
   batch.set_states(states);
   gpu::ContactSolverOptions options;
-  options.warm_start = true;
-  options.penalty = .03;
+  options.penalty = GENERATE(1., .03);
   options.joint_baumgarte = .2;
   for (int step = 0; step < 200; ++step) {
     for (int w = 0; w < worlds; ++w) {

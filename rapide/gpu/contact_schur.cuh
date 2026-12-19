@@ -43,7 +43,7 @@ __global__ void factor_contact_joints(int nb, JointWorkspace jw,
   if (report.status) {
     return;
   }
-  if (report.rows - nb > warp_rows) {
+  if (report.rows - nb > reduced_rows) {
     expand_joints(nb, jw, ws, failure);
     return;
   }
@@ -99,15 +99,21 @@ __device__ HingeBasis contact_basis(const JointWorkspace &jw,
     return {};
   }
   const int k = threadIdx.x % warp_rows;
-  const auto span = spans[k < m ? k : 0];
-  const int first = __shfl_sync(full_warp, span.first, 0);
-  const auto other = __ballot_sync(full_warp, span.first != first);
-  const int second =
-      __shfl_sync(full_warp, span.first, other ? __ffs(other) - 1 : 0);
-  const bool active =
-      __all_sync(full_warp, span.end == span.first + HingeBasis::width &&
-                                (span.first == first || span.first == second));
-  return {first, second, active};
+  const int first = spans[0].first;
+  int second = first;
+  for (int start = 0; start < m; start += warp_rows) {
+    const auto span = spans[start + k < m ? start + k : 0];
+    if (second == first) {
+      const auto other = __ballot_sync(full_warp, span.first != first);
+      second = __shfl_sync(full_warp, span.first, other ? __ffs(other) - 1 : 0);
+    }
+    if (!__all_sync(full_warp,
+                    span.end == span.first + HingeBasis::width &&
+                        (span.first == first || span.first == second))) {
+      return {};
+    }
+  }
+  return {first, second, true};
 }
 
 // Column k retains the diagonal, the common external rows and the
@@ -243,30 +249,16 @@ __device__ __forceinline__ void forward_serial(const SparseColumn *tail,
   }
 }
 
-// In scaled coordinates write the system as [ A B ; B' C ]. Form
-// C - B' A^-1 B and c - B' A^-1 b across independent branches.
-template <bool cache_rows, bool compact, bool panels = false, int serial = 0>
-__global__ void eliminate_contacts(int nb, JointWorkspace jw,
-                                   ContactWorkspace ws) {
-  extern __shared__ double factor[];
-  // Reverse the factor kernel's block mapping to favor recently written
-  // factors in L2. Worlds are independent of the order blocks execute.
-  const std::size_t world = gridDim.x - 1 - blockIdx.x;
-  const auto base = world * ws.stride;
-  const auto &report = ws.reports[world];
-  if (!report.eliminated_joints) {
-    return;
-  }
-  const int stride = ws.stride, m = report.rows - nb, lane = threadIdx.x;
-  const double *h = ws.matrix + base * stride;
-  const double *rhs = ws.rhs + base;
+// Each tile solves up to one warp of right-hand sides against the same
+// joint factor. Only the first tile back-substitutes the free response b.
+template <bool cache_rows, bool compact, bool panels, int serial>
+__device__ __forceinline__ void solve_columns(
+    int nb, const JointWorkspace &jw, const ContactWorkspace &ws,
+    std::size_t base, const double *h, double *factor, int start, int columns,
+    HingeBasis basis) {
+  const int stride = ws.stride, lane = threadIdx.x;
   double *b = factor + jw.pair_count;
   double *x = b + nb;
-  const auto basis = contact_basis(jw, ws.ids + base + nb, m);
-  if (compact != basis.active) {
-    return;
-  }
-  const int columns = compact ? HingeBasis::columns : m;
   // Small response sets use half a warp per branch. Synchronization
   // between waves always covers the entire block.
   const int width = panels ? blockDim.x / max_branches : warp_rows;
@@ -281,16 +273,14 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
       target[i] = jw.pairs[i] % max_joint_rows;
     }
   }
-  for (int i = lane; i < jw.pair_count + nb; i += blockDim.x) {
-    factor[i] = ws.factor[base * stride + i];
-  }
   for (int i = lane; i < nb * columns; i += blockDim.x) {
     const int r = i / columns, c = i % columns;
     if constexpr (compact) {
       x[i] = r == basis.row(c) ? 1. : 0.;
     } else {
-      const auto span = ws.ids[base + nb + c];
-      x[i] = r >= span.first && r < span.end ? h[r * stride + nb + c] : 0.;
+      const auto span = ws.ids[base + nb + start + c];
+      x[i] = r >= span.first && r < span.end ? h[r * stride + nb + start + c]
+                                             : 0.;
     }
   }
   __syncthreads();
@@ -298,8 +288,8 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
   if constexpr (panels && !compact) {
     // Each contact column has a single owner, so it can follow its own
     // path without waiting for other branches between panels.
-    if (lane < m) {
-      const auto span = ws.ids[base + nb + lane];
+    if (lane < columns) {
+      const auto span = ws.ids[base + nb + start + lane];
       if (span.first < span.end) {
         const int count = nb / panel_rows;
         const int first = span.first / panel_rows;
@@ -310,7 +300,7 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
           if (!col.end) {
             break;
           }
-          substitute_panel<false>(col, factor, jw.pairs, x + lane, m);
+          substitute_panel<false>(col, factor, jw.pairs, x + lane, columns);
         }
       }
     }
@@ -348,7 +338,7 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
   for (int k = plan.wave_count - step; k >= 0; k -= step) {
     const auto col = plan.columns[k * max_branches + branch];
     if (col.end) {
-      for (int c = j; c <= columns; c += width) {
+      for (int c = j; c < columns + (start == 0); c += width) {
         double *column = c == columns ? b : x + c;
         const int pitch = c == columns ? 1 : columns;
         if constexpr (panels) {
@@ -366,6 +356,89 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
     }
     __syncthreads();
   }
+}
+
+// Large contact sets reuse the shared tile, keeping every individual row.
+// The factor is loaded before writing any responses into its global storage.
+template <bool cache_rows, bool panels, int serial>
+__device__ void eliminate_wide_contacts(int nb, int m, const JointWorkspace &jw,
+                                        const ContactWorkspace &ws,
+                                        std::size_t base, const double *h,
+                                        double *factor) {
+  const int stride = ws.stride, lane = threadIdx.x;
+  double *response = ws.factor + base * stride;
+  double *b = factor + jw.pair_count;
+  double *x = b + nb;
+  for (int start = 0; start < m; start += warp_rows) {
+    const int columns = min(warp_rows, m - start);
+    solve_columns<cache_rows, false, panels, serial>(
+        nb, jw, ws, base, h, factor, start, columns, {});
+    for (int i = lane; i < nb * columns; i += blockDim.x) {
+      const int c = i / nb, r = i % nb;
+      response[(start + c) * nb + r] = x[r * columns + c];
+    }
+    for (int i = lane; i < m * columns; i += blockDim.x) {
+      const int row = nb + i / columns, c = i % columns;
+      const auto span = ws.ids[base + row];
+      double v = h[row * stride + nb + start + c];
+      for (int r = span.first; r < span.end; ++r) {
+        v -= h[row * stride + r] * x[r * columns + c];
+      }
+      response[row * stride + start + c] = v;
+    }
+    __syncthreads();
+  }
+  if (lane < nb) {
+    response[m * nb + lane] = b[lane];
+  }
+  if (lane < m) {
+    const int row = nb + lane;
+    const auto span = ws.ids[base + row];
+    double v = ws.rhs[base + row];
+    for (int r = span.first; r < span.end; ++r) {
+      v -= h[row * stride + r] * b[r];
+    }
+    response[row * stride + m] = v;
+  }
+}
+
+// In scaled coordinates write the system as [ A B ; B' C ]. Form
+// C - B' A^-1 B and c - B' A^-1 b across independent branches.
+template <bool cache_rows, bool compact, bool panels = false, int serial = 0>
+__global__ void eliminate_contacts(int nb, JointWorkspace jw,
+                                   ContactWorkspace ws) {
+  extern __shared__ double factor[];
+  // Reverse the factor kernel's block mapping to favor recently written
+  // factors in L2. Worlds are independent of the order blocks execute.
+  const std::size_t world = gridDim.x - 1 - blockIdx.x;
+  const auto base = world * ws.stride;
+  const auto &report = ws.reports[world];
+  if (!report.eliminated_joints) {
+    return;
+  }
+  const int stride = ws.stride, m = report.rows - nb, lane = threadIdx.x;
+  const double *h = ws.matrix + base * stride;
+  const double *rhs = ws.rhs + base;
+  double *b = factor + jw.pair_count;
+  double *x = b + nb;
+  const auto basis = contact_basis(jw, ws.ids + base + nb, m);
+  if (compact != basis.active) {
+    return;
+  }
+  const int columns = compact ? HingeBasis::columns : m;
+  for (int i = lane; i < jw.pair_count + nb; i += blockDim.x) {
+    factor[i] = ws.factor[base * stride + i];
+  }
+  if constexpr (!compact) {
+    if (m > warp_rows) {
+      // Forward paths omit the serial tail. Use the same plan for every tile.
+      eliminate_wide_contacts<cache_rows, panels, serial>(nb, m, jw, ws, base,
+                                                         h, factor);
+      return;
+    }
+  }
+  solve_columns<cache_rows, compact, panels, serial>(nb, jw, ws, base, h,
+                                                     factor, 0, columns, basis);
   // Pack each response column into nb consecutive doubles, followed by b.
   // A lane keeps the same joint row across columns. The reduced matrix
   // starts at nb * stride, beyond (columns + 1) * nb even at warp capacity.
@@ -427,7 +500,7 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
   }
   const int n = report.rows, m = n - nb, lane = threadIdx.x;
   __shared__ double z[lanes], residual[lanes], load[HingeBasis::columns];
-  __shared__ ContactEndpoints spans[warp_rows];
+  __shared__ ContactEndpoints spans[reduced_rows];
   // Both endpoints of each off-diagonal term need the same coefficient.
   // Load the packed matrix in order before the first barrier. Bound the
   // cache at 8 KiB and read larger matrices directly during verification.

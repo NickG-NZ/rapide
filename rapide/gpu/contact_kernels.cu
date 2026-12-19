@@ -9,6 +9,10 @@ namespace rapide::gpu::detail {
 namespace {
 constexpr int lanes = max_contact_solver_rows;
 constexpr int warp_rows = 32;
+// Up to 32 friction cones. A packed 96-row Cholesky factor fits alongside
+// the ADMM vectors within the portable 48 KiB shared memory limit.
+constexpr int reduced_rows = 96;
+static_assert(max_joint_rows + reduced_rows <= lanes);
 constexpr unsigned full_warp = 0xffffffffu;
 
 __device__ Vector cone(Vector value, double mu) {
@@ -44,6 +48,18 @@ template <int width> __device__ double maximum(double v, double *scratch) {
   return result;
 }
 
+// Reduced systems must keep both the response columns and the Schur
+// complement in ws.factor until recovery. Store their shifted factor in
+// shared memory. Full-system fallback can use the whole global buffer.
+template <int width>
+__device__ __forceinline__ int lower(int row, int column, int pitch) {
+  if constexpr (width == reduced_rows) {
+    return row * (row + 1) / 2 + column;
+  }
+  return row * pitch + column;
+}
+
+template <int width>
 __device__ bool cholesky(const double *h, double *l, int n, int stride,
                          int pitch, double shift) {
   const int row = threadIdx.x;
@@ -55,18 +71,18 @@ __device__ bool cholesky(const double *h, double *l, int n, int stride,
         v += shift;
       }
       for (int j = 0; j < k; ++j) {
-        v -= l[row * pitch + j] * l[k * pitch + j];
+        v -= l[lower<width>(row, j, pitch)] * l[lower<width>(k, j, pitch)];
       }
       if (row == k) {
-        l[k * pitch + k] = sqrt(v);
+        l[lower<width>(k, k, pitch)] = sqrt(v);
       }
     }
     if (__syncthreads_or(!finite(v) || (row == k && v <= 0))) {
       return false;
     }
     if (row > k && row < n) {
-      v /= l[k * pitch + k];
-      l[row * pitch + k] = v;
+      v /= l[lower<width>(k, k, pitch)];
+      l[lower<width>(row, k, pitch)] = v;
     }
     if (__syncthreads_or(!finite(v))) {
       return false;
@@ -131,7 +147,7 @@ __device__ bool factor_system(const double *h, double *l, int n, int stride,
     }
     return warp_ldlt<32>(h, l, n, stride, pitch, shift, active);
   } else {
-    return cholesky(h, l, n, stride, pitch, shift);
+    return cholesky<width>(h, l, n, stride, pitch, shift);
   }
 }
 
@@ -216,7 +232,7 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     nc = input.counts[world];
     cones = 0;
     longest = 0;
-    if (nc < 0 || nc > input.capacity) {
+    if (nc < 0 || nc > input.capacity || nc > ws.stride - nb) {
       invalid = 1;
     }
     report.status = 1;
@@ -274,7 +290,7 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
   constexpr int joint_lanes = lanes - warp_rows;
   static_assert(joint_lanes >= max_joint_rows);
   const bool compact = prepared && n - nb <= warp_rows;
-  const bool one_body = compact && !two_sided;
+  const bool one_body = prepared && n - nb <= reduced_rows && !two_sided;
   const int lane = !compact || thread < nb
                        ? thread
                        : (thread < joint_lanes ? n : nb + thread - joint_lanes);
@@ -630,7 +646,10 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
   const int n = report.rows - offset;
   nb -= offset;
   constexpr bool small = width == warp_rows;
-  if ((n <= warp_rows) != small || report.status != 0) {
+  constexpr bool wide = width == reduced_rows;
+  const int active_width =
+      n <= warp_rows ? warp_rows : (offset ? reduced_rows : lanes);
+  if (active_width != width || report.status != 0) {
     return;
   }
   const bool cones = report.cones;
@@ -639,8 +658,11 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
       offset ? ws.factor + base * ws.stride : ws.matrix + base * ws.stride;
   // Odd pitch avoids shared-memory bank conflicts in column accesses.
   constexpr int padded = warp_rows + 1;
-  __shared__ double local_factor[small ? warp_rows * padded : 1];
-  double *l = small ? local_factor : ws.factor + world * ws.stride * ws.stride;
+  constexpr int storage = small ? warp_rows * padded
+                                : (wide ? width * (width + 1) / 2 : 1);
+  __shared__ double local_factor[storage];
+  double *l = small || wide ? local_factor
+                            : ws.factor + world * ws.stride * ws.stride;
   const int pitch = small ? padded : ws.stride;
   __shared__ double z[width], dual[width], residual[width], scratch[width];
   const double scale = lane < n ? ws.scale[base + lane] : 1.;
@@ -723,6 +745,47 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
       }
     }
   }
+  if constexpr (wide) {
+    // Evaluate the same fixed-point test across all three warps. Triplets
+    // may straddle warp boundaries. Never carry over a stale dual.
+    if (ws.previous && ws.previous[world].eliminated_joints &&
+        ws.previous[world].rows == report.rows &&
+        ws.previous[world].cones == cones) {
+      const auto &last = ws.previous[world];
+      rho = fmin(rho, fmax(1e-4, last.penalty));
+      const double guess = lane < n ? last.impulses[offset + lane] / scale : 0.;
+      z[lane] = guess;
+      __syncthreads();
+      double gradient = -rhs;
+      if (lane < n) {
+        for (int j = 0; j < n; ++j) {
+          gradient += h[lane * ws.stride + j] * z[j];
+        }
+      }
+      residual[lane] = gradient;
+      __syncthreads();
+      if (normal && options.friction_model == ContactFrictionModel::Coulomb) {
+        gradient += mu * hypot(residual[lane + 1], residual[lane + 2]);
+      }
+      const double v = guess - gradient / rho;
+      dual[lane] = v;
+      __syncthreads();
+      double error = 0.;
+      if (normal) {
+        const auto d = cone({v, dual[lane + 1], dual[lane + 2]}, mu) -
+                       Vector{guess, z[lane + 1], z[lane + 2]};
+        error = fmax(fabs(d.x), fmax(fabs(d.y), fabs(d.z)));
+      } else if (!cones) {
+        error = fabs(fmax(0., v) - guess);
+      }
+      const double limit = .01 * maximum<width>(fabs(guess), scratch);
+      seeded = __syncthreads_and(finite(v) && error <= limit);
+      if (seeded) {
+        x = guess;
+        u = -gradient / rho;
+      }
+    }
+  }
   z[lane] = x;
   dual[lane] = u;
   __syncthreads();
@@ -737,7 +800,7 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
     // With the stationarity dual above, x = z already solves the first
     // shifted system. Project and check it before spending time factoring.
     // An approximate CG seed must still go through the linear solve.
-    const bool reuse = small && seeded && iteration == 1;
+    const bool reuse = seeded && iteration == 1;
     if (need_factor && !reuse) {
       if (!factor_system<width>(h, l, n, ws.stride, pitch, rho + proximal)) {
         if (lane == 0) {
@@ -759,30 +822,30 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
       if (!reuse) {
         x = warp_solve(v, l, n, pitch);
       }
-    } else {
-      residual[lane] = v;
-      __syncthreads();
+    } else if (!reuse) {
+      // Each pivot broadcasts once. Keep the incomplete dot product in
+      // its owning lane, so no second barrier is needed per pivot.
+      x = v;
       for (int k = 0; k < n; ++k) {
         if (lane == k) {
-          residual[k] /= l[k * ws.stride + k];
+          x /= l[lower<width>(k, k, pitch)];
+          residual[k] = x;
         }
         __syncthreads();
         if (lane > k && lane < n) {
-          residual[lane] -= l[lane * ws.stride + k] * residual[k];
+          x -= l[lower<width>(lane, k, pitch)] * residual[k];
         }
-        __syncthreads();
       }
       for (int k = n - 1; k >= 0; --k) {
         if (lane == k) {
-          residual[k] /= l[k * ws.stride + k];
+          x /= l[lower<width>(k, k, pitch)];
+          residual[k] = x;
         }
         __syncthreads();
         if (lane < k) {
-          residual[lane] -= l[k * ws.stride + lane] * residual[k];
+          x -= l[lower<width>(k, lane, pitch)] * residual[k];
         }
-        __syncthreads();
       }
-      x = residual[lane];
     }
     z[lane] = x + dual[lane];
     __syncthreads();
@@ -1063,7 +1126,8 @@ cudaError_t launch_contact_step(
     if (status != cudaSuccess) {
       return status;
     }
-    constexpr auto shared = warp_rows * sizeof(ContactResponse);
+    const auto shared = std::min(ws.stride - joint_rows, reduced_rows) *
+                        sizeof(ContactResponse);
     assemble_contacts<true><<<count, lanes, shared, stream>>>(
         bodies, body_count, joints, joint_rows, next, forces, worlds, gravity,
         dt, contacts, options, ws, jw, failure);
@@ -1093,6 +1157,10 @@ cudaError_t launch_contact_step(
   }
   solve_contacts<warp_rows><<<count, warp_rows, 0, stream>>>(
       joint_rows, contacts, options, ws, failure);
+  if (eliminate && ws.stride - joint_rows > warp_rows) {
+    solve_contacts<reduced_rows><<<count, reduced_rows, 0, stream>>>(
+        joint_rows, contacts, options, ws, failure);
+  }
   if (ws.stride > warp_rows) {
     solve_contacts<lanes><<<count, lanes, 0, stream>>>(joint_rows, contacts,
                                                        options, ws, failure);

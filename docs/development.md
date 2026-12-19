@@ -152,7 +152,7 @@ six. Every solver checks all original constraints against
 
 | `JointSolver` | Method | Default retry on failure |
 | --- | --- | --- |
-| `Auto` (default) | Eigen through 32 rows, SparseDirect above 32 | None |
+| `Auto` (default) | Direct through 32 rows, SparseDirect above 32 | Eigen through 32 rows |
 | `SparseDirect` | FP64 sparse symmetric elimination through 128 rows | None |
 | `Eigen` | FP64 symmetric eigendecomposition | None |
 | `Direct` | FP64 symmetric elimination | Eigen |
@@ -168,13 +168,16 @@ world goes to Eigen. Both retried worlds report `used_fallback = true`.
 Every report retains the impulses, rank, iteration count and maximum
 biased velocity residual from the solver that accepted that world.
 
-Set `direct_fallback = false` for Direct or MixedDirect, or
+Set `direct_fallback = false` for Direct (including Auto) or MixedDirect, or
 `pcg_fallback = false` for PCG, to abort the step on the first failure. All
 worlds integrate once after every system passes. An integration failure
 aborts the step without retrying the solver. In either failure case the
 previous state, time, reports and timings remain available.
 
-Direct modes report the number of retained pivots.
+Direct modes report the number of retained pivots. On redundant constraints,
+they can distribute individual impulses differently from Eigen while producing
+the same body motion. Select `JointSolver::Eigen` explicitly for the
+minimum-norm solution in scaled coordinates.
 `MixedDirect` uses a scaled pivot cutoff of at least `1e-4`, so weakly
 constrained directions can change the reported rank even on an accepted
 step. Prefer FP64 when resolving these directions matters. PCG reports
@@ -193,16 +196,22 @@ contacts in a velocity solve with Coulomb friction and Baumgarte
 correction, then integrates. `DeviceContactBatch` points to world-major contact
 records on the device (body pair, world point, A-to-B normal, signed gap,
 friction), per-world counts and a status flag; nonzero status rejects the step.
-The coupled solve reserves three rows per contact slot and allows up to
-160 rows total. A G1 with 115 joint rows can reserve 15 contact slots.
-Its eight frictional foot points need 139 rows in all.
+Each world can have up to 224 active rows including joints. Each point takes
+one row if all points are frictionless, three otherwise. A G1 with 115 joint
+rows uses 139 rows for eight frictional foot points and can fit up to 36
+such points. A larger collision buffer is allowed. Excess active rows reject
+the entire step. The two dense work matrices grow quadratically with the
+reserved row count, capped at 224 rows.
 
 `ContactSolverOptions::eliminate_joints` defaults to true. For more than
 32 joint rows the solver tries sparse elimination when the workspace fits
-and at most 32 contact rows are active. A deficient joint block or a larger
+and at most 96 contact rows are active. A deficient joint block or a larger
 problem uses full-system ADMM. Set the option to false to force the full
 solve. `contact_reports()` returns the original impulse order and indicates
 which worlds used elimination through `eliminated_joints`.
+Warm starts are enabled by default for up to 32 rows or up to 96 rows
+after joint elimination. The solver checks guesses against the current
+constraints. Set `ContactSolverOptions::warm_start = false` for a cold start.
 With profiling enabled, the five timing fields cover assembly, elimination,
 ADMM, recovery with residual checks, and integration in order.
 
@@ -344,6 +353,7 @@ Run the CUDA executable locally or compare the two engines on Modal.
 build/Release/gpu_foot_benchmark > build/feet.csv
 build/Release/gpu_foot_benchmark --extended > build/feet-extended.csv
 build/Release/gpu_foot_benchmark --distinct-heights > build/feet-distinct.csv
+build/Release/gpu_foot_benchmark --manifold 32 32 4096 > build/feet-mixed.csv
 uv run --locked --group modal modal run tools/modal_cuda.py --feet --output-dir build/rapide-feet
 uv run --locked --group modal modal run tools/modal_steel.py --feet --output-dir build/steel-feet
 ```
@@ -372,6 +382,16 @@ group of eight starts another 0.2/512 mm higher. This exercises grazing
 impacts between the usual samples. The replay checks final joint closure
 in all 4,096 worlds. The Modal runner saves the `landing_distinct` trials
 in `feet-distinct.csv`.
+
+The executable accepts an optional initial ADMM penalty after `--extended`
+or `--distinct-heights`. Pass `1` to test the library penalty. Omitting it
+preserves the benchmark setting of 0.03.
+
+Use `--manifold points interval worlds` to sample G1 sole edges with the
+library defaults. Every `interval`th world starting at zero uses the requested
+8 to 32 points. The rest use the original eight corners. An interval of one
+applies the denser geometry to every world. Both support and landing include
+collision detection. The additional points all lie on the feet.
 
 ## Python tooling
 

@@ -175,6 +175,7 @@ TEST_CASE("CUDA joint failure rolls back every world and its diagnostics") {
   builder.add_joint(JointType::Fixed, 0, body); // Six redundant rows.
   const auto model = builder.build();
   gpu::JointSolverOptions config;
+  config.solver = GENERATE(gpu::JointSolver::Eigen, gpu::JointSolver::Auto);
   config.reconstruction = GENERATE(gpu::ImpulseReconstruction::ThreadPerWorld,
                                    gpu::ImpulseReconstruction::WarpPerWorld);
   gpu::BatchSimulator batch(model, 3, 0, config);
@@ -184,7 +185,12 @@ TEST_CASE("CUDA joint failure rolls back every world and its diagnostics") {
   initial[2].bodies[body].velocity.x() = std::numeric_limits<double>::max();
   batch.set_states(initial);
   const auto before_reports = batch.joint_reports();
-  REQUIRE_THROWS_AS(batch.step(2), std::runtime_error);
+  // Direct can cancel DBL_MAX exactly against a single retained pivot.
+  // Force an actual overflow in that world's prediction for the Auto case.
+  const double ax = config.solver == gpu::JointSolver::Auto
+                        ? .5 * std::numeric_limits<double>::max()
+                        : 0.;
+  REQUIRE_THROWS_AS(batch.step(2, Vec3{ax, 0, -9.81}), std::runtime_error);
   REQUIRE(batch.time() == .001);
   const auto after = batch.states();
   for (int w = 0; w < 3; ++w) {
@@ -346,6 +352,7 @@ TEST_CASE("CUDA warp reconstruction matches thread reconstruction for partial "
     builder.add_joint(type, 0, body, pose, {});
     const auto model = builder.build();
     gpu::JointSolverOptions options;
+    options.solver = gpu::JointSolver::Eigen;
     options.reconstruction = gpu::ImpulseReconstruction::ThreadPerWorld;
     gpu::BatchSimulator baseline(model, 33, 0, options);
     options.reconstruction = gpu::ImpulseReconstruction::WarpPerWorld;
@@ -398,6 +405,7 @@ TEST_CASE("CUDA warp solvers agree with eigen solves across redundant and "
     const auto &model = mechanism.model;
     gpu::JointSolverOptions config;
     config.baumgarte_factor = .2;
+    config.solver = gpu::JointSolver::Eigen;
     gpu::BatchSimulator reference(model, 33, 0, config);
     config.solver = GENERATE(gpu::JointSolver::PCG, gpu::JointSolver::Direct,
                              gpu::JointSolver::MixedDirect);
@@ -547,6 +555,7 @@ TEST_CASE("CUDA warp solvers handle zero RHS and every joint row layout") {
     builder.add_joint(type, 0, body, pose, {});
     const auto model = builder.build();
     gpu::JointSolverOptions config;
+    config.solver = gpu::JointSolver::Eigen;
     gpu::BatchSimulator eigen(model, 3, 0, config);
     config.solver = GENERATE(gpu::JointSolver::PCG, gpu::JointSolver::Direct,
                              gpu::JointSolver::MixedDirect);
@@ -698,7 +707,7 @@ TEST_CASE("CUDA compact hinges recover after a dense eigen retry") {
   }
   const auto model = builder.build();
   gpu::JointSolverOptions options;
-  options.solver = GENERATE(gpu::JointSolver::Direct,
+  options.solver = GENERATE(gpu::JointSolver::Auto, gpu::JointSolver::Direct,
                             gpu::JointSolver::MixedDirect);
   options.direct_fallback = GENERATE(true, false);
   options.reconstruction = GENERATE(gpu::ImpulseReconstruction::ThreadPerWorld,
@@ -945,7 +954,7 @@ TEST_CASE("CUDA selective retries preserve each solve level and roll back "
   }
   const auto model = builder.build();
   gpu::JointSolverOptions config;
-  config.solver = GENERATE(gpu::JointSolver::MixedDirect,
+  config.solver = GENERATE(gpu::JointSolver::Auto, gpu::JointSolver::MixedDirect,
                            gpu::JointSolver::Direct, gpu::JointSolver::PCG);
   config.reconstruction = GENERATE(gpu::ImpulseReconstruction::ThreadPerWorld,
                                    gpu::ImpulseReconstruction::WarpPerWorld);

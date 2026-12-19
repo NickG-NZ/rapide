@@ -14,8 +14,9 @@ enum class ImpulseReconstruction { ThreadPerWorld, WarpPerWorld };
 // different individual impulses from Eigen, with the same net body response.
 // MixedDirect factors in float, then refines once using the double residual.
 // Body states, assembly, the physical acceptance test and integration stay FP64.
-// Auto preserves Eigen through 32 rows and selects FP64 sparse elimination
-// for larger systems. Explicit warp and Eigen modes retain their 32-row cap.
+// Auto uses FP64 Direct through 32 rows, with per-world Eigen retry by
+// default, and SparseDirect for larger systems. Select Eigen explicitly
+// for minimum-norm impulses in the diagonally scaled system.
 enum class JointSolver { Eigen, PCG, Direct, MixedDirect, SparseDirect, Auto };
 inline constexpr int max_joint_rows = 128;
 inline constexpr int warp_joint_rows = 32;

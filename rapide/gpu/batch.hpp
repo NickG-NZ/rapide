@@ -66,10 +66,11 @@ public:
   /** Coupled joint/contact ADMM velocity solve, then pose integration with no
    *  position projection. Contacts must describe current committed poses.
    *  All contact buffers must be complete/idle on this simulator's CUDA device.
-   *  Worst-case joint rows + 3*capacity <= max_contact_solver_rows. Nonzero
-   *  input status, malformed contacts, nonconvergence, or integration failure
-   *  rolls back the whole batch, time, and committed reports. First use/growth
-   *  allocates workspace; subsequent calls reuse it. */
+   *  The total active row count must fit max_contact_solver_rows per world.
+   *  Each active point uses one row if all are frictionless, three otherwise.
+   *  Excess rows, bad input status, malformed contacts, nonconvergence or
+   *  integration failure roll back the batch, time, and committed reports.
+   *  First use or growth allocates workspace. Subsequent calls reuse it. */
   void step_with_contacts(double dt, DeviceContactBatch contacts,
                           ContactSolverOptions options = {},
                           const Vec3 &gravity = Vec3{0, 0, -9.81});

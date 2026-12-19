@@ -10,8 +10,11 @@ struct FootLayout {
     double radius;
   };
 
-  Sphere spheres[8];
+  static constexpr int limit = 32;
+  Sphere spheres[limit];
   int count = 0;
+  // For mixed G1 manifolds, only every Nth world has extra sole samples.
+  int dense_every = 1;
 };
 
 void detect_feet(FootLayout layout, const double *poses, int worlds,

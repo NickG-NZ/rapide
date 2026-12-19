@@ -7,8 +7,10 @@
 #include <array>
 #include <chrono>
 #include <cuda_runtime_api.h>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <string_view>
 
 using namespace rapide;
 using Clock = std::chrono::steady_clock;
@@ -50,7 +52,7 @@ struct Ground {
       const int slot =
           std::find(links.begin(), links.end(), s.body) - links.begin();
       const Vec3 d = s.center - model.bodies.at(s.body).com;
-      if (layout.count == 8 || slot >= 4) {
+      if (layout.count == examples::FootLayout::limit || slot >= 4) {
         throw std::runtime_error("Foot layout overflow");
       }
       layout.spheres[layout.count++] = {
@@ -79,16 +81,36 @@ double elapsed(Clock::time_point start) {
 
 enum class Run { Standard, Probe, Extended, DistinctHeights };
 
+// Keep both sets of four original G1 corners. Add distinct samples on the
+// two long edges of each sole, alternating feet and sides.
+void densify(examples::Feet &feet, int points) {
+  if (feet.spheres.size() != 8 || points < 8 ||
+      points > examples::FootLayout::limit) {
+    throw std::invalid_argument("Expected 8 to 32 G1 sole samples");
+  }
+  const int intervals = 1 + (points - 8 + 3) / 4;
+  for (int i = 0; i < points - 8; ++i) {
+    const int first = 4 * (i % 2) + (i / 2) % 2;
+    auto sphere = feet.spheres[first];
+    const double t = double(i / 4 + 1) / intervals;
+    sphere.center += t * (feet.spheres[first + 2].center - sphere.center);
+    feet.spheres.push_back(sphere);
+  }
+}
+
 void run(const std::string &name, bool landing, Run mode,
          const examples::BenchmarkSweep &sweep, double penalty,
-         std::ostream *poses) {
+         std::ostream *poses, int points, int dense_every) {
   const bool probe = mode == Run::Probe;
   const bool distinct = mode == Run::DistinctHeights;
   const bool extended = mode == Run::Extended || distinct;
   const int steps = extended ? 200 : 50;
   const int worlds = probe ? 8 : sweep.worlds;
   const auto model = examples::robot_model(name);
-  const auto feet = examples::robot_feet(name);
+  auto feet = examples::robot_feet(name);
+  if (points) {
+    densify(feet, points);
+  }
   std::vector<State> initial;
   for (int w = 0; w < worlds; ++w) {
     initial.push_back(examples::foot_start(model, feet, landing, w));
@@ -103,6 +125,7 @@ void run(const std::string &name, bool landing, Run mode,
     }
   }
   Ground ground(model, feet, worlds);
+  ground.layout.dense_every = dense_every;
   gpu::ContactSolverOptions options;
   if (!sweep.defaults) {
     options.warm_start = true;
@@ -172,7 +195,9 @@ void run(const std::string &name, bool landing, Run mode,
   double gap = 1, dz = 0, x = 0, closure = 0;
   for (int w = 0; w < worlds; ++w) {
     const auto &s = states[w];
-    for (const auto &f : feet.spheres) {
+    const auto count = w % dense_every ? 8 : feet.spheres.size();
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto &f = feet.spheres[i];
       gap =
           std::min(gap, world_point(model, s, f.body, f.center).z() - f.radius);
     }
@@ -219,24 +244,37 @@ void run(const std::string &name, bool landing, Run mode,
 
 int main(int argc, char **argv) try {
   Run mode = Run::Standard;
-  const bool paired = argc == 4;
-  const examples::BenchmarkSweep sweep(paired ? argv[2] : "4096",
-                                       paired ? argv[3] : "tuned");
+  const bool manifold = argc == 5 && std::string_view(argv[1]) == "--manifold";
+  const bool paired = argc == 4 && std::string_view(argv[1]) != "--manifold";
+  const int points = manifold ? std::stoi(argv[2]) : 0;
+  const int dense_every = manifold ? std::stoi(argv[3]) : 1;
+  const examples::BenchmarkSweep sweep(
+      manifold ? argv[4] : (paired ? argv[2] : "4096"),
+      manifold ? "default" : (paired ? argv[3] : "tuned"));
   std::ofstream poses;
   if (argc == 3 && std::string(argv[1]) == "--probe") {
     mode = Run::Probe;
-  } else if (argc == 2 && std::string(argv[1]) == "--extended") {
+  } else if ((argc == 2 || argc == 3) &&
+             std::string_view(argv[1]) == "--extended") {
     mode = Run::Extended;
-  } else if (argc == 2 && std::string(argv[1]) == "--distinct-heights") {
+  } else if ((argc == 2 || argc == 3) &&
+             std::string_view(argv[1]) == "--distinct-heights") {
     mode = Run::DistinctHeights;
+  } else if (manifold) {
+    if (dense_every < 1 || points < 8 || points > examples::FootLayout::limit) {
+      throw std::invalid_argument(
+          "Expected 8..32 points and a positive interval");
+    }
   } else if (paired) {
     poses.exceptions(std::ios::failbit | std::ios::badbit);
     poses.open(argv[1]);
     poses << std::setprecision(16)
           << "model,case,worlds,world,body,x,y,z,qx,qy,qz,qw\n";
   } else if (argc != 1) {
-    std::cerr << "Usage: gpu_foot_benchmark [--probe penalty | --extended "
-                 "| --distinct-heights | poses.csv worlds preset]\n";
+    std::cerr << "Usage: gpu_foot_benchmark [--probe penalty "
+                 "| --extended [penalty] | --distinct-heights [penalty] "
+                 "| poses.csv worlds preset "
+                 "| --manifold points every_n_worlds worlds]\n";
     return 2;
   }
   std::cout
@@ -247,6 +285,9 @@ int main(int argc, char **argv) try {
          "eliminate_ms,admm_ms,recover_ms,integrate_ms\n";
   int failures = 0;
   for (auto name : {"g1", "anymal_c", "h1"}) {
+    if (manifold && std::string_view(name) != "g1") {
+      continue;
+    }
     for (bool landing : {false, true}) {
       if (mode == Run::DistinctHeights &&
           (!landing || std::string(name) != "h1")) {
@@ -254,8 +295,8 @@ int main(int argc, char **argv) try {
       }
       try {
         run(name, landing, mode, sweep,
-            mode == Run::Probe ? std::stod(argv[2]) : .03,
-            paired ? &poses : nullptr);
+            argc == 3 ? std::stod(argv[2]) : .03,
+            paired ? &poses : nullptr, points, dense_every);
       } catch (const std::exception &e) {
         std::cerr << name << ' ' << landing << ' ' << e.what() << std::endl;
         ++failures;

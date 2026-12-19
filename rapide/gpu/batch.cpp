@@ -132,7 +132,7 @@ struct BatchSimulator::Impl {
     rows = static_cast<int>(packed_joints.size());
     if (options.solver == JointSolver::Auto) {
       options.solver = rows > warp_joint_rows ? JointSolver::SparseDirect
-                                               : JointSolver::Eigen;
+                                              : JointSolver::Direct;
     }
     const bool sparse = options.solver == JointSolver::SparseDirect;
     if (rows > warp_joint_rows && !sparse) {
@@ -569,7 +569,6 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
   auto &p = *impl_;
   if (!std::isfinite(dt) || dt <= 0 || !gravity.allFinite() ||
       !std::isfinite(p.time + dt) || contacts.capacity < 0 ||
-      contacts.capacity > (max_contact_solver_rows - p.rows) / 3 ||
       p.worlds > static_cast<std::size_t>(INT_MAX)) {
     throw std::invalid_argument("Invalid contact timestep or batch capacity");
   }
@@ -597,7 +596,11 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
   if (contacts.capacity) {
     check_device_pointer(contacts.contacts, p.device);
   }
-  p.reserve_contacts(std::max(1, p.rows + 3 * contacts.capacity));
+  // The collision buffer's pitch can be larger than the active manifold.
+  // Clamp before multiplication. Assembly checks actual row counts on device.
+  const int slots = std::min(contacts.capacity, max_contact_solver_rows);
+  p.reserve_contacts(
+      std::clamp(p.rows + 3 * slots, 1, max_contact_solver_rows));
   check(cudaMemsetAsync(&p.failure->solve, 0, sizeof(int), p.stream),
         "Clear contact failure flag");
   p.contact_ws.previous =

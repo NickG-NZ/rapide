@@ -14,7 +14,10 @@ __global__ void sphere_plane(FootLayout layout, const double *poses, int worlds,
   }
   int n = 0;
   status[w] = 0;
-  for (int i = 0; i < layout.count; ++i) {
+  const int samples = layout.dense_every > 1 && w % layout.dense_every
+                          ? 8
+                          : layout.count;
+  for (int i = 0; i < samples; ++i) {
     const auto s = layout.spheres[i];
     const double *p =
         poses + 14 * ((s.slot / 2) * worlds + w) + 7 * (s.slot % 2);

@@ -229,7 +229,8 @@ The solver forms `W = J M^-1 J^T`. Diagonal scaling gives `A = S W S`, where
 `S[i] = 1/sqrt(W[i,i])` for positive diagonal entries. The right-hand side is
 `b = -J v_predicted - baumgarte_factor * phi / dt`.
 
-For up to 32 rows, `Auto` selects cuSOLVER's batched Jacobi symmetric
+For up to 32 rows, `Auto` uses FP64 Direct and retries rejected worlds
+with Eigen by default. Eigen uses cuSOLVER's batched Jacobi symmetric
 eigendecomposition in double precision. It retains eigenvalues above
 `rank_threshold * largest_eigenvalue` when computing `p = S A^+ S b`. This
 handles redundant rows without adding compliance.
@@ -384,18 +385,28 @@ at most 16 lanes, including the free response. Other layouts use the
 original single-pivot waves. Both paths keep the same accumulation
 order for each row and right-hand side.
 
+For 33 to 96 contact rows, the general elimination path reuses the same
+joint factor across tiles of at most 32 columns. Only the first tile solves
+for the free joint response. Each tile contributes to every row of the
+reduced matrix. All points participate together in one contact solve.
 A deficient pivot, excess shared-memory requirement or more than
-32 active contact rows selects full-system ADMM. Before a
+96 active contact rows selects full-system ADMM. Before a
 world switches to the full system, the solver fills missing entries with
 zeros so an old contact cannot affect a new one.
 The full solve leaves joint multipliers free. Both paths project contact
 impulses onto friction cones and apply the Coulomb correction unless
 `ContactFrictionModel::ConvexCone` is selected. Problems of up to 32 rows
 use warp LDLᵀ for the shifted system. Larger systems use cooperative
-Cholesky. The caller supplies contact geometry in device buffers.
+Cholesky. For the larger reduced systems a packed lower triangle in shared
+memory leaves the joint responses intact for recovery. The full system
+can use the global factor buffer. The caller supplies contact geometry
+in device buffers.
 
-With `ContactSolverOptions::warm_start`, the warp can use the previous
-impulses when the row layout matches. After joint elimination, frictional
+With `ContactSolverOptions::warm_start` enabled (the default), the solver
+can reuse committed impulses when the row layout matches. It recomputes
+the dual from the current system and checks a projection before reusing
+the guess. Full systems above 32 rows start cold.
+After joint elimination to at most 32 rows, frictional
 contacts that carried load on the last step also provide a sticking
 hypothesis. The solver estimates their impulses using the current reduced
 matrix. A negative normal impulse suggests lift-off, so the predictor

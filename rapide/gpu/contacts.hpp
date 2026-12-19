@@ -2,7 +2,9 @@
 #include "rapide/gpu/math.hpp"
 
 namespace rapide::gpu {
-inline constexpr int max_contact_solver_rows = 160;
+// Space for 128 joint rows and 32 frictional contacts, or any combination
+// of joint and active contact rows within this total.
+inline constexpr int max_contact_solver_rows = 224;
 
 // Plain device data. Point is world-space, normal is A to B, gap < 0
 // penetrates. A and B are body indices within the same world; tangential
@@ -34,12 +36,12 @@ struct ContactSolverOptions {
   // Seed ADMM from up to eight CG iterations on a sticking hypothesis when
   // at most 32 rows remain. Reported iterations count ADMM only.
   bool sticking_predictor = false;
-  // Reuse contact slots when at most 32 rows remain. Reduced frictional
-  // systems first predict sticking on points that previously carried load.
-  // A current-problem projection screens guesses before ADMM.
-  bool warm_start = false;
+  // Screen prior impulses against the current problem for systems of up to
+  // 32 rows or up to 96 rows after joint elimination. Reduced frictional
+  // systems of up to 32 rows also predict sticking at previously loaded points.
+  bool warm_start = true;
   // For >32 joint rows, eliminate full-rank joints before contact ADMM
-  // when the remaining problem fits a warp and the factor fits shared memory.
+  // when at most 96 rows remain and the factor and tile fit shared memory.
   bool eliminate_joints = true;
 };
 
