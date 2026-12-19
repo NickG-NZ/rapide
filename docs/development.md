@@ -342,6 +342,7 @@ Run the CUDA executable locally or compare the two engines on Modal.
 
 ```bash
 build/Release/gpu_foot_benchmark > build/feet.csv
+build/Release/gpu_foot_benchmark --extended > build/feet-extended.csv
 uv run --locked --group modal modal run tools/modal_cuda.py --feet --output-dir build/rapide-feet
 uv run --locked --group modal modal run tools/modal_steel.py --feet --output-dir build/steel-feet
 ```
@@ -354,6 +355,14 @@ detection, frictional contact, integration and per-step synchronization
 are timed. The CSV reports three 50-step trials at 1 ms from identical
 resets. Rapide collects stage timings and solver diagnostics in a separate
 replay. See the [measurements](../.notes/performance.md).
+
+The optional `--extended` run exercises later contact transitions over
+200 steps. It uses a joint Baumgarte factor of 0.2 to control position
+drift as the passive robots fall. The standard 50-step run uses 0.01.
+Both use the same timestep, physical tolerances and iteration limit.
+Use the standard run for the matched Steel comparison.
+On Modal, pass `--extended-feet` to `tools/modal_cuda.py` to save
+`feet-extended.csv`. Combine it with `--feet` to measure both on one GPU.
 
 ## Python tooling
 

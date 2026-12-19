@@ -114,7 +114,7 @@ def validate_newton(benchmark: bool = False, warm_start: bool = False) -> dict[s
 
 @app.function(image=image, gpu="L4", cpu=2, memory=8192, timeout=1200)
 def validate(benchmark: bool = False, robots: bool = False, large: bool = False,
-             feet: bool = False) -> dict[str, str]:
+             feet: bool = False, extended_feet: bool = False) -> dict[str, str]:
     """Run real-device tests and return logs plus the batched rollout CSV."""
     artifacts = {}
     commands = {
@@ -134,13 +134,15 @@ def validate(benchmark: bool = False, robots: bool = False, large: bool = False,
         commands["robots.csv"] = [f"{REMOTE}/build/Release/gpu_robot_benchmark", "poses.csv"]
     if feet:
         commands["feet.csv"] = [f"{REMOTE}/build/Release/gpu_foot_benchmark"]
+    if extended_feet:
+        commands["feet-extended.csv"] = [f"{REMOTE}/build/Release/gpu_foot_benchmark", "--extended"]
     for name, command in commands.items():
         result = subprocess.run(
             command,
             cwd=REMOTE,
             capture_output=True,
             text=True,
-            timeout=900 if name in ("benchmark.csv", "scale.csv", "robots.csv", "feet.csv") else 120
+            timeout=900 if name in ("benchmark.csv", "scale.csv", "robots.csv", "feet.csv", "feet-extended.csv") else 120
         )
         if name != "rollout.csv" or result.returncode:
             print(result.stdout, end="", flush=True)
@@ -157,12 +159,12 @@ def validate(benchmark: bool = False, robots: bool = False, large: bool = False,
 @app.local_entrypoint()
 def main(output_dir: str = "build/modal", gpu: str = "L4", benchmark: bool = False,
          newton: bool = False, warm_start: bool = False, robots: bool = False,
-         large: bool = False, feet: bool = False):
+         large: bool = False, feet: bool = False, extended_feet: bool = False):
     """Run validation on L4 (or A100) and download its artifacts."""
     if gpu not in ("L4", "A100"):
         raise ValueError("Supported GPU choices are L4 and A100")
-    if newton and (robots or large or feet):
-        raise ValueError("Run --robots, --large and --feet separately from --newton")
+    if newton and (robots or large or feet or extended_feet):
+        raise ValueError("Run --robots, --large, --feet and --extended-feet separately from --newton")
     if warm_start and not (newton and benchmark):
         raise ValueError("--warm-start requires --newton --benchmark")
     if newton:
@@ -170,14 +172,18 @@ def main(output_dir: str = "build/modal", gpu: str = "L4", benchmark: bool = Fal
             benchmark=benchmark, warm_start=warm_start
         )
     else:
-        artifacts = validate.with_options(gpu=gpu).remote(benchmark=benchmark, robots=robots, large=large, feet=feet)
+        artifacts = validate.with_options(gpu=gpu).remote(
+            benchmark=benchmark, robots=robots, large=large, feet=feet,
+            extended_feet=extended_feet,
+        )
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
     for name, content in artifacts.items():
         (destination / name).write_text(content)
     (destination / "result.json").write_text(
         json.dumps({"status": "passed", "gpu": gpu, "newton": newton, "benchmark": benchmark,
-                    "robots": robots, "large": large, "feet": feet, "warm_start": warm_start, "artifacts": list(artifacts)}, indent=2)
+                    "robots": robots, "large": large, "feet": feet, "extended_feet": extended_feet,
+                    "warm_start": warm_start, "artifacts": list(artifacts)}, indent=2)
         + "\n"
     )
     print(f"CUDA validation passed. Results saved to {destination.resolve()}")

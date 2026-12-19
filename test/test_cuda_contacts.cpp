@@ -737,3 +737,101 @@ TEST_CASE("GPU joint elimination retains every column at warp capacity") {
     }
   }
 }
+
+TEST_CASE("GPU joint elimination follows changing shared hinge responses") {
+  ModelBuilder builder;
+  std::array<BodyId, 10> links{};
+  for (int i = 0; i < int(links.size()); ++i) {
+    const auto a =
+        builder.add_body("a" + std::to_string(i), 2, Mat3::Identity());
+    links[i] = builder.add_body("b" + std::to_string(i), 1,
+                                Vec3{.22, .33, .44}.asDiagonal());
+    builder.add_joint(JointType::Revolute, a, links[i]);
+  }
+  const auto model = builder.build();
+  constexpr int worlds = 3;
+  gpu::BatchSimulator batch(model, worlds);
+  Contacts contacts(worlds, 4);
+  const auto forces = zero_forces(model);
+  gpu::ContactSolverOptions options;
+  options.warm_start = true;
+  options.penalty = .03;
+  auto states = std::vector<State>(worlds, model.initial_state);
+  for (int w = 0; w < worlds; ++w) {
+    for (const auto link : links) {
+      states[w].bodies[link].velocity = {w == 1 ? .7 : .02, .01, -.2};
+    }
+  }
+  batch.set_states(states);
+  for (int step = 0; step < 3; ++step) {
+    std::vector<State> expected;
+    for (int w = 0; w < worlds; ++w) {
+      // Keep twelve rows while switching between one or two shared hinges
+      // and a third hinge that requires the general response matrix.
+      const int hinges = 1 + (w + step) % 3;
+      std::vector<HardContact> cs;
+      for (int j = 0; j < 4; ++j) {
+        const auto link = links[8 - 3 * ((j + step) % hinges)];
+        const Vec3 p{j % 2 ? .13 : -.09, j < 2 ? -.07 : .07, -.03};
+        cs.push_back({0, link, p, Vec3::UnitZ(), 0., .6});
+        contacts.set(w, j, cs.back());
+      }
+      contacts.counts[w] = cs.size();
+      expected.push_back(
+          reference(model, states[w], forces, cs, .001, options));
+    }
+    batch.step_with_contacts(.001, contacts.upload(), options);
+    const auto reports = batch.contact_reports();
+    states = batch.states();
+    for (int w = 0; w < worlds; ++w) {
+      REQUIRE(reports[w].eliminated_joints);
+      REQUIRE(reports[w].rows == 62);
+      valid(reports[w], options);
+      compare(states[w], expected[w]);
+    }
+  }
+}
+
+TEST_CASE(
+    "GPU ADMM sustains oblique H1 landings with redundant foot contacts") {
+  // The toe and heel impulses can keep redistributing after the consensus
+  // error has become small. This used to exhaust 2,000 iterations near 134 ms.
+  constexpr int worlds = 8;
+  const auto model = examples::robot_model("h1");
+  const auto feet = examples::robot_feet("h1");
+  gpu::BatchSimulator batch(model, worlds);
+  Contacts contacts(worlds, feet.spheres.size());
+  std::vector<State> states;
+  for (int w = 0; w < worlds; ++w) {
+    states.push_back(examples::foot_start(model, feet, true, w));
+  }
+  batch.set_states(states);
+  gpu::ContactSolverOptions options;
+  options.warm_start = true;
+  options.penalty = .03;
+  options.joint_baumgarte = .2;
+  for (int step = 0; step < 200; ++step) {
+    for (int w = 0; w < worlds; ++w) {
+      contacts.counts[w] = 0;
+      for (const auto &s : feet.spheres) {
+        Vec3 p = world_point(model, states[w], s.body, s.center);
+        p.z() -= s.radius;
+        if (p.z() <= .001) {
+          contacts.set(w, contacts.counts[w]++,
+                       {0, s.body, p, Vec3::UnitZ(), p.z(), .6});
+        }
+      }
+    }
+    batch.step_with_contacts(.001, contacts.upload(), options);
+    states = batch.states();
+    for (const auto &report : batch.contact_reports()) {
+      REQUIRE(report.eliminated_joints);
+      valid(report, options);
+    }
+  }
+  for (int w = 0; w < worlds; ++w) {
+    REQUIRE(contacts.counts[w] == 8);
+    const auto joints = maximal::assemble_constraints(model, states[w]);
+    REQUIRE(joints.position_error() < 1e-4);
+  }
+}

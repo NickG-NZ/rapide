@@ -58,9 +58,47 @@ __global__ void factor_contact_joints(int nb, JointWorkspace jw,
   }
 }
 
+// If every column of B touches one of at most two five-row hinges,
+// write B = E W. E selects their rows and W holds the coefficients.
+// Only ten solves for A^-1 E are needed regardless of the point count.
+struct HingeBasis {
+  static constexpr int width = 5;
+  static constexpr int columns = 2 * width;
+  int first, second;
+  bool active;
+
+  __device__ int row(int column) const {
+    return (column < width ? first : second) + column % width;
+  }
+
+  // A single hinge uses just the first half, even if both bases coincide.
+  __device__ int offset(int start) const { return start == first ? 0 : width; }
+};
+
+// All warps see the same immutable contact spans. Recompute this choice
+// in recovery so the compact and general paths need no extra global state.
+__device__ HingeBasis contact_basis(const JointWorkspace &jw,
+                                    const ContactEndpoints *spans, int m) {
+  // The intermediate E' A^-1 E W must fit in the retired factor buffer.
+  if (!jw.revolute_only || m <= HingeBasis::columns ||
+      jw.pair_count < HingeBasis::columns * m) {
+    return {};
+  }
+  const int k = threadIdx.x % warp_rows;
+  const auto span = spans[k < m ? k : 0];
+  const int first = __shfl_sync(full_warp, span.first, 0);
+  const auto other = __ballot_sync(full_warp, span.first != first);
+  const int second =
+      __shfl_sync(full_warp, span.first, other ? __ffs(other) - 1 : 0);
+  const bool active =
+      __all_sync(full_warp, span.end == span.first + HingeBasis::width &&
+                                (span.first == first || span.first == second));
+  return {first, second, active};
+}
+
 // In scaled coordinates write the system as [ A B ; B' C ]. Form
 // C - B' A^-1 B and c - B' A^-1 b with a warp per independent branch.
-template <bool cache_rows>
+template <bool cache_rows, bool compact>
 __global__ void eliminate_contacts(int nb, JointWorkspace jw,
                                    ContactWorkspace ws) {
   extern __shared__ double factor[];
@@ -74,11 +112,16 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
   const double *rhs = ws.rhs + base;
   double *b = factor + jw.pair_count;
   double *x = b + nb;
+  const auto basis = contact_basis(jw, ws.ids + base + nb, m);
+  if (compact != basis.active) {
+    return;
+  }
+  const int columns = compact ? HingeBasis::columns : m;
   const int branch = lane / warp_rows, j = lane % warp_rows;
   const auto plan = jw.sparse;
   // Both sweeps repeatedly look up the row of each coefficient.
   // Keep just that byte in shared memory when the block has room.
-  auto *target = reinterpret_cast<unsigned char *>(x + nb * m);
+  auto *target = reinterpret_cast<unsigned char *>(x + nb * columns);
   if constexpr (cache_rows) {
     static_assert(max_joint_rows <= 256);
     for (int i = lane; i < jw.pair_count; i += blockDim.x) {
@@ -88,23 +131,27 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
   for (int i = lane; i < jw.pair_count + nb; i += blockDim.x) {
     factor[i] = ws.factor[base * stride + i];
   }
-  for (int i = lane; i < nb * m; i += blockDim.x) {
-    const int r = i / m, c = nb + i % m;
-    const auto span = ws.ids[base + c];
-    x[i] = r >= span.first && r < span.end ? h[r * stride + c] : 0.;
+  for (int i = lane; i < nb * columns; i += blockDim.x) {
+    const int r = i / columns, c = i % columns;
+    if constexpr (compact) {
+      x[i] = r == basis.row(c) ? 1. : 0.;
+    } else {
+      const auto span = ws.ids[base + nb + c];
+      x[i] = r >= span.first && r < span.end ? h[r * stride + nb + c] : 0.;
+    }
   }
   __syncthreads();
   for (int k = 0; k < plan.wave_count; ++k) {
     const auto col = plan.columns[k * max_branches + branch];
-    if (col.end && j < m) {
-      const double v = x[col.row * m + j];
+    if (col.end && j < columns) {
+      const double v = x[col.row * columns + j];
       // Limbs outside the contact path can have an entirely zero column.
       if (v != 0.) {
         const double value = v * factor[col.first];
 #pragma unroll 4
         for (int i = col.first + 1; i < col.end; ++i) {
           const int r = cache_rows ? target[i] : jw.pairs[i] % max_joint_rows;
-          x[r * m + j] -= factor[i] * value;
+          x[r * columns + j] -= factor[i] * value;
         }
       }
     }
@@ -115,9 +162,9 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
   for (int k = plan.wave_count - 1; k >= 0; --k) {
     const auto col = plan.columns[k * max_branches + branch];
     if (col.end) {
-      for (int c = j; c <= m; c += warp_rows) {
-        double *column = c == m ? b : x + c;
-        const int pitch = c == m ? 1 : m;
+      for (int c = j; c <= columns; c += warp_rows) {
+        double *column = c == columns ? b : x + c;
+        const int pitch = c == columns ? 1 : columns;
         double v = column[col.row * pitch];
 #pragma unroll 4
         for (int i = col.first + 1; i < col.end; ++i) {
@@ -129,20 +176,46 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
     }
     __syncthreads();
   }
-  // Store the transposed response and free joint solution in the first
-  // m+1 rows of the idle factor buffer. The reduced matrix with RHS in
-  // column m starts at row nb. Both fit because m <= 32 < nb.
+  // Store the transposed response followed by the free joint solution.
+  // The reduced matrix starts at row nb, beyond these columns since
+  // columns <= m <= 32 < nb.
   double *response = ws.factor + base * stride;
-  for (int i = lane; i < nb * (m + 1); i += blockDim.x) {
+  for (int i = lane; i < nb * (columns + 1); i += blockDim.x) {
     const int r = i % nb, c = i / nb;
-    response[c * stride + r] = c == m ? b[r] : x[r * m + c];
+    response[c * stride + r] = c == columns ? b[r] : x[r * columns + c];
+  }
+  if constexpr (compact) {
+    // Only the ten hinge rows enter the Schur product. Reuse the
+    // factor's shared storage for these rows of A^-1 B.
+    for (int i = lane; i < HingeBasis::columns * m; i += blockDim.x) {
+      const int t = i / m, c = i % m;
+      const int r = basis.row(t);
+      const int start = ws.ids[base + nb + c].first;
+      const int offset = basis.offset(start);
+      double v = 0.;
+#pragma unroll
+      for (int j = 0; j < HingeBasis::width; ++j) {
+        v += x[r * columns + offset + j] * h[(nb + c) * stride + start + j];
+      }
+      factor[i] = v;
+    }
+    __syncthreads();
   }
   for (int i = lane; i < m * (m + 1); i += blockDim.x) {
     const int row = nb + i / (m + 1), c = i % (m + 1);
     double v = c == m ? rhs[row] : h[row * stride + nb + c];
     const auto span = ws.ids[base + row];
-    for (int r = span.first; r < span.end; ++r) {
-      v -= h[row * stride + r] * (c == m ? b[r] : x[r * m + c]);
+    if constexpr (compact) {
+      const int t = basis.offset(span.first);
+#pragma unroll
+      for (int j = 0; j < HingeBasis::width; ++j) {
+        const int r = span.first + j;
+        v -= h[row * stride + r] * (c == m ? b[r] : factor[(t + j) * m + c]);
+      }
+    } else {
+      for (int r = span.first; r < span.end; ++r) {
+        v -= h[row * stride + r] * (c == m ? b[r] : x[r * m + c]);
+      }
     }
     response[row * stride + c] = v;
   }
@@ -168,11 +241,28 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
     z[lane] = report.impulses[lane] / scale;
   }
   __syncthreads();
+  const auto basis = contact_basis(jw, spans, m);
+  if (basis.active) {
+    // Form W z once per world, then contract A^-1 E with that load.
+    if (lane < HingeBasis::columns) {
+      const int offset = lane < HingeBasis::width ? 0 : HingeBasis::width;
+      const int row = basis.row(lane);
+      double v = 0.;
+      for (int j = 0; j < m; ++j) {
+        if (basis.offset(spans[j].first) == offset) {
+          v += ws.matrix[(base + nb + j) * ws.stride + row] * z[nb + j];
+        }
+      }
+      scratch[lane] = v;
+    }
+    __syncthreads();
+  }
   if (lane < nb) {
+    const int width = basis.active ? HingeBasis::columns : m;
     const double *response = ws.factor + base * ws.stride + lane;
-    double v = response[m * ws.stride];
-    for (int j = 0; j < m; ++j) {
-      v -= response[j * ws.stride] * z[nb + j];
+    double v = response[width * ws.stride];
+    for (int j = 0; j < width; ++j) {
+      v -= response[j * ws.stride] * (basis.active ? scratch[j] : z[nb + j]);
     }
     report.impulses[lane] = ws.impulses[base + lane] = v * scale;
     z[lane] = report.impulses[lane] / scale;

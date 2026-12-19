@@ -11,7 +11,6 @@
 
 using namespace rapide;
 using Clock = std::chrono::steady_clock;
-constexpr int steps = 50;
 constexpr double dt = .001;
 
 namespace {
@@ -77,7 +76,9 @@ double elapsed(Clock::time_point start) {
       .count();
 }
 
-void run(const std::string &name, bool landing, bool probe, double penalty) {
+void run(const std::string &name, bool landing, bool probe, double penalty,
+         bool extended) {
+  const int steps = extended ? 200 : 50;
   const int worlds = probe ? 8 : 4096;
   const auto model = examples::robot_model(name);
   const auto feet = examples::robot_feet(name);
@@ -89,6 +90,10 @@ void run(const std::string &name, bool landing, bool probe, double penalty) {
   gpu::ContactSolverOptions options;
   options.warm_start = true;
   options.penalty = penalty;
+  if (extended) {
+    // Limit positional drift as the unsupported bodies fall under gravity.
+    options.joint_baumgarte = .2;
+  }
   gpu::JointSolverOptions config;
   std::array<double, 3> wall{};
   if (!probe) {
@@ -181,8 +186,9 @@ void run(const std::string &name, bool landing, bool probe, double penalty) {
 
 int main(int argc, char **argv) {
   const bool probe = argc == 3 && std::string(argv[1]) == "--probe";
-  if (argc != 1 && !probe) {
-    std::cerr << "Usage: gpu_foot_benchmark [--probe penalty]\n";
+  const bool extended = argc == 2 && std::string(argv[1]) == "--extended";
+  if (argc != 1 && !probe && !extended) {
+    std::cerr << "Usage: gpu_foot_benchmark [--probe penalty | --extended]\n";
     return 2;
   }
   std::cout
@@ -195,7 +201,7 @@ int main(int argc, char **argv) {
   for (auto name : {"g1", "anymal_c", "h1"}) {
     for (bool landing : {false, true}) {
       try {
-        run(name, landing, probe, probe ? std::stod(argv[2]) : .03);
+        run(name, landing, probe, probe ? std::stod(argv[2]) : .03, extended);
       } catch (const std::exception &e) {
         std::cerr << name << ' ' << landing << ' ' << e.what() << std::endl;
         ++failures;

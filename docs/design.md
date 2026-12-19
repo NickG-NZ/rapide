@@ -346,9 +346,17 @@ of `B`. Contact assembly, the Schur product and the physical residual
 check use those bounds. The response `X` can still reach the entire
 mechanism, so both triangular solves retain all joint rows.
 
+Several contact points can share the same hinge. When each column of
+`B` touches just one of at most two hinges, the solver can write
+`B = E W`. The columns of `E` select five joint rows per hinge, and
+`W` contains the corresponding contact coefficients. The solver computes
+`Q = A⁻¹ E` once, uses only the incident rows of `Q W` to form the
+Schur complement, and recovers joint impulses as `y − Q (W p)`. This
+preserves every contact point and its individual friction cone.
+
 One warp per world factors the joint block. A separate kernel solves the
 response columns with one warp per independent branch in a wave and one
-lane per contact column. A deficient pivot, excess shared-memory requirement
+lane per response column. A deficient pivot, excess shared-memory requirement
 or more than 32 active contact rows selects full-system ADMM. Before a
 world switches to the full system, the solver fills missing entries with
 zeros so an old contact cannot affect a new one.

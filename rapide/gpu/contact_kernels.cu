@@ -667,14 +667,25 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
         return;
       }
     }
-    if (iteration % 25 == 0) {
+    // A reduced sticking contact can already have consensus while the
+    // impulse is still changing. Balance twice before the usual cadence
+    // so a large initial shift does not dominate these short solves.
+    const bool early = offset && cones && (iteration == 4 || iteration == 8);
+    if (early || iteration % 25 == 0) {
       const double rp = maximum<width>(fabs(diff), scratch),
                    rd = maximum<width>(fabs(delta), scratch);
       const double old = rho;
       if (rp > 10 * rd) {
+        // Always restore consensus first, including during sliding.
         rho = fmin(2 * rho, 1e8);
+      } else if (offset && cones && iteration >= 200 &&
+                 rp <= 10 * options.impulse_tolerance &&
+                 rd <= 10 * options.tolerance) {
+        // Redundant points can have small changes but still fail the
+        // friction check. A small shift lets them redistribute load.
+        rho = 1e-5;
       } else if (rd > 10 * rp) {
-        rho = fmax(rho / 2, 1e-8);
+        rho = fmax(rho / (early ? 4. : 2.), 1e-8);
       }
       if (rho != old) {
         if (lane < n) {
@@ -753,6 +764,23 @@ __global__ void apply_contacts(const BodyProperties *bodies, int body_count,
     }
   }
 }
+
+constexpr std::size_t shared_limit = 48 * 1024;
+
+template <bool compact>
+void launch_responses(unsigned count, int rows, JointWorkspace jw,
+                      ContactWorkspace ws, std::size_t bytes,
+                      cudaStream_t stream) {
+  constexpr int threads = warp_rows * max_branches;
+  const auto cached = bytes + jw.pair_count * sizeof(unsigned char);
+  if (cached <= shared_limit) {
+    eliminate_contacts<true, compact>
+        <<<count, threads, cached, stream>>>(rows, jw, ws);
+  } else {
+    eliminate_contacts<false, compact>
+        <<<count, threads, bytes, stream>>>(rows, jw, ws);
+  }
+}
 } // namespace
 
 cudaError_t launch_contact_step(
@@ -770,7 +798,6 @@ cudaError_t launch_contact_step(
   }
   const auto count = static_cast<unsigned>(worlds);
   const int columns = std::min(ws.stride - joint_rows, warp_rows);
-  constexpr std::size_t shared_limit = 48 * 1024;
   const auto bytes =
       (jw.pair_count + joint_rows * (columns + 1)) * sizeof(double);
   const bool eliminate = options.eliminate_joints && joint_rows > warp_rows &&
@@ -799,16 +826,14 @@ cudaError_t launch_contact_step(
     const auto factor_bytes = (jw.pair_count + joint_rows) * sizeof(double);
     factor_contact_joints<<<count, warp_rows, factor_bytes, stream>>>(
         joint_rows, jw, ws);
-    const auto with_rows = bytes + jw.pair_count * sizeof(unsigned char);
-    if (with_rows <= shared_limit) {
-      eliminate_contacts<true>
-          <<<count, warp_rows * max_branches, with_rows, stream>>>(joint_rows,
-                                                                   jw, ws);
-    } else {
-      eliminate_contacts<false>
-          <<<count, warp_rows * max_branches, bytes, stream>>>(joint_rows, jw,
-                                                               ws);
+    // Choose per world on device. A separate launch lets the compact
+    // path reserve shared memory for only the ten basis columns.
+    if (jw.revolute_only && columns > HingeBasis::columns) {
+      const auto compact_bytes =
+          factor_bytes + joint_rows * HingeBasis::columns * sizeof(double);
+      launch_responses<true>(count, joint_rows, jw, ws, compact_bytes, stream);
     }
+    launch_responses<false>(count, joint_rows, jw, ws, bytes, stream);
   }
   if ((status = mark(2)) != cudaSuccess) {
     return status;

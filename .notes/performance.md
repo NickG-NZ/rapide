@@ -1,5 +1,202 @@
 # Maximal-coordinate GPU performance
 
+## Shared hinge responses and contact convergence on 2026-12-18
+
+**G1 gained 17%, ANYmal C gained 30–31% and H1 gained 44–54% at 4,096
+worlds.** H1 landing benefited from both changes. Joint elimination took
+0.79 ms less per batch and contact ADMM saved another 3.19 ms.
+
+### Throughput with foot contacts
+
+Millions of world-steps/s. The [baseline](validation/hinge-admm-l4/baseline.csv)
+from `392782f` and [optimized executable](validation/hinge-admm-l4/final.csv)
+ran in that order on [the same L4](validation/hinge-admm-l4/gpu.txt).
+The figures are medians of three 50-step trials at 1 ms after ten warm-up
+steps. Timings include collision detection, integration and per-step
+synchronization. Both runs use maximal coordinates, FP64, warm starts,
+an initial penalty of 0.03 and the same 1e-8 tolerances.
+
+| Workload | Before | After | Gain | Steel 12 | Steel 32 | Steel 12 / Rapide | Steel 32 / Rapide |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 0.518 | 0.604 | +16.6% | 1.467 | 0.955 | 2.43× | 1.58× |
+| G1 landing | 0.547 | 0.642 | +17.4% | 1.764 | 1.159 | 2.75× | 1.81× |
+| ANYmal C support | 0.740 | 0.960 | +29.8% | 3.688 | 2.261 | 3.84× | 2.35× |
+| ANYmal C landing | 0.799 | 1.047 | +31.1% | 4.196 | 2.685 | 4.01× | 2.56× |
+| H1 support | 0.404 | 0.581 | +44.0% | 1.706 | 1.016 | 2.93× | 1.75× |
+| H1 landing | 0.362 | 0.557 | +54.0% | 2.082 | 1.252 | 3.74× | 2.25× |
+
+The [Steel 0.4.0 trials](validation/feet-l4/steel.csv) used a different
+L4 and fixed iteration budgets. The two engines have different accuracy
+controls. These [passive foot cases](#frictional-foot-contacts-on-2026-12-18)
+use sole spheres against a plane, with no gait controller or self-collision.
+The oblique landing rate includes flight.
+
+### Time and ADMM iterations
+
+Each cell compares the baseline with the optimized build. The first four
+columns give milliseconds per 4,096-world batch. Wall time comes from the
+timed trials. GPU stages and iteration counts come from a separate replay.
+
+| Workload | Eliminate | ADMM | Recover | Wall | Mean iterations | Peak iterations |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 3.36 → 2.44 | 1.43 → 1.40 | 0.96 → 0.66 | 7.91 → 6.78 | 12.30 → 7.66 | 25 → 11 |
+| G1 landing | 3.05 → 2.31 | 1.62 → 1.38 | 0.84 → 0.59 | 7.49 → 6.38 | 14.21 → 8.26 | 130 → 84 |
+| ANYmal C support | 1.21 → 1.23 | 2.78 → 1.46 | 0.50 → 0.50 | 5.54 → 4.26 | 37.24 → 12.74 | 44 → 14 |
+| ANYmal C landing | 1.12 → 1.14 | 2.62 → 1.35 | 0.44 → 0.44 | 5.13 → 3.91 | 34.71 → 12.41 | 108 → 66 |
+| H1 support | 2.93 → 1.92 | 4.55 → 2.47 | 0.86 → 0.60 | 10.14 → 7.05 | 46.34 → 16.40 | 229 → 130 |
+| H1 landing | 2.63 → 1.84 | 6.35 → 3.16 | 0.74 → 0.53 | 11.32 → 7.35 | 63.12 → 24.11 | 259 → 159 |
+
+G1 support spends 2.44 ms in joint elimination, 1.49 ms in assembly and
+1.40 ms in ADMM. Forming the reduced system remains the largest stage.
+On H1 landing ADMM still costs 3.16 ms, or 43% of the step. ANYmal C
+support splits most of its time between ADMM (1.46 ms) and elimination
+(1.23 ms).
+
+### Why these changes helped
+
+1. **Share hinge responses.** G1 and H1 have four points per foot. The
+   previous solver computed 24 contact response columns. It now solves
+   for ten unit loads, one per incident joint row. Only the ten rows
+   needed for the Schur product are expanded. Recovery combines the
+   contact impulses before applying the responses. Each point retains
+   its own friction cone. The [algebra](../docs/design.md#contact-solve)
+   is exact up to floating-point rounding. Worlds with three or more
+   incident hinges, including ANYmal C, keep the general path.
+2. **Balance residuals earlier.** A sticking contact can satisfy consensus
+   while the impulse is still changing. The previous solver waited until
+   iteration 25 to adjust the penalty. Reduced frictional systems now
+   also check at iterations 4 and 8. When the dual-change norm exceeds
+   ten times the consensus norm, the early update quarters the penalty.
+   The reverse imbalance doubles it. Every change requires a new
+   factorization, so fewer iterations do not always save time. G1 support
+   illustrates this trade-off.
+
+The [earlier L4 allocation](validation/hinge-admm-l4/first-gpu.txt) ran
+the [baseline](validation/hinge-admm-l4/first-baseline.csv) and the
+[first combined version](validation/hinge-admm-l4/first-optimized.csv)
+before the longer regression tests. Gains were 17% on G1, 28–29% on
+ANYmal C and 44–55% on H1. None of the six workloads reached the
+200-iteration threshold for the later change in the optimized build.
+
+The [experiment log](validation/hinge-admm-l4/experiments.csv) groups
+executables by L4 allocation in the `run` column. Compare variants within
+one run. The `baseline` variant is `392782f`.
+
+- `cg` enabled the sticking predictor. Iteration counts were unchanged
+  and ANYmal C landing slowed by 7%. `sweep` unrolled both triangular
+  solves and used warp votes, moving throughput by less than 1%.
+- `basis` tried two warps for the ten responses against `sweep`.
+  `cache` used four warps with cached destination rows. `small` then
+  retained the ten columns through recovery. G1 support recovery dropped
+  from 0.96 to 0.65 ms in that last comparison.
+- `inv` cached a shifted inverse instead of repeating triangular solves.
+  H1 landing ADMM rose from 6.37 to 7.06 ms. `warm` retained a primal
+  guess with zero dual for some rejected warm starts. It pushed the
+  H1 landing peak from 259 to 497 iterations. Neither change shipped.
+- `early` checked every five iterations through 20. In `tune`, variant
+  names encode the interval, last early check and penalty divisor.
+  Across the six cases, `t4-8-4` and `t3-6-4` had nearly equal total
+  ADMM time. The former kept G1 support at 1.42 ms compared with 1.60 ms
+  for the latter.
+
+### Validation
+
+At 50 steps every replay passed the original physical checks. Across all
+six cases, final mean root x and z changed by less than 1e-10 m, minimum
+sole gap by less than 1.3e-10 m and sampled maximum joint gap by less
+than 3.5e-12 m. The largest change in mean total normal impulse was
+1.77e-8 N·s or less. These aggregate checks allow different load sharing
+among redundant points.
+
+### Longer trajectories and the late penalty change
+
+The [eight-world probes](validation/hinge-admm-l4/trajectories.csv)
+used the same starting heights and `--probe 0.03`, with builds for 50,
+100, 150 and 200 steps. The file records the solver options and whether
+the original final-state checks passed. Timings are excluded. The
+[rejected steps](validation/hinge-admm-l4/failed-steps.txt) are separate
+because there was no final state to report.
+
+- `baseline` is `392782f`. `before_late` adds the shared responses and early
+  penalty changes. At the default joint Baumgarte factor of 0.01, both
+  reached a 0.102 mm G1 landing joint gap at 100 ms. The benchmark requires
+  less than 0.1 mm. The minimum sole gap was positive. Even with converged
+  velocity constraints, the joint position error accumulated over time.
+- Increasing joint stabilization to 0.2 reduced the five completed
+  200 ms trials' joint gaps to under 0.04 mm. H1 landing still exhausted
+  its 2,000 iterations. At 0.01 it stopped on zero-based step 133 in
+  `baseline` and 135 in `before_late`. A diagnostic 20,000-iteration
+  budget let both finish, with peaks of 7,339 and 6,914 iterations.
+  The final mean root coordinates differed by less than 3.5e-10 m between
+  these builds. Both still exceeded the position limit.
+- `guard_probe` adds the late penalty change. Frictional systems that
+  reach iteration 200 with small consensus and dual changes can still
+  have unacceptable friction errors. Every 25 iterations from there
+  the solver sets the penalty to 1e-5 if both scaled norms are within
+  ten times their respective tolerances. Ordinary balancing resumes if
+  either grows. H1 landing now finished within 1,192 iterations at 0.01
+  and 1,117 at 0.2. However, this version prevented a penalty increase
+  during the [mixed-hinge sliding test](validation/hinge-admm-l4/guard-sliding-rejected.txt).
+  After 2,000 iterations its consensus error was still 7.63e-8.
+- `priority` is the final rule. A consensus norm over ten times the
+  dual-change norm always triggers a penalty increase first. The sliding
+  test passed. H1 landing took at most 1,178 iterations at 0.01 and
+  1,154 at 0.2. All six cases finished within the original iteration
+  cap at each of 0.01, 0.2, 0.5 and 1.0. All six exceeded the 0.1 mm
+  joint gap limit at 0.01. Each of the other three settings passed.
+
+The [late-iteration trials](validation/hinge-admm-l4/late-trials.csv)
+cover H1 landing at 200 ms. `slow` varied over-relaxation above one and
+the residual ratio. `accel` tried fixed penalties, fractions of the
+current penalty (negative entries) and extrapolation of impulse changes.
+In `balance`, mode 0 forced a fixed late penalty, modes 1–3 required
+consensus error no greater than dual change, and mode 4 checked both
+norms independently. Forcing 1e-5 also completed these cases, with
+no way to respond if the residuals grew. The final rule adds the
+consensus check to mode 4.
+
+### Extended benchmark
+
+The [extended trials](validation/hinge-admm-l4/extended.csv) use 4,096
+worlds and the same median-of-three protocol over 200 steps. Run
+`gpu_foot_benchmark --extended`. It sets the joint Baumgarte factor to
+0.2 for these longer passive falls. The standard benchmark and simulator
+keep 0.01. Both runs keep the same 2,000 iteration limit and physical
+checks. Steel was measured only on the standard 50-step workload.
+
+| Workload | M world-steps/s | Mean iterations | Peak iterations | Final joint gap (µm) |
+| --- | ---: | ---: | ---: | ---: |
+| G1 support | 0.561 | 9.05 | 11 | 22.59 |
+| G1 landing | 0.582 | 8.67 | 84 | 37.27 |
+| ANYmal C support | 0.957 | 12.12 | 14 | 9.28 |
+| ANYmal C landing | 0.878 | 18.38 | 92 | 10.89 |
+| H1 support | 0.327 | 80.62 | 132 | 14.22 |
+| H1 landing | 0.228 | 130.36 | 1154 | 34.92 |
+
+H1 landing averages 130 ADMM iterations across 200 ms, compared with 24
+in the standard test. ADMM alone costs 13.72 ms, about 76% of the
+17.97 ms batch. Investigate the evolution of load and slip at redundant
+points from 130 ms onward, holding stabilization fixed when comparing
+intervals.
+
+The [CUDA suite](validation/hinge-admm-l4/cuda.txt) includes a CPU
+comparison that switches worlds between one, two and three incident
+hinges with warm starts and a fixed row count. A second test simulates
+all eight H1 landing variants for 200 steps and verifies the physical
+residuals in every world at every step. See the
+[model](validation/hinge-admm-l4/models.txt) and
+[packing](validation/hinge-admm-l4/packing.txt) tests.
+All seven elimination tests passed under Compute Sanitizer with clean
+[memory](validation/hinge-admm-l4/memcheck.txt),
+[initialization](validation/hinge-admm-l4/initcheck.txt),
+[race](validation/hinge-admm-l4/racecheck.txt) and
+[synchronization](validation/hinge-admm-l4/synccheck.txt) checks.
+
+Reproduce the throughput comparison with the
+[foot benchmark](../docs/development.md#gpu-foot-contact-benchmarks)
+built in Release for each revision, using the same GPU. The Modal runs
+used CUDA 12.8.1 and architectures 80 and 89.
+
 ## Faster assembly and joint elimination with foot contacts on 2026-12-18
 
 **G1 support rose from 264k to 499k world-steps/s at 4,096 worlds.

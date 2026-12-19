@@ -58,6 +58,19 @@ Larger working sets use full ADMM. A deficient pivot or more than 32
 active contact rows also routes that world to full ADMM. The original
 physical residuals gate commit. A failed check aborts the batch.
 
+For an all-hinge plan, the compact response kernel handles worlds with
+more than ten contact rows where every column touches exactly one of
+at most two hinges. The warp identifies the first two distinct spans and
+checks every column. The ten columns of `A⁻¹ E` in the
+[contact solve](../docs/design.md#contact-solve) replace the full set of
+contact responses. If only one hinge is present, the second group of
+five receives zero load. The ten incident rows of `A⁻¹ B` reuse shared
+storage after the last triangular sweep. When the packed factor has less
+than ten entries per contact row, or the span test fails, the general
+kernel retains one column per contact row. The two kernels launch with
+different shared-memory sizes. Recovery repeats the same test against
+the immutable spans and forms `W p` once per world.
+
 The warp path handles up to 32 rows after any elimination. The warp
 factors the shifted system as L D Lᵀ,
 using 8, 16, 24 or 32 columns of register storage per lane. The unit-lower
@@ -66,6 +79,26 @@ needs only shuffles, multiplies and additions. Larger systems use a full
 block and a global-memory Cholesky factor. The positive ADMM shift allows
 redundant physical constraints. Both paths refactor when the adaptive
 penalty changes.
+
+The penalty normally adapts every 25 iterations. Reduced systems with
+friction also compare the infinity norms of `x − z` and `ρ (z − z_old)`
+in scaled coordinates at iterations 4 and 8.
+If the former exceeds ten times the latter, double
+the penalty. If the latter exceeds ten times the former, divide by four
+on these early checks and by two on regular checks. The solver rescales
+the dual when the penalty changes. This lets sticking contacts with
+small consensus errors settle faster while retaining every physical
+acceptance check.
+
+Starting at iteration 200, the regular checks also handle slow load
+transfer among redundant points. Doubling the penalty to restore
+consensus always takes precedence. Otherwise, when both scaled norms
+are within ten times their respective impulse and velocity tolerances
+but the step still has not converged, the reduced friction solver sets
+the penalty to 1e-5. This is ten times the proximal shift. If either norm
+grows past the threshold, ordinary balancing resumes at the next check.
+The 2,000 iteration default, cone projection and acceptance tests are
+unchanged.
 
 For up to 32 remaining rows, `ContactSolverOptions::sticking_predictor` optionally tries
 eight iterations of scaled CG on the unconstrained system before ADMM. A

@@ -1,0 +1,21 @@
+Randomness seeded to: 3529064220
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+test_cuda is a Catch2 v3.8.1 host application.
+Run with -? for options
+
+-------------------------------------------------------------------------------
+GPU joint elimination follows changing shared hinge responses
+-------------------------------------------------------------------------------
+/workspace/rapide/test/test_cuda_contacts.cpp:741
+...............................................................................
+
+/workspace/rapide/test/test_cuda_contacts.cpp:741: FAILED:
+due to unexpected exception with message:
+  CUDA contact step was not committed: world=1, status=3, iterations=2000,
+  primal=7.63422e-08, dual=1.91582e-17, feasibility=7.53317e-10,
+  complementarity=8.39692e-11, friction=1.48859e-08
+
+===============================================================================
+test cases:     40 |     39 passed | 1 failed
+assertions: 619896 | 619895 passed | 1 failed
