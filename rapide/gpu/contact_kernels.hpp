@@ -13,12 +13,10 @@ struct ContactWorkspace {
   const ContactSolveReport *previous = nullptr; // non-owning, per step
 };
 
-void launch_contact_step(const BodyProperties *bodies, int body_count,
-                         const JointRow *joints, int joint_rows,
-                         const double *state, const double *forces,
-                         double *next, std::size_t worlds, Vector gravity,
-                         double dt, DeviceContactBatch contacts,
-                         ContactSolverOptions options, ContactWorkspace ws,
-                         JointSolveReport *joint_reports, int *failure,
-                         cudaStream_t stream);
+cudaError_t launch_contact_step(
+    const BodyProperties *bodies, int body_count, const JointRow *joints,
+    int joint_rows, const double *state, const double *forces, double *next,
+    std::size_t worlds, Vector gravity, double dt, DeviceContactBatch contacts,
+    ContactSolverOptions options, ContactWorkspace ws, JointWorkspace jw,
+    int *failure, cudaStream_t stream, cudaEvent_t *events);
 } // namespace rapide::gpu::detail

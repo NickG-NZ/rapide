@@ -8,6 +8,8 @@
 namespace rapide::gpu {
 
 /** Optional CUDA-event stage durations for the last successful step, in ms.
+ *  For step_with_contacts these are assembly, joint elimination, ADMM,
+ *  recovery and residual checks, and integration, in that order.
  *  Event instrumentation adds overhead; use unprofiled steps for throughput. */
 struct StepTimings {
   float rows_ms = 0, matrix_ms = 0, decomposition_ms = 0;

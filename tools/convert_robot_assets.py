@@ -1,4 +1,4 @@
-"""Regenerate the dynamics-only benchmark fixtures with Python and NumPy."""
+"""Regenerate the robot dynamics and foot-contact benchmark fixtures with Python and NumPy."""
 
 import argparse
 from collections import defaultdict
@@ -60,12 +60,28 @@ def convert(source, floating):
         roots.remove(child)
         children[joint.find("parent").get("link")].append((joint, child))
     root, = roots
-    records = []
+    records, feet = [], []
+    poses = [np.eye(4)]
 
     def group(name, parent, frame, basis):
-        parts, edges = [], []
+        parts, edges, spheres = [], [], []
 
         def collect(link, T):
+            if link.endswith(("_FOOT", "_ankle_roll_link", "_ankle_link")):
+                for shape in links[link].findall("collision"):
+                    pose = T @ origin(shape)
+                    sphere = shape.find("geometry/sphere")
+                    box = shape.find("geometry/box")
+                    if sphere is not None:
+                        spheres.append((pose[:3, 3], float(sphere.get("radius"))))
+                    elif box is not None:
+                        # H1 has a single narrow sole box. Approximate its four
+                        # bottom corners by 5 mm spheres tangent to the sole.
+                        x, y, z = np.fromstring(box.get("size"), sep=" ") / 2
+                        for dx in (-x, x):
+                            for dy in (-y, y):
+                                center = pose @ [dx, dy, .005 - z, 1]
+                                spheres.append((center[:3], .005))
             inertial = links[link].find("inertial")
             if inertial is not None:
                 mass = float(inertial.find("mass").get("value"))
@@ -107,11 +123,15 @@ def convert(source, floating):
                     *quaternion(frame[:3, :3] @ basis), *quaternion(basis)]
             records.append(f"{name} {parent} " + " ".join(f"{x:.15g}" for x in data))
             index = len(records)
+            poses.append(poses[max(0, parent)] @ frame)
+            for center, radius in spheres:
+                sole = (poses[index] @ [*center, 1])[2] - radius
+                feet.append((index, *center, radius, sole))
         for child, attachment, axes in edges:
             group(child, index, attachment, axes)
 
     group(root, -1, np.eye(4), np.eye(3))
-    return "\n".join(records) + "\n"
+    return "\n".join(records) + "\n", feet
 
 
 def main():
@@ -128,7 +148,13 @@ def main():
     OUTPUT.mkdir(exist_ok=True, parents=True)
     for name, asset, stem, floating in ROBOTS:
         uri = f"{asset}/urdf/{stem}.urdf"
-        (OUTPUT / f"{name}.txt").write_text(convert(read(uri), floating))
+        dynamics, feet = convert(read(uri), floating)
+        (OUTPUT / f"{name}.txt").write_text(dynamics)
+        if floating:
+            # Initial root height, then link index, local center and radius.
+            lines = [f"{-min(row[-1] for row in feet):.15g}"]
+            lines.extend(" ".join(f"{v:.15g}" for v in row[:-1]) for row in feet)
+            (OUTPUT / f"{name}.feet").write_text("\n".join(lines) + "\n")
         license_text = read(f"{asset}/LICENSE").splitlines()
         (OUTPUT / f"{asset}.LICENSE").write_text("\n".join(s.rstrip() for s in license_text).strip() + "\n")
 

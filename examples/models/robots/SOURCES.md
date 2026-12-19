@@ -16,7 +16,7 @@ Regenerate from the repository root with
 `uv run --locked --group viewer python tools/convert_robot_assets.py`.
 Use `--source <checkout>` to read a local copy of the pinned revision.
 
-Each line represents one moving body in parent-first order, in SI units.
+Each line of a dynamics `.txt` file represents one moving body in parent-first order, in SI units.
 The fields are the link name, parent index, mass, center of mass xyz,
 COM inertia xx xy xz yy yz zz, parent attachment xyz, and parent and
 child attachment quaternions in xyzw order. Body numbers start at 1.
@@ -29,3 +29,11 @@ FR3 joint 4 at −1.5 radians. Meshes, limits, drives, damping, friction
 and collision geometry are excluded from these passive joint benchmarks.
 The shared payload and inline-four examples are defined in
 [robots.hpp](../robots.hpp).
+
+The separate `.feet` fixtures start with the floating-root height that
+places the lowest sole point on a horizontal plane. Subsequent lines give
+a body index, sphere center in that link frame and radius in metres. G1
+uses all four URDF spheres per foot. ANYmal C uses one URDF sphere per
+foot, transformed into the shank frame during fixed-link aggregation.
+H1 uses four 5 mm spheres tangent to the bottom corners of each URDF sole
+box. Both benchmark engines use the same points and omit other shapes.

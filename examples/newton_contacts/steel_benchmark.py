@@ -107,7 +107,7 @@ def check_loop(poses, steps):
     return gap.max(), error.max()
 
 
-def trials(model, control, solver, pipeline, dt, warmup, steps):
+def trials(model, control, solver, pipeline, dt, warmup, steps, *, reset_after_warmup=False):
     contacts = pipeline.contacts() if pipeline is not None else None
     a, b = model.state(), model.state()
     assert warmup % 2 == steps % 2 == 0
@@ -138,7 +138,7 @@ def trials(model, control, solver, pipeline, dt, warmup, steps):
         for i in range(warmup):
             wp.capture_launch(graphs[i % 2])
         wp.synchronize()
-        if pipeline is None:
+        if pipeline is None or reset_after_warmup:
             reset()  # Rapide resets after four-bar warmup.
             wp.synchronize()
         start = time.perf_counter()

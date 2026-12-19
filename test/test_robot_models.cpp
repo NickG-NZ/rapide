@@ -1,4 +1,4 @@
-#include "examples/models/robots.hpp"
+#include "examples/models/feet.hpp"
 #include "rapide/gpu/packing.hpp"
 #include "rapide/gpu/sparse_plan.hpp"
 #include "rapide/maximal/backend.hpp"
@@ -104,6 +104,27 @@ TEST_CASE("Sparse waves cover every pivot and respect shared rows") {
       }
       REQUIRE(parallelism == robot.parallelism);
       REQUIRE(std::count(eliminated.begin(), eliminated.end(), 1) == n);
+    }
+  }
+}
+
+TEST_CASE("Foot fixtures start level in support and clear of the floor in flight") {
+  for (std::string name : {"anymal_c", "g1", "h1"}) {
+    DYNAMIC_SECTION(name) {
+      const auto model = examples::robot_model(name);
+      const auto feet = examples::robot_feet(name);
+      REQUIRE(feet.spheres.size() == (name == "anymal_c" ? 4 : 8));
+      for (int i = -1; i < 8; ++i) {
+        const auto state = examples::foot_start(model, feet, i >= 0, i);
+        const double clearance = i < 0 ? 0. : .003 + .0002 * i;
+        for (const auto &s : feet.spheres) {
+          const Vec3 center = world_point(model, state, s.body, s.center);
+          REQUIRE(std::abs(center.z() - s.radius - clearance) < 1e-10);
+        }
+        const auto c = maximal::assemble_constraints(model, state);
+        REQUIRE(c.position_error() < 1e-12);
+        REQUIRE((c.jacobian * maximal::velocities(model, state)).norm() < 1e-12);
+      }
     }
   }
 }

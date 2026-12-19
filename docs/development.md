@@ -189,13 +189,22 @@ solve.
 ### Contacts
 
 `step_with_contacts(dt, contacts, options, gravity)` couples joints and
-contacts in one ADMM velocity solve with Coulomb friction and Baumgarte
+contacts in a velocity solve with Coulomb friction and Baumgarte
 correction, then integrates. `DeviceContactBatch` points to world-major contact
 records on the device (body pair, world point, A-to-B normal, signed gap,
 friction), per-world counts and a status flag; nonzero status rejects the step.
 The coupled solve reserves three rows per contact slot and allows up to
-128 rows total. For example, a 115-row G1 can reserve four contact slots.
-`contact_reports()` downloads the per-world solve diagnostics.
+160 rows total. A G1 with 115 joint rows can reserve 15 contact slots.
+Its eight frictional foot points need 139 rows in all.
+
+`ContactSolverOptions::eliminate_joints` defaults to true. For more than
+32 joint rows the solver tries sparse elimination when the workspace fits
+and at most 32 contact rows are active. A deficient joint block or a larger
+problem uses full-system ADMM. Set the option to false to force the full
+solve. `contact_reports()` returns the original impulse order and indicates
+which worlds used elimination through `eliminated_joints`.
+With profiling enabled, the five timing fields cover assembly, elimination,
+ADMM, recovery with residual checks, and integration in order.
 
 ### Single-world adapter
 
@@ -326,6 +335,25 @@ The pose comparison reports the maximum displacement in metres and angular
 difference in radians over every moving link and eight initial conditions
 for each of the five shared robot trees. The Rapide run separately checks
 every final world against a CPU maximal-coordinate reference.
+
+## GPU foot contact benchmarks
+
+Run the CUDA executable locally or compare the two engines on Modal.
+
+```bash
+build/Release/gpu_foot_benchmark > build/feet.csv
+uv run --locked --group modal modal run tools/modal_cuda.py --feet --output-dir build/rapide-feet
+uv run --locked --group modal modal run tools/modal_steel.py --feet --output-dir build/steel-feet
+```
+
+Both runs use 4,096 worlds of G1, ANYmal C and H1 with the same
+[foot geometry](../examples/models/robots/SOURCES.md). Passive support
+starts with the soles on the plane. Oblique landing starts 3–4.4 mm above
+it, moving forward at 0.12 m/s and downward at 0.25 m/s. Collision
+detection, frictional contact, integration and per-step synchronization
+are timed. The CSV reports three 50-step trials at 1 ms from identical
+resets. Rapide collects stage timings and solver diagnostics in a separate
+replay. See the [measurements](../.notes/performance.md).
 
 ## Python tooling
 

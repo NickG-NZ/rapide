@@ -30,10 +30,23 @@ penetration/joint recovery, without disabling speculative contact.
 
 ## Parallel solve
 
-One 128-thread CUDA block per world assembles one triangle of the scaled
-dense Delassus matrix and mirrors it. It clears one impulse slot per
-thread and records active row counts. A separate kernel solves each world
-whose rows fit in a warp. The warp factors the shifted system as L D Lᵀ,
+A 160-thread CUDA block per world assembles the scaled Delassus matrix,
+clears unused impulse slots and records active row counts. The sparse plan
+skips structural zeros in the joint block. Both halves of the contact
+border are populated because the contact set may change each step.
+
+For more than 32 joint rows, the default `eliminate_joints` mode tries the
+[Schur complement](../docs/design.md#contact-solve). The first warp
+factors the joint block in FP64 while the other three load contact columns.
+Then one warp per branch handles each wave of triangular solves. The
+working set is the packed factor plus one free RHS and up to 32 contact
+columns per joint row. If these need more than 48 KiB of shared memory,
+the batch uses full ADMM. A world with a deficient joint block or more
+than 32 active contact rows also uses full ADMM. A failed numerical check
+aborts the batch. The solver never accepts a reduced residual alone.
+
+The warp path handles up to 32 rows after any elimination. The warp
+factors the shifted system as L D Lᵀ,
 using 8, 16, 24 or 32 columns of register storage per lane. The unit-lower
 factor and inverse diagonal stay in padded shared memory, so each new RHS
 needs only shuffles, multiplies and additions. Larger systems use a full
@@ -41,7 +54,7 @@ block and a global-memory Cholesky factor. The positive ADMM shift allows
 redundant physical constraints. Both paths refactor when the adaptive
 penalty changes.
 
-For up to 32 rows, `ContactSolverOptions::sticking_predictor` optionally tries
+For up to 32 remaining rows, `ContactSolverOptions::sticking_predictor` optionally tries
 eight iterations of scaled CG on the unconstrained system before ADMM. A
 candidate must meet the linear residual target and satisfy every normal ray
 and friction cone. Incompatible, separating or sliding guesses fall back to
@@ -92,14 +105,15 @@ explicitly download reports and final states.
 
 ## Scope and follow-up
 
-- The shared model still permits at most 32 bilateral rows. The contact solver
-  allows 128 total rows, reserving three rows per contact capacity even when a
+- The shared model permits up to 128 bilateral rows. The contact solver
+  allows 160 total rows, reserving three rows per contact capacity even when a
   particular world has zero friction. Counts may vary between worlds.
 - The dense buffers scale with the square of the reserved row count.
   Measure larger contact sets and mixed joint/contact scenes separately.
-- The optional warm start reuses impulses. Each step computes new matrix
-  entries. The contact path has no cross-timestep factor cache and does
-  not populate the joint-only stage timing counters.
+- Each step recomputes numerical matrix entries and factors. Warm starting
+  can reuse earlier impulses. With profiling
+  enabled, the five event intervals cover assembly, reduction, ADMM,
+  recovery with verification, and integration.
 - Newton geometry remains float32 with origin/scale normalization; dynamics and
   ADMM use doubles. Broad phase, shape-local transforms, persistent feature IDs,
   and cross-triangle manifold reduction remain separate work.
@@ -107,7 +121,7 @@ explicitly download reports and final states.
 
 ## Validation
 
-See the [warm-start comparison](performance.md) and the earlier
+See the [foot-contact and warm-start comparisons](performance.md) and the earlier
 [Steel comparison](benchmarks/steel.md). The following run predates the
 warp path.
 

@@ -2,7 +2,7 @@
 #include "rapide/gpu/math.hpp"
 
 namespace rapide::gpu {
-inline constexpr int max_contact_solver_rows = 128;
+inline constexpr int max_contact_solver_rows = 160;
 
 // Plain device data. Point is world-space, normal is A to B, gap < 0
 // penetrates. A and B are body indices within the same world; tangential
@@ -32,11 +32,14 @@ struct ContactSolverOptions {
   int max_iterations = 2000;
   ContactFrictionModel friction_model = ContactFrictionModel::Coulomb;
   // Seed ADMM from up to eight CG iterations on a sticking hypothesis when
-  // at most 32 rows are active. Reported iterations count ADMM only.
+  // at most 32 rows remain. Reported iterations count ADMM only.
   bool sticking_predictor = false;
-  // Try the last committed impulses in slot order on systems up to 32 rows.
+  // Try previous impulses in slot order when at most 32 rows remain.
   // A current-problem projection screens stale guesses before ADMM.
   bool warm_start = false;
+  // For >32 joint rows, eliminate full-rank joints before contact ADMM
+  // when the remaining problem fits a warp and the factor fits shared memory.
+  bool eliminate_joints = true;
 };
 
 struct ContactSolveReport {
@@ -44,7 +47,7 @@ struct ContactSolveReport {
   // integration.
   int status = 0;
   int rows = 0, contacts = 0, iterations = 0;
-  bool cones = false;
+  bool cones = false, eliminated_joints = false;
   double primal_error = 0, dual_error = 0, feasibility_error = 0;
   double complementarity_error = 0, friction_error = 0, penalty = 0;
   // Joint rows first, then normal-only rows if all mu=0, otherwise n,t1,t2.

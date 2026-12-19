@@ -1,5 +1,150 @@
 # Maximal-coordinate GPU performance
 
+## Frictional foot contacts on 2026-12-18
+
+**All six passive foot-contact cases are within a factor of ten of Steel.
+Steel leads by 5.07–7.95× at 12 iterations and 3.31–4.78× at 32.**
+
+### Matched comparison
+
+Median throughput in millions of world-steps/s at 4,096 worlds. Each engine
+ran on a separate NVIDIA L4 allocation. The reference is
+[Steel 0.4.0](https://github.com/skild-ai/steel/blob/v0.4.0/examples/pyproject.toml)
+with its [pinned Newton fork](validation/feet-l4/newton.txt) and Warp 1.20.0.
+Both engines synchronize each step. Times include collision detection,
+constraint assembly, impulse solve and integration.
+
+| Workload | Rapide | Steel 12 | Steel 32 | Steel 12 / Rapide | Steel 32 / Rapide |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 0.289 | 1.467 | 0.955 | 5.07× | 3.31× |
+| G1 landing | 0.310 | 1.764 | 1.159 | 5.69× | 3.74× |
+| ANYmal C support | 0.547 | 3.688 | 2.261 | 6.74× | 4.13× |
+| ANYmal C landing | 0.586 | 4.196 | 2.685 | 7.17× | 4.58× |
+| H1 support | 0.276 | 1.706 | 1.016 | 6.18× | 3.68× |
+| H1 landing | 0.262 | 2.082 | 1.252 | 7.95× | 4.78× |
+
+The [Rapide trials](validation/feet-l4/feet.csv) use FP64 with warm start,
+an initial ADMM penalty of 0.03 and the default 1e-8 tolerances. The
+[Steel trials](validation/feet-l4/steel.csv) use fixed iteration budgets,
+kinematics reuse, CUDA graph replay, explicit collision pairs and no contact
+reduction. These are two different accuracy controls. Compare both speed
+and motion. The workloads share geometry, mass properties, gravity, initial
+conditions and timestep. Rapide detects sphere-plane contacts in a dedicated
+kernel. Steel uses Newton's collision pipeline.
+
+- **Support** begins at rest on a horizontal plane. There is no pose
+  controller. The limbs can move and the base can settle under gravity.
+- **Landing** starts at eight clearances from 3.0 through 4.4 mm with
+  0.12 m/s forward and 0.25 m/s downward velocity. Worlds enter contact
+  at different steps. The reported rate includes the airborne interval.
+- Both cases run for 50 steps at 1 ms, with three trials and a reset after
+  warm-up. The 10 warm-up steps, model construction, state transfers and
+  diagnostics are outside the wall clock. Both use friction coefficient
+  0.6, zero restitution and a 1 mm detection envelope.
+- The [asset converter](../tools/convert_robot_assets.py) retains all eight
+  G1 foot spheres and four ANYmal C foot spheres, including the transforms
+  through welded links. Both engines represent each H1 sole box by four
+  5 mm corner spheres. There are no other colliders, joint limits, motors,
+  self-collisions or gait policy in these runs.
+
+### Accuracy and contact load
+
+The first three columns show the lowest signed sphere-plane gap in µm in
+the **final state** over all worlds. Negative values mean penetration.
+The joint column gives the largest final Rapide attachment gap in µm over
+the eight starting variants. The last column counts ADMM iterations over
+all worlds and steps including flight. A tiny sole gap alone says little
+about joint position drift.
+
+| Workload | Rapide | Steel 12 | Steel 32 | Joint gap | Mean / max iterations |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| G1 support | -0.000382 | -4.51 | -0.355 | 7.98 | 12.3 / 25 |
+| G1 landing | +0.00969 | -9.04 | -0.9 | 23.69 | 14.2 / 130 |
+| ANYmal C support | +0.168 | +0.149 | +0.211 | 4.00 | 37.2 / 44 |
+| ANYmal C landing | +0.244 | +0.72 | +0.671 | 11.38 | 34.7 / 108 |
+| H1 support | -0.000189 | -25 | -0.903 | 6.36 | 46.3 / 229 |
+| H1 landing | +0.00986 | -34.3 | -3.28 | 18.82 | 63.1 / 259 |
+
+Every Rapide step passed the 1e-8 physical residual tests. This is a
+velocity-level solve with finite integration drift. The largest sampled
+final joint gap was 23.69 µm during G1 landing. The final average root
+positions along x and z differed from Steel at 32 iterations by at most
+9.89 µm across the six cases. That aggregate can hide differences between
+worlds. We did not compare individual contact forces or peak penetration
+during touchdown. The final G1 support step had eight contact candidates
+and 0.319 N·s of summed normal impulse per world. All final states had
+the expected candidate count and Rapide had positive total normal load
+in every workload.
+
+### Where the time goes
+
+Mean milliseconds per **batch step** from a separate 50-step replay.
+Detection includes synchronous device pose export and contact generation.
+The next five columns are CUDA event timings. Recovery includes checking
+the original coupled equations. Wall time is the median uninstrumented
+trial divided by 50. Stage times can differ from the timed sum.
+
+| Workload | Detect | Assemble | Eliminate | ADMM | Recover and verify | Apply | Wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 0.06 | 3.56 | 5.44 | 1.43 | 1.66 | 1.41 | 14.17 |
+| G1 landing | 0.06 | 3.33 | 4.99 | 1.62 | 1.40 | 1.36 | 13.21 |
+| ANYmal C support | 0.06 | 1.89 | 1.62 | 2.79 | 0.59 | 0.55 | 7.49 |
+| ANYmal C landing | 0.06 | 1.74 | 1.52 | 2.62 | 0.51 | 0.55 | 6.99 |
+| H1 support | 0.06 | 2.97 | 4.65 | 4.54 | 1.38 | 1.02 | 14.83 |
+| H1 landing | 0.06 | 2.77 | 4.26 | 6.38 | 1.16 | 1.00 | 15.65 |
+
+On G1 support, forming the reduced system costs 5.44 ms and assembly
+takes 3.56 ms. Together they account for about 64% of wall time. Even
+eliminating all ADMM iterations could save only about 10%. Next exploit
+the sparse coupling of each foot to its incident joints when constructing
+the contact response columns. On ANYmal C and H1 landing, ADMM is the
+largest single cost. Measure a sticking predictor on the reduced problem
+and watch the worst sliding cases as well as steady support.
+
+### Solver and validation
+
+The G1 uses 115 joint rows plus 24 contact rows. The previous 128-row
+contact limit could only reserve four frictional points. The new 160-row
+limit admits all eight. The joint-only limit remains 128. The solver
+retains maximal body states and rigid joint equations. It factors the
+bilateral block and uses its response to form a 24-row
+[Schur complement](../docs/design.md#contact-solve). The 115 joint impulses
+are recovered after ADMM. A deficient block or more than 32 active contact
+rows routes that world to full ADMM. Dense fallback storage still scales
+quadratically in the reserved row count.
+
+The [first reduced solve](validation/feet-l4/initial.csv) handled the
+contact columns in a single warp. The [parallel version](validation/feet-l4/parallel.csv)
+used four warps to process independent branches, skipped structural
+joint zeros in assembly and coalesced the recovery reads. The final
+version keeps the original scaled joint coefficients in packed form for
+factorization and physical residual checks. On G1 support, recovery and
+verification went from 6.46 to 3.23 to 1.66 ms. Throughput climbed from
+162k to 250k to 289k world-steps/s. The first measurement already used
+joint elimination. There is no old eight-contact G1 baseline at 128 rows.
+Each variant used a separate L4 allocation, so these are indicative
+changes. See [initial hardware](validation/feet-l4/initial-gpu.txt),
+[parallel hardware](validation/feet-l4/parallel-gpu.txt),
+[final hardware](validation/feet-l4/gpu.txt) and
+[Steel hardware](validation/feet-l4/steel-gpu.txt).
+
+The [eight-world penalty sweep](validation/feet-l4/probe-0.03.csv) checked
+convergence before the timed run. A smaller penalty reduced ANYmal C
+iterations but increased H1 landing iterations. See
+[0.003](validation/feet-l4/probe-0.003.csv), [0.01](validation/feet-l4/probe-0.01.csv)
+and [0.1](validation/feet-l4/probe-0.1.csv). Probe wall times are zero by
+design. Only the 4,096-world runs measure throughput.
+
+[CUDA tests](validation/feet-l4/cuda.txt) cover CPU parity in flight,
+sticking and sliding, singular fallback, alternating per-world solver
+selection, rollback and G1 momentum balance. The [fixture tests](validation/feet-l4/models.txt)
+check the initial heights and joint assembly. Compute Sanitizer reported
+no [memory errors](validation/feet-l4/memcheck.txt),
+[races](validation/feet-l4/racecheck.txt) or
+[synchronization errors](validation/feet-l4/synccheck.txt) in the new tests.
+Run the [two launchers](../docs/development.md#gpu-foot-contact-benchmarks)
+with `--feet` to reproduce the comparison.
+
 ## Parallel branch elimination on 2026-12-18
 
 **G1 throughput improved 48.1% at 4,096 worlds and 39.9% at 65,536 worlds.**

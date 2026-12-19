@@ -1,4 +1,5 @@
 #include "rapide/gpu/contact_kernels.hpp"
+#include "rapide/gpu/sparse_factor.cuh"
 #include "rapide/gpu/warp_cg.cuh"
 #include <algorithm>
 #include <cuda_runtime.h>
@@ -25,21 +26,19 @@ __device__ Vector cone(Vector value, double mu) {
   return {normal, k * value.y, k * value.z};
 }
 
-template <int width>
-__device__ double maximum(double v, double *scratch) {
+template <int width> __device__ double maximum(double v, double *scratch) {
   if constexpr (width == warp_rows) {
     return warp_max(v);
   }
   const int lane = threadIdx.x;
-  scratch[lane] = v;
-  __syncthreads();
-  for (int offset = width / 2; offset; offset /= 2) {
-    if (lane < offset) {
-      scratch[lane] = fmax(scratch[lane], scratch[lane + offset]);
-    }
-    __syncthreads();
+  static_assert(width % 32 == 0 && width <= 1024);
+  const double peak = warp_max(v);
+  if (lane % 32 == 0) {
+    scratch[lane / 32] = peak;
   }
-  const double result = scratch[0];
+  __syncthreads();
+  const double result =
+      warp_max(lane % 32 < width / 32 ? scratch[lane % 32] : 0.);
   __syncthreads();
   return result;
 }
@@ -81,7 +80,7 @@ __device__ bool cholesky(const double *h, double *l, int n, int stride,
 // on the diagonal so repeated right hand sides need no divisions.
 template <int capacity>
 __device__ __forceinline__ bool warp_ldlt(const double *h, double *l, int n,
-                                           int stride, int pitch, double shift) {
+                                          int stride, int pitch, double shift) {
   const int lane = threadIdx.x;
   double row[capacity];
 #pragma unroll
@@ -152,13 +151,12 @@ __device__ double warp_solve(double v, const double *l, int n, int pitch) {
   return v;
 }
 
-__global__ void assemble_contacts(const BodyProperties *bodies, int body_count,
-                                  const JointRow *joints, int nb,
-                                  const double *state, const double *forces,
-                                  std::size_t worlds, Vector gravity, double dt,
-                                  DeviceContactBatch input,
-                                  ContactSolverOptions options,
-                                  ContactWorkspace ws, int *failure) {
+__global__ void assemble_contacts(
+    const BodyProperties *bodies, int body_count, const JointRow *joints,
+    int nb, const double *state, const double *forces, std::size_t worlds,
+    Vector gravity, double dt, DeviceContactBatch input,
+    ContactSolverOptions options, ContactWorkspace ws, const int *pairs,
+    int pair_count, double *packed, int *failure) {
   const std::size_t world = blockIdx.x, base = world * ws.stride;
   const int lane = threadIdx.x;
   const std::size_t state_count = worlds * body_count;
@@ -174,7 +172,7 @@ __global__ void assemble_contacts(const BodyProperties *bodies, int body_count,
     }
     report.status = 1;
     report.rows = report.contacts = report.iterations = 0;
-    report.cones = false;
+    report.cones = report.eliminated_joints = false;
     report.primal_error = report.dual_error = report.feasibility_error = 0;
     report.complementarity_error = report.friction_error = report.penalty = 0;
   }
@@ -289,17 +287,37 @@ __global__ void assemble_contacts(const BodyProperties *bodies, int body_count,
   }
   __syncthreads();
   double *h = ws.matrix + world * ws.stride * ws.stride;
-  // The lower triangles of rows r and n-1-r have n+1 entries together.
-  // Pack each pair consecutively, with the longer row in reverse order.
-  for (int entry = lane; entry < n * (n + 1) / 2; entry += lanes) {
-    const int first = entry / (n + 1), index = entry % (n + 1);
-    const int r = index <= first ? first : n - 1 - first;
-    const int c = index <= first ? index : n - index;
+  // With a sparse joint plan, visit only packed joint pairs and the
+  // contact border. The fixed structural zeros were cleared on allocation.
+  const int skip = pairs ? nb : 0;
+  const int tail = n - skip;
+  const int border = tail * skip;
+  const int entries = pair_count + border + tail * (tail + 1) / 2;
+  for (int entry = lane; entry < entries; entry += lanes) {
+    int r, c;
+    if (entry < pair_count) {
+      const int pair = pairs[entry];
+      r = pair % max_joint_rows;
+      c = pair / max_joint_rows;
+    } else if (entry < pair_count + border) {
+      r = nb + (entry - pair_count) / nb;
+      c = (entry - pair_count) % nb;
+    } else {
+      // Lower triangles of rows r and tail-1-r have tail+1 entries together.
+      const int i = entry - pair_count - border;
+      const int first = i / (tail + 1), index = i % (tail + 1);
+      r = skip + (index <= first ? first : tail - 1 - first);
+      c = skip + (index <= first ? index : tail - index);
+    }
     const double value = scale[r] * scale[c] *
                          delassus(ws.ids[base + r], ws.rows[base + r],
                                   ws.ids[base + c], ws.rows[base + c], bodies);
-    h[r * ws.stride + c] = value;
-    h[c * ws.stride + r] = value;
+    if (packed && entry < pair_count) {
+      packed[world * pair_count + entry] = value;
+    } else {
+      h[r * ws.stride + c] = value;
+      h[c * ws.stride + r] = value;
+    }
     if (!finite(value)) {
       atomicExch(&invalid, 1);
     }
@@ -313,23 +331,61 @@ __global__ void assemble_contacts(const BodyProperties *bodies, int body_count,
   }
 }
 
+struct PhysicalErrors {
+  double feasibility, complementarity, friction;
+};
+
+__device__ PhysicalErrors physical_errors(int nb, int n, bool cones, double mu,
+                                          ContactFrictionModel model,
+                                          const double *residual,
+                                          const double *impulses,
+                                          double scale) {
+  const int lane = threadIdx.x;
+  const double impulse = lane < n ? impulses[lane] * scale : 0.;
+  double feasibility = 0, complementarity = 0, friction = 0;
+  if (lane < nb) {
+    feasibility = fabs(residual[lane]);
+  } else if (lane < n && !cones) {
+    feasibility = fmax(0., -residual[lane]);
+    complementarity = fabs(impulse * residual[lane]);
+  } else if (lane < n && (lane - nb) % 3 == 0) {
+    const Vector p =
+        Vector{impulse, impulses[lane + 1] * scale, impulses[lane + 2] * scale};
+    Vector v{residual[lane], residual[lane + 1], residual[lane + 2]};
+    if (model == ContactFrictionModel::Coulomb) {
+      v.x += mu * hypot(v.y, v.z);
+    }
+    feasibility = fmax(0., mu * hypot(v.y, v.z) - v.x);
+    complementarity = fabs(dot(p, v));
+    const auto e = p - cone(p - v, mu);
+    friction = fmax(fabs(e.x), fmax(fabs(e.y), fabs(e.z)));
+  }
+  return {feasibility, complementarity, friction};
+}
+
+#include "rapide/gpu/contact_schur.cuh"
+
 // Route by active rows on the device. A world reserving 96 rows may only
 // need a handful this step. Each specialization owns disjoint worlds.
 template <int width>
 __global__ void solve_contacts(int nb, DeviceContactBatch input,
                                ContactSolverOptions options,
                                ContactWorkspace ws, int *failure) {
-  const std::size_t world = blockIdx.x, base = world * ws.stride;
+  const std::size_t world = blockIdx.x;
   const int lane = threadIdx.x;
   auto &report = ws.reports[world];
-  const int n = report.rows;
+  const int offset = report.eliminated_joints ? nb : 0;
+  const auto base = world * ws.stride + offset;
+  const int n = report.rows - offset;
+  nb -= offset;
   constexpr bool small = width == warp_rows;
   if ((n <= warp_rows) != small || report.status != 0) {
     return;
   }
   const bool cones = report.cones;
   const double proximal = cones ? 1e-6 : 0;
-  const double *h = ws.matrix + world * ws.stride * ws.stride;
+  const double *h =
+      offset ? ws.factor + base * ws.stride : ws.matrix + base * ws.stride;
   // Odd pitch avoids shared-memory bank conflicts in column accesses.
   constexpr int padded = warp_rows + 1;
   __shared__ double local_factor[small ? warp_rows * padded : 1];
@@ -337,7 +393,8 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
   const int pitch = small ? padded : ws.stride;
   __shared__ double z[width], dual[width], residual[width], scratch[width];
   const double scale = lane < n ? ws.scale[base + lane] : 1.;
-  const double rhs = lane < n ? ws.rhs[base + lane] : 0.;
+  const double rhs =
+      lane < n ? (offset ? h[lane * ws.stride + n] : ws.rhs[base + lane]) : 0.;
   const bool normal = cones && lane >= nb && lane < n && (lane - nb) % 3 == 0;
   const double mu =
       normal ? input.contacts[world * input.capacity + (lane - nb) / 3].friction
@@ -345,13 +402,13 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
   double x = 0, rho = options.penalty, u = 0;
   bool seeded = false;
   if constexpr (small) {
-    if (ws.previous && n > nb && ws.previous[world].rows == n &&
+    if (ws.previous && n > nb && ws.previous[world].rows == report.rows &&
         ws.previous[world].cones == cones) {
       // Compute the scaled dual from the current stationarity equation.
       // Reordering or changing contacts can make an old impulse useless.
       // Test the ADMM fixed point against the new cones before reusing it.
       const double guess =
-          lane < n ? ws.previous[world].impulses[lane] / scale : 0.;
+          lane < n ? ws.previous[world].impulses[offset + lane] / scale : 0.;
       double gradient = -rhs;
       for (int j = 0; j < n; ++j) {
         const double zj = __shfl_sync(full_warp, guess, j);
@@ -389,8 +446,8 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
     // A sliding or separating contact, singular breakdown or a large residual
     // discards the entire guess. ADMM still checks the full physical problem.
     if (!seeded && options.sticking_predictor && n > nb) {
-      const auto cg = warp_cg(h, n, ws.stride, 1, rhs, scale,
-                              .1 * options.tolerance, 8);
+      const auto cg =
+          warp_cg(h, n, ws.stride, 1, rhs, scale, .1 * options.tolerance, 8);
       const double t1 = __shfl_down_sync(full_warp, cg.x, 1);
       const double t2 = __shfl_down_sync(full_warp, cg.x, 2);
       bool admissible = cg.converged;
@@ -483,8 +540,8 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
     // Consensus and dual change are necessary for acceptance. Defer the
     // physical matrix product and cone checks until both pass, or until
     // failure diagnostics are needed. Never skip a possible stopping point.
-    const bool ready = __syncthreads_and(
-        primal <= options.impulse_tolerance && change <= options.tolerance);
+    const bool ready = __syncthreads_and(primal <= options.impulse_tolerance &&
+                                         change <= options.tolerance);
     const bool invalid = __syncthreads_or(bad);
     if (ready || iteration == options.max_iterations || invalid) {
       bool bad_residual = false;
@@ -497,26 +554,11 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
         bad_residual = !finite(r) || !finite(residual[lane]);
       }
       __syncthreads();
-      double feasibility = 0, complementarity = 0, friction = 0;
-      if (lane < nb) {
-        feasibility = fabs(residual[lane]);
-      } else if (lane < n && !cones) {
-        feasibility = fmax(0., -residual[lane]);
-        complementarity = fabs(scale * z[lane] * residual[lane]);
-      } else if (lane < n && (lane - nb) % 3 == 0) {
-        const Vector p = Vector{z[lane], z[lane + 1], z[lane + 2]} * scale;
-        Vector v{residual[lane], residual[lane + 1], residual[lane + 2]};
-        if (options.friction_model == ContactFrictionModel::Coulomb) {
-          v.x += mu * hypot(v.y, v.z);
-        }
-        feasibility = fmax(0., mu * hypot(v.y, v.z) - v.x);
-        complementarity = fabs(dot(p, v));
-        const auto e = p - cone(p - v, mu);
-        friction = fmax(fabs(e.x), fmax(fabs(e.y), fabs(e.z)));
-      }
-      const bool failed = __syncthreads_or(
-          invalid || bad_residual || !finite(feasibility) ||
-          !finite(complementarity) || !finite(friction));
+      const auto [feasibility, complementarity, friction] = physical_errors(
+          nb, n, cones, mu, options.friction_model, residual, z, scale);
+      const bool failed =
+          __syncthreads_or(invalid || bad_residual || !finite(feasibility) ||
+                           !finite(complementarity) || !finite(friction));
       const double pe = maximum<width>(primal, scratch),
                    de = maximum<width>(change, scratch);
       const double fe = maximum<width>(feasibility, scratch),
@@ -545,7 +587,7 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
         }
         if (lane < n) {
           ws.impulses[base + lane] = scale * z[lane];
-          report.impulses[lane] = ws.impulses[base + lane];
+          report.impulses[offset + lane] = ws.impulses[base + lane];
         }
         return;
       }
@@ -627,28 +669,61 @@ __global__ void apply_contacts(const BodyProperties *bodies, int body_count,
 }
 } // namespace
 
-void launch_contact_step(const BodyProperties *bodies, int body_count,
-                         const JointRow *joints, int joint_rows,
-                         const double *state, const double *forces,
-                         double *next, std::size_t worlds, Vector gravity,
-                         double dt, DeviceContactBatch contacts,
-                         ContactSolverOptions options, ContactWorkspace ws,
-                         JointSolveReport *joint_reports, int *failure,
-                         cudaStream_t stream) {
+cudaError_t launch_contact_step(
+    const BodyProperties *bodies, int body_count, const JointRow *joints,
+    int joint_rows, const double *state, const double *forces, double *next,
+    std::size_t worlds, Vector gravity, double dt, DeviceContactBatch contacts,
+    ContactSolverOptions options, ContactWorkspace ws, JointWorkspace jw,
+    int *failure, cudaStream_t stream, cudaEvent_t *events) {
+  const auto mark = [&](int i) {
+    return events ? cudaEventRecord(events[i], stream) : cudaSuccess;
+  };
+  cudaError_t status;
+  if ((status = mark(0)) != cudaSuccess) {
+    return status;
+  }
   const auto count = static_cast<unsigned>(worlds);
+  const int columns = std::min(ws.stride - joint_rows, warp_rows);
+  const auto bytes =
+      (jw.pair_count + joint_rows * (columns + 1)) * sizeof(double);
+  const bool eliminate = options.eliminate_joints && joint_rows > warp_rows &&
+                         jw.sparse.wave_count && bytes <= 48 * 1024;
   assemble_contacts<<<count, lanes, 0, stream>>>(
       bodies, body_count, joints, joint_rows, state, forces, worlds, gravity,
-      dt, contacts, options, ws, failure);
+      dt, contacts, options, ws, jw.sparse.wave_count ? jw.pairs : nullptr,
+      jw.sparse.wave_count ? jw.pair_count : 0, eliminate ? jw.matrix : nullptr,
+      failure);
+  if ((status = mark(1)) != cudaSuccess) {
+    return status;
+  }
+  if (eliminate) {
+    eliminate_contacts<<<count, warp_rows * max_branches, bytes, stream>>>(
+        joint_rows, jw, ws);
+  }
+  if ((status = mark(2)) != cudaSuccess) {
+    return status;
+  }
   solve_contacts<warp_rows><<<count, warp_rows, 0, stream>>>(
       joint_rows, contacts, options, ws, failure);
   if (ws.stride > warp_rows) {
-    solve_contacts<lanes><<<count, lanes, 0, stream>>>(
-        joint_rows, contacts, options, ws, failure);
+    solve_contacts<lanes><<<count, lanes, 0, stream>>>(joint_rows, contacts,
+                                                       options, ws, failure);
+  }
+  if ((status = mark(3)) != cudaSuccess) {
+    return status;
+  }
+  if (eliminate) {
+    recover_contacts<<<count, lanes, 0, stream>>>(joint_rows, contacts, options,
+                                                  jw, ws, failure);
+  }
+  if ((status = mark(4)) != cudaSuccess) {
+    return status;
   }
   const auto blocks = static_cast<unsigned>(
       std::min<std::size_t>((worlds * body_count + 127) / 128, 65535));
   apply_contacts<<<blocks, 128, 0, stream>>>(
       bodies, body_count, joint_rows, state, forces, next, worlds, gravity, dt,
-      ws, joint_reports, failure);
+      ws, jw.reports, failure);
+  return mark(5);
 }
 } // namespace rapide::gpu::detail

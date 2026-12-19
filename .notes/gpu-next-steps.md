@@ -20,7 +20,9 @@ public product documentation.
   MixedDirect uses FP32 factors and one correction from the FP64 residual.
   It can retry with Direct, then Eigen.
 - The optional [GPU ADMM timestep](gpu-admm.md) couples joints and contacts,
-  including Coulomb friction and Baumgarte stabilization, with 128 total rows.
+  including Coulomb friction and Baumgarte stabilization, with 160 total rows.
+  The G1 bench uses 115 joint rows and 24 frictional contact rows.
+  Eliminating the joint block reduces the ADMM step to 24 rows.
 - A separate [native Newton narrow-phase prototype](newton-contact-prototype.md)
   evaluates geometry reuse. The [convex/mesh extension](newton-complex-contacts.md)
   queries exported GPU batch poses and packs contacts directly into the ADMM step.
@@ -50,8 +52,12 @@ public product documentation.
 - Profile the sparse solve inside each wave. Separate the forward updates,
   back substitution and residual check before specializing the short
   columns of the G1 limb chains.
-- The 128-row coupled solve leaves only four contact slots on G1. Measure
-  foot contact with this budget before scaling to more contact points.
+- The [foot-contact suite](performance.md) covers passive support and landing.
+  G1 spends 5.44 ms forming the reduced system at 4,096 worlds. Exploit
+  foot-to-joint sparsity there. For H1 landing and ANYmal C, tune the
+  reduced contact iterations first.
+  Add controlled alternating support with a reproducible torque trace.
+  Track peak penetration, slip and load transfer over a full gait cycle.
 
 ## Limitations moved from the public docs (2026-12-08)
 

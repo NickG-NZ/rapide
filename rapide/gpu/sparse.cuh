@@ -44,30 +44,7 @@ __global__ void solve_sparse(int rows, JointSolverOptions options,
   }
   __syncwarp();
 
-  int rank = 0;
-  for (int k = 0; k < plan.wave_count; ++k) {
-    const auto wave = plan.waves[k];
-    bool keep = false;
-    if (lane < max_branches) {
-      const auto col = plan.columns[k * max_branches + lane];
-      if (col.end) {
-        const double pivot = factor[col.first];
-        keep = pivot > options.rank_threshold;
-        valid &= finite(pivot) && pivot >= -options.rank_threshold;
-        factor[col.first] = keep ? 1 / pivot : 0;
-      }
-    }
-    rank += __popc(__ballot_sync(0xffffffffu, keep));
-    __syncwarp();
-    // All targets in a wave are distinct. The pivot columns and their
-    // RHS entries stay read-only until the next wave.
-#pragma unroll 2
-    for (int i = wave.begin + lane; i < wave.end; i += 32) {
-      const auto u = plan.updates[i];
-      factor[u.target] -= (factor[u.left] * factor[u.inverse]) * factor[u.right];
-    }
-    __syncwarp();
-  }
+  const int rank = factor_sparse(plan, factor, options.rank_threshold, valid);
 
   // Back substitution reverses the wave order. Each eight-lane group
   // reduces a single column, striding over longer columns as needed.

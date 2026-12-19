@@ -1,3 +1,4 @@
+#include "examples/models/feet.hpp"
 #include "rapide/gpu/batch.hpp"
 #include "rapide/maximal/admm.hpp"
 #include "rapide/maximal/constraints.hpp"
@@ -443,7 +444,7 @@ TEST_CASE("GPU contact warm starts recheck contacts and honor rollback") {
     options.max_iterations = 1;
     options.tolerance = options.impulse_tolerance = 1e-8;
     REQUIRE_THROWS_AS(batch.step_with_contacts(.005, contacts.upload(), options,
-                                              Vec3{0, 0, -20}),
+                                               Vec3{0, 0, -20}),
                       std::runtime_error);
     REQUIRE(batch.contact_reports()[0].impulses[0] == cold.impulses[0]);
     batch.step_with_contacts(.005, contacts.upload(), options);
@@ -474,7 +475,157 @@ TEST_CASE("GPU contact warm starts recheck contacts and honor rollback") {
     const auto separated = batch.contact_reports()[0];
     valid(separated, options);
     REQUIRE(separated.impulses[0] == 0);
-    REQUIRE(std::abs(batch.states()[0].bodies[body].velocity.z() + .005 * 9.81) <
-            1e-8);
+    REQUIRE(std::abs(batch.states()[0].bodies[body].velocity.z() +
+                     .005 * 9.81) < 1e-8);
+  }
+}
+
+TEST_CASE(
+    "GPU joint elimination matches CPU for sticking, sliding and flight") {
+  ModelBuilder builder;
+  for (int i = 0; i < 7; ++i) {
+    const int a =
+        builder.add_body("a" + std::to_string(i), 2, Mat3::Identity());
+    const int b =
+        builder.add_body("b" + std::to_string(i), 1, Mat3::Identity());
+    builder.add_joint(JointType::Fixed, a, b);
+  }
+  const auto model = builder.build();
+  constexpr int worlds = 4;
+  Contacts contacts(worlds, 2);
+  auto states = std::vector<State>(worlds, model.initial_state);
+  std::vector<State> expected;
+  gpu::ContactSolverOptions options;
+  for (int w = 0; w < worlds; ++w) {
+    states[w].bodies[1].velocity = {w == 2 ? 2. : .01, 0, -.3};
+    std::vector<HardContact> cs;
+    for (int j = 0; j < std::min(w, 2); ++j) {
+      cs.push_back(
+          {0, 2, {.1, j ? .2 : -.2, 0}, Vec3::UnitZ(), 0, w == 3 ? 0. : .6});
+      contacts.set(w, j, cs.back());
+    }
+    contacts.counts[w] = cs.size();
+    expected.push_back(
+        reference(model, states[w], zero_forces(model), cs, .001, options));
+  }
+  const auto input = contacts.upload();
+  gpu::JointSolverOptions config;
+  config.profile = true;
+  gpu::BatchSimulator batch(model, worlds, 0, config);
+  for (bool reduce : {true, false}) {
+    options.eliminate_joints = reduce;
+    batch.set_states(states);
+    batch.step_with_contacts(.001, input, options);
+    const auto actual = batch.states();
+    const auto reports = batch.contact_reports();
+    for (int w = 0; w < worlds; ++w) {
+      REQUIRE(reports[w].eliminated_joints == reduce);
+      valid(reports[w], options);
+      compare(actual[w], expected[w]);
+    }
+    const double time = batch.time();
+    const auto timing = batch.timings();
+    auto reject = options;
+    reject.max_iterations = 1;
+    reject.tolerance = reject.impulse_tolerance = 1e-14;
+    REQUIRE_THROWS_AS(batch.step_with_contacts(.001, input, reject),
+                      std::runtime_error);
+    REQUIRE(batch.time() == time);
+    REQUIRE(batch.timings().matrix_ms == timing.matrix_ms);
+    REQUIRE(batch.contact_reports()[1].iterations == reports[1].iterations);
+    compare(batch.states()[1], actual[1]);
+  }
+}
+
+TEST_CASE("GPU joint elimination declines a rank-deficient joint block") {
+  ModelBuilder builder;
+  for (int i = 0; i < 6; ++i) {
+    const auto b = builder.add_body(std::to_string(i), 1, Mat3::Identity());
+    builder.add_joint(JointType::Fixed, 0, b);
+  }
+  builder.add_joint(JointType::Fixed, 0, 1);
+  gpu::BatchSimulator batch(builder.build(), 1);
+  Contacts contacts(1, 1);
+  batch.step_with_contacts(.001, contacts.upload());
+  const auto report = batch.contact_reports()[0];
+  REQUIRE_FALSE(report.eliminated_joints);
+  valid(report, {});
+}
+
+TEST_CASE("GPU joint elimination supports all eight G1 foot contacts") {
+  const auto model = examples::robot_model("g1");
+  const auto feet = examples::robot_feet("g1");
+  const auto state = examples::foot_start(model, feet, false, 0);
+  gpu::BatchSimulator batch(model, 2);
+  batch.set_states(std::array{state, state});
+  Contacts contacts(2, 8);
+  for (const auto &s : feet.spheres) {
+    Vec3 p = world_point(model, state, s.body, s.center);
+    p.z() -= s.radius;
+    contacts.set(0, contacts.counts[0]++,
+                 {0, s.body, p, Vec3::UnitZ(), p.z(), .6});
+  }
+  gpu::ContactSolverOptions options;
+  options.penalty = .03;
+  batch.step_with_contacts(.001, contacts.upload(), options);
+  const auto reports = batch.contact_reports();
+  const auto states = batch.states();
+  REQUIRE(reports[0].rows == 139);
+  REQUIRE(reports[1].rows == 115);
+  for (int w = 0; w < 2; ++w) {
+    const auto &r = reports[w];
+    valid(r, options);
+    REQUIRE(r.eliminated_joints);
+    Vec3 impulse = Vec3::Zero();
+    for (int j = 115; j < r.rows; j += 3) {
+      REQUIRE(r.impulses[j] >= 0);
+      REQUIRE(std::hypot(r.impulses[j + 1], r.impulses[j + 2]) <=
+              .6 * r.impulses[j] + 1e-12);
+      impulse += Vec3{r.impulses[j + 1], r.impulses[j + 2], r.impulses[j]};
+    }
+    if (w == 0) {
+      REQUIRE(impulse.z() > .3);
+    }
+    Vec3 change = Vec3::Zero();
+    for (int i = 1; i < model.bodies.size(); ++i) {
+      change += model.bodies[i].mass *
+                (states[w].bodies[i].velocity + Vec3{0, 0, .00981});
+    }
+    REQUIRE((change - impulse).norm() < 1e-10);
+    const auto c = maximal::assemble_constraints(model, state);
+    REQUIRE((c.jacobian * maximal::velocities(model, states[w]))
+                .lpNorm<Eigen::Infinity>() < 1e-8);
+  }
+  auto too_many = contacts.upload();
+  too_many.capacity = 16;
+  REQUIRE_THROWS_AS(batch.step_with_contacts(.001, too_many),
+                    std::invalid_argument);
+}
+
+TEST_CASE("GPU joint elimination routes contact counts per world") {
+  ModelBuilder builder;
+  for (int i = 0; i < 6; ++i) {
+    const auto b = builder.add_body(std::to_string(i), 1, Mat3::Identity());
+    builder.add_joint(JointType::Fixed, 0, b);
+  }
+  const auto body = builder.add_body("free", 1, Mat3::Identity());
+  gpu::BatchSimulator batch(builder.build(), 2);
+  Contacts contacts(2, 11);
+  for (int step = 0; step < 2; ++step) {
+    for (int w = 0; w < 2; ++w) {
+      contacts.counts[w] = 10 + (step + w) % 2;
+      for (int j = 0; j < contacts.counts[w]; ++j) {
+        contacts.set(w, j, {0, body, Vec3::Zero(), Vec3::UnitZ(), 0, .6});
+      }
+    }
+    batch.step_with_contacts(.001, contacts.upload());
+    const auto reports = batch.contact_reports();
+    const auto states = batch.states();
+    for (int w = 0; w < 2; ++w) {
+      valid(reports[w], {});
+      REQUIRE(reports[w].eliminated_joints == (contacts.counts[w] == 10));
+      REQUIRE(states[w].bodies[body].velocity.norm() < 1e-8);
+      REQUIRE(states[w].bodies[1].velocity.norm() < 1e-8);
+    }
   }
 }

@@ -324,18 +324,28 @@ combines them with warp shuffles and votes, without cross-warp synchronization.
 
 ### Contact solve
 
-`step_with_contacts` assembles joint rows and contact rows (normal rows only
-when every contact in the world is frictionless, otherwise a normal and two
-tangents per contact) into a dense Delassus matrix per world and solves them
-together with scaled ADMM, using one CUDA block per world. Joint multipliers are
-free; contact impulses are projected onto the Coulomb cone, or onto its convex
-relaxation when `ContactFrictionModel::ConvexCone` is selected. The quadratic step factors
-the ADMM-shifted matrix with a cooperative Cholesky, which is positive definite
-even with redundant constraints. Joint rows use the same Baumgarte bias as the
-joint-only step; contacts use the dead-zone normal bias described under
-[Optional Baumgarte stabilization](#optional-baumgarte-stabilization). Contact
-geometry comes from caller-supplied device buffers, so any GPU collision pipeline
-can feed it.
+`step_with_contacts` assembles the joint and contact rows of the scaled
+Delassus matrix. A frictionless world uses one normal row per contact.
+If any point has friction, all points use one normal and two tangents.
+The same joint stabilization and [normal bias](#optional-baumgarte-stabilization)
+apply whether the solver eliminates the joints or retains the full system.
+
+Write the joint block as `A`, the coupling as `B`, the contact block as
+`C` and the right-hand sides as `b` and `c`. Sparse elimination factors
+`A` once and solves for `y = A⁻¹ b` and `X = A⁻¹ B`. The contact solver
+then works with `C − Bᵀ X` and `c − Bᵀ y`. For contact impulse `p`,
+the joint impulse is `y − X p` in the scaled system. The solver checks the
+original physical equations, including the friction law, after recovery.
+No compliance is added to the joints.
+
+The reduced path uses one warp per independent branch in a wave and
+one lane per contact column. A deficient pivot, excess shared-memory
+requirement or more than 32 active contact rows selects full-system ADMM.
+The full solve leaves joint multipliers free. Both paths project contact
+impulses onto friction cones and apply the Coulomb correction unless
+`ContactFrictionModel::ConvexCone` is selected. Problems of up to 32 rows
+use warp LDLᵀ for the shifted system. Larger systems use cooperative
+Cholesky. The caller supplies contact geometry in device buffers.
 
 ## Deformable shells
 

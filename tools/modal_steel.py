@@ -27,12 +27,17 @@ image = (
     root / "examples/newton_contacts/steel_benchmark.py", "/benchmark/newton_contacts/steel_benchmark.py"
 ).add_local_file(
     root / "examples/newton_contacts/steel_robots.py", "/benchmark/newton_contacts/steel_robots.py"
+).add_local_file(
+    root / "examples/newton_contacts/steel_feet.py", "/benchmark/newton_contacts/steel_feet.py"
 ).add_local_dir(root / "examples/models/robots", "/benchmark/models/robots")
 
 
 @app.function(image=image, gpu="L4", cpu=2, memory=8192, timeout=900)
-def benchmark(robots: bool = False, large: bool = False):
+def benchmark(robots: bool = False, large: bool = False, feet: bool = False):
     gpu = subprocess.check_output(["nvidia-smi"], text=True)
+    if feet:
+        subprocess.run([".venv/bin/python", "newton_contacts/steel_feet.py"], check=True)
+        return {"gpu.txt": gpu, "feet.csv": Path("feet.csv").read_text(), "newton.txt": revision + "\n"}
     script = "steel_robots.py" if robots else "steel_benchmark.py"
     command = [".venv/bin/python", f"newton_contacts/{script}"]
     if large:
@@ -53,10 +58,12 @@ def benchmark(robots: bool = False, large: bool = False):
 
 
 @app.local_entrypoint()
-def main(output_dir: str = "build/modal-steel-040", robots: bool = False, large: bool = False):
+def main(output_dir: str = "build/modal-steel-040", robots: bool = False, large: bool = False, feet: bool = False):
     # The CPU-side model builder materializes 1.57M links for the largest G1 batch.
     target = benchmark.with_options(memory=24576) if large and robots else benchmark
-    artifacts = target.remote(robots, large)
+    if feet and (robots or large):
+        raise ValueError("--feet is a separate benchmark")
+    artifacts = target.remote(robots, large, feet)
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
     for name, content in artifacts.items():

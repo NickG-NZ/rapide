@@ -353,6 +353,12 @@ struct BatchSimulator::Impl {
       allocate(next.ids, entries);
       allocate(next.rows, entries);
       allocate(next.matrix, matrix_entries);
+      if (ws.sparse.wave_count) {
+        // Missing joint pairs are permanent zeros for this model. Each step
+        // rewrites every contact pair and all packed joint coefficients.
+        check(cudaMemsetAsync(next.matrix, 0, matrix_entries * sizeof(double),
+                              stream), "Clear contact matrix structural zeros");
+      }
       allocate(next.factor, matrix_entries);
       allocate(next.rhs, entries);
       allocate(next.scale, entries);
@@ -578,11 +584,11 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
         "Clear contact failure flag");
   p.contact_ws.previous =
       options.warm_start ? p.committed_contact_reports : nullptr;
-  detail::launch_contact_step(
+  check(detail::launch_contact_step(
       p.properties, static_cast<int>(p.model.bodies.size()), p.joints, p.rows,
       p.current, p.forces, p.candidate, p.worlds, detail::pack_vector(gravity),
-      dt, contacts, options, p.contact_ws, p.rows ? p.ws.reports : nullptr,
-      &p.failure->solve, p.stream);
+      dt, contacts, options, p.contact_ws, p.ws, &p.failure->solve, p.stream,
+      p.options.profile ? p.events : nullptr), "Record contact step events");
   check(cudaGetLastError(), "Launch GPU contact ADMM");
   int failed = 0;
   check(cudaMemcpyAsync(&failed, &p.failure->solve, sizeof(int),
@@ -611,13 +617,23 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
     }
     throw std::runtime_error(message.str());
   }
+  StepTimings timings;
+  if (p.options.profile) {
+    float *stages[] = {&timings.rows_ms, &timings.matrix_ms,
+                       &timings.decomposition_ms, &timings.reconstruction_ms,
+                       &timings.integration_ms};
+    for (int i = 0; i < 5; ++i) {
+      check(cudaEventElapsedTime(stages[i], p.events[i], p.events[i + 1]),
+            "Read contact step timing");
+    }
+  }
   std::swap(p.current, p.candidate);
   std::swap(p.committed_contact_reports, p.contact_ws.reports);
   if (p.rows) {
     std::swap(p.committed_reports, p.ws.reports);
   }
   p.time += dt;
-  p.timings = {};
+  p.timings = timings;
 }
 
 void BatchSimulator::set_forces(std::span<const Forces> forces) {

@@ -12,7 +12,7 @@ from newton.solvers import SolverSteel
 from steel_benchmark import trials
 
 
-def build(path, worlds):
+def build(path, worlds, *, feet=None):
     scene = newton.ModelBuilder()
     links, tree, speeds = [], [], []
     for index, line in enumerate(path.read_text().splitlines(), 1):
@@ -37,11 +37,24 @@ def build(path, worlds):
                 child_xform=wp.transform(wp.vec3(), wp.quat(*v[17:21])),
             ))
     scene.add_articulation(tree)
+    if feet is not None:
+        cfg = scene.ShapeConfig(density=0, gap=.0005, mu=.6, mu_rolling=0, mu_torsional=0)
+        scene.add_ground_plane(cfg=cfg)
+        shapes = []
+        for body, x, y, z, radius in feet:
+            shape = scene.add_shape_sphere(
+                links[int(body) - 1], xform=wp.transform(wp.vec3(x, y, z), wp.quat_identity()),
+                radius=float(radius), cfg=cfg,
+            )
+            for other in shapes:
+                scene.add_shape_collision_filter_pair(shape, other)
+            shapes.append(shape)
     builder = newton.ModelBuilder()
     builder.replicate(scene, worlds)
-    for w in range(worlds):
-        for offset, index in speeds:
-            builder.joint_qd[w * len(scene.joint_qd) + offset] = 0.12 * ((index * 3 + w % 8) % 9 - 4)
+    if feet is None:
+        for w in range(worlds):
+            for offset, index in speeds:
+                builder.joint_qd[w * len(scene.joint_qd) + offset] = 0.12 * ((index * 3 + w % 8) % 9 - 4)
     return builder.finalize(), links
 
 
