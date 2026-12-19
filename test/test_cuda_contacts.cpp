@@ -932,18 +932,78 @@ TEST_CASE("GPU joint elimination rechecks unloaded points in a warm start") {
   }
 }
 
+TEST_CASE("GPU joint elimination predicts load transfer between two points") {
+  ModelBuilder builder;
+  BodyId link{};
+  for (int i = 0; i < 7; ++i) {
+    const auto a =
+        builder.add_body("a" + std::to_string(i), 2, Mat3::Identity());
+    link = builder.add_body("b" + std::to_string(i), 1, Mat3::Identity());
+    builder.add_joint(JointType::Revolute, a, link);
+  }
+  const auto model = builder.build();
+  auto state = model.initial_state;
+  gpu::BatchSimulator batch(model, 1);
+  gpu::ContactSolverOptions options;
+  options.warm_start = true;
+  options.penalty = .03;
+  Contacts contacts(1, 2);
+  const std::vector<HardContact> points{
+      {0, link, {-.5, 0., 0.}, Vec3::UnitZ(), 0., .6},
+      {0, link, {.5, 0., 0.}, Vec3::UnitZ(), 0., .6}};
+  for (int i = 0; i < 2; ++i) {
+    contacts.set(0, i, points[i]);
+  }
+  contacts.counts[0] = 2;
+  // A 13 Nm pitch torque leaves the first point supporting 1.715 N.
+  // It cannot carry half the 6 N tangential load, but the other point
+  // can carry all of it. At 20 Nm the first point lifts off entirely.
+  for (double torque : {0., 13., 20., 0.}) {
+    CAPTURE(torque);
+    auto forces = zero_forces(model);
+    forces[link].torque.y() = torque;
+    forces[link].force.x() = 6.;
+    batch.set_forces(std::vector<Forces>{forces});
+    const auto expected =
+        reference(model, state, forces, points, .001, options);
+    batch.step_with_contacts(.001, contacts.upload(), options);
+    const auto report = batch.contact_reports()[0];
+    REQUIRE(report.eliminated_joints);
+    valid(report, options);
+    state = batch.states()[0];
+    compare(state, expected);
+    const int first = report.rows - 6;
+    REQUIRE((report.impulses[first] > options.impulse_tolerance) ==
+            (torque < 20.));
+    if (torque > 0.) {
+      REQUIRE(report.iterations == 1);
+    }
+  }
+}
+
 TEST_CASE(
     "GPU ADMM sustains oblique H1 landings with redundant foot contacts") {
   // The toe and heel impulses can keep redistributing after the consensus
   // error has become small. This used to exhaust 2,000 iterations near 134 ms.
-  constexpr int worlds = 8;
+  constexpr int worlds = 10;
   const auto model = examples::robot_model("h1");
   const auto feet = examples::robot_feet("h1");
   gpu::BatchSimulator batch(model, worlds);
   Contacts contacts(worlds, feet.spheres.size());
   std::vector<State> states;
-  for (int w = 0; w < worlds; ++w) {
+  for (int w = 0; w < worlds - 2; ++w) {
     states.push_back(examples::foot_start(model, feet, true, w));
+  }
+  // At 4.525 mm the first impact leaves one foot sticking while the other
+  // slides. The normal loads used to stall on step 14 at the iteration cap.
+  states.push_back(examples::foot_start(model, feet, true, 7));
+  for (std::size_t i = 1; i < states.back().bodies.size(); ++i) {
+    states.back().bodies[i].pose.position.z() += .000125;
+  }
+  // A shallower grazing impact also needs extrapolation across cycles.
+  states.push_back(examples::foot_start(model, feet, true, 0));
+  for (std::size_t i = 1; i < states.back().bodies.size(); ++i) {
+    states.back().bodies[i].pose.position.z() += .0002 * 90 / 512;
   }
   batch.set_states(states);
   gpu::ContactSolverOptions options;

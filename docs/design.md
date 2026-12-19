@@ -380,10 +380,24 @@ With `ContactSolverOptions::warm_start`, the warp can use the previous
 impulses when the row layout matches. After joint elimination, frictional
 contacts that carried load on the last step also provide a sticking
 hypothesis. The solver estimates their impulses using the current reduced
-matrix, checks the guess against every current contact and starts ADMM
-on the full contact set. A point can lift off or regain load even if the
-number and order of contact slots stay fixed. All convergence tests use
-the original physical tolerances.
+matrix. A negative normal impulse suggests lift-off, so the predictor
+can remove that point and recompute the load distribution. If the
+predicted tangential force exceeds the friction limit, the predictor
+can keep the normal reaction and let other points carry the tangential
+load. The solver checks the guess against every current contact and
+starts ADMM on the full contact set. A point can lift off or regain
+load even if the number and order of contact slots stay fixed. All
+convergence tests use the original physical tolerances.
+
+In a grazing impact, tangential speed can dominate the closing speed
+at every point. If a reduced Coulomb solve stalls in this regime, the
+warp alternates the penalty to allow load transfer and then restore
+agreement between the linear solve and the projected impulses. It can
+extrapolate the change over complete cycles and project the new guess
+back onto the cones. With warm starts, the same strategy is available
+when two successive contact solves take at least 200 iterations each.
+An extrapolation supplies an initial guess for further ADMM iterations.
+Only the full convergence checks can accept the timestep.
 
 ## Deformable shells
 

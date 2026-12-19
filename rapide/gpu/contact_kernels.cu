@@ -439,6 +439,86 @@ __device__ PhysicalErrors physical_errors(int nb, int n, bool cones, double mu,
 
 #include "rapide/gpu/contact_schur.cuh"
 
+// Predict the impulse on a subset of a reduced friction system. A small
+// shift stabilizes redundant rows without masking weak load transfers.
+// It affects only this guess. ADMM keeps its own proximal shift.
+__device__ double predict_sticking(const double *h, double *l, int n,
+                                   int stride, int pitch, double rhs,
+                                   bool normal, double mu, bool loaded,
+                                   double fallback) {
+  constexpr double shift = 1e-9;
+  unsigned active = __ballot_sync(full_warp, loaded);
+  // Allow two changes of support before falling back to the last impulse.
+  for (int attempt = 0; attempt < 3 && active; ++attempt) {
+    if (!factor_system<warp_rows>(h, l, n, stride, pitch, shift, active)) {
+      break;
+    }
+    // For y = (H + shift I)^-1 rhs the active residual is shift * y.
+    double y = warp_solve(rhs, l, n, pitch);
+    y += warp_solve(shift * y, l, n, pitch);
+    if (!__all_sync(full_warp, finite(y))) {
+      break;
+    }
+    const double t1 = __shfl_down_sync(full_warp, y, 1);
+    const double t2 = __shfl_down_sync(full_warp, y, 2);
+    const unsigned open = __ballot_sync(full_warp, normal && y < 0.);
+    const unsigned outside =
+        __ballot_sync(full_warp, normal && hypot(t1, t2) > mu * y);
+    if (!(open | outside)) {
+      return y;
+    }
+    // Each normal is followed by its two tangents. Drop a point that
+    // would need tension first. Otherwise keep the normal load and let
+    // the other points carry the excess tangential load. All rows are
+    // checked against the full problem after prediction.
+    const unsigned points = open ? open : outside;
+    active &= ~(open | (points << 1) | (points << 2));
+    // Finish every lane's backward reads before overwriting the factor.
+    __syncwarp();
+  }
+  return fallback;
+}
+
+// Compare impulses and unscaled duals at the same point in successive
+// penalty cycles. Each lane owns one component of the reduced system.
+struct ContactHistory {
+  double impulse = 0., multiplier = 0., dz = 0., dy = 0.;
+
+  __device__ void update(int elapsed, double *z, double *dual, double rho,
+                         bool normal, double mu) {
+    const int lane = threadIdx.x;
+    const double y = rho * dual[lane];
+    const double step_z = z[lane] - impulse, step_y = y - multiplier;
+    impulse = z[lane];
+    multiplier = y;
+    // Every third sample, minimize the norm of the predicted change
+    // along the secant through the previous two changes. Bound the
+    // extrapolation and project the resulting guess back onto the cones.
+    if (elapsed % 150 == 100) {
+      const double a = step_z - dz, b = step_y - dy;
+      const double num = warp_sum(step_z * a + step_y * b);
+      const double den = warp_sum(a * a + b * b);
+      const double alpha = den > 0. ? fmin(25., fmax(0., -num / den)) : 0.;
+      const double next_z = z[lane] + alpha * step_z;
+      const double next_u = (y + alpha * step_y) / rho;
+      if (__all_sync(full_warp, finite(next_z) && finite(next_u))) {
+        z[lane] = next_z;
+        dual[lane] = next_u;
+        __syncwarp();
+        if (normal) {
+          const auto p = cone({z[lane], z[lane + 1], z[lane + 2]}, mu);
+          z[lane] = p.x;
+          z[lane + 1] = p.y;
+          z[lane + 2] = p.z;
+        }
+        __syncwarp();
+      }
+    }
+    dz = step_z;
+    dy = step_y;
+  }
+};
+
 // Route by active rows on the device. A world reserving 96 rows may only
 // need a handful this step. Each specialization owns disjoint worlds.
 template <int width>
@@ -488,20 +568,8 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
         // current Schur complement, including both tangents of each point.
         const bool loaded =
             lane < n && last.impulses[offset + 3 * (lane / 3)] > 0.;
-        const unsigned active = __ballot_sync(full_warp, loaded);
-        if (active &&
-            factor_system<width>(h, l, n, ws.stride, pitch, proximal, active)) {
-          // One refinement against the unshifted system reuses the factor:
-          // for y = (H + pI)^-1 rhs the active residual is p y.
-          double y = warp_solve(rhs, l, n, pitch);
-          y += warp_solve(proximal * y, l, n, pitch);
-          const double t1 = __shfl_down_sync(full_warp, y, 1);
-          const double t2 = __shfl_down_sync(full_warp, y, 2);
-          const bool inside = !normal || (y >= 0 && hypot(t1, t2) <= mu * y);
-          if (__all_sync(full_warp, finite(y) && inside)) {
-            guess = y;
-          }
-        }
+        guess = predict_sticking(h, l, n, ws.stride, pitch, rhs, normal, mu,
+                                  loaded, guess);
       }
       // Compute the scaled dual from the current stationarity equation.
       // Reordering or changing contacts can make an old impulse useless.
@@ -564,6 +632,8 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
   if (lane == 0) {
     report.status = 3;
   }
+  ContactHistory history;
+  bool grazing = false;
   bool need_factor = true;
   for (int iteration = 1; iteration <= options.max_iterations; ++iteration) {
     // With the stationarity dual above, x = z already solves the first
@@ -697,7 +767,38 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
       const double rp = maximum<width>(fabs(diff), scratch),
                    rd = maximum<width>(fabs(delta), scratch);
       const double old = rho;
-      if (rp > 10 * rd) {
+      // Slow load transfer among sliding and sticking points can stall
+      // even with balanced residuals. Alternate 25 steps of redistribution
+      // with 25 steps restoring consensus. No acceptance tests change.
+      constexpr int restart = 200;
+      if (small && offset && cones && iteration == restart &&
+          options.friction_model == ContactFrictionModel::Coulomb) {
+        // Test for a grazing impact on every point. Each triplet shares
+        // one row scale. The following step can still be transferring
+        // load even though its closing velocity is now much larger.
+        const double t1 = __shfl_down_sync(full_warp, rhs, 1);
+        const double t2 = __shfl_down_sync(full_warp, rhs, 2);
+        const bool shallow = __all_sync(
+            full_warp, !normal || (rhs > 0. && mu * hypot(t1, t2) > 10 * rhs));
+        grazing =
+            shallow || (ws.previous && ws.previous[world].eliminated_joints &&
+                        ws.previous[world].iterations >= restart);
+      }
+      if (grazing) {
+        if ((iteration - restart) % 50 == 0) {
+          history.update(iteration - restart, z, dual, rho, normal, mu);
+          rho = 1e-4;
+        } else {
+          rho = .1;
+        }
+      } else if (offset && cones && iteration >= 1200 && iteration % 100 == 0) {
+        // Other persistent mixed contacts can need a brief reduction
+        // before they settle. Rebalance normally between these intervals.
+        rho = 1e-5;
+      } else if (offset && cones && iteration >= 1200 &&
+                 iteration % 100 == 25) {
+        rho = .2;
+      } else if (rp > 10 * rd) {
         // Always restore consensus first, including during sliding.
         rho = fmin(2 * rho, 1e8);
       } else if (offset && cones && iteration >= 200 &&

@@ -1,5 +1,241 @@
 # Maximal-coordinate GPU performance
 
+## H1 contact load transfer on 2026-12-18
+
+**H1 landing gained 63.1–69.8% over 200 steps at 4,096 worlds.**
+The first L4 went from 485,194 to 791,571 world-steps/s. Mean
+ADMM iterations fell from 28.96 to 2.38 and the peak from 553 to 159.
+On the standard 50-step landing the gain was 2.3–2.7%. The expensive
+load transfers occur after that shorter benchmark ends.
+
+An additional [4,096-height sweep](validation/load-transfer-l4/wide.csv)
+completed all 200 steps at 617,469 world-steps/s. The peak rose to
+1,689 iterations. Rare grazing impacts remain more expensive than the
+standard landing with eight distinct heights.
+
+### Paired L4 runs at 4,096 worlds
+
+The [benchmark](../examples/gpu_foot_benchmark.cpp) measures passive
+support and oblique landing with foot contact detection, solving,
+integration and synchronization. Each trial resets the initial states.
+The throughput column gives the median of three timed trials in millions
+of world-steps/s after ten warmup steps. ADMM time is in ms per batch
+from a separate replay, including predictor work. The mean and peak
+iteration counts cover ADMM itself. All runs use maximal coordinates,
+rigid joints, FP64, 1 ms steps, warm starts, an initial penalty of 0.03,
+1e-8 tolerances and a cap of 2,000 iterations. Joint stabilization is
+0.01 at 50 steps and 0.2 at 200 steps.
+
+On the [first L4](validation/load-transfer-l4/gpu.txt), the 200-step
+[new build](validation/load-transfer-l4/extended.csv) ran before the
+[baseline at 46cdfff](validation/load-transfer-l4/baseline-extended.csv).
+The 50-step [baseline](validation/load-transfer-l4/baseline.csv) ran
+before the [new build](validation/load-transfer-l4/final.csv). A
+[second L4](validation/load-transfer-l4/reverse-gpu.txt) reversed the
+order for both pairs, running the 50-step [new](validation/load-transfer-l4/reverse-final.csv)
+and [baseline](validation/load-transfer-l4/reverse-baseline.csv)
+executables, then the 200-step [baseline](validation/load-transfer-l4/reverse-baseline-extended.csv)
+and [new](validation/load-transfer-l4/reverse-extended.csv) executables.
+The repeat column shows the second allocation's throughput change.
+All other columns refer to the first allocation.
+
+| Workload | Steps | Throughput | Gain | Repeat | ADMM ms | Mean iterations | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 50 | 0.755 → 0.757 | +0.3% | +0.7% | 0.64 → 0.66 | 1.20 → 1.20 | 11 → 11 |
+| G1 landing | 50 | 0.782 → 0.786 | +0.6% | +0.4% | 0.78 → 0.79 | 2.87 → 2.86 | 84 → 84 |
+| ANYmal C support | 50 | 1.299 → 1.301 | +0.1% | +0.7% | 0.44 → 0.44 | 1.26 → 1.26 | 14 → 14 |
+| ANYmal C landing | 50 | 1.362 → 1.366 | +0.3% | +0.2% | 0.52 → 0.52 | 2.61 → 2.59 | 66 → 66 |
+| H1 support | 50 | 0.768 → 0.820 | +6.8% | +7.0% | 1.21 → 0.87 | 4.56 → 3.58 | 130 → 130 |
+| H1 landing | 50 | 0.789 → 0.808 | +2.3% | +2.7% | 1.41 → 1.27 | 6.72 → 6.21 | 159 → 159 |
+| G1 support | 200 | 0.725 → 0.749 | +3.3% | -0.3% | 0.62 → 0.63 | 1.05 → 1.05 | 11 → 11 |
+| G1 landing | 200 | 0.731 → 0.738 | +1.0% | +0.1% | 0.65 → 0.67 | 1.47 → 1.46 | 84 → 84 |
+| ANYmal C support | 200 | 1.262 → 1.279 | +1.3% | +1.4% | 0.42 → 0.42 | 1.06 → 1.06 | 14 → 14 |
+| ANYmal C landing | 200 | 1.070 → 1.068 | -0.2% | +0.7% | 1.11 → 1.13 | 9.05 → 9.05 | 122 → 122 |
+| H1 support | 200 | 0.764 → 0.786 | +2.9% | +5.9% | 1.03 → 0.87 | 2.64 → 1.96 | 130 → 130 |
+| H1 landing | 200 | 0.485 → 0.792 | +63.1% | +69.8% | 4.43 → 0.87 | 28.96 → 2.38 | 553 → 159 |
+
+On the first L4, H1 landing took 5.17 ms per batch over 200 steps,
+down from 8.44 ms. ADMM fell from 4.43 to 0.87 ms. Joint elimination
+is now the largest stage at 1.65 ms, followed by assembly at 1.15 ms.
+With 4,096 distinct heights, ADMM is still the largest stage at 2.82 ms
+per batch, ahead of joint elimination at 1.63 ms.
+
+G1 and ANYmal C show little change. The new penalty schedule starts
+at iteration 200. The updated solver peaked at 159 in the eight-height
+H1 landing, so the speedup in that workload comes from warm starts.
+
+Across all 12 model, duration and workload combinations, the largest
+changes in final mean root x and z were below 2.8e-10 m. Mean total
+normal impulse changed by at most 1.71e-8 N·s. The final number of
+contacts matched. The peak recorded residual was below 1e-8 and the
+largest sampled joint gap was 37.28 µm. The benchmark samples final
+joint closure in the first eight worlds. Other diagnostics cover all
+worlds in the replay.
+
+### Why H1 was slow
+
+The [original trace](validation/load-transfer-l4/slow-steps.csv) used
+the eight distinct initial landing heights on a [separate L4](validation/load-transfer-l4/trace-gpu.txt).
+It includes solves above 100 iterations and the step before the worst
+case. Bit i indicates a positive normal impulse at sole point i or, for
+the violation column, a prediction outside its cone. The residual is the
+largest absolute predicted velocity error on previously loaded rows.
+
+- At step 133 in world 0, the predictor put weight on all eight points.
+  Three points unloaded by convergence. ADMM took 553 iterations even
+  though the initial guess passed the projection screen.
+- At step 183, a tiny positive impulse kept a point in the prediction.
+  The next sticking solve required tension at that point. The old solver
+  rejected the guess and took 508 iterations.
+- A light point can also support a positive normal load while its
+  predicted tangential impulse exceeds the Coulomb limit. Other loaded
+  points can sometimes provide enough traction.
+
+The [predictor](gpu-admm.md) now uses a 1e-9 diagonal shift and can
+revise its rows twice. It removes points that require tension first.
+Otherwise it removes the two tangents of each point that exceeds the
+friction limit and keeps its normal. A warp barrier separates the last
+reads of one factor from writes of the next. The full projection screen
+and ADMM still include every point. The physical solver keeps its 1e-6
+proximal shift for friction and all five acceptance tests.
+
+In the [eight-height replay](validation/load-transfer-l4/iterations.csv),
+all 800 solves over steps 101–200 finished in one ADMM iteration. The
+[window counts](validation/load-transfer-l4/windows.csv) show 141 solves
+above 100 iterations before and eight after. The new peak occurs at
+step 12 during impact. The load mask changes when a different set of
+contact slots has positive normal impulses on consecutive steps with
+the same nonzero point count. The impulses at redundant contacts need not be
+unique, and the timings of load changes differ between builds.
+
+### Height, speed and direction checks
+
+A [separate test](validation/load-transfer-l4/stress.csv) varied the
+H1 landing conditions over 200 steps. The [old](validation/load-transfer-l4/stress-base-gpu.txt)
+and [new](validation/load-transfer-l4/stress-final-gpu.txt) runs logged
+closure for every world. The standard eight heights start at 3 mm and
+increase by 0.2 mm. The height sweep subdivides each interval into
+eight increments of 0.025 mm. The other two sweeps use the standard
+heights with eight directions or horizontal speeds. The vertical speed
+is −0.25 m/s. Stabilization is 0.2 throughout this table.
+
+| Sweep | Worlds | Mean iterations | Peak |
+| --- | ---: | ---: | ---: |
+| Heights | 64 | failed → 2.80 | 2,000 cap → 934 |
+| Heading −0.4 to 0.3 radians in 0.1 increments at 0.12 m/s | 64 | 21.24 → 5.82 | 1,938 → 1,720 |
+| Speed 0.06 to 0.20 m/s in 0.02 increments | 64 | 48.14 → 3.95 | 1,327 → 581 |
+
+The [baseline failures](validation/load-transfer-l4/stress-failures.txt)
+all occurred on step 14 (zero-based index 13) at 4.525 mm, world 47.
+The [captured system](validation/load-transfer-l4/impact-system.csv)
+on a [diagnostic L4](validation/load-transfer-l4/impact-gpu.txt) has 24
+scaled rows, zero initial impulses and duals, friction 0.6 and initial
+penalty 0.03. On this impact one foot sticks while the other slides.
+A local FP64 replay using the recorded matrix and an increased diagnostic
+budget needed 21,057 iterations. At 2,000 it reproduced the GPU friction
+error of 2.69e-6. The runtime cap remains 2,000.
+
+The new solver completed all four height sweeps at stabilization
+0.01, 0.2, 0.5 and 1.0. The maximum final joint gaps were 306.3,
+35.0, 14.2 and 7.1 µm. As in earlier probes, 0.01 exceeds the
+0.1 mm position threshold at 200 steps despite converging on impulses.
+The diagnostic sweeps recorded joint drift separately. The timed
+benchmarks still enforce the position threshold.
+
+### Distinct-height stress test
+
+In [this L4 run](validation/load-transfer-l4/wide-gpu.txt), each world
+starts at a different height. Start with the standard height of world
+`w % 8` and add `0.2 * floor(w / 8) / 512` mm. This gives 4,096 evenly
+spaced heights starting at 3 mm, in a different order from a sorted grid.
+The benchmark uses the same protocol as the 200-step landing and checks
+final joint closure for every world. The [three timed trials](validation/load-transfer-l4/wide.csv)
+ran at 617,220–618,814 world-steps/s. The diagnostic replay averaged
+2.83 iterations with a maximum residual of 9.999655e-09 and a maximum
+final joint gap of 35.05 µm.
+
+The [first version](validation/load-transfer-l4/distinct-gpu.txt) with
+only the late penalty rule [failed](validation/load-transfer-l4/distinct-failure.txt)
+on step 10. A [short replay](validation/load-transfer-l4/dense-impact-gpu.txt)
+counted [seven capped worlds](validation/load-transfer-l4/dense-impact.csv)
+on that step with the predictor alone. The late penalty change reduced
+that to two, worlds 720 and 728, at 3.03515625 and 3.035546875 mm.
+The first failed step ends the run, so these counts cover only that step.
+
+### Predictor and impact trials
+
+The [predictor trials](validation/load-transfer-l4/probes.csv) used
+eight-world probes. On the [first L4](validation/load-transfer-l4/h1shift-gpu.txt),
+`partial` reduced the shift only when some points carried no load.
+`cut` ignored normal impulses below a fraction of the previous peak.
+`drop-negative` allowed one revision to remove points needing tension.
+At 1e-9 and without the partial restriction, this alone raised mean
+H1 landing iterations to 39.53. On the [second L4](validation/load-transfer-l4/h1pivot-gpu.txt)
+`revise` also removed tangents when appropriate. `single` allowed four
+revisions with one negative point removed at a time. At 1e-9 these gave
+the same mean and peak. The simpler two-revision version was kept.
+The exploratory predictor initially lacked a warp barrier before
+refactorization. Racecheck caught conflicting accesses. The fixed
+implementation reproduced the selected iteration results.
+
+The [impact trials](validation/load-transfer-l4/impact-trials.csv) record
+both successful and rejected settings. Failed step indices start at one.
+The [initial and late penalty probes](validation/load-transfer-l4/h1impact-gpu.txt)
+tried changing the start on unloaded points (modes 1–3), tracing the
+baseline (4), fixing a late penalty (5) and applying a floor or ceiling
+(6–7). [Momentum](validation/load-transfer-l4/h1momentum-gpu.txt)
+extrapolated all variables (1), the two primal variables (2), the
+projected impulse alone (5) or the scaled dual alone (7).
+[Short secants](validation/load-transfer-l4/h1secant-gpu.txt) estimated
+a bounded extrapolation from successive iteration changes every 2–6
+iterations. Modes above 8 used only impulse changes, with 8 subtracted
+to get the spacing. None completed the height sweep.
+
+[Alternating penalties](validation/load-transfer-l4/h1cycle-gpu.txt)
+held 1e-5 for 25 iterations every 100, then restored the trial penalty
+and resumed balancing. Mode gives the starting iteration. Starting at
+1,200 worked on the smaller sweeps but still failed on the denser grid.
+The [16-step impact comparison](validation/load-transfer-l4/cycle-trials.csv)
+on [another L4](validation/load-transfer-l4/coarse-gpu.txt) alternated
+1e-4 and 0.1 for 25 iterations each and sampled every 50 iterations.
+A zero limit disables extrapolation. A limit of 25 starting at iteration
+200 finished the dense grid. Applying that rule to all slow solves
+failed on a sideways landing. The [final rule](gpu-admm.md) targets
+grazing impacts and slow follow-up steps. Every third cycle sample
+provides a bounded extrapolation of impulses and duals. The projected
+guess still has to pass ADMM on all physical rows.
+
+The [200-step comparison](validation/load-transfer-l4/follow.csv) on
+[a separate L4](validation/load-transfer-l4/follow-gpu.txt) tested when
+to switch schedules. Mode 0 keeps the cycle for grazing impacts and
+slow follow-up solves. Other slow worlds can use the brief penalty
+reduction from iteration 1,200. The penalty column gives the restored
+value for those worlds. Positive modes applied cycles to every slow
+world starting at that iteration and failed on the sideways case.
+Mode −1200 stopped cycling at iteration 1,200 and failed on the dense
+grid. Mode 0 with 0.2 completed both sweeps. The settings are empirical
+and do not guarantee convergence for arbitrary impacts.
+
+### Regression checks
+
+All [44 CUDA tests](validation/load-transfer-l4/cuda.txt),
+[three model tests](validation/load-transfer-l4/models.txt),
+[ten packing tests](validation/load-transfer-l4/packing.txt) and 23 local
+CTest cases passed. A [two-point regression](validation/load-transfer-l4/transfer.txt)
+compares GPU states with the full CPU solve through load transfer, lift-off
+and recontact. The light point first sheds tangential load and then lifts
+off. Each change converges in one ADMM iteration. The 200-step H1
+regression includes the original eight heights plus 4.525 mm and
+3.03515625 mm.
+
+[Memcheck](validation/load-transfer-l4/memcheck.txt),
+[initcheck](validation/load-transfer-l4/initcheck.txt) and
+[synccheck](validation/load-transfer-l4/synccheck.txt) ran on the 11
+joint elimination tests and the H1 regression on a [separate L4](validation/load-transfer-l4/sanitizer-gpu.txt).
+[Racecheck](validation/load-transfer-l4/racecheck.txt) covered the
+contact solve kernel in the two load transfer tests and the H1 regression
+on [another L4](validation/load-transfer-l4/racecheck-gpu.txt).
+
 ## Scaling during sparse joint assembly on 2026-12-18
 
 **G1 gained 3.1–4.5% and H1 gained 1.4–2.9% over 50 steps on two

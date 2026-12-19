@@ -61,10 +61,14 @@ public product documentation.
   contact rows in shared memory gave little benefit. For ANYmal C the
   elimination time offset the assembly savings. Profile the factor load
   and response sweeps separately before tuning smaller systems.
-- H1 landing still spends 4.43 ms per batch in ADMM over 200 steps.
-  Investigate the remaining slow steps during load transfer. Test
-  alternating support with a reproducible torque trace, and track slip,
-  penetration, joint closure and per-point load throughout the gait.
+- The [H1 load transfer predictor](performance.md#h1-contact-load-transfer-on-2026-12-18)
+  reduced ADMM to 0.87 ms per batch in the 200-step landing benchmark.
+  Joint elimination is now the largest cost at 1.65 ms. In the
+  [4,096-height sweep](performance.md#distinct-height-stress-test)
+  ADMM still takes 2.82 ms. Profile the slow grazing impacts and keep
+  both benchmarks when evaluating convergence changes.
+  Test alternating support with a reproducible
+  torque trace, tracking slip, penetration, joint closure and foot loads.
 
 ## Limitations moved from the public docs (2026-12-08)
 

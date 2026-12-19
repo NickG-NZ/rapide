@@ -122,14 +122,42 @@ small consensus errors settle faster while retaining every physical
 acceptance check.
 
 Starting at iteration 200, the regular checks also handle slow load
-transfer among redundant points. Doubling the penalty to restore
-consensus always takes precedence. Otherwise, when both scaled norms
-are within ten times their respective impulse and velocity tolerances
-but the step still has not converged, the reduced friction solver sets
+transfer among redundant points. On these checks the solver first tests
+whether to double the penalty to restore consensus. Otherwise, when both
+scaled norms are within ten times their respective impulse and velocity
+tolerances but the step still has not converged, the reduced friction solver sets
 the penalty to 1e-5. This is ten times the proximal shift. If either norm
 grows past the threshold, ordinary balancing resumes at the next check.
-The 2,000 iteration default, cone projection and acceptance tests are
-unchanged.
+
+Grazing impacts can stall with similar primal and dual residuals. At
+iteration 200 the warp tests the reduced Coulomb right-hand side, including
+the gap bias. If every point has `b_n > 0` and `μ ‖b_t‖ > 10 b_n`, the
+solver switches from residual balancing to cycles of 25 iterations at
+1e-4 for load redistribution and 25 at 0.1 for consensus. The three rows
+of a point have the same scale. With warm starts enabled, the same
+switch occurs if the last committed joint-eliminated contact solve took
+at least 200 iterations. This covers load transfer after a grazing impact,
+when the closing velocity may already be much larger. Both cases require
+that the current solve has also reached iteration 200.
+
+At the start of each cycle sample the projected impulse and the dual
+multiplied by its penalty, `w = (z, ρ u)`. For every three consecutive
+samples compute the changes `d₁ = w₁ − w₀`, `d₂ = w₂ − w₁` and
+`a = d₂ − d₁`. Estimate the step that minimizes `‖d₂ + α a‖²` with
+`α = clamp(−d₂·a / (a·a), 0, 25)`, using zero for a zero denominator.
+Try `w₂ + α d₂` as the next guess and project the impulse onto each
+cone. Ignore a nonfinite extrapolation. The next three samples start
+a fresh estimate. Each penalty change rescales the dual and invalidates
+the shifted factor. The extrapolation cannot accept a step. ADMM must
+still pass the original physical tests within the iteration cap.
+
+For other reduced friction systems that reach iteration 1,200, two
+checks in each 100-iteration cycle override ordinary balancing. At each
+multiple of 100 set the penalty to 1e-5. After 25 iterations reset it
+to 0.2. This gives the impulses a short interval to redistribute before
+restoring consensus. These systems skip extrapolation. The
+[landing sweeps](performance.md#h1-contact-load-transfer-on-2026-12-18)
+compare the two schedules and the conditions for selecting them.
 
 For up to 32 remaining rows, `ContactSolverOptions::sticking_predictor` optionally tries
 eight iterations of scaled CG on the unconstrained system before ADMM. A
@@ -153,13 +181,22 @@ z[K] = y + solve(A, p y)
 z[outside K] = 0
 ```
 
-The proximal shift `p = 1e-6` stabilizes the factor at redundant points.
-The second solve reuses it for one refinement since `b[K] − H[K,K] y = p y`.
-Zero inverse pivots in the omitted columns implement the restricted solve
-without compacting or permuting rows. The predictor discards a nonfinite
-result, a failed factor or a violation of any cone. In those cases, for an
-empty set or on other warm-start paths, try the previous impulses divided
-by the new scales.
+The predictor uses `p = 1e-9` to stabilize redundant points while resolving
+weak load transfers. ADMM retains its own proximal shift of 1e-6.
+The second solve reuses the factor for one refinement since
+`b[K] − H[K,K] y = p y`. Zero inverse pivots in the omitted columns
+implement the restricted solve without compacting or permuting rows.
+
+The warp can revise `K` twice. If any predicted normal impulses are
+negative, remove all three rows of those points and solve again.
+Otherwise, for points outside their friction cones, remove only their
+two tangents. This allows another point to provide traction while the
+first still supports weight. Use the first finite, cone-feasible guess.
+If the set empties, the factor fails, a result is nonfinite or the third
+guess still violates a cone, try the previous impulses divided by the
+new scales. The same fallback applies on other warm-start paths.
+The restriction ends at prediction. The projection screen and ADMM
+include every row, even at a point predicted to lift off.
 
 Matching reduced frictional systems start with
 `ρ = min(options.penalty, max(1e-4, previous.penalty))`. This saves repeated

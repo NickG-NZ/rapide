@@ -1,0 +1,4 @@
+height before h1 1 step 13 CUDA contact step was not committed: world=47, status=3, iterations=2000, primal=1.00499e-07, dual=2.67513e-06, feasibility=2.27243e-06, complementarity=1.60681e-07, friction=2.68906e-06
+soft before h1 1 step 13 CUDA contact step was not committed: world=47, status=3, iterations=2000, primal=1.00499e-07, dual=2.67513e-06, feasibility=2.27243e-06, complementarity=1.60681e-07, friction=2.68906e-06
+strong before h1 1 step 13 CUDA contact step was not committed: world=47, status=3, iterations=2000, primal=1.00499e-07, dual=2.67513e-06, feasibility=2.27243e-06, complementarity=1.60681e-07, friction=2.68906e-06
+full before h1 1 step 13 CUDA contact step was not committed: world=47, status=3, iterations=2000, primal=1.00499e-07, dual=2.67513e-06, feasibility=2.27243e-06, complementarity=1.60681e-07, friction=2.68906e-06

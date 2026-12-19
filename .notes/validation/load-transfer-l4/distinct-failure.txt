@@ -1,0 +1,1 @@
+h1 1 CUDA contact step was not committed: world=720, status=3, iterations=2000, primal=3.45088e-06, dual=1.37621e-05, feasibility=5.25267e-05, complementarity=2.48013e-06, friction=3.86226e-05

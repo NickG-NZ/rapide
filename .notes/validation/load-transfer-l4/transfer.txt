@@ -1,0 +1,4 @@
+Filters: "GPU joint elimination predicts load*"
+Randomness seeded to: 3065871035
+===============================================================================
+All tests passed (278 assertions in 1 test case)
