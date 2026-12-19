@@ -176,7 +176,7 @@ struct BatchSimulator::Impl {
     detail::SparsePlan plan;
     if (sparse && rows) {
       plan = detail::plan_sparse(rows, pairs);
-      ws.sparse.response_panels = detail::mark_response_panels(rows, plan);
+      detail::plan_forward_paths(rows, plan);
       pairs.swap(plan.pairs);
       // The fixed encoding lets a warp recover both indices without
       // integer division by a runtime row count during elimination.
@@ -242,6 +242,7 @@ struct BatchSimulator::Impl {
           ws.sparse.wave_count = static_cast<int>(plan.waves.size());
           upload(ws.sparse.waves, plan.waves);
           upload(ws.sparse.columns, plan.columns);
+          upload(ws.sparse.forward_paths, plan.forward_paths);
           upload(ws.sparse.updates, plan.updates);
           upload(ws.sparse.offsets, plan.offsets);
           upload(ws.sparse.terms, plan.terms);
@@ -410,6 +411,7 @@ struct BatchSimulator::Impl {
     cudaFree(ws.reports);
     cudaFree(ws.sparse.waves);
     cudaFree(ws.sparse.columns);
+    cudaFree(ws.sparse.forward_paths);
     cudaFree(ws.sparse.updates);
     cudaFree(ws.sparse.offsets);
     cudaFree(ws.sparse.terms);

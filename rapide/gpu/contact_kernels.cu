@@ -479,13 +479,38 @@ __device__ double predict_sticking(const double *h, double *l, int n,
   return fallback;
 }
 
+// Along a constant drift, the feasible interval of a sticking point
+// ends at its first cone boundary. Ignore points already on the boundary.
+__device__ double first_slip(double z, double dz, bool normal, double mu,
+                             double margin) {
+  const double t1 = __shfl_down_sync(full_warp, z, 1);
+  const double t2 = __shfl_down_sync(full_warp, z, 2);
+  const double d1 = __shfl_down_sync(full_warp, dz, 1);
+  const double d2 = __shfl_down_sync(full_warp, dz, 2);
+  constexpr double bound = 1e6;
+  double lo = 0., hi = bound;
+  if (normal && mu * z - hypot(t1, t2) > margin) {
+    for (int i = 0; i < 48; ++i) {
+      const double a = .5 * (lo + hi);
+      if (mu * (z + a * dz) >= hypot(t1 + a * d1, t2 + a * d2)) {
+        lo = a;
+      } else {
+        hi = a;
+      }
+    }
+  }
+  const double limit = -warp_max(-hi);
+  return limit < bound ? limit : 0.;
+}
+
 // Compare impulses and unscaled duals at the same point in successive
 // penalty cycles. Each lane owns one component of the reduced system.
 struct ContactHistory {
   double impulse = 0., multiplier = 0., dz = 0., dy = 0.;
 
-  __device__ void update(int elapsed, double *z, double *dual, double rho,
-                         bool normal, double mu) {
+  // Return true when a predicted change of contact regime ends the cycles.
+  __device__ bool update(int elapsed, double &x, double *z, double *dual,
+                         double rho, bool normal, double mu) {
     const int lane = threadIdx.x;
     const double y = rho * dual[lane];
     const double step_z = z[lane] - impulse, step_y = y - multiplier;
@@ -498,7 +523,16 @@ struct ContactHistory {
       const double a = step_z - dz, b = step_y - dy;
       const double num = warp_sum(step_z * a + step_y * b);
       const double den = warp_sum(a * a + b * b);
-      const double alpha = den > 0. ? fmin(25., fmax(0., -num / den)) : 0.;
+      // Nearly identical changes give an ill-conditioned secant. After
+      // the first three samples, try moving to the first slip instead.
+      const double drift = warp_sum(step_z * step_z + step_y * step_y);
+      double slip = 0.;
+      if (elapsed >= 250 && den < 1e-12 * drift && finite(drift)) {
+        const double size = warp_sum(impulse * impulse + y * y);
+        slip = first_slip(impulse, step_z, normal, mu, 1e-12 * sqrt(size));
+      }
+      const double secant = den > 0. ? fmin(25., fmax(0., -num / den)) : 0.;
+      const double alpha = slip > 0. ? slip : secant;
       const double next_z = z[lane] + alpha * step_z;
       const double next_u = (y + alpha * step_y) / rho;
       if (__all_sync(full_warp, finite(next_z) && finite(next_u))) {
@@ -512,10 +546,17 @@ struct ContactHistory {
           z[lane + 2] = p.z;
         }
         __syncwarp();
+        if (slip > 0.) {
+          // Move the proximal reference too. Resume residual balancing
+          // while ADMM checks the new load distribution.
+          x = next_z;
+          return true;
+        }
       }
     }
     dz = step_z;
     dy = step_y;
+    return false;
   }
 };
 
@@ -634,6 +675,7 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
   }
   ContactHistory history;
   bool grazing = false;
+  bool transfer = false;
   bool need_factor = true;
   for (int iteration = 1; iteration <= options.max_iterations; ++iteration) {
     // With the stationarity dual above, x = z already solves the first
@@ -767,6 +809,17 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
       const double rp = maximum<width>(fabs(diff), scratch),
                    rd = maximum<width>(fabs(delta), scratch);
       const double old = rho;
+      // Give an already loaded contact set one early interval to move
+      // load between points. A first impact can have similar residuals
+      // but still needs the ordinary penalty to establish contact.
+      if (small && offset && cones && iteration == 100 && ws.previous &&
+          options.friction_model == ContactFrictionModel::Coulomb) {
+        const auto &last = ws.previous[world];
+        if (last.eliminated_joints && last.cones && last.rows == report.rows) {
+          transfer = __any_sync(full_warp,
+                                normal && last.impulses[offset + lane] > 0.);
+        }
+      }
       // Slow load transfer among sliding and sticking points can stall
       // even with balanced residuals. Alternate 25 steps of redistribution
       // with 25 steps restoring consensus. No acceptance tests change.
@@ -786,17 +839,20 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
       }
       if (grazing) {
         if ((iteration - restart) % 50 == 0) {
-          history.update(iteration - restart, z, dual, rho, normal, mu);
+          if (history.update(iteration - restart, x, z, dual, rho, normal, mu)) {
+            grazing = false;
+          }
           rho = 1e-4;
         } else {
           rho = .1;
         }
-      } else if (offset && cones && iteration >= 1200 && iteration % 100 == 0) {
+      } else if ((transfer && iteration == 100) ||
+                 (offset && cones && iteration >= 1200 && iteration % 100 == 0)) {
         // Other persistent mixed contacts can need a brief reduction
         // before they settle. Rebalance normally between these intervals.
         rho = 1e-5;
-      } else if (offset && cones && iteration >= 1200 &&
-                 iteration % 100 == 25) {
+      } else if ((transfer && iteration == 125) ||
+                 (offset && cones && iteration >= 1200 && iteration % 100 == 25)) {
         rho = .2;
       } else if (rp > 10 * rd) {
         // Always restore consensus first, including during sliding.
@@ -896,7 +952,7 @@ void launch_responses(unsigned count, int rows, JointWorkspace jw,
                       cudaStream_t stream) {
   constexpr int threads = warp_rows * max_branches;
   const auto cached = bytes + jw.pair_count * sizeof(unsigned char);
-  if (jw.sparse.response_panels) {
+  if (jw.sparse.forward_paths) {
     // Reserve a lane for the free response in each half warp. The
     // compact path always uses ten columns regardless of capacity.
     static_assert(HingeBasis::columns < warp_rows / 2);

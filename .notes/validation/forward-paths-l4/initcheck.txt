@@ -1,0 +1,7 @@
+========= COMPUTE-SANITIZER
+Filters: "GPU joint elimination*","GPU ADMM sustains*"
+Randomness seeded to: 2780730608
+===============================================================================
+All tests passed (23003 assertions in 13 test cases)
+
+========= ERROR SUMMARY: 0 errors

@@ -1,5 +1,175 @@
 # Maximal-coordinate GPU performance
 
+## Sparse forward paths and H1 load transfer on 2026-12-19
+
+**With 4,096 distinct H1 landing heights, throughput rose 21.6–23.7%
+on two Modal L4s.** The median increased from 626k to 774k world-steps/s
+on one allocation and from 608k to 739k on the other. ADMM fell from
+2.81 to 1.53 ms per batch. Most of the gain came after the first
+impact. The worst single impact still took 1,689 iterations.
+
+### End-to-end comparison with c762f5a
+
+The [foot benchmark](../examples/gpu_foot_benchmark.cpp) includes
+collision detection, stepping and synchronization. Both builds use
+FP64 maximal coordinates, rigid joints, Coulomb friction, warm starts,
+a 1 ms timestep, initial penalty 0.03, 1e-8 tolerances and a cap of
+2,000 iterations. The standard landing repeats eight heights. The
+200-step runs use joint stabilization of 0.2, the 50-step runs 0.01.
+Each test warms up for ten steps and resets before each of three timed
+trials. Medians are in millions of world-steps/s. Elimination times
+come from a separate profiled replay.
+
+The [first allocation](validation/forward-paths-l4/gpu.txt) ran the
+baseline first for 50 steps and distinct heights, and the new build
+first for standard 200-step runs. The [second](validation/forward-paths-l4/reverse-gpu.txt)
+reversed each pair. Absolute values refer to the first allocation.
+The [raw results](validation/forward-paths-l4/) include the distinct
+height comparisons in [original](validation/forward-paths-l4/baseline-distinct.csv)
+and [updated](validation/forward-paths-l4/distinct.csv) form, plus the
+[second baseline](validation/forward-paths-l4/reverse-baseline-distinct.csv)
+and [second updated run](validation/forward-paths-l4/reverse-distinct.csv).
+
+| Workload | Steps | Throughput | Gain 1 | Gain 2 | Elimination ms | Saved 1 | Saved 2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 50 | 0.827 → 0.825 | -0.2% | +1.4% | 1.81 → 1.81 | 0.0% | 0.5% |
+| G1 landing | 50 | 0.854 → 0.845 | -1.1% | +0.2% | 1.74 → 1.74 | -0.3% | 0.8% |
+| ANYmal C support | 50 | 1.407 → 1.444 | +2.6% | +2.6% | 1.02 → 0.95 | 6.7% | 8.0% |
+| ANYmal C landing | 50 | 1.474 → 1.503 | +2.0% | +2.1% | 0.93 → 0.89 | 5.2% | 6.0% |
+| H1 support | 50 | 0.877 → 0.877 | 0.0% | +0.6% | 1.54 → 1.54 | 0.4% | -0.5% |
+| H1 landing | 50 | 0.856 → 0.850 | -0.7% | 0.0% | 1.49 → 1.48 | 0.4% | 0.1% |
+| G1 support | 200 | 0.803 → 0.810 | +0.9% | -2.6% | 1.82 → 1.81 | 0.6% | 0.2% |
+| G1 landing | 200 | 0.808 → 0.816 | +1.0% | -2.1% | 1.82 → 1.80 | 0.9% | -0.3% |
+| ANYmal C support | 200 | 1.403 → 1.442 | +2.8% | -0.6% | 1.02 → 0.95 | 6.7% | 7.0% |
+| ANYmal C landing | 200 | 1.145 → 1.165 | +1.7% | -0.3% | 1.00 → 0.93 | 6.5% | 7.1% |
+| H1 support | 200 | 0.859 → 0.862 | +0.4% | -3.0% | 1.55 → 1.53 | 0.8% | -0.5% |
+| H1 landing | 200 | 0.870 → 0.871 | +0.1% | -3.0% | 1.53 → 1.53 | 0.2% | -0.8% |
+| H1 distinct heights | 200 | 0.626 → 0.774 | +23.7% | +21.6% | 1.52 → 1.52 | 0.4% | -0.1% |
+
+The standard 200-step results changed sign across allocations, so a
+[third L4](validation/forward-paths-l4/repeat-gpu.txt) ran [four more
+pairs](validation/forward-paths-l4/repeat.csv). The baseline ran first
+in pairs 1 and 4. Each percentage below is the median of the four
+paired changes in throughput. The diagnostic values matched the
+corresponding builds on the first two allocations.
+
+| Standard 200-step run | Support | Landing |
+| --- | ---: | ---: |
+| G1 | −0.32% | −0.94% |
+| ANYmal C | +1.15% | +0.73% |
+| H1 | −0.68% | −0.80% |
+
+Every pair saved 6.0–7.2% of ANYmal C elimination time. The smaller
+wall-clock changes varied in sign for every model and workload. The
+standard humanoids show a small median slowdown. The repeat runs
+give no evidence of a general speedup for them.
+
+### Forward substitution
+
+[270 trial rows](validation/forward-paths-l4/experiments.csv) cover
+three sets of 50-step comparisons. All non-timing fields agree with
+the respective controls at CSV precision. The first set tested masks
+per wave, per-column masks, warp shuffles, shared memory and splitting
+branches across half warps. The second also tested path lists, unrolling
+and carrying five values through chains. No compact variant consistently
+improved both humanoids. Their ten basis columns keep the branch-parallel
+sweep.
+
+The final isolated change precomputes reachable panels for each source
+in the filled joint factor. A lane follows that list for one general
+contact column, with a full list for wider supports. The reverse sweep
+still visits all panels. In isolation ANYmal C elimination fell from
+1.019 to 0.957 ms in support and 0.941 to 0.888 ms in landing. The
+benefit is small compared with the full step.
+
+### Slow H1 contacts
+
+The [baseline trace](validation/forward-paths-l4/baseline-steps.csv)
+shows why mean iterations are misleading. In steps 15–70 only 353 of
+229,376 world-steps needed more than 200 iterations. Yet 46 of the 56
+batches had a world above 1,000. This window cost 357 ms of 561 ms in
+ADMM for the entire run.
+
+The [penalty and prediction sweeps](validation/forward-paths-l4/trials.csv)
+tested 188 combinations of case and settings. Moving redistribution
+earlier for every contact failed an angled first impact. A previous
+positive normal load distinguished follow-up solves more reliably
+than the residual magnitudes. A single 25-iteration interval at
+iteration 100 leaves short solves alone and avoids repeatedly
+perturbing later iterations. This is the main speed change.
+
+One new case still exhausted the budget on the baseline and after
+early redistribution. At 4.525 mm height with horizontal velocity
+0.12 m/s at −0.205 radians, step 15 had a primal error below 2e-15
+and complementarity error 3.96e-8. [Successive cycles](validation/forward-paths-l4/drift.csv)
+of 50 iterations moved the impulse by nearly the same amount. An estimate based
+on the change between these increments was unreliable. Changing the
+late penalty alone, taking a fixed large step or projecting a jump
+and continuing the cycles all failed. The solver now [predicts the
+first friction limit](gpu-admm.md), moves the proximal reference
+with the impulse and returns to residual balancing. ADMM verifies
+the guess. The [regression](../test/test_cuda_contacts.cpp) includes
+this case, the angled first impact and a late load transfer.
+
+In the [new trace](validation/forward-paths-l4/steps.csv), steps 15–70
+cost 113 ms with a maximum of 313 iterations. Across all 200 batches
+the number containing a world above 1,000 iterations fell from 53 to 5.
+The number of individual world-steps above that threshold fell from
+156 to 6. The remaining five batches are steps 10–14. They cost 64 ms
+in the new trace and 61 ms in the original.
+
+### Accuracy and coverage
+
+- The [stress suite](validation/forward-paths-l4/stress.csv) covers
+  [eleven H1 scenarios](validation/forward-paths-l4/trials.md) for
+  200 steps each. All converged within tolerance. The mixed case
+  peaked at 1,383 iterations. Its largest final joint gap was 0.0404 mm.
+  The deliberately weak stabilization run (0.01) retained the baseline's
+  0.306 mm drift. This diagnostic omits the 0.1 mm final closure gate.
+  Every other case passed the gate.
+- All contact benchmark diagnostics repeat across allocations within
+  each build at CSV precision. Only the 200-step ANYmal C landing and
+  distinct-height H1 run changed diagnostics between builds. ANYmal C
+  mean iterations rose from 9.05 to 9.18 and the peak from 122 to 149.
+  Distinct H1 mean iterations fell from 2.83 to 2.55. The largest physical
+  residual across benchmark replays was 9.99966e-9. The largest final
+  joint gap was 0.0373 mm.
+- [Joint-only runs](validation/forward-paths-l4/robots.csv) matched
+  [baseline](validation/forward-paths-l4/baseline-robots.csv) pose
+  files byte for byte on both allocations. Seven mechanisms at 4,096
+  worlds and G1 up to 65,536 worlds showed throughput changes from
+  −0.9% to +2.0%. The joint-only solver never uses the new paths.
+- A [paired replay](validation/forward-paths-l4/deltas.csv) compared
+  every body and impulse in all 819,200 distinct-height world-steps.
+  Each row gives maximum absolute component differences for that
+  step, with contact impulses compared by slot. Contact counts always
+  matched. Position differed by up to 0.152 µm and linear velocity by
+  0.116 mm/s. The redundant constraints permit different point loads.
+  At step 72 one normal impulse changed by 0.150 N·s. The largest
+  change in the total normal impulse across both feet over all steps
+  was 1.48e-5 N·s. Individual point impulses should not be treated as
+  invariant across solver changes.
+- All 23 local CTest targets passed. The Modal build passed
+  [45 CUDA](validation/forward-paths-l4/cuda.txt),
+  [11 packing](validation/forward-paths-l4/packing.txt) and
+  [three robot model](validation/forward-paths-l4/models.txt) cases.
+  The 12 joint elimination cases and the [H1 regression](validation/forward-paths-l4/landing.txt)
+  passed [memcheck](validation/forward-paths-l4/memcheck.txt),
+  [initcheck](validation/forward-paths-l4/initcheck.txt) and
+  [synccheck](validation/forward-paths-l4/synccheck.txt).
+  [Racecheck](validation/forward-paths-l4/racecheck.txt) reported
+  zero hazards in `eliminate_contacts` and `solve_contacts` on those cases.
+
+### Remaining cost
+
+For the distinct-height H1 run, elimination and ADMM each take about
+1.53 ms per batch. Assembly takes 1.13 ms. For standard H1 landing
+the same elimination work dominates the 0.87 ms ADMM solve. For G1
+support over 50 steps, elimination and assembly take 1.81 and 1.31 ms.
+A change to humanoid assembly would benefit both workloads. Measure
+the cost of loading the same body data for neighboring contact and
+joint rows. Keep first-impact timings separate from later load transfer.
+
 ## Sparse joint factorization and response order on 2026-12-19
 
 **Joint elimination fell 6.4–12.6% per batch across the 4,096-world

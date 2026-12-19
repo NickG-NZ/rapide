@@ -296,5 +296,55 @@ TEST_CASE("Sparse response panels require the same five pivots per branch") {
   }
   auto diagonal = packed::plan_sparse(20, pairs);
   REQUIRE(diagonal.waves.size() == 5);
-  REQUIRE_FALSE(packed::mark_response_panels(20, diagonal));
+  packed::plan_forward_paths(20, diagonal);
+  REQUIRE(diagonal.forward_paths.empty());
+}
+
+TEST_CASE("Sparse forward paths follow fill and skip disconnected branches") {
+  // Panels 0-3 form a cycle with a fill edge from 1 to 3. Panels 4-5
+  // are a separate chain, eliminated in parallel with the cycle.
+  constexpr int n = 30;
+  std::vector<int> pairs;
+  for (int i = 0; i < n; ++i) {
+    for (int j = 0; j <= i; ++j) {
+      const int a = i / 5, b = j / 5;
+      if (a == b || (a == b + 1 && a != 4) || (a == 3 && b == 0)) {
+        pairs.push_back(i + n * j);
+      }
+    }
+  }
+  auto plan = packed::plan_sparse(n, pairs);
+  packed::plan_forward_paths(n, plan);
+  constexpr int count = n / packed::panel_rows;
+  REQUIRE(plan.forward_paths.size() == (count + 1) * count);
+  // Compare each path with reachability through the scalar factor.
+  // The extra path represents a column spanning multiple panels.
+  for (int source = 0; source <= count; ++source) {
+    CAPTURE(source);
+    std::vector<bool> active(n);
+    for (int i = 0; i < n; ++i) {
+      active[i] = source == count || i / 5 == source;
+    }
+    std::vector<int> expected;
+    for (const auto &col : plan.columns) {
+      if (!col.end || !active[col.row]) {
+        continue;
+      }
+      if (col.row % 5 == 0) {
+        expected.push_back(col.row);
+      }
+      for (int i = col.first + 1; i < col.end; ++i) {
+        active[plan.pairs[i] % n] = true;
+      }
+    }
+    for (int i = 0; i < count; ++i) {
+      const auto &head = plan.forward_paths[source * count + i];
+      if (i < int(expected.size())) {
+        REQUIRE(head.end != 0);
+        REQUIRE(head.row == expected[i]);
+      } else {
+        REQUIRE(head.end == 0);
+      }
+    }
+  }
 }

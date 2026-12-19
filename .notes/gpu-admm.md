@@ -96,8 +96,17 @@ transformed it.
 The panel kernel uses 16 lanes per branch for the ten-column hinge
 basis and for general systems with room for at most 15 response columns.
 The free response gets its own lane. A wider reservation uses 32 lanes
-per branch even when few contacts are active. Block barriers still
-synchronize every branch after each group of five pivots.
+per branch even when few contacts are active. The reverse sweep and
+the compact forward sweep synchronize after each group of five pivots.
+
+For general contact columns on a matching plan, `plan_forward_paths`
+follows the filled factor from each possible five-row source panel in
+wave order. Store a list of reachable panel heads per source, padded
+with empty entries. The last list covers all panels for columns that
+span several groups. This costs at most 5,200 bytes per model. One lane
+owns each column through forward substitution, skips empty spans and
+follows the list selected by the current contact bounds. Synchronize
+once before the reverse sweep, which still visits the entire factor.
 
 For an all-hinge plan, the compact response kernel handles worlds with
 more than ten contact rows where every column touches exactly one of
@@ -131,6 +140,12 @@ the dual when the penalty changes. This lets sticking contacts with
 small consensus errors settle faster while retaining every physical
 acceptance check.
 
+At iteration 100, a reduced Coulomb warp with a matching warm-start
+layout and at least one previously positive normal impulse tries
+25 iterations at 1e-5, then restores the penalty to 0.2 at iteration
+125. A first impact with no previous load keeps ordinary balancing.
+The previous load only selects a penalty schedule.
+
 Starting at iteration 200, the regular checks also handle slow load
 transfer among redundant points. On these checks the solver first tests
 whether to double the penalty to restore consensus. Otherwise, when both
@@ -160,6 +175,18 @@ cone. Ignore a nonfinite extrapolation. The next three samples start
 a fresh estimate. Each penalty change rescales the dual and invalidates
 the shifted factor. The extrapolation cannot accept a step. ADMM must
 still pass the original physical tests within the iteration cap.
+
+With nearly constant drift the secant is unreliable. Starting with the
+second triple of samples (iteration 450), if `‖a‖² < 1e-12 ‖d₂‖²`,
+look for the first sticking point that reaches the edge of its cone
+along the impulse component of `d₂`. Exclude points with slack at most
+`1e-12 ‖w₂‖`. Each normal lane bisects the feasible interval 48 times
+over [0, 1e6] cycles and the warp takes the earliest crossing. If
+there is none in range, retain the bounded secant. At a crossing,
+extrapolate both the impulse and unscaled dual, move the proximal
+reference to the extrapolated impulse, project and stop cycling.
+Use 1e-4 for the next 25 iterations, then resume ordinary balancing.
+This changes only the path to convergence.
 
 For other reduced friction systems that reach iteration 1,200, two
 checks in each 100-iteration cycle override ordinary balancing. At each

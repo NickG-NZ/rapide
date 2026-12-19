@@ -345,8 +345,10 @@ packed matrix. Joint-only steps retain the physical coefficients for
 residual checks. A contact can couple directly only to joint rows that
 share one of its moving bodies. The first and last such rows bound the
 entries of each column of `B`. Contact assembly, the Schur product and the
-physical residual check use those bounds. The response `X` can still reach
-the entire mechanism, so both triangular solves retain all joint rows.
+physical residual check use those bounds. The forward solve can skip
+joint groups unreachable from a column through the triangular factor,
+including fill. The reverse solve retains all joint rows because the
+response `X` can still reach the entire mechanism.
 
 Several contact points can share the same hinge. When each column of
 `B` touches just one of at most two hinges, the solver can write
@@ -356,11 +358,13 @@ Several contact points can share the same hinge. When each column of
 Schur complement, and recovers joint impulses as `y − Q (W p)`. This
 preserves every contact point and its individual friction cone.
 
-One warp per world factors the joint block. A separate kernel assigns
-one lane per response column on each independent branch. For a run of
+One warp per world factors the joint block. For a run of
 five consecutive pivots with the same external neighbors, a lane can
 solve the triangular block in registers. The sparse plan checks the row
 order and dependencies across all branches before enabling this grouping.
+For the full set of contact columns, one lane follows each column's
+precomputed path through these groups. The compact hinge basis and the
+reverse sweep use one lane per column on each independent branch.
 A grouped solve can share one warp between two branches when each needs
 at most 16 lanes, including the free response. Other layouts use the
 original single-pivot waves. Both paths keep the same accumulation
@@ -386,8 +390,10 @@ predicted tangential force exceeds the friction limit, the predictor
 can keep the normal reaction and let other points carry the tangential
 load. The solver checks the guess against every current contact and
 starts ADMM on the full contact set. A point can lift off or regain
-load even if the number and order of contact slots stay fixed. All
-convergence tests use the original physical tolerances.
+load even if the number and order of contact slots stay fixed. If the
+previous solve carried load, a stalled warp can also briefly lower the
+penalty to redistribute that load among redundant points. All convergence
+tests use the original physical tolerances.
 
 In a grazing impact, tangential speed can dominate the closing speed
 at every point. If a reduced Coulomb solve stalls in this regime, the
@@ -396,6 +402,9 @@ agreement between the linear solve and the projected impulses. It can
 extrapolate the change over complete cycles and project the new guess
 back onto the cones. With warm starts, the same strategy is available
 when two successive contact solves take at least 200 iterations each.
+If the impulses drift by nearly the same amount each cycle, the warp
+can predict the first sticking point to reach its friction limit and
+resume ordinary penalty balancing there.
 An extrapolation supplies an initial guess for further ADMM iterations.
 Only the full convergence checks can accept the timestep.
 

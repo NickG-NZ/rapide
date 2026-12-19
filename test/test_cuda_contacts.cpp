@@ -7,6 +7,7 @@
 #include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <cmath>
 #include <cuda_runtime_api.h>
 #include <limits>
 
@@ -1017,26 +1018,37 @@ TEST_CASE(
     "GPU ADMM sustains oblique H1 landings with redundant foot contacts") {
   // The toe and heel impulses can keep redistributing after the consensus
   // error has become small. This used to exhaust 2,000 iterations near 134 ms.
-  constexpr int worlds = 10;
+  constexpr int worlds = 13;
   const auto model = examples::robot_model("h1");
   const auto feet = examples::robot_feet("h1");
   gpu::BatchSimulator batch(model, worlds);
   Contacts contacts(worlds, feet.spheres.size());
   std::vector<State> states;
-  for (int w = 0; w < worlds - 2; ++w) {
-    states.push_back(examples::foot_start(model, feet, true, w));
+  const auto add_landing = [&](int w, double offset, double angle = 0.) {
+    auto &state = states.emplace_back(examples::foot_start(model, feet, true, w));
+    for (std::size_t i = 1; i < state.bodies.size(); ++i) {
+      auto &body = state.bodies[i];
+      body.pose.position.z() += offset;
+      body.velocity.x() = .12 * std::cos(angle);
+      body.velocity.y() = .12 * std::sin(angle);
+    }
+  };
+  for (int w = 0; w < 8; ++w) {
+    add_landing(w, 0.);
   }
   // At 4.525 mm the first impact leaves one foot sticking while the other
   // slides. The normal loads used to stall on step 14 at the iteration cap.
-  states.push_back(examples::foot_start(model, feet, true, 7));
-  for (std::size_t i = 1; i < states.back().bodies.size(); ++i) {
-    states.back().bodies[i].pose.position.z() += .000125;
-  }
+  add_landing(7, .000125);
   // A shallower grazing impact also needs extrapolation across cycles.
-  states.push_back(examples::foot_start(model, feet, true, 0));
-  for (std::size_t i = 1; i < states.back().bodies.size(); ++i) {
-    states.back().bodies[i].pose.position.z() += .0002 * 90 / 512;
-  }
+  add_landing(0, .0002 * 90 / 512);
+  // No previous load at the sideways impact. Premature redistribution
+  // can prevent convergence. The next case stalls on the follow-up step.
+  add_landing(0, 0., -.4);
+  add_landing(7, .000125, -20.5 * .01);
+  // World 4001 of the distinct-height sweep used to take over 1,300
+  // iterations while transferring load well after the initial impact.
+  add_landing(1, .0002 * 500 / 512);
+  REQUIRE(states.size() == worlds);
   batch.set_states(states);
   gpu::ContactSolverOptions options;
   options.warm_start = true;
@@ -1056,9 +1068,13 @@ TEST_CASE(
     }
     batch.step_with_contacts(.001, contacts.upload(), options);
     states = batch.states();
-    for (const auto &report : batch.contact_reports()) {
+    const auto reports = batch.contact_reports();
+    for (const auto &report : reports) {
       REQUIRE(report.eliminated_joints);
       valid(report, options);
+    }
+    if (step >= 14 && step < 70) {
+      REQUIRE(reports.back().iterations < 1000);
     }
   }
   for (int w = 0; w < worlds; ++w) {

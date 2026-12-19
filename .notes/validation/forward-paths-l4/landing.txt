@@ -1,0 +1,4 @@
+Filters: "GPU ADMM sustains*"
+Randomness seeded to: 967893784
+===============================================================================
+All tests passed (18283 assertions in 1 test case)

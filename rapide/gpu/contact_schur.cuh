@@ -244,25 +244,47 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
   }
   __syncthreads();
   constexpr int step = panels ? panel_rows : 1;
-  for (int k = 0; k < plan.wave_count; k += step) {
-    const auto col = plan.columns[k * max_branches + branch];
-    if (col.end && j < columns) {
-      if constexpr (panels) {
-        substitute_panel<false>(col, factor, jw.pairs, x + j, columns);
-      } else {
-        const double v = x[col.row * columns + j];
-        // Limbs outside the contact path can have an entirely zero column.
-        if (v != 0.) {
-          const double value = v * factor[col.first];
-#pragma unroll 4
-          for (int i = col.first + 1; i < col.end; ++i) {
-            const int r = cache_rows ? target[i] : jw.pairs[i] % max_joint_rows;
-            x[r * columns + j] -= factor[i] * value;
+  if constexpr (panels && !compact) {
+    // Each contact column has a single owner, so it can follow its own
+    // path without waiting for other branches between panels.
+    if (lane < m) {
+      const auto span = ws.ids[base + nb + lane];
+      if (span.first < span.end) {
+        const int count = nb / panel_rows;
+        const int first = span.first / panel_rows;
+        const int source = (span.end - 1) / panel_rows == first ? first : count;
+        const auto *path = plan.forward_paths + source * count;
+        for (int i = 0; i < count; ++i) {
+          const auto col = path[i];
+          if (!col.end) {
+            break;
           }
+          substitute_panel<false>(col, factor, jw.pairs, x + lane, m);
         }
       }
     }
     __syncthreads();
+  } else {
+    for (int k = 0; k < plan.wave_count; k += step) {
+      const auto col = plan.columns[k * max_branches + branch];
+      if (col.end && j < columns) {
+        if constexpr (panels) {
+          substitute_panel<false>(col, factor, jw.pairs, x + j, columns);
+        } else {
+          const double v = x[col.row * columns + j];
+          // Limbs outside the contact path can have an entirely zero column.
+          if (v != 0.) {
+            const double value = v * factor[col.first];
+#pragma unroll 4
+            for (int i = col.first + 1; i < col.end; ++i) {
+              const int r = cache_rows ? target[i] : jw.pairs[i] % max_joint_rows;
+              x[r * columns + j] -= factor[i] * value;
+            }
+          }
+        }
+      }
+      __syncthreads();
+    }
   }
   // Lane zero handles the free response too at the 32-column limit.
   for (int k = plan.wave_count - step; k >= 0; k -= step) {

@@ -51,22 +51,24 @@ public product documentation.
   The [warm-start and LDLᵀ results](performance.md) cover a seven-contact
   box. Next measure mixed joint/contact mechanisms, contact reordering,
   changing loads and longer periods of sliding.
-- [Sparse update prefetch and response order](performance.md#sparse-joint-factorization-and-response-order-on-2026-12-19)
-  brought G1 support to 1.81 ms in joint elimination at 4,096 worlds.
-  Assembly takes 1.31 ms. The [profile](validation/joint-prefetch-l4/phases.csv)
-  attributes 60% of G1 response cycles to the triangular sweeps. Test
-  whether the two independent leg loads can skip more of the forward
-  sweep using symbolic reach. Measure narrower update groups on short
-  chains given the 0.6–0.8% joint-only FR3 slowdown.
+- [Sparse forward paths](performance.md#sparse-forward-paths-and-h1-load-transfer-on-2026-12-19)
+  save 5–8% of ANYmal C elimination time. The compact ten-column
+  humanoid basis still runs best with branch parallelism. G1 support
+  takes 1.81 ms for elimination and 1.31 ms for assembly. Measure
+  separate forward and reverse sweep costs before further specializing
+  the compact path. Profile repeated loads of the same body properties
+  in assembly across adjacent joints and contact rows.
 - [Scaling during sparse assembly](performance.md#scaling-during-sparse-joint-assembly-on-2026-12-18)
   brought the G1 support contact kernel from 0.81 to 0.59 ms. Caching
   contact rows in shared memory gave little benefit. For ANYmal C the
   elimination time offset the assembly savings in that comparison.
-- The [H1 load transfer predictor](performance.md#h1-contact-load-transfer-on-2026-12-18)
-  reduced ADMM to 0.87 ms per batch in the 200-step landing benchmark.
-  Joint elimination now takes 1.52 ms. In the [4,096-height sweep](performance.md#distinct-height-stress-test)
-  ADMM still takes 2.81 ms. Use `--distinct-heights` alongside
-  `--extended` in `gpu_foot_benchmark` when tuning slow grazing impacts.
+- In the [4,096-height H1 sweep](validation/forward-paths-l4/steps.csv),
+  ADMM now takes 1.53 ms per batch. Only steps 10–14 exceed 1,000
+  iterations. Profile those first impacts separately from later load
+  transfer. Test the initial penalty and sticking hypothesis on points
+  that carry no previous load. Retain the angled first-impact regression
+  and check whether the early redistribution interval can avoid extra
+  iterations on ANYmal C. Compare `--distinct-heights` and `--extended`.
   Test alternating support with a reproducible torque trace, tracking
   slip, penetration, joint closure and foot loads.
 

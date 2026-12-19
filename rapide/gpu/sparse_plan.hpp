@@ -32,6 +32,7 @@ struct SparsePlan {
   std::vector<int> pairs;
   std::vector<SparseWave> waves;
   std::vector<SparseColumn> columns; // max_branches per wave
+  std::vector<SparseColumn> forward_paths;
   std::vector<SparseUpdate> updates;
   std::vector<int> offsets;
   std::vector<SparseTerm> terms;
@@ -95,6 +96,38 @@ inline bool mark_response_panels(int n, SparsePlan &plan) {
     }
   }
   return true;
+}
+
+// A right hand side supported on one panel can reach only that panel
+// and its later neighbors through the factor, including fill. Keep the
+// original wave order and a final, unrestricted path for wider supports.
+inline void plan_forward_paths(int n, SparsePlan &plan) {
+  plan.forward_paths.clear();
+  if (!mark_response_panels(n, plan)) {
+    return;
+  }
+  static_assert(max_joint_rows / panel_rows <= 32);
+  const int count = n / panel_rows;
+  // The verified panels partition the rows into consecutive groups of
+  // five. Each path has count slots with zero end marking unused slots.
+  plan.forward_paths.resize((count + 1) * count);
+  for (int source = 0; source <= count; ++source) {
+    auto *next = plan.forward_paths.data() + source * count;
+    unsigned reached = source == count ? ~0u : 1u << source;
+    for (std::size_t w = 0; w < plan.waves.size(); w += panel_rows) {
+      for (int branch = 0; branch < max_branches; ++branch) {
+        const auto head = plan.columns[w * max_branches + branch];
+        if (!head.end || !(reached & (1u << (head.row / panel_rows)))) {
+          continue;
+        }
+        *next++ = head;
+        // Every external row occurs in the first column of the panel.
+        for (int i = head.first + 1; i < head.end; ++i) {
+          reached |= 1u << ((plan.pairs[i] % n) / panel_rows);
+        }
+      }
+    }
+  }
 }
 
 // Symbolic minimum-degree elimination, once per model. Include fill slots
