@@ -1,5 +1,122 @@
 # Maximal-coordinate GPU performance
 
+## Homogeneous Rapide versus Steel 0.4.0 on 2026-12-19
+
+**At 4,096 worlds, Rapide reached 0.42× Steel on L4 and 1.13× on
+A100** across 14 workloads in the follow-up with the finer Steel iteration
+sweep. The ratios are geometric means of per-workload world-steps/s,
+Rapide divided by Steel. Rapide was faster on 0 of 14 L4 cases and 10 of 14
+A100 cases. The largest deficit was the L4 inline-four at 0.26×, about
+3.85 times slower. All 14 cleared the common endpoint checks on both GPUs.
+This meets the order-of-magnitude goal for these settings and fixtures.
+The L4 four-bar with library defaults misses it by a wide margin.
+
+[Timings by case, size and GPU](validation/homogeneous-steel/results.md) ·
+[Protocol, reproduction and Skild's published task list](validation/homogeneous-steel/protocol.md) ·
+[Primary measurements and errors](validation/homogeneous-steel/comparison.csv) ·
+[Joint repeats](validation/homogeneous-steel/repeat/comparison.csv) ·
+[Contact repeats](validation/homogeneous-steel/repeat-contact/comparison.csv)
+
+### What we compared
+
+Rapide at `23af5ad` uses FP64, maximal coordinates, rigid joints and
+residual-checked impulses. [Steel 0.4.0](https://skild.ai/blogs/loops-of-steel)
+uses FP32, generalized coordinates, graph replay and fixed iteration
+budgets. Each comparison ran sequentially on one Modal L4 or A100 SXM4
+40 GB. Each engine ran 10 warmup steps and three timed 50-step trials
+from reset at 1 ms per step, synchronizing at each step. Medians cover
+physics, including collision where present, through host return.
+
+Five passive joint-only robots, three loaded closed loops and six passive
+foot-contact cases make up the suite. We ported the inline-four cranktrain
+and the dual-arm payload for the loop comparison. The contact cases
+use Rapide's specialized sphere-plane collision path against Newton's
+explicit collision pipeline. No single timing represents whole-body
+locomotion or contact-rich manipulation. Each batch repeats one model.
+
+Steel has no equivalent of Rapide's ADMM tolerance. We therefore report
+both defaults and common *output* checks. The standard checks require
+final joint gaps and penetrations up to 0.1 mm, maximum link disagreement
+up to 0.5 mm and 5 mrad, and an analytic reference for the four-bar.
+This tests endpoint agreement over 50 ms. It cannot establish impulse
+equivalence or bound errors throughout a long rollout.
+
+### Scaling at fixed world counts
+
+| GPU | Worlds | Default, raw | Five trees | Three loops | Six contact cases | Screened, all 14 | Faster cases |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| L4 | 1,024 | 0.284 | 0.516 | 0.630 | 0.656 | 0.597 | 0 |
+| L4 | 4,096 | 0.207 | 0.359 | 0.356 | 0.562 | 0.434 | 0 |
+| L4 | 16,384 | 0.236 | 0.474 | 0.368 | 0.596 | 0.495 | 0 |
+| A100 | 1,024 | 1.046 | 1.586 | 2.141 | 1.787 | 1.780 | 14 |
+| A100 | 4,096 | 0.702 | 1.191 | 1.367 | 1.291 | 1.270 | 11 |
+| A100 | 16,384 | 0.550 | 0.881 | 0.857 | 1.151 | 0.982 | 5 |
+
+The primary sweep uses the same presets on both GPUs at each size. Raw
+defaults include an H1 landing that missed the endpoint check. The
+screened view uses Rapide direct four-bar, both defaults for shared
+payload, and warm-started Rapide contacts at 1e-8 against Steel with
+matched stabilization and 12 iterations for ANYmal C and G1 or 32 for H1.
+The finer 4,096-world repeats below test cheaper configurations for Steel.
+The two sets use different GPU allocations. In the joint repeats,
+Steel's A100 FR3 throughput moved from 15.0 to 19.3 million steps/s.
+Small differences around parity should be treated as ties.
+
+At **65,536 worlds**, the separate joint-only G1 run reached
+2.010 million world-steps/s on L4 against Steel's 2.832 (0.710×).
+A100 reached 7.564 million against 7.435 (1.017×). These are the tuned
+settings. Steel's default was faster than its tuned run on both GPUs
+at this size (2.911 million on L4 and 7.950 million on A100).
+
+### How much does accuracy change the 4,096-world comparison?
+
+| Fresh allocations | L4 | A100 |
+| --- | ---: | ---: |
+| Five joint-only robots, standard check | 0.366× | 1.061× |
+| Three loops, standard check | 0.343× | 1.232× |
+| Six foot cases, standard check | 0.508× | 1.142× |
+| All 14, standard check | 0.415× | 1.130× |
+| All 14, tight check | 0.526× | 1.424× |
+
+We kept Rapide contacts at 1e-8 and chose the lowest tested Steel
+iteration count passing each check with the same 0.01 stabilization.
+G1 took 12 iterations, ANYmal C 8, H1 support 16 and H1 landing 24.
+Tightening the gap and position limits to 0.05 mm and rotation to
+0.5 mrad raised the H1 counts to 128 and 256. These are the lowest
+passing counts in this grid. They are sensitive to the choice of
+contact stabilization and error metric.
+
+On the shared payload, the sparse direct Steel setting gave a 0.780 mm
+maximum position and 10.21 mrad rotation difference despite a 0.002 mm
+joint gap. Changing the iteration count or kinematics reuse alone barely
+moved that discrepancy. The direct compliance sweep from 1e-5 to 1e-3
+missed the angle check throughout. Using Steel's iterative closure with
+reuse and one iteration instead gave 0.015 mm and 0.050 mrad. We use
+that faster passing iterative setting for the repeats.
+
+### What to change next
+
+1. **Make good choices automatic.** At 4,096 worlds on L4 the four-bar
+   went from 0.088 million steps/s on auto to 10.05 million on direct.
+   The default eigensolver alone took 45.4 ms per step. Exercise direct
+   first with rank, residual and per-world fallback checks. For contacts,
+   test warm starts and penalty selection across different mass scales.
+   L4 H1 landing dropped from 162.5 to 6.2 mean ADMM iterations with warm
+   starts and penalty 0.03. Relaxing both tolerances from 1e-8 to 1e-5
+   bought less than 1% on average in the follow-up on either GPU.
+2. **Measure the cost of generality.** Stress fallen humanoids, variable
+   active contacts, self-collision and manipulation with objects. Record
+   overflow, retries and memory alongside throughput. G1 uses 115 of 160
+   rows before contacts. Ten three-row contacts fit the reduced fast
+   solve and 15 fit the total buffer. The eight-sphere fixture never
+   reaches either boundary. Add a general collision comparison with the
+   same collision input path on both sides where possible.
+3. **Keep profiling the joint work.** In the L4 tuned G1 landing replay,
+   assembly and elimination together accounted for about 60% of profiled
+   stage time and ADMM 18%. The joint-only G1 solve and reconstruction
+   accounted for 56%. Revisit those costs after the new workloads. A
+   different mix of contacts could change which part dominates.
+
 ## Serial torso panels on 2026-12-19
 
 **At 4,096 worlds, joint elimination took 2.5–7.2% less time in all
