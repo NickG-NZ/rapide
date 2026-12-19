@@ -177,6 +177,41 @@ vertices. `membrane_hessian` is the exact 9×9 second derivative.
 > scene a 3 cm mesh froze as a 16 cm pile; at 1.5 cm it collapsed to 4 cm as
 > expected. Use edge lengths that are small compared with the folds you want.
 
+### Optional internal damping
+
+`ShellMaterial::membrane_damping_time` sets the ratio of in-plane
+viscosity to elastic stiffness, $\tau$ in seconds. It defaults to zero.
+To model a sheet with a measured ratio, set the field before building the
+shell. This example uses an illustrative 1 ms.
+
+```cpp
+rapide::deformable::ShellMaterial sheet{0.15, 2000., 500., 2e-5};
+sheet.membrane_damping_time = 0.001;
+```
+
+For each triangle let $W(E)=\mu\lVert E\rVert_F^2+
+\tfrac{\lambda}{2}(\operatorname{tr} E)^2$. The implicit Kelvin–Voigt
+model contributes the following term to the incremental potential, in
+addition to the ordinary elastic energy.
+
+$$
+A_{rest}\,\frac{\tau}{h} W(\varepsilon_{n+1}-\varepsilon_n)
+$$
+
+The previous strain comes from the last accepted positions, including
+the previous positions of prescribed vertices. All Newton iterations and
+block updates use the same history. The stress resists changes in stretch
+and shear. Translating or rotating an already strained triangle leaves
+its Green strain unchanged, so it adds no viscous force. A fold that
+preserves each triangle's shape also has no membrane dissipation.
+Bending remains elastic.
+
+The viscous term affects dynamic steps only. `Shell::energy(x)` and
+`ShellStepReport::elastic_energy` report stored energy alone. Use
+timestep refinement when fitting $\tau$ from a relaxation test, since
+implicit Euler also dissipates energy. A wind-relative drag parameter
+and this material time describe different mechanisms.
+
 ## 3. Bending: the hinge energy
 
 Bending lives on interior edges. Each edge $e$ with its two adjacent

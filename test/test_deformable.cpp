@@ -56,7 +56,12 @@ TEST_CASE("Equilateral sheets have unit-ratio edges and consistent normals") {
 }
 
 TEST_CASE("Compression-clamped membrane Hessian is PSD and exact in tension") {
-  const StVKMembrane membrane{1.3, .7};
+  StVKMembrane membrane{1.3, .7};
+  SECTION("elastic") {}
+  SECTION("viscous") {
+    membrane.damping_weight = 1.7;
+    membrane.previous_strain << .1, -.04, -.04, .08;
+  }
   const Vec3 r0{0, 0, 0}, r1{1, .1, 0}, r2{.3, .9, 0};
   const auto rest = triangle_rest(r0, r1, r2);
   const auto hessians = [&](double scale_x, double scale_y) {
@@ -81,7 +86,12 @@ TEST_CASE("Compression-clamped membrane Hessian is PSD and exact in tension") {
 }
 
 TEST_CASE("Element gradients and Hessians match finite differences") {
-  const StVKMembrane membrane{1.3, .7};
+  StVKMembrane membrane{1.3, .7};
+  SECTION("elastic") {}
+  SECTION("viscous") {
+    membrane.damping_weight = 1.7;
+    membrane.previous_strain << .1, -.04, -.04, .08;
+  }
   const Vec3 r0{0, 0, 0}, r1{1, .1, 0}, r2{.3, .9, 0};
   const auto rest = triangle_rest(r0, r1, r2);
   Vec9 x;
@@ -218,6 +228,122 @@ TEST_CASE("Cylindrical bending matches Kirchhoff plate energy") {
   }
 }
 
+TEST_CASE(
+    "Membrane damping responds to strain changes in material coordinates") {
+  auto material = cloth();
+  material.membrane_damping_time = .02;
+  const auto mesh = rectangle_sheet(.3, .4, 3, 4);
+  const Shell shell(mesh, material);
+  const auto x = perturbed(mesh.vertices, .015, 5);
+  std::vector<StVKMembrane> laws;
+  shell.prepare_membranes(x, .01, laws);
+  REQUIRE(laws.size() == mesh.triangles.size());
+
+  // Even a previously stretched, folded sheet can undergo a finite rigid
+  // transformation without internal damping.
+  Mat3 rotation;
+  rotation << 0, 0, 1, 1, 0, 0, 0, 1, 0;
+  const Eigen::Matrix3Xd rigid = (rotation * x).colwise() + Vec3{.4, -.1, .8};
+  REQUIRE(shell.energy(rigid, laws) == Approx(shell.energy(rigid)));
+  REQUIRE((shell.gradient(rigid, laws) - shell.gradient(rigid)).norm() < 1e-10);
+
+  const auto y = perturbed(x, .004, 8);
+  const double damping = shell.energy(y, laws) - shell.energy(y);
+  REQUIRE(damping > 0);
+  const Eigen::Matrix3Xd g = shell.gradient(y, laws) - shell.gradient(y);
+  REQUIRE(g.rowwise().sum().norm() < 1e-10);
+  Vec3 torque = Vec3::Zero();
+  for (int i = 0; i < y.cols(); ++i) {
+    torque += y.col(i).cross(g.col(i));
+  }
+  REQUIRE(torque.norm() < 1e-10);
+  shell.prepare_membranes(x, .02, laws);
+  REQUIRE(shell.energy(y, laws) - shell.energy(y) == Approx(.5 * damping));
+
+  for (double t : {-1., std::numeric_limits<double>::infinity(),
+                   std::numeric_limits<double>::quiet_NaN()}) {
+    material.membrane_damping_time = t;
+    REQUIRE_THROWS_AS(Shell(mesh, material), std::invalid_argument);
+  }
+}
+
+TEST_CASE("Membrane relaxation converges to the small strain decay rate") {
+  // One triangle, with the two vertices on x=0 fixed. The third vertex
+  // moves along x. Linearized extension obeys q'' + tau*w²*q' + w²*q = 0.
+  TriangleMesh mesh;
+  mesh.vertices.resize(3, 3);
+  mesh.vertices << 0, .5, 0, 0, 0, .5, 0, 0, 0;
+  mesh.triangles.push_back({0, 1, 2});
+  const ShellMaterial mat{1.5, 25, 0, 0, .01};
+  const double omega2 = 6 * mat.stretch_mu / (mat.area_density * .5 * .5);
+  const double decay = .5 * omega2 * mat.membrane_damping_time;
+  const double period = 2 * M_PI / std::sqrt(omega2 - decay * decay);
+  const double expected = std::exp(-decay * period);
+  double previous = 1;
+  for (int steps : {100, 400, 1600}) {
+    auto x = mesh.vertices;
+    x(0, 1) += 1e-5;
+    ShellSimulator sim(Shell(mesh, mat), x);
+    sim.gravity.setZero();
+    sim.options().velocity_tolerance = 1e-10;
+    sim.pin(0);
+    sim.pin(2);
+    for (int i = 0; i < steps; ++i) {
+      sim.step(period / steps);
+    }
+    const double amplitude = (sim.positions()(0, 1) - .5) / 1e-5;
+    const double error = std::abs(amplitude - expected);
+    INFO(steps << " steps, amplitude " << amplitude << ", expected "
+               << expected);
+    REQUIRE(error < .35 * previous);
+    previous = error;
+  }
+  REQUIRE(previous < .008);
+}
+
+TEST_CASE(
+    "Damped membranes agree across solvers and preserve elastic reports") {
+  const auto mesh = rectangle_sheet(.3, .2, 3, 2);
+  const Shell shell(mesh, {.3, 60, 20, 1e-4, .02});
+  Eigen::Matrix3Xd reference;
+  for (int mode = 0; mode < 5; ++mode) {
+    ShellOptions options;
+    options.solver = mode == 0   ? ShellSolver::Newton
+                     : mode <= 2 ? ShellSolver::NewtonCG
+                                 : ShellSolver::BlockDescent;
+    options.multigrid = mode == 2;
+    options.multigrid_options.coarse_size = 12;
+    options.patch_radius = mode == 4 ? 1 : 0;
+    options.velocity_tolerance = 1e-10;
+    ShellSimulator sim(shell, mesh.vertices, options);
+    sim.gravity.setZero();
+    for (int step = 1; step <= 4; ++step) {
+      sim.pin(0, {-step * .001, .002, -.003});
+      const auto report = sim.step(step % 2 ? .003 : .005);
+      REQUIRE(report.force_residual < 1e-7);
+      REQUIRE(report.elastic_energy == Approx(shell.energy(sim.positions())));
+    }
+    if (!mode) {
+      reference = sim.positions();
+    } else {
+      REQUIRE((sim.positions() - reference).norm() < 1e-8);
+    }
+  }
+  // A static solve following a dynamic step must clear the old strain.
+  ShellSimulator sim(shell, mesh.vertices);
+  sim.gravity.setZero();
+  for (int i = 0; i < mesh.vertex_count(); ++i) {
+    if (i != 5) {
+      sim.pin(i);
+    }
+  }
+  sim.pin(4, {-.01, .1, 0});
+  sim.step(.01);
+  sim.pin(4, mesh.vertices.col(4));
+  sim.solve_static();
+  REQUIRE((sim.positions() - mesh.vertices).norm() < 1e-7);
+}
+
 TEST_CASE("Quadratic air pressure uses end velocity and cannot reverse a sheet") {
   const double dt = .08;
   ShellOptions options;
@@ -275,8 +401,8 @@ TEST_CASE("Normal air inertia and damping have the flat sheet response") {
         for (int step = 0; step < 3; ++step) {
           const auto report = sim.step(dt);
           v.x() += dt * sim.gravity.x();
-          v.z() = (mass * v.z() + dt * sim.gravity.z() + drag * .7) /
-                  (mass + drag);
+          v.z() =
+              (mass * v.z() + dt * sim.gravity.z() + drag * .7) / (mass + drag);
           REQUIRE((sim.velocities().colwise() - v).norm() < 1e-9);
           REQUIRE(report.elastic_energy < 1e-20);
         }

@@ -116,10 +116,11 @@ public:
    *  `clamp_compression`). `shell` is the one the assembler was built
    *  for. */
   void assemble(const Shell &shell, const Eigen::Matrix3Xd &x, double inertia,
-                bool exact, bool projected, bool clamp_compression = false) {
+                bool exact, bool projected, bool clamp_compression = false,
+                Shell::Membranes laws = {}) {
     shell.element_hessians(x, exact ? triangle_exact_.data() : nullptr,
                            projected ? triangle_projected_.data() : nullptr,
-                           hinge_.data(), clamp_compression);
+                           hinge_.data(), clamp_compression, laws);
     double *e = exact_.valuePtr(), *p = projected_.valuePtr();
     const long nonzeros = exact_.nonZeros();
     for (long k = 0; k < nonzeros; ++k) {

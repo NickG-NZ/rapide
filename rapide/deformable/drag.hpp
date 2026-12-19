@@ -7,11 +7,11 @@ namespace rapide::deformable {
  *  mass-normalized coefficients are specified at reference_density. */
 struct AirDrag {
   static constexpr double reference_density = 1.2; // kg/m^3
-  double coefficient = 0;                         // dimensionless quadratic Cd
+  double coefficient = 0;                          // dimensionless quadratic Cd
   double density = reference_density;              // kg/m^3
   Vec3 velocity = Vec3::Zero();                    // world-space wind, m/s
-  double added_mass_ratio = 0;                     // extra normal mass / dry mass
-  double normal_damping_rate = 0;                  // linear drag / dry mass, 1/s
+  double added_mass_ratio = 0;    // extra normal mass / dry mass
+  double normal_damping_rate = 0; // linear drag / dry mass, 1/s
 
   bool enabled() const {
     return density > 0 &&

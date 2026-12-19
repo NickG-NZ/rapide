@@ -36,7 +36,8 @@ void replay() {
   ShellOptions options;
   if (!(std::cin >> frames >> substeps >> mat.area_density >> mat.stretch_mu >>
         mat.stretch_lambda >> mat.bending_stiffness >>
-        options.air_drag.added_mass_ratio >> options.air_drag.normal_damping_rate) ||
+        options.air_drag.added_mass_ratio >>
+        options.air_drag.normal_damping_rate >> mat.membrane_damping_time) ||
       frames < 1 || substeps < 1) {
     throw std::runtime_error("Invalid settings");
   }

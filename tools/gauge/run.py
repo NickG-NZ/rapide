@@ -89,16 +89,25 @@ def recording(data, task):
 
 
 def predict(
-    binary, edges, material, cells, substeps, drag=0.0,
-    added_mass_ratio=0.0, normal_damping_rate=0.0,
+    binary,
+    edges,
+    material,
+    cells,
+    substeps,
+    drag=0.0,
+    added_mass_ratio=0.0,
+    normal_damping_rate=0.0,
+    membrane_damping_time=0.0,
 ):
     sides = edges.shape[1] // 2
     params = (sides, cells, substeps, len(edges), 30, *material, drag)
     payload = " ".join(map(str, params)) + "\n"
     payload += " ".join(map(str, (edges / 1000).flatten()))
     command = [binary]
-    if added_mass_ratio or normal_damping_rate:
+    if added_mass_ratio or normal_damping_rate or membrane_damping_time:
         command.extend([str(added_mass_ratio), str(normal_damping_rate)])
+        if membrane_damping_time:
+            command.append(str(membrane_damping_time))
     result = subprocess.run(
         command, check=False, input=payload, text=True, capture_output=True
     )
@@ -160,8 +169,15 @@ def trial(args, materials, key, n):
         edges[:, :2] += (args.slide_mm / 400) * (edges[:, 1:2] - edges[:, :1])
     material = (density, mu, lam, bend * args.bend_scale)
     prediction = predict(
-        args.binary, edges, material, args.cells, args.substeps, args.drag,
-        args.added_mass_ratio, args.normal_damping_rate,
+        args.binary,
+        edges,
+        material,
+        args.cells,
+        args.substeps,
+        args.drag,
+        args.added_mass_ratio,
+        args.normal_damping_rate,
+        args.membrane_damping_time,
     )
     np.savez_compressed(
         args.out / f"{key}-{n}.npz",
@@ -181,6 +197,7 @@ def trial(args, materials, key, n):
         drag=args.drag,
         added_mass_ratio=args.added_mass_ratio,
         normal_damping_rate=args.normal_damping_rate,
+        membrane_damping_time=args.membrane_damping_time,
         **metrics(prediction, truth, edges),
     )
 
@@ -216,12 +233,22 @@ def main():
         help="dimensionless normal drag coefficient in still air (1.2 kg/m³)",
     )
     parser.add_argument(
-        "--added-mass-ratio", type=float, default=0.0,
+        "--added-mass-ratio",
+        type=float,
+        default=0.0,
         help="extra normal inertia as a fraction of dry cloth mass",
     )
     parser.add_argument(
-        "--normal-damping-rate", type=float, default=0.0,
+        "--normal-damping-rate",
+        type=float,
+        default=0.0,
         help="linear normal air damping divided by dry mass (1/s)",
+    )
+    parser.add_argument(
+        "--membrane-damping-time",
+        type=float,
+        default=0.0,
+        help="in-plane Kelvin-Voigt viscosity divided by stiffness (s)",
     )
     args = parser.parse_args()
     meta = json.loads(

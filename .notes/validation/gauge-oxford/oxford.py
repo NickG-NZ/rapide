@@ -62,7 +62,7 @@ def run_probe(job):
     n, label, substeps = job
     fraction, rate = SETTINGS[label]
     truth, center, material, tip = probe_data(n)
-    params = (len(tip), substeps, *material, fraction, rate, *center)
+    params = (len(tip), substeps, *material, fraction, rate, 0, *center)
     payload = " ".join(map(str, params)) + "\n" + " ".join(map(str, (tip / 1000).flat))
     result = subprocess.run(
         [CACHE / "probe"], input=payload, text=True, capture_output=True,
