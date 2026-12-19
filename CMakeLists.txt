@@ -87,6 +87,10 @@ add_executable(bike_rollout examples/bike_rollout.cpp)
 target_link_libraries(bike_rollout PRIVATE rapide)
 target_compile_options(bike_rollout PRIVATE -Wall -Wextra)
 
+add_executable(gauge_cloth EXCLUDE_FROM_ALL tools/gauge/replay.cpp)
+target_link_libraries(gauge_cloth PRIVATE rapide)
+target_compile_options(gauge_cloth PRIVATE -Wall -Wextra -O2)
+
 add_executable(cloth_hang examples/cloth_hang.cpp)
 target_link_libraries(cloth_hang PRIVATE rapide)
 target_compile_options(cloth_hang PRIVATE -Wall -Wextra -O2)
