@@ -81,7 +81,7 @@ build with CMake compile commands exported. From the repository root run
 PYTHONPATH=tools/gauge uv run --locked --group viewer python .notes/validation/gauge-added-inertia/measure.py
 ```
 
-The script applies the [probe](../validation/gauge-added-inertia/normal.patch)
-to copies of two headers in `build/inertia` and compiles a separate replay.
+The archived run used this [patch](../validation/gauge-added-inertia/normal.patch).
+The current script uses the same equations in the Release `gauge_cloth` target.
 It checks all six zero-fraction trajectories against cached predictions
 and all 30 initial equilibria against their baselines to within 0.000001 mm.

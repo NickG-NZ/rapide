@@ -1,11 +1,7 @@
-"""Isolated normal-inertia sensitivity test. Run from the repo root."""
+"""Normal-inertia sensitivity test. Run from the repo root."""
 
 import csv
 import json
-import os
-import shlex
-import shutil
-import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -14,33 +10,8 @@ from fetch import FABRICS, REVISION
 from run import predict, shell_material
 
 OUT = Path(__file__).parent
-TMP = Path("build/inertia")
+BIN = Path("build/Release/gauge_cloth")
 FRACTIONS = (0, 0.25, 0.5, 1, 2)
-
-
-def compile_probe():
-    # Apply the experiment only to shadow copies of the simulator headers.
-    src = Path("rapide/deformable")
-    (TMP / src).mkdir(parents=True, exist_ok=True)
-    for name in ("drag.hpp", "simulator.hpp"):
-        shutil.copy(src / name, TMP / src / name)
-    subprocess.run(
-        ["git", "apply", f"--directory={TMP}", OUT / "normal.patch"], check=True
-    )
-    database = json.loads(Path("build/Release/compile_commands.json").read_text())
-    replay = next(q for q in database if q["file"].endswith("tools/gauge/replay.cpp"))
-    args = shlex.split(replay["command"])
-    subprocess.run(
-        [
-            args[0],
-            f"-I{TMP}",
-            *args[1 : args.index("-o")],
-            replay["file"],
-            "-o",
-            TMP / "replay",
-        ],
-        check=True,
-    )
 
 
 def stats(p, drive):
@@ -59,22 +30,22 @@ def stats(p, drive):
     )
 
 
-def measure(key):
+def measure(key, fraction):
     path = Path("build/gauge") / REVISION / "flinging/metadata.json"
     material = json.loads(path.read_bytes())["assets"]["textile"]["material"][key]
     with np.load(f"build/air-effective/{key}-2.npz") as d:
         edges, truth, drive, base = (
             d[k] for k in ("edges", "truth", "drive", "prediction")
         )
-    p = predict(TMP / "replay", edges, shell_material(material), 8, 4, 4.8)
-    if os.environ["EXTRA_NORMAL_INERTIA"] == "0":
+    p = predict(BIN, edges, shell_material(material), 8, 4, 4.8, fraction)
+    if fraction == 0:
         np.testing.assert_allclose(p, base, rtol=0, atol=1e-6)
     np.testing.assert_allclose(p[0], base[0], rtol=0, atol=1e-6)
     squared = np.sum((p - truth) ** 2, axis=-1)
     return dict(
         fabric=key,
         trial=2,
-        extra_fraction=os.environ["EXTRA_NORMAL_INERTIA"],
+        extra_fraction=fraction,
         rmse_mm=np.sqrt(squared.mean()),
         through_2s_rmse_mm=np.sqrt(squared[:61].mean()),
         after_2s_rmse_mm=np.sqrt(squared[61:].mean()),
@@ -87,8 +58,7 @@ def sweep():
     with ThreadPoolExecutor(max_workers=4) as pool:
         rows = []
         for fraction in FRACTIONS:
-            os.environ["EXTRA_NORMAL_INERTIA"] = str(fraction)
-            rows.extend(pool.map(measure, FABRICS))
+            rows.extend(pool.map(measure, FABRICS, [fraction] * len(FABRICS)))
             print(f"Completed extra inertia fraction {fraction}", flush=True)
     with (OUT / "sweep.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=rows[0], lineterminator="\n")
@@ -97,5 +67,4 @@ def sweep():
 
 
 if __name__ == "__main__":
-    compile_probe()
     sweep()

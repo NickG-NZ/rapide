@@ -2,10 +2,6 @@
 
 import csv
 import json
-import os
-import shlex
-import shutil
-import subprocess
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from runpy import run_path
@@ -20,31 +16,18 @@ TMP = Path("build/damping")
 stats = run_path(str(PREVIOUS / "measure.py"))["stats"]
 
 
-def compile_probe():
-    src = Path("rapide/deformable")
-    (TMP / src).mkdir(parents=True, exist_ok=True)
-    for name in ("drag.hpp", "simulator.hpp"):
-        shutil.copy(src / name, TMP / src / name)
-    for patch in (PREVIOUS / "normal.patch", OUT / "damping.patch"):
-        subprocess.run(["git", "apply", f"--directory={TMP}", patch], check=True)
-    db = json.loads(Path("build/Release/compile_commands.json").read_text())
-    replay = next(q for q in db if q["file"].endswith("tools/gauge/replay.cpp"))
-    args = shlex.split(replay["command"])
-    flags = [args[0], f"-I{TMP}", *args[1 : args.index("-o")]]
-    subprocess.run([*flags, replay["file"], "-o", TMP / "replay"], check=True)
-
-
 def measure(job):
     key, trial, fraction, rate, cd = job
-    os.environ["EXTRA_NORMAL_INERTIA"] = str(fraction)
-    os.environ["NORMAL_DAMPING_RATE"] = str(rate)
     meta = Path("build/gauge") / REVISION / "flinging/metadata.json"
     material = json.loads(meta.read_bytes())["assets"]["textile"]["material"][key]
     with np.load(f"build/air-effective/{key}-{trial}.npz") as d:
         edges, truth, drive, base = (
             d[k] for k in ("edges", "truth", "drive", "prediction")
         )
-    p = predict(TMP / "replay", edges, shell_material(material), 8, 4, cd)
+    p = predict(
+        Path("build/Release/gauge_cloth"), edges, shell_material(material),
+        8, 4, cd, fraction, rate,
+    )
     np.testing.assert_allclose(p[0], base[0], rtol=0, atol=1e-6)
     if fraction == rate == 0 and cd == 4.8:
         np.testing.assert_allclose(p, base, rtol=0, atol=1e-6)
@@ -125,5 +108,5 @@ def repeats():
 
 
 if __name__ == "__main__":
-    compile_probe()
+    TMP.mkdir(exist_ok=True)
     run()

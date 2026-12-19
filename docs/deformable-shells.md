@@ -73,41 +73,56 @@ boundary condition.
 
 ### Optional aerodynamic drag
 
-Set `ShellOptions::air_drag` to model pressure on a thin sheet moving through
-still air or uniform wind. The default coefficient is zero. For example,
-the following settings give a steady breeze along the world x axis.
+`ShellOptions::air_drag` models a thin sheet in still air or a uniform
+wind. All three response terms default to zero. Changes apply at the next
+dynamic step. Static solves ignore airflow. Setting the density to zero
+disables all three terms.
 
 ```cpp
 rapide::deformable::ShellOptions options;
-options.air_drag.coefficient = 1.2;          // example dimensionless Cd
-options.air_drag.density = 1.2;              // kg/m³
-options.air_drag.velocity = {2., 0., 0.};   // m/s
+auto &air = options.air_drag;
+air.coefficient = 1.2;          // dimensionless quadratic Cd
+air.density = 1.2;              // kg/m³
+air.velocity = {2., 0., 0.};    // m/s in world coordinates
+air.added_mass_ratio = 0.5;     // added normal inertia / dry mass
+air.normal_damping_rate = 2.;   // linear drag / dry mass, 1/s
 ```
 
-The coefficient is an input to calibrate for a particular sheet. Changing
-`sim.options().air_drag` takes effect on the next `step`. Zero density also
-disables drag. Static equilibrium solves ignore airflow.
+These are illustrative inputs. The last two are effective coefficients
+specified at a reference density of 1.2 kg/m³. Both scale with the density
+ratio $r = \rho / \rho_{ref}$. They can be used independently of quadratic
+pressure. A fitted ratio can absorb errors in mass, geometry, or boundary
+conditions and should be checked across different motions.
 
-For each triangle, use its current area $A$ and unit normal $n$ at the start
-of the step. Give each corner a third of the area. The relative normal
-speed at a corner is $s = n \cdot (v_{n+1} - u)$ for air velocity $u$.
-The corner force is
+Freeze each face's area $A$ and unit normal $n$ at the start of the step.
+Each corner has dry mass $m$ equal to one third of its triangle's **rest**
+area times the areal density. Write $s=n\cdot(v_{n+1}-u)$ for the speed
+relative to the wind and $a=n\cdot(v_{n+1}-v_n)/h$ for the acceleration.
+For damping rate $b$ and added mass ratio $f$, the corner force is
 
 $$
-F = -\frac{\rho C_d A}{6} |s|s\,n .
+F = -\left(\frac{\rho C_d A}{6}|s|s + r m b s + r m f a\right)n.
 $$
 
-This applies the [quadratic drag law](https://www1.grc.nasa.gov/beginners-guide-to-aeronautics/drag-equation/)
-to normal flow. Reversing the winding leaves the force unchanged. Tangential
-motion produces no force, and the power relative to the air is nonpositive.
-The approximation treats faces independently and omits shielding by other
-layers, wakes, added air mass and skin friction.
+The first two terms dissipate energy relative to the air. The third resists
+changes in normal velocity without adding gravitational load. The
+[quadratic drag law](https://www1.grc.nasa.gov/beginners-guide-to-aeronautics/drag-equation/)
+uses the **current** face area. Reversing winding leaves all forces
+unchanged. Tangential motion on a flat sheet produces no force.
+This local approximation omits shielding by other layers, wakes, fluid
+coupling between distant faces and skin friction.
 
-`drag.hpp` adds $h\rho C_d A |s|^3 / 18$ per corner to the incremental
-potential. Holding the geometry fixed while solving for the end velocity
-gives a positive semidefinite 3×3 Hessian contribution at each vertex. The
-Newton, Newton-CG and block solvers use the same term in their derivatives
-and line searches. The elastic energy in `ShellStepReport` excludes drag.
+`drag.hpp` adds the following potential per corner to the step.
+
+$$
+\frac{h\rho C_d A}{18}|s|^3 + \frac{h r m b}{2}s^2
+ + \frac{h^2 r m f}{2}a^2.
+$$
+
+The Hessian contribution is a positive semidefinite 3×3 block at each
+vertex. Newton, Newton-CG and block descent use these terms in their
+derivatives and line searches. The elastic energy in `ShellStepReport`
+excludes all three.
 
 ## 2. Stretching: the membrane energy
 

@@ -33,8 +33,10 @@ Tip read_tip() {
 void replay() {
   int frames, substeps;
   ShellMaterial mat;
+  ShellOptions options;
   if (!(std::cin >> frames >> substeps >> mat.area_density >> mat.stretch_mu >>
-        mat.stretch_lambda >> mat.bending_stiffness) ||
+        mat.stretch_lambda >> mat.bending_stiffness >>
+        options.air_drag.added_mass_ratio >> options.air_drag.normal_damping_rate) ||
       frames < 1 || substeps < 1) {
     throw std::runtime_error("Invalid settings");
   }
@@ -64,7 +66,6 @@ void replay() {
       x(0, a) += .005 * (1 - std::abs(i - 4) / 4.) * (1 - std::abs(j - 4) / 4.);
     }
   }
-  ShellOptions options;
   options.air_drag.coefficient = 4.8;
   options.max_newton_iterations = 300;
   options.contact_distance = .0006;
