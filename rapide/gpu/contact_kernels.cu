@@ -181,6 +181,14 @@ __device__ ContactEndpoints contact_span(int a, int b, int nb,
   return ids;
 }
 
+// When a contact has one moving endpoint, only that body contributes
+// to the matrix. Keep its signed row and angular response together.
+struct ContactResponse {
+  Vector angular, linear, response;
+  double inverse_mass;
+  int body;
+};
+
 // Prepared batches reuse the same body predictions, joint Jacobians and
 // sparse matrix as a joint-only step. Each contact adds only its incident
 // joint coefficients and the contact-contact triangle.
@@ -196,13 +204,14 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
   // Prepared assembly already produced the scaled, packed joint block.
   const int pair_count = sparse && !prepared ? jw.pair_count : 0;
   const std::size_t world = blockIdx.x, base = world * ws.stride;
-  const int lane = threadIdx.x;
+  const int thread = threadIdx.x;
   const std::size_t state_count = worlds * body_count;
   __shared__ int invalid, nc, n, cones, longest;
   __shared__ double scale[lanes];
+  extern __shared__ ContactResponse moving[];
 
   auto &report = ws.reports[world];
-  if (lane == 0) {
+  if (thread == 0) {
     invalid = input.status[world] != 0;
     nc = input.counts[world];
     cones = 0;
@@ -217,15 +226,16 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     report.complementarity_error = report.friction_error = report.penalty = 0;
   }
   // One lane per impulse, including slots left over from a larger manifold.
-  report.impulses[lane] = 0;
+  report.impulses[thread] = 0;
   __syncthreads();
   if (invalid) {
-    if (lane == 0) {
+    if (thread == 0) {
       atomicExch(failure, 1);
     }
     return;
   }
-  for (int i = lane; i < nc; i += lanes) {
+  bool moving_pair = false;
+  for (int i = thread; i < nc; i += lanes) {
     const auto &c = input.contacts[world * input.capacity + i];
     if (c.a < 0 || c.b < 0 || c.a >= body_count || c.b >= body_count ||
         c.a == c.b || !finite(c.point) || !finite(c.normal) || !finite(c.gap) ||
@@ -234,13 +244,16 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
       atomicExch(&invalid, 1);
     } else if (bodies[c.a].inverse_mass == 0 && bodies[c.b].inverse_mass == 0) {
       atomicExch(&invalid, 1);
+    } else if (prepared && bodies[c.a].inverse_mass > 0 &&
+               bodies[c.b].inverse_mass > 0) {
+      moving_pair = true;
     }
     if (c.friction > 0) {
       atomicExch(&cones, 1);
     }
   }
-  __syncthreads();
-  if (lane == 0) {
+  const bool two_sided = __syncthreads_or(moving_pair);
+  if (thread == 0) {
     n = nb + nc * (cones ? 3 : 1);
     if (n > ws.stride) {
       invalid = 1;
@@ -251,16 +264,26 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
   }
   __syncthreads();
   if (invalid) {
-    if (lane == 0) {
+    if (thread == 0) {
       atomicExch(failure, 1);
     }
     return;
   }
+  // Keep a small contact set in the final warp. Otherwise the hinge
+  // count can split the contact work across two partially active warps.
+  constexpr int joint_lanes = lanes - warp_rows;
+  static_assert(joint_lanes >= max_joint_rows);
+  const bool compact = prepared && n - nb <= warp_rows;
+  const bool one_body = compact && !two_sided;
+  const int lane = !compact || thread < nb
+                       ? thread
+                       : (thread < joint_lanes ? n : nb + thread - joint_lanes);
+  double rhs = 0., diagonal = 0.;
   if (prepared && lane < nb) {
     const auto i = world * nb + lane;
-    scale[lane] = jw.scale[i];
-    ws.rhs[base + lane] = jw.rhs[i];
-    if (!(scale[lane] > 0) || !finite(scale[lane]) || !finite(jw.rhs[i])) {
+    diagonal = jw.scale[i];
+    rhs = jw.rhs[i];
+    if (!(diagonal > 0) || !finite(diagonal) || !finite(rhs)) {
       atomicExch(&invalid, 1);
     }
   } else if (lane < n) {
@@ -313,35 +336,62 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
       b = predict(bodies[id.b], b, load_force(forces, state_count, ib), gravity,
                   dt);
     }
-    double value = -dot(row.angular_a, a.omega) -
-                   dot(row.linear_a, a.velocity) - dot(row.angular_b, b.omega) -
-                   dot(row.linear_b, b.velocity);
+    rhs = -dot(row.angular_a, a.omega) - dot(row.linear_a, a.velocity) -
+          dot(row.angular_b, b.omega) - dot(row.linear_b, b.velocity);
     if (lane < nb) {
-      value -= options.joint_baumgarte * row.residual / dt;
+      rhs -= options.joint_baumgarte * row.residual / dt;
     } else if (!cones || (lane - nb) % 3 == 0) {
-      value -= (options.contact_baumgarte *
-                    fmin(row.residual + options.position_slop, 0.) +
-                fmax(row.residual - options.position_slop, 0.)) /
-               dt;
+      rhs -= (options.contact_baumgarte *
+                  fmin(row.residual + options.position_slop, 0.) +
+              fmax(row.residual - options.position_slop, 0.)) /
+             dt;
     }
-    ws.rhs[base + lane] = value;
-    scale[lane] = delassus(id, row, id, row, bodies);
-    if (!finite(value) || !finite(scale[lane]) || scale[lane] < 0) {
+    if (one_body) {
+      const bool left = bodies[id.a].inverse_mass > 0;
+      const int body = left ? id.a : id.b;
+      const auto w = left ? row.angular_a : row.angular_b;
+      const auto v = left ? row.linear_a : row.linear_b;
+      const auto u = bodies[body].inverse_inertia * w;
+      const double inv = bodies[body].inverse_mass;
+      moving[lane - nb] = {w, v, u, inv, body};
+      diagonal = dot(w, u) + inv * dot(v, v);
+    } else {
+      diagonal = delassus(id, row, id, row, bodies);
+    }
+    if (!finite(rhs) || !finite(diagonal) || diagonal < 0) {
       atomicExch(&invalid, 1);
     }
   }
-  __syncthreads();
-  if (cones && lane >= nb && lane < n && (lane - nb) % 3 == 0) {
-    const double d = fmax(scale[lane], fmax(scale[lane + 1], scale[lane + 2]));
-    scale[lane] = scale[lane + 1] = scale[lane + 2] = d;
+  if (compact) {
+    if (cones && thread >= joint_lanes) {
+      // Every lane participates, including padding after the last triplet.
+      const int first = lane < n ? (thread - joint_lanes) / 3 * 3 : 0;
+      const double a = __shfl_sync(full_warp, diagonal, first);
+      const double b = __shfl_sync(full_warp, diagonal, first + 1);
+      const double c = __shfl_sync(full_warp, diagonal, first + 2);
+      diagonal = fmax(a, fmax(b, c));
+    }
+  } else {
+    if (lane < n) {
+      scale[lane] = diagonal;
+    }
+    __syncthreads();
+    if (cones && lane >= nb && lane < n && (lane - nb) % 3 == 0) {
+      const double d = fmax(scale[lane], fmax(scale[lane + 1], scale[lane + 2]));
+      scale[lane] = scale[lane + 1] = scale[lane + 2] = d;
+    }
+    __syncthreads();
+    if (lane < n) {
+      diagonal = scale[lane];
+    }
   }
-  __syncthreads();
   if (lane < n) {
     if (!prepared || lane >= nb) {
-      scale[lane] = scale[lane] > 0 ? 1 / sqrt(scale[lane]) : 1;
+      diagonal = diagonal > 0 ? 1 / sqrt(diagonal) : 1;
     }
-    ws.rhs[base + lane] *= scale[lane];
-    ws.scale[base + lane] = scale[lane];
+    scale[lane] = diagonal;
+    ws.rhs[base + lane] = rhs * diagonal;
+    ws.scale[base + lane] = diagonal;
   }
   __syncthreads();
   double *h = ws.matrix + world * ws.stride * ws.stride;
@@ -355,7 +405,7 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
   const int pitch = prepared ? longest : skip;
   const int border = tail * pitch;
   const int entries = pair_count + border + tail * (tail + 1) / 2;
-  for (int entry = lane; entry < entries; entry += lanes) {
+  for (int entry = thread; entry < entries; entry += lanes) {
     int r, c;
     if (entry < pair_count) {
       const int pair = jw.pairs[entry];
@@ -385,6 +435,12 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
       const auto &joint = joints[c];
       const ContactEndpoints id{joint.a, joint.b, 0, nb};
       w = delassus(ws.ids[base + r], ws.rows[base + r], id, axis, bodies);
+    } else if (one_body) {
+      const auto &a = moving[r - nb], &b = moving[c - nb];
+      w = 0.;
+      if (a.body == b.body) {
+        w = dot(a.angular, b.response) + b.inverse_mass * dot(a.linear, b.linear);
+      }
     } else {
       w = delassus(ws.ids[base + r], ws.rows[base + r], ws.ids[base + c],
                    ws.rows[base + c], bodies);
@@ -397,7 +453,7 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     }
   }
   __syncthreads();
-  if (lane == 0) {
+  if (thread == 0) {
     report.status = invalid ? 2 : 0;
     if (invalid) {
       atomicExch(failure, 1);
@@ -999,7 +1055,8 @@ cudaError_t launch_contact_step(
     if (status != cudaSuccess) {
       return status;
     }
-    assemble_contacts<true><<<count, lanes, 0, stream>>>(
+    constexpr auto shared = warp_rows * sizeof(ContactResponse);
+    assemble_contacts<true><<<count, lanes, shared, stream>>>(
         bodies, body_count, joints, joint_rows, next, forces, worlds, gravity,
         dt, contacts, options, ws, jw, failure);
   } else {

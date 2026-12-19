@@ -155,20 +155,22 @@ __global__ void assemble_hinges(const BodyProperties *bodies,
   const auto o = std::size_t(blockIdx.x) * rows;
   __shared__ double3 angular[2 * capacity], response[2 * capacity];
   __shared__ double inverse_mass[2 * capacity];
-  __shared__ int body[2 * capacity];
+  __shared__ int body[sparse ? 1 : 2 * capacity];
   __shared__ double scale[capacity];
   if (i < rows) {
     double diagonal = 0;
 #pragma unroll
     for (int side = 0; side < 2; ++side) {
-      const int k = i + side * rows;
+      const int k = i + side * capacity;
       const int id = side == 0 ? joints[i].a : joints[i].b;
       const auto v = ws.hinges.load(blockIdx.x, i, side);
       const auto u = bodies[id].inverse_inertia * v;
       angular[k] = make_double3(v.x, v.y, v.z);
       response[k] = make_double3(u.x, u.y, u.z);
       inverse_mass[k] = bodies[id].inverse_mass;
-      body[k] = id;
+      if constexpr (!sparse) {
+        body[k] = id;
+      }
       diagonal += dot(v, u) + (i % 5 < 3 ? bodies[id].inverse_mass : 0.);
     }
     scale[i] = diagonal > 0 ? 1 / sqrt(diagonal) : 1;
@@ -178,30 +180,42 @@ __global__ void assemble_hinges(const BodyProperties *bodies,
   __syncthreads();
   const int entries = sparse ? ws.pair_count : HingeBand::entries;
   for (int slot = i; slot < entries; slot += blockDim.x) {
-    const int pair = ws.pairs[slot];
-    const int a = pair % capacity, b = pair / capacity;
-    // Hinge translation rows are signed world basis vectors. Their dot
-    // product vanishes unless both constrain the same translation axis.
-    const bool same_axis = a % 5 < 3 && a % 5 == b % 5;
     double w = 0;
+    if constexpr (sparse) {
+      // The model determines which moving bodies contribute, including
+      // pairs with two common endpoints and fill with no contribution.
+      const auto pair = ws.sparse.couplings[slot];
+      const int a = pair.p % capacity, b = pair.q % capacity;
 #pragma unroll
-    for (int s = 0; s < 2; ++s) {
-#pragma unroll
-      for (int t = 0; t < 2; ++t) {
-        const int p = a + s * rows, q = b + t * rows;
-        if (body[p] == body[q]) {
+      for (int j = 0; j < 2; ++j) {
+        if (j < pair.count) {
+          const int p = pair.p ^ (j * capacity), q = pair.q ^ (j * capacity);
           const auto v = angular[p], u = response[q];
-          const double linear = s == t ? inverse_mass[p] : -inverse_mass[p];
-          w += (v.x * u.x + v.y * u.y + v.z * u.z) + (same_axis ? linear : 0.);
+          w += (v.x * u.x + v.y * u.y + v.z * u.z) +
+               pair.linear * inverse_mass[p];
         }
       }
-    }
-    if constexpr (sparse) {
       // Scale once while the row factors are still in shared memory.
       // The joint-only solver needs physical entries for its residuals.
       ws.matrix[std::size_t(blockIdx.x) * entries + slot] =
           ws.sparse.scale_matrix ? scale[a] * scale[b] * w : w;
     } else {
+      const int pair = ws.pairs[slot];
+      const int a = pair % capacity, b = pair / capacity;
+      const bool same_axis = a % 5 < 3 && a % 5 == b % 5;
+#pragma unroll
+      for (int s = 0; s < 2; ++s) {
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+          const int p = a + s * rows, q = b + t * rows;
+          if (body[p] == body[q]) {
+            const auto v = angular[p], u = response[q];
+            const double linear = s == t ? inverse_mass[p] : -inverse_mass[p];
+            w += (v.x * u.x + v.y * u.y + v.z * u.z) +
+                 (same_axis ? linear : 0.);
+          }
+        }
+      }
       auto *scaled = ws.matrix + blockIdx.x * (2 * HingeBand::entries);
       scaled[slot] = scale[a] * scale[b] * w;
       scaled[HingeBand::entries + slot] = w;
@@ -728,7 +742,7 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
     }
   }
   if (ws.sparse.columns && ws.revolute_only) {
-    assemble_hinges<true><<<worlds, 256, 0, stream>>>(bodies, joints, ws);
+    assemble_hinges<true><<<worlds, 384, 0, stream>>>(bodies, joints, ws);
     return cudaSuccess;
   }
   if (ws.sparse.columns) {

@@ -51,13 +51,13 @@ public product documentation.
   The [warm-start and LDLᵀ results](performance.md) cover a seven-contact
   box. Next measure mixed joint/contact mechanisms, contact reordering,
   changing loads and longer periods of sliding.
-- [Sparse forward paths](performance.md#sparse-forward-paths-and-h1-load-transfer-on-2026-12-19)
-  save 5–8% of ANYmal C elimination time. The compact ten-column
-  humanoid basis still runs best with branch parallelism. G1 support
-  takes 1.81 ms for elimination and 1.31 ms for assembly. Measure
-  separate forward and reverse sweep costs before further specializing
-  the compact path. Profile repeated loads of the same body properties
-  in assembly across adjacent joints and contact rows.
+- [Sparse hinge and contact assembly](performance.md#sparse-hinge-and-contact-assembly-on-2026-12-19)
+  reduced G1 support assembly to 1.13 ms at 4,096 worlds. Joint
+  elimination takes 1.82 ms. Profile the compact ten-column response
+  kernel, separating the two sweeps from writing the basis for recovery.
+  Test reducing global traffic while preserving the accumulation order.
+  Keep [sparse forward paths](performance.md#sparse-forward-paths-and-h1-load-transfer-on-2026-12-19)
+  for general contact columns.
 - [Scaling during sparse assembly](performance.md#scaling-during-sparse-joint-assembly-on-2026-12-18)
   brought the G1 support contact kernel from 0.81 to 0.59 ms. Caching
   contact rows in shared memory gave little benefit. For ANYmal C the

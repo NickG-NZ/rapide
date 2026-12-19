@@ -4,9 +4,11 @@
 #include "rapide/maximal/backend.hpp"
 #include "test/gpu_fixture.hpp"
 #include <algorithm>
+#include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <limits>
 #include <numbers>
+#include <utility>
 
 using namespace rapide;
 namespace packed = rapide::gpu::detail;
@@ -247,6 +249,51 @@ TEST_CASE("Sparse elimination adds fill but residuals use physical rows only") {
       REQUIRE(((pair % 4 == r && pair / 4 == term.other) ||
                (pair / 4 == r && pair % 4 == term.other)));
       REQUIRE(term.slot != slot);
+    }
+  }
+}
+
+TEST_CASE("Sparse hinge couplings preserve endpoint order and axis signs") {
+  // The last hinge exercises the high end of the two shared arrays.
+  constexpr int n = 125, side = gpu::max_joint_rows;
+  const std::array<std::pair<int, int>, 7> edges{
+      {{0, 1}, {1, 2}, {2, 1}, {2, 3}, {3, 4}, {4, 0}, {1, 2}}};
+  std::vector<packed::BodyProperties> bodies(5);
+  for (int i = 1; i < 5; ++i) {
+    bodies[i].inverse_mass = .25 * i;
+  }
+  std::vector<packed::JointRow> rows(n);
+  std::vector<int> active;
+  for (int h = 0; h < int(edges.size()); ++h) {
+    for (int j = 0; j < 5; ++j) {
+      const int r = (h == 6 ? n - 5 : 5 * h) + j;
+      rows[r].a = edges[h].first;
+      rows[r].b = edges[h].second;
+      active.push_back(r);
+    }
+  }
+  for (const int a : active) {
+    for (const int b : active) {
+      CAPTURE(a, b);
+      const auto entry = packed::hinge_coupling(a, b, rows, bodies);
+      REQUIRE(entry.p % side == a);
+      REQUIRE(entry.q % side == b);
+      int count = 0;
+      for (const int x : {a, a + side}) {
+        for (const int y : {b, b + side}) {
+          const int id = x < side ? rows[a].a : rows[a].b;
+          if (id == 0 || id != (y < side ? rows[b].a : rows[b].b)) {
+            continue;
+          }
+          REQUIRE((entry.p ^ (count * side)) == x);
+          REQUIRE((entry.q ^ (count * side)) == y);
+          const auto u = packed::basis(a % 5) * (x < side ? -1. : 1.);
+          const auto v = packed::basis(b % 5) * (y < side ? -1. : 1.);
+          REQUIRE(entry.linear == packed::dot(u, v));
+          ++count;
+        }
+      }
+      REQUIRE(entry.count == count);
     }
   }
 }

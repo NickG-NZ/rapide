@@ -174,10 +174,18 @@ struct BatchSimulator::Impl {
       }
     }
     detail::SparsePlan plan;
+    std::vector<detail::HingeCoupling> couplings;
     if (sparse && rows) {
       plan = detail::plan_sparse(rows, pairs);
       detail::plan_forward_paths(rows, plan);
       pairs.swap(plan.pairs);
+      if (ws.revolute_only) {
+        couplings.reserve(pairs.size());
+        for (int pair : pairs) {
+          couplings.push_back(detail::hinge_coupling(
+              pair % rows, pair / rows, packed_joints, packed_model));
+        }
+      }
       // The fixed encoding lets a warp recover both indices without
       // integer division by a runtime row count during elimination.
       for (int &pair : pairs) {
@@ -243,6 +251,7 @@ struct BatchSimulator::Impl {
           upload(ws.sparse.waves, plan.waves);
           upload(ws.sparse.columns, plan.columns);
           upload(ws.sparse.forward_paths, plan.forward_paths);
+          upload(ws.sparse.couplings, couplings);
           upload(ws.sparse.updates, plan.updates);
           upload(ws.sparse.offsets, plan.offsets);
           upload(ws.sparse.terms, plan.terms);
@@ -412,6 +421,7 @@ struct BatchSimulator::Impl {
     cudaFree(ws.sparse.waves);
     cudaFree(ws.sparse.columns);
     cudaFree(ws.sparse.forward_paths);
+    cudaFree(ws.sparse.couplings);
     cudaFree(ws.sparse.updates);
     cudaFree(ws.sparse.offsets);
     cudaFree(ws.sparse.terms);

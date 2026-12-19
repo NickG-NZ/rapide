@@ -1,5 +1,140 @@
 # Maximal-coordinate GPU performance
 
+## Sparse hinge and contact assembly on 2026-12-19
+
+**Across 13 foot-contact workloads at 4,096 worlds, assembly took
+12.8–21.5% less time and complete steps ran 3.3–8.2% faster.**
+Throughput improved in both orders on two Modal L4s. The largest
+assembly savings came from keeping ANYmal C contact rows in one warp.
+All recorded physics diagnostics matched the control. These are
+comparisons between Rapide builds.
+
+### Contact benchmarks at 4,096 worlds
+
+The control is `bc1dd4e`. The [foot benchmark](../examples/gpu_foot_benchmark.cpp)
+uses maximal coordinates, FP64, rigid joints, 1 ms steps, warm starts,
+Coulomb friction, penalty 0.03, 1e-8 tolerances and 2,000 iterations
+maximum. Joint stabilization is 0.01 over 50 steps and 0.2 over 200.
+Standard landings cycle through eight heights. Distinct heights use
+4,096 offsets. The benchmark warms up for ten steps and resets before
+each of three wall-clock trials. Throughput includes collision detection,
+the solve, integration and synchronization. Assembly times are per
+batch from a separate diagnostic replay.
+
+The [first L4](validation/assembly-reuse-l4/gpu.txt) ran the 50-step
+[control](validation/assembly-reuse-l4/baseline.csv) and [new build](validation/assembly-reuse-l4/final.csv),
+then the standard 200-step [new build](validation/assembly-reuse-l4/extended.csv)
+and [control](validation/assembly-reuse-l4/baseline-extended.csv),
+then distinct-height [control](validation/assembly-reuse-l4/baseline-distinct.csv)
+and [new build](validation/assembly-reuse-l4/distinct.csv).
+The [second L4](validation/assembly-reuse-l4/reverse-gpu.txt) reversed
+each pair. The [results directory](validation/assembly-reuse-l4/) includes
+both orders. Absolute numbers are from the first L4. Throughput is
+the median in millions of world-steps/s. Positive savings mean less
+time in assembly.
+
+| Workload | Steps | Throughput | Gain 1 | Gain 2 | Assembly ms | Saved 1 | Saved 2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 50 | 0.809 → 0.843 | +4.2% | +5.6% | 1.31 → 1.13 | 13.4% | 13.7% |
+| G1 landing | 50 | 0.834 → 0.865 | +3.8% | +4.8% | 1.21 → 1.05 | 12.9% | 12.9% |
+| ANYmal C support | 50 | 1.412 → 1.494 | +5.8% | +5.8% | 0.77 → 0.61 | 21.0% | 19.9% |
+| ANYmal C landing | 50 | 1.477 → 1.543 | +4.5% | +5.7% | 0.70 → 0.56 | 19.8% | 19.6% |
+| H1 support | 50 | 0.856 → 0.893 | +4.3% | +6.1% | 1.17 → 1.01 | 13.8% | 13.5% |
+| H1 landing | 50 | 0.835 → 0.865 | +3.5% | +3.9% | 1.07 → 0.93 | 13.2% | 13.1% |
+| G1 support | 200 | 0.785 → 0.827 | +5.2% | +6.0% | 1.30 → 1.13 | 13.0% | 13.9% |
+| G1 landing | 200 | 0.793 → 0.824 | +3.8% | +7.0% | 1.28 → 1.11 | 12.8% | 14.2% |
+| ANYmal C support | 200 | 1.406 → 1.466 | +4.3% | +8.2% | 0.76 → 0.61 | 20.1% | 21.5% |
+| ANYmal C landing | 200 | 1.144 → 1.182 | +3.3% | +5.5% | 0.74 → 0.59 | 20.6% | 20.9% |
+| H1 support | 200 | 0.840 → 0.871 | +3.7% | +7.0% | 1.16 → 1.01 | 13.4% | 13.4% |
+| H1 landing | 200 | 0.854 → 0.882 | +3.3% | +6.1% | 1.14 → 0.99 | 13.4% | 13.2% |
+| H1 distinct heights | 200 | 0.767 → 0.796 | +3.8% | +3.6% | 1.14 → 0.99 | 13.0% | 13.2% |
+
+### What changed
+
+Each sparse hinge coefficient now has a four-byte record shared
+across worlds. It specifies the matching endpoints, number of moving
+bodies in common and sign of the linear term. G1 needs 3,780 extra
+bytes per model. The GPU evaluates at most two products in their
+original order, with zero products for fill. It still rebuilds the
+angular Jacobians and inertia responses every step.
+
+For prepared systems with up to 32 active contact rows, the last warp
+handles all contact rows together. It holds the unscaled right-hand
+side in registers and finds the common triplet scale with shuffles.
+If every contact has one moving endpoint, the warp caches its angular
+response and signed row in shared memory. Different moving bodies give
+zero coupling in the contact triangle. The joint-contact border keeps
+the original evaluation order. A contact between moving bodies selects
+the general matrix calculation for that world.
+
+The [paired CUDA event trace](validation/assembly-reuse-l4/profile.csv)
+isolates four stages. These are means over 50 steps in ms per batch.
+
+| Workload | Prediction | Joint rows | Joint matrix | Contacts |
+| --- | ---: | ---: | ---: | ---: |
+| G1 support | 0.044 → 0.044 | 0.222 → 0.223 | 0.451 → 0.365 | 0.597 → 0.511 |
+| G1 landing | 0.043 → 0.043 | 0.223 → 0.223 | 0.451 → 0.365 | 0.496 → 0.425 |
+| ANYmal C support | 0.029 → 0.028 | 0.121 → 0.122 | 0.231 → 0.198 | 0.391 → 0.258 |
+| ANYmal C landing | 0.029 → 0.029 | 0.121 → 0.122 | 0.231 → 0.199 | 0.321 → 0.221 |
+| H1 support | 0.039 → 0.039 | 0.189 → 0.189 | 0.362 → 0.293 | 0.581 → 0.496 |
+| H1 landing | 0.038 → 0.038 | 0.191 → 0.191 | 0.363 → 0.293 | 0.482 → 0.413 |
+
+The [six experiment groups](validation/assembly-reuse-l4/experiments.md)
+include [864 timing rows](validation/assembly-reuse-l4/experiments.csv),
+[stage means](validation/assembly-reuse-l4/assembly.csv) and [raw step
+events](validation/assembly-reuse-l4/events.csv). Direct endpoint indices
+outperformed masks. Padding and tiling the angular Jacobian had little
+effect. Reversing the product in the joint-contact border changed
+diagnostics, so that variant was dropped. The production code keeps
+the simpler general border.
+
+### Joint-only scaling and verification
+
+The [joint-only benchmark](../examples/gpu_robot_benchmark.cpp) ran
+the [new solver](validation/assembly-reuse-l4/robots.csv) before the
+[control](validation/assembly-reuse-l4/baseline-robots.csv), then
+[control](validation/assembly-reuse-l4/reverse-baseline-robots.csv) before
+[new](validation/assembly-reuse-l4/reverse-robots.csv) on the second L4.
+At 4,096 worlds the five hinge trees gained 2.3–5.7%. The payload and
+inline-four use the general matrix kernel and changed by −0.5% to +0.1%.
+At 65,536 worlds G1 rose from 1.889M to 2.002M world-steps/s on one
+L4 and 1.878M to 1.945M on the other. Joint-only pose files matched
+byte for byte in both comparisons.
+
+- All 13 contact workloads matched between builds and allocations at
+  CSV precision for every non-timing field. The maximum physical
+  residual was 9.99966e-9, the maximum final joint gap 0.0373 mm and
+  the most difficult H1 impact still took 1,689 iterations.
+
+- The [H1 comparison](validation/assembly-reuse-l4/deltas.csv) found
+  zero difference in every recorded component of position, quaternion,
+  linear and angular velocity, joint impulse, normal impulse and
+  tangential impulse in all 819,200 distinct-height world-steps.
+  The [11 stress cases](validation/assembly-reuse-l4/stress.csv)
+  matched the [previous diagnostics](validation/forward-paths-l4/stress.csv)
+  at CSV precision. The deliberately low stabilization case still
+  has 0.306 mm final drift and is outside the 0.1 mm benchmark gate.
+- All 23 local CTest targets passed. On Modal, [45 CUDA](validation/assembly-reuse-l4/cuda.txt),
+  [12 packing](validation/assembly-reuse-l4/packing.txt) and
+  [three robot model](validation/assembly-reuse-l4/models.txt) cases passed.
+  The [joint elimination tests](validation/assembly-reuse-l4/contacts.txt)
+  include alternating endpoint order within a contact manifold.
+- [Memcheck](validation/assembly-reuse-l4/memcheck.txt),
+  [initcheck](validation/assembly-reuse-l4/initcheck.txt) and
+  [synccheck](validation/assembly-reuse-l4/synccheck.txt) reported
+  zero errors across 15 targeted cases. [Racecheck](validation/assembly-reuse-l4/racecheck.txt)
+  reported zero hazards in `assemble_hinges` and `assemble_contacts`.
+
+### Remaining bottleneck
+
+In G1 support over 50 steps, elimination takes 1.82 ms per batch,
+assembly 1.13 ms and ADMM 0.65 ms. For the standard 200-step H1 landing,
+elimination takes 1.53 ms, assembly 0.99 ms and ADMM 0.86 ms. With
+distinct heights H1 spends 1.53 ms in ADMM and 1.52 ms in elimination.
+The compact response kernel is the next shared target. Profile reverse
+substitution and the cost of materializing the full response basis before
+changing the order of the solve.
+
 ## Sparse forward paths and H1 load transfer on 2026-12-19
 
 **With 4,096 distinct H1 landing heights, throughput rose 21.6–23.7%

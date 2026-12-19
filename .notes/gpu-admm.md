@@ -43,6 +43,28 @@ entries for their residual checks. The contact kernel scales the joint
 RHS and adds the contact rows. Impulse application follows the same
 per-body incidence list as the joint-only solver.
 
+For all-hinge sparse models, setup builds a four-byte `HingeCoupling`
+per packed coefficient. The low seven bits of each endpoint select
+the row and the high bit selects its body. The count is zero for
+fill without a moving body, one for a single match and two when
+both bodies match. In the last case, flipping both high bits selects
+the second term in the original accumulation order. The signed linear
+factor is zero unless both rows constrain the same translation axis.
+The 384-thread matrix block reads this table instead of matching body
+IDs separately in every world.
+
+When prepared assembly has at most 32 active contact rows, the last
+warp owns all of them, independent of the joint row count. It uses
+shuffles for the shared scale of each friction triplet. The block
+checks for moving pairs while validating contact IDs. If every contact
+is against a static body, each contact lane saves the moving body's
+signed Jacobian, angular response, inverse mass and ID in shared memory.
+The triangle uses the response of the column, preserving the FP64
+operation order. The joint-contact border still uses the joint's
+response. A moving pair or a wider contact set keeps the general
+matrix calculation. The [assembly benchmarks](performance.md#sparse-hinge-and-contact-assembly-on-2026-12-19)
+measure these changes.
+
 For each contact column, the first and last incident joint rows on the
 moving bodies bound the nonzeros. This includes both endpoints and any
 holes in the range. The kernel recomputes both halves of the coupling

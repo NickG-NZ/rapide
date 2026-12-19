@@ -342,13 +342,23 @@ The reduced path shares prediction, joint row assembly, sparse matrix
 assembly and impulse application with the joint-only solver. For contact
 steps, sparse assembly scales each joint coefficient before writing the
 packed matrix. Joint-only steps retain the physical coefficients for
-residual checks. A contact can couple directly only to joint rows that
+residual checks. For hinges, the sparse plan records which moving bodies
+each pair of rows shares and the sign of the linear term. The changing
+angular Jacobians and inertia products are still evaluated each step.
+
+A contact can couple directly only to joint rows that
 share one of its moving bodies. The first and last such rows bound the
 entries of each column of `B`. Contact assembly, the Schur product and the
 physical residual check use those bounds. The forward solve can skip
 joint groups unreachable from a column through the triangular factor,
 including fill. The reverse solve retains all joint rows because the
 response `X` can still reach the entire mechanism.
+
+When all contacts in a small reduced system are against static surfaces,
+only one endpoint per contact contributes to `C`. The warp computes the
+angular response of each row once and reuses it for every pair on the
+same moving body. A contact between moving bodies selects the general
+calculation for that world.
 
 Several contact points can share the same hinge. When each column of
 `B` touches just one of at most two hinges, the solver can write

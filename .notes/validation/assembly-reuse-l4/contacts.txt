@@ -1,0 +1,4 @@
+Filters: "GPU joint elimination*"
+Randomness seeded to: 3361520710
+===============================================================================
+All tests passed (4720 assertions in 12 test cases)

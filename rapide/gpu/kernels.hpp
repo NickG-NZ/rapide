@@ -21,6 +21,7 @@ struct SparseWorkspace {
   SparseWave *waves = nullptr;
   SparseColumn *columns = nullptr;
   SparseColumn *forward_paths = nullptr;
+  HingeCoupling *couplings = nullptr;
   SparseUpdate *updates = nullptr;
   int *offsets = nullptr;
   SparseTerm *terms = nullptr;

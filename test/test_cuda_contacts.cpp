@@ -892,7 +892,12 @@ TEST_CASE("GPU joint elimination follows changing shared hinge responses") {
       for (int j = 0; j < 4; ++j) {
         const auto link = links[8 - 3 * ((j + step) % hinges)];
         const Vec3 p{j % 2 ? .13 : -.09, j < 2 ? -.07 : .07, -.03};
-        cs.push_back({0, link, p, Vec3::UnitZ(), 0., .6});
+        // Alternate which endpoint moves, even on a single manifold.
+        if (j % 2) {
+          cs.push_back({link, 0, p, -Vec3::UnitZ(), 0., .6});
+        } else {
+          cs.push_back({0, link, p, Vec3::UnitZ(), 0., .6});
+        }
         contacts.set(w, j, cs.back());
       }
       contacts.counts[w] = cs.size();
