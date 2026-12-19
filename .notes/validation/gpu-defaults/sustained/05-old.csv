@@ -1,0 +1,2 @@
+model,worlds,bodies,rows,rank,steps,trials,wall_ms,min_ms,max_ms,world_steps_per_second,rows_ms,matrix_ms,solve_ms,integration_ms,max_state_error,max_residual,max_gap,max_angle
+g1,4096,24,115,115,50,3,28.36955945,28.35806595,28.4872786,7219005.299,0.04642816074,0.08505343899,0.3862732786,0.04980736017,1.417031719e-14,1.893052446e-17,3.332255272e-06,5.074621458e-06

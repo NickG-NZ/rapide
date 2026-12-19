@@ -1,0 +1,28 @@
+Filters: [pressure]
+Randomness seeded to: 1726316659
+panels=0 rows=32 iterations=225
+panels=0 rows=33 iterations=186
+panels=0 rows=33 iterations=186
+panels=0 rows=64 iterations=1608
+panels=0 rows=64 iterations=1608
+panels=0 rows=65 iterations=1402
+panels=0 rows=65 iterations=1402
+panels=0 rows=96 iterations=2234
+panels=0 rows=96 iterations=2234
+panels=0 rows=97 iterations=4905
+panels=0 rows=97 iterations=4905
+panels=0 rows=32 iterations=225
+panels=1 rows=32 iterations=225
+panels=1 rows=33 iterations=186
+panels=1 rows=33 iterations=186
+panels=1 rows=64 iterations=1608
+panels=1 rows=64 iterations=1608
+panels=1 rows=65 iterations=1402
+panels=1 rows=65 iterations=1402
+panels=1 rows=96 iterations=2234
+panels=1 rows=96 iterations=2234
+panels=1 rows=97 iterations=4905
+panels=1 rows=97 iterations=4905
+panels=1 rows=32 iterations=225
+===============================================================================
+All tests passed (2556 assertions in 1 test case)

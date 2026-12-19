@@ -1,0 +1,35 @@
+--- a/examples/gpu_robot_benchmark.cpp
++++ b/examples/gpu_robot_benchmark.cpp
+@@ -55,12 +55,21 @@
+     batch.set_forces(loads);
++    // Restore state outside each 50-step window. Keep the device
++    // busy through ten warmup windows and 60 consecutive timed windows.
++    auto window = [&]() {
++      batch.set_states(initial);
++      const auto start = Clock::now();
++      for (int step = 0; step < steps; ++step) {
++        batch.step(dt);
++      }
++      return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
++    };
+     for (int k = 0; k < 10; ++k) {
+-      batch.step(dt);
++      window();
+     }
+     for (double &ms : wall) {
+-      batch.set_states(initial);
+-      const auto start = Clock::now();
+-      for (int k = 0; k < steps; ++k) {
+-        batch.step(dt);
++      for (int k = 0; k < 20; ++k) {
++        const double t = window();
++        std::cerr << t << '\n';
++        ms += t / 20;
+       }
+-      ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+     }
+@@ -146,3 +155,3 @@
+     for (const auto &robot : examples::robot_cases) {
+-      if (sweep.worlds > 16384 && std::string_view(robot.name) != "g1") {
++      if (std::string_view(robot.name) != "g1") {
+         continue;

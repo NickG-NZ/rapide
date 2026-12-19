@@ -1,0 +1,23 @@
+--- a/examples/gpu_foot_benchmark.cpp
++++ b/examples/gpu_foot_benchmark.cpp
+@@ -1 +1,2 @@
++#include <cstdlib>
+ #include "examples/benchmark_sweep.hpp"
+@@ -89,3 +90,11 @@
+   const int worlds = probe ? 8 : sweep.worlds;
+-  const auto model = examples::robot_model(name);
++  auto model = examples::robot_model(name);
++  const double factor = std::stod(std::getenv("MASS"));
++  for (auto &body : model.bodies) {
++    if (body.mass > 0) {
++      body.mass *= factor;
++      body.inertia *= factor;
++      body.inverse_inertia /= factor;
++    }
++  }
+   const auto feet = examples::robot_feet(name);
+@@ -113,2 +122,4 @@
+   }
++  options.penalty = std::stod(std::getenv("RHO"));
++  options.warm_start = std::stoi(std::getenv("WARM"));
+   if (extended) {

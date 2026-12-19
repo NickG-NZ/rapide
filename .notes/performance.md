@@ -1,5 +1,103 @@
 # Maximal-coordinate GPU performance
 
+## Faster GPU defaults and wider contact solves on 2026-12-19
+
+**Across 14 homogeneous tasks at 4,096 worlds, the new defaults were
+2.11× faster on L4 and 1.65× on A100 than the previous Rapide defaults.**
+The four-bar accounts for much of the difference. Excluding it gives
+1.55× and 1.34×. The six foot cases alone improved 2.57× and 2.16×.
+
+[Default speeds by task](validation/gpu-defaults/defaults.csv) ·
+[All 164 timing and endpoint comparisons](validation/gpu-defaults/comparison.csv) ·
+[Method, raw data and reproduction](validation/gpu-defaults/protocol.md)
+
+| 4,096 worlds, geometric mean | L4 | A100 | Endpoint checks per GPU |
+| --- | ---: | ---: | ---: |
+| Rapide / Steel 0.4.0, both defaults | 0.451× | 1.223× | 13/14 |
+| Rapide / Steel, previous primary sweep's screened presets | 0.438× | 1.219× | 14/14 |
+
+We reran each engine and the previous Rapide build on the same GPU.
+Rapide beat Steel in 10 of 14 screened cases on A100 and none on L4.
+The largest remaining deficit was the L4 inline-four at 0.252×. Default
+H1 landing differed by 0.528 mm between engines on both GPUs, above our
+0.5 mm limit. The screened H1 comparison uses matched stabilization,
+32 Steel iterations and warm Rapide contacts at penalty 0.03. The previous
+finer iteration sweep used different Steel settings and fresh GPU
+allocations, so changes since that run cannot be attributed solely to
+Rapide. The speedups here come mainly from making previously optional
+settings automatic.
+
+### Where the gains came from
+
+| Millions of world-steps/s with library defaults | L4 before | L4 after | A100 before | A100 after |
+| --- | ---: | ---: | ---: | ---: |
+| Four-bar | 0.088 | 10.004 | 1.332 | 33.801 |
+| G1 landing | 0.556 | 0.893 | 2.010 | 2.913 |
+| ANYmal C landing | 0.687 | 1.539 | 2.631 | 4.544 |
+| H1 landing | 0.220 | 0.839 | 0.858 | 2.735 |
+
+* **Small mechanisms.** Auto uses FP64 Direct through 32 joint rows and
+  retries rejected worlds through Eigen. Four-bar decomposition on L4
+  fell from 45.39 to 0.23 ms per step. Direct can distribute impulses
+  differently across redundant constraints. Request Eigen explicitly
+  for minimum norm in scaled coordinates. Larger systems continue to
+  use SparseDirect through 128 joint rows.
+* **Contacts.** Screen previous impulses against the current problem.
+  This cut mean H1 landing iterations from 162.55 to 7.18. The initial
+  penalty stays at 1, both tolerances at 1e-8 and the cap at 2,000.
+  Set `warm_start = false` to opt out. The 200-step H1 landing with
+  4,096 distinct heights and joint stabilization 0.2 passed on both
+  GPUs, averaging 2.88 iterations with a peak of 1,680.
+* **Representation.** The solver retains FP64 maximal coordinates,
+  rigid joints and checks on the original equations. Eliminating a
+  full-rank joint block changes the linear algebra within the step.
+  It preserves the contact points and recovers every joint impulse.
+
+Short A100 joint-only runs varied substantially across allocations and
+repeats. The G1 median was 15–18% slower in two short repeat series.
+In the [sustained check](validation/gpu-defaults/protocol.md#a100-variation-in-the-joint-only-runs)
+the new and previous builds reached 7.215 and 7.221 million steps/s
+respectively. We retained the short paired runs for the Steel comparison.
+
+In the L4 joint-only replay, the sparse solve and impulse reconstruction
+accounted for 65% of FR3 time and 57% of G1 time. The inline-four had a
+different split. Building rows and the system matrix took 0.91 ms per
+step, versus 0.68 ms for the solve and reconstruction. Assembly is the
+larger target on the mechanism with the biggest screened deficit.
+
+### Contact capacity and cost
+
+The total active budget rose from 160 to 224 rows per world. For G1's
+115 joint rows, the reduced solve now handles 32 frictional points
+(previously 10). Points 33–36 fit full ADMM, subject to convergence.
+A larger input buffer is allowed. Actual overflow or nonconvergence
+rolls back the batch. Rebuild users of the public `ContactSolveReport`
+because its fixed impulse array grew.
+
+| G1 sole points, million world-steps/s | L4 support | L4 landing | A100 support | A100 landing |
+| --- | ---: | ---: | ---: | ---: |
+| 8 in every world | 0.883 | 0.929 | 2.822 | 2.912 |
+| 32 in 1/32 of worlds, 8 elsewhere | 0.535 | 0.564 | 1.668 | 1.743 |
+| 11 in every world | 0.362 | 0.377 | 1.523 | 1.579 |
+| 16 in every world | 0.288 | 0.303 | 1.208 | 1.264 |
+| 32 in every world | 0.072 | 0.083 | 0.327 | 0.376 |
+
+The dense tests add distinct points along the soles. They cover larger
+contact sets and unequal counts within a batch. Whole-body falls, object
+manipulation, self-collision and a general collision pipeline remain untested.
+The two dense FP64 work matrices alone take 1.18 GiB at 139 reserved rows
+and 2.72 GiB at 211 rows for 4,096 worlds. They cost 3.06 GiB at the limit,
+even when only a few worlds have many points.
+
+At eight points on L4, assembly and elimination together took 2.81 ms
+per support step versus 0.70 ms in ADMM. At 32 points ADMM took 39.33 ms
+of 57.02 ms in the stage replay, followed by elimination at 9.65 ms.
+The immediate target for dense contact is the shifted factorization and
+triangular solves. Separately, the [duplicate-contact stress case](validation/gpu-defaults/boundary/)
+needed 2,234 iterations at 96 frictionless rows and 4,905 at 97. Both
+would fail under the default limit. The [protocol](validation/gpu-defaults/protocol.md)
+records the diagnostic budget and the cases covered by the regression suite.
+
 ## Homogeneous Rapide versus Steel 0.4.0 on 2026-12-19
 
 **At 4,096 worlds, Rapide reached 0.42× Steel on L4 and 1.13× on
