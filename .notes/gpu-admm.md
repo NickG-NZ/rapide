@@ -143,6 +143,21 @@ kernel retains one column per contact row. The two kernels launch with
 different shared-memory sizes. Recovery repeats the same test against
 the immutable spans and forms `W p` once per world.
 
+After reverse substitution each lane writes the same joint row across
+columns. A column occupies exactly `nb` doubles, where `nb` is the joint
+row count. The free solution follows the response columns. Even with 32
+contact columns, the packed result ends before the reduced matrix at
+`nb * stride`. Recovery reads ten columns for the compact basis or one
+per active contact row for the general case, in the original order.
+
+Recovery verifies every physical equation against the original scaled
+coefficients. Each block copies up to 1,024 packed joint coefficients
+into shared memory before loading both endpoints of each off-diagonal
+term. Larger matrices use global memory for the entire check. Each warp
+publishes its maxima for feasibility, complementarity and friction before
+the block checks for nonfinite values. Lane zero combines the five sets
+of maxima and applies the same tolerances.
+
 The warp path handles up to 32 rows after any elimination. The warp
 factors the shifted system as L D Lᵀ,
 using 8, 16, 24 or 32 columns of register storage per lane. The unit-lower

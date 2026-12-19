@@ -6,6 +6,7 @@
 #include "rapide/maximal/state.hpp"
 #include <array>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <cmath>
 #include <cuda_runtime_api.h>
@@ -540,12 +541,13 @@ TEST_CASE(
 }
 
 TEST_CASE("GPU joint elimination handles a dense wave and its empty tail") {
-  // All 35 rows share a moving body. The first pivot has 595 triangle
-  // updates and 34 RHS updates, well beyond the prefetched group. The
-  // last pivot has no updates but must still be inverted and counted.
+  // All rows share a moving body. The first pivot exceeds the prefetched
+  // group and the last has no updates. The two packed triangles have 630
+  // and 1,275 coefficients, exercising both sides of the recovery cache.
+  const int links = GENERATE(7, 10);
   ModelBuilder builder;
   const auto hub = builder.add_body("hub", 2, Mat3::Identity());
-  for (int i = 0; i < 7; ++i) {
+  for (int i = 0; i < links; ++i) {
     const auto link = builder.add_body("link" + std::to_string(i), 1 + .1 * i,
                                        Mat3::Identity());
     const Pose frame{{.1 * i, .2, -.1},
@@ -875,6 +877,10 @@ TEST_CASE("GPU joint elimination follows changing shared hinge responses") {
   gpu::ContactSolverOptions options;
   options.warm_start = true;
   options.penalty = .03;
+  // Resolve the full CPU system more tightly than the reduced GPU solve
+  // so reference error stays small when a contact drops out.
+  auto reference_options = options;
+  reference_options.tolerance = reference_options.impulse_tolerance = 1e-9;
   auto states = std::vector<State>(worlds, model.initial_state);
   for (int w = 0; w < worlds; ++w) {
     for (const auto link : links) {
@@ -882,14 +888,16 @@ TEST_CASE("GPU joint elimination follows changing shared hinge responses") {
     }
   }
   batch.set_states(states);
-  for (int step = 0; step < 3; ++step) {
+  for (int step = 0; step < 6; ++step) {
     std::vector<State> expected;
     for (int w = 0; w < worlds; ++w) {
-      // Keep twelve rows while switching between one or two shared hinges
-      // and a third hinge that requires the general response matrix.
+      // Switch among one, two and three hinges at fixed contact count,
+      // then alternate nine and twelve rows within the same allocation.
+      // Nine rows and three distinct hinges each require the general path.
       const int hinges = 1 + (w + step) % 3;
+      const int points = step < 3 ? 4 : 3 + (w + step) % 2;
       std::vector<HardContact> cs;
-      for (int j = 0; j < 4; ++j) {
+      for (int j = 0; j < points; ++j) {
         const auto link = links[8 - 3 * ((j + step) % hinges)];
         const Vec3 p{j % 2 ? .13 : -.09, j < 2 ? -.07 : .07, -.03};
         // Alternate which endpoint moves, even on a single manifold.
@@ -902,14 +910,14 @@ TEST_CASE("GPU joint elimination follows changing shared hinge responses") {
       }
       contacts.counts[w] = cs.size();
       expected.push_back(
-          reference(model, states[w], forces, cs, .001, options));
+          reference(model, states[w], forces, cs, .001, reference_options));
     }
     batch.step_with_contacts(.001, contacts.upload(), options);
     const auto reports = batch.contact_reports();
     states = batch.states();
     for (int w = 0; w < worlds; ++w) {
       REQUIRE(reports[w].eliminated_joints);
-      REQUIRE(reports[w].rows == 62);
+      REQUIRE(reports[w].rows == 50 + 3 * contacts.counts[w]);
       valid(reports[w], options);
       compare(states[w], expected[w]);
     }

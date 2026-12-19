@@ -1,0 +1,7 @@
+========= COMPUTE-SANITIZER
+Filters: "GPU joint elimination*","CUDA sparse joints match*","CUDA sparse solve checks*","GPU ADMM sustains*"
+Randomness seeded to: 2274463611
+===============================================================================
+All tests passed (25041 assertions in 15 test cases)
+
+========= ERROR SUMMARY: 0 errors

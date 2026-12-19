@@ -308,13 +308,16 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
     }
     __syncthreads();
   }
-  // Store the transposed response followed by the free joint solution.
-  // The reduced matrix starts at row nb, beyond these columns since
-  // columns <= m <= 32 < nb.
+  // Pack each response column into nb consecutive doubles, followed by b.
+  // A lane keeps the same joint row across columns. The reduced matrix
+  // starts at nb * stride, beyond (columns + 1) * nb even at warp capacity.
   double *response = ws.factor + base * stride;
-  for (int i = lane; i < nb * (columns + 1); i += blockDim.x) {
-    const int r = i % nb, c = i / nb;
-    response[c * stride + r] = c == columns ? b[r] : x[r * columns + c];
+  for (int r = lane; r < nb; r += blockDim.x) {
+    response[columns * nb + r] = b[r];
+#pragma unroll 5
+    for (int c = 0; c < columns; ++c) {
+      response[c * nb + r] = x[r * columns + c];
+    }
   }
   if constexpr (compact) {
     // Only the ten hinge rows enter the Schur product. Reuse the
@@ -365,8 +368,20 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
     return;
   }
   const int n = report.rows, m = n - nb, lane = threadIdx.x;
-  __shared__ double z[lanes], residual[lanes], scratch[lanes];
+  __shared__ double z[lanes], residual[lanes], load[HingeBasis::columns];
   __shared__ ContactEndpoints spans[warp_rows];
+  // Both endpoints of each off-diagonal term need the same coefficient.
+  // Load the packed matrix in order before the first barrier. Bound the
+  // cache at 8 KiB and read larger matrices directly during verification.
+  constexpr int cache_limit = 1024;
+  __shared__ double coefficients[cache_limit];
+  const double *matrix = jw.matrix + world * jw.pair_count;
+  const bool cached = jw.pair_count <= cache_limit;
+  if (cached) {
+    for (int i = lane; i < jw.pair_count; i += lanes) {
+      coefficients[i] = matrix[i];
+    }
+  }
   const double scale = lane < n ? ws.scale[base + lane] : 1.;
   if (lane >= nb && lane < n) {
     spans[lane - nb] = ws.ids[base + lane];
@@ -385,16 +400,24 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
           v += ws.matrix[(base + nb + j) * ws.stride + row] * z[nb + j];
         }
       }
-      scratch[lane] = v;
+      load[lane] = v;
     }
     __syncthreads();
   }
   if (lane < nb) {
     const int width = basis.active ? HingeBasis::columns : m;
     const double *response = ws.factor + base * ws.stride + lane;
-    double v = response[width * ws.stride];
-    for (int j = 0; j < width; ++j) {
-      v -= response[j * ws.stride] * (basis.active ? scratch[j] : z[nb + j]);
+    double v = response[width * nb];
+    if (basis.active) {
+#pragma unroll
+      for (int j = 0; j < HingeBasis::columns; ++j) {
+        v -= response[j * nb] * load[j];
+      }
+    } else {
+#pragma unroll 4
+      for (int j = 0; j < m; ++j) {
+        v -= response[j * nb] * z[nb + j];
+      }
     }
     report.impulses[lane] = ws.impulses[base + lane] = v * scale;
     z[lane] = report.impulses[lane] / scale;
@@ -409,7 +432,8 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
       const auto plan = jw.sparse;
       for (int i = plan.offsets[lane]; i < plan.offsets[lane + 1]; ++i) {
         const auto t = plan.terms[i];
-        v += jw.matrix[world * jw.pair_count + t.slot] * z[t.other];
+        const double a = cached ? coefficients[t.slot] : matrix[t.slot];
+        v += a * z[t.other];
       }
       for (int j = 0; j < m; ++j) {
         if (lane >= spans[j].first && lane < spans[j].end) {
@@ -436,13 +460,26 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
   const auto [fe, ce, fre] =
       physical_errors(nb, n, report.cones, mu, options.friction_model, residual,
                       report.impulses, 1.);
+  // Only lane zero needs the block maxima. Publish all three warp peaks
+  // together using the barrier already required for the finiteness check.
+  constexpr int warps = lanes / warp_rows;
+  static_assert(lanes % warp_rows == 0);
+  __shared__ PhysicalErrors peaks[warps];
+  const PhysicalErrors peak{warp_max(fe), warp_max(ce), warp_max(fre)};
+  if (lane % warp_rows == 0) {
+    peaks[lane / warp_rows] = peak;
+  }
   const bool bad = __syncthreads_or(
       (lane < n && (!finite(z[lane]) || !finite(residual[lane]))) ||
       !finite(fe) || !finite(ce) || !finite(fre));
-  const double f = maximum<lanes>(fe, scratch);
-  const double c = maximum<lanes>(ce, scratch);
-  const double fr = maximum<lanes>(fre, scratch);
   if (lane == 0) {
+    double f = 0., c = 0., fr = 0.;
+#pragma unroll
+    for (int w = 0; w < warps; ++w) {
+      f = fmax(f, peaks[w].feasibility);
+      c = fmax(c, peaks[w].complementarity);
+      fr = fmax(fr, peaks[w].friction);
+    }
     report.feasibility_error = f;
     report.complementarity_error = c;
     report.friction_error = fr;

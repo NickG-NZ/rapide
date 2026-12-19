@@ -1,0 +1,27 @@
+Filters: "GPU joint elimination follows*","GPU joint elimination handles*"
+Randomness seeded to: 4000174179
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+test_cuda is a Catch2 v3.8.1 host application.
+Run with -? for options
+
+-------------------------------------------------------------------------------
+GPU joint elimination follows changing shared hinge responses
+-------------------------------------------------------------------------------
+/workspace/rapide/test/test_cuda_contacts.cpp:862
+...............................................................................
+
+/workspace/rapide/test/test_cuda_contacts.cpp:150: FAILED:
+  REQUIRE( (a.bodies[i].omega - b.bodies[i].omega).norm() < tolerance )
+with expansion:
+  0.00000034400677051 < 0.0000003
+with messages:
+  tol := 0.00000001
+  step := 3
+  w := 1
+  contacts.counts[w] := 3
+  reports[w].iterations := 244
+
+===============================================================================
+test cases:    2 |    1 passed | 1 failed
+assertions: 4438 | 4437 passed | 1 failed

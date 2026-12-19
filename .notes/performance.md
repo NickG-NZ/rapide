@@ -1,5 +1,151 @@
 # Maximal-coordinate GPU performance
 
+## Packed joint responses and physical residuals on 2026-12-19
+
+**At 4,096 worlds, full-step throughput rose by a median 2.0% across
+26 paired comparisons against `e538535`.** Elimination took 1.0–3.8%
+less time and recovery took 4.8–22.6% less time. ANYmal C benefited
+most, with 4.3% median throughput improvement. The solver retains the
+full reverse sweep, rigid joints, FP64 accumulation order and all
+physical acceptance tests. These measurements compare two Rapide builds.
+
+### Foot contacts at 4,096 worlds
+
+The [benchmark](../examples/gpu_foot_benchmark.cpp) uses maximal
+coordinates, warm starts, 1 ms steps, Coulomb friction, penalty 0.03,
+1e-8 tolerances and a 2,000-iteration cap. Joint stabilization is 0.01
+for 50 steps and 0.2 for 200. Landings cycle through eight heights,
+except the last row where every world has its own height. Each run
+warms up for ten steps and resets before each of three trials. Throughput
+is the median in millions of world-steps/s, including detection, solve,
+integration and synchronization. Stage times in ms per batch come from
+a separate replay. Absolute values use the first GPU.
+
+The [first L4](validation/reverse-sweep-l4/gpu.txt) ran the 50-step
+[control](validation/reverse-sweep-l4/baseline.csv) and
+[new build](validation/reverse-sweep-l4/final.csv), then the 200-step
+[new build](validation/reverse-sweep-l4/extended.csv) and
+[control](validation/reverse-sweep-l4/baseline-extended.csv), followed by
+distinct-height [control](validation/reverse-sweep-l4/baseline-distinct.csv)
+and [new build](validation/reverse-sweep-l4/distinct.csv).
+The [second L4](validation/reverse-sweep-l4/reverse-gpu.txt) reversed
+each pair. Its files have the `reverse-` prefix in the
+[results directory](validation/reverse-sweep-l4/).
+
+| Workload | Steps | Throughput | Gain 1 | Gain 2 | Elimination ms | Recovery ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 50 | 0.870 → 0.888 | +2.0% | +2.6% | 1.815 → 1.749 | 0.642 → 0.609 |
+| G1 landing | 50 | 0.891 → 0.903 | +1.4% | +2.1% | 1.735 → 1.690 | 0.578 → 0.541 |
+| ANYmal C support | 50 | 1.533 → 1.612 | +5.1% | +4.3% | 0.946 → 0.910 | 0.439 → 0.340 |
+| ANYmal C landing | 50 | 1.583 → 1.649 | +4.1% | +4.3% | 0.881 → 0.861 | 0.385 → 0.301 |
+| H1 support | 50 | 0.928 → 0.940 | +1.3% | +2.2% | 1.541 → 1.504 | 0.586 → 0.558 |
+| H1 landing | 50 | 0.892 → 0.899 | +0.8% | +1.8% | 1.480 → 1.448 | 0.520 → 0.490 |
+| G1 support | 200 | 0.851 → 0.875 | +2.9% | -0.5% | 1.805 → 1.744 | 0.643 → 0.609 |
+| G1 landing | 200 | 0.855 → 0.877 | +2.6% | +0.4% | 1.787 → 1.730 | 0.626 → 0.593 |
+| ANYmal C support | 200 | 1.527 → 1.603 | +5.0% | +0.9% | 0.950 → 0.924 | 0.438 → 0.340 |
+| ANYmal C landing | 200 | 1.219 → 1.271 | +4.3% | +1.8% | 0.931 → 0.906 | 0.427 → 0.333 |
+| H1 support | 200 | 0.901 → 0.930 | +3.2% | -0.7% | 1.531 → 1.502 | 0.594 → 0.559 |
+| H1 landing | 200 | 0.912 → 0.941 | +3.2% | -0.4% | 1.515 → 1.487 | 0.579 → 0.543 |
+| H1 distinct heights | 200 | 0.807 → 0.820 | +1.6% | +1.0% | 1.513 → 1.480 | 0.575 → 0.541 |
+
+In 23 of the 26 pairs, wall-clock throughput increased. The second
+L4 recorded 0.4–0.7% lower throughput in three 200-step humanoid
+cases even though both modified stages ran faster.
+A [third L4](validation/reverse-sweep-l4/abba-gpu.txt) repeated the six
+standard 200-step workloads in [control](validation/reverse-sweep-l4/abba-a1.csv),
+[new](validation/reverse-sweep-l4/abba-b1.csv),
+[new](validation/reverse-sweep-l4/abba-b2.csv),
+[control](validation/reverse-sweep-l4/abba-a2.csv) order. Comparing
+medians of six trials per build, G1 gained 1.6% in support and 2.2%
+in landing. ANYmal C gained 5.5% and 3.8%, and H1 gained 3.6% and 3.8%.
+All diagnostics matched. The small humanoid regressions did not repeat.
+
+### Where the time went
+
+[Phase traces](validation/reverse-sweep-l4/phases.csv) cover support
+and landing for 50 steps per model on separate
+[control](validation/reverse-sweep-l4/baseline-profile-gpu.txt) and
+[new](validation/reverse-sweep-l4/final-profile-gpu.txt) L4 allocations.
+Factor and response times use CUDA events. The percentages below use
+`clock64` intervals summed over worlds with contacts for support.
+The counters add synchronization and indicate the distribution within
+one kernel. They cannot directly apportion full-step wall time.
+
+| Model | Factor ms | Response ms | Forward | Reverse | Store | Schur product |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 | 0.661 → 0.656 | 1.150 → 1.104 | 28.4 → 29.6% | 31.7 → 33.5% | 2.1 → 0.5% | 23.3 → 22.3% |
+| ANYmal C | 0.400 → 0.399 | 0.571 → 0.549 | 34.4 → 36.5% | 38.2 → 40.3% | 2.1 → 0.9% | 11.6 → 9.7% |
+| H1 | 0.596 → 0.597 | 0.949 → 0.934 | 29.0 → 29.8% | 31.8 → 33.3% | 1.9 → 0.6% | 24.3 → 23.7% |
+
+Setup accounts for the remaining response cycles. In recovery the
+original residual calculation initially accounted for 34.4% on G1,
+48.1% on ANYmal C and 33.1% on H1. Reading and contracting the
+response took only 11.4–12.3%. The new code moves coefficient loads
+into setup. The residual calculation now accounts for 24.0%, 28.5%
+and 23.2% respectively.
+
+- In the [seven experiment groups](validation/reverse-sweep-l4/experiments.md)
+  the split reverse sweeps and register reuse across limb panels
+  failed to improve full-step timing. The serial part still limits
+  parallelism. The existing branch schedule stays in place.
+- Each lane now writes one joint row across columns. Both response
+  kernels pack the columns without padding, and recovery contracts the
+  ten-column basis or the active contact columns in their original order.
+  This leaves the global allocation size and reduced matrix unchanged.
+- For up to 1,024 packed coefficients, each recovery block loads the
+  original joint matrix in order into 8 KiB of shared memory. It checks
+  both endpoints of each physical pair in the original order. Larger
+  matrices retain direct reads. Three error reductions share the
+  existing finiteness barrier. This removes six block barriers.
+
+### Verification
+
+- All non-timing fields for the 13 contact workloads matched at CSV
+  precision across builds and orders. The largest physical residual was
+  9.99966e-9, the largest final joint gap 0.0373 mm and the maximum
+  iteration count 1,689. The [H1 replay](validation/reverse-sweep-l4/deltas.csv)
+  recorded zero difference in body positions, quaternions, velocities,
+  all joint and contact impulse components and contact counts over
+  819,200 distinct-height world-steps. The [11 stress cases](validation/reverse-sweep-l4/stress.csv)
+  matched [earlier diagnostics](validation/forward-paths-l4/stress.csv).
+  The low-stabilization case still drifts 0.306 mm, outside the 0.1 mm
+  benchmark gate.
+- Joint-only [control](validation/reverse-sweep-l4/baseline-robots.csv)
+  and [new](validation/reverse-sweep-l4/robots.csv) pose files matched
+  byte for byte in both orders, including G1 through 65,536 worlds.
+  This change only affects the contact path.
+- The expanded CUDA test alternates nine and twelve rows, and tests
+  dense joint matrices of 630 and 1,275 entries. At the three-point
+  transition, both the [control](validation/reverse-sweep-l4/control-check.txt)
+  and [new GPU build](validation/reverse-sweep-l4/new-check.txt)
+  differed from the original CPU reference by 3.44e-7 in angular
+  velocity, exceeding the 3e-7 comparison bound. Both solvers used 1e-8
+  residual tolerances. Varying the two solver tolerances
+  independently [confirmed](validation/reverse-sweep-l4/tighter-reference-check.txt)
+  that tightening the reference alone to 1e-9 sufficed. Only this test's
+  CPU reference changed. GPU tolerances and the comparison bound stayed
+  fixed.
+- All 23 local CTest targets passed. On the [test L4](validation/reverse-sweep-l4/tests-gpu.txt)
+  all [45 CUDA cases](validation/reverse-sweep-l4/cuda.txt),
+  [12 packing cases](validation/reverse-sweep-l4/packing.txt) and
+  [three model cases](validation/reverse-sweep-l4/models.txt) passed.
+  The [12 joint elimination cases](validation/reverse-sweep-l4/contacts.txt)
+  also passed separately.
+  [Memcheck](validation/reverse-sweep-l4/memcheck.txt),
+  [initcheck](validation/reverse-sweep-l4/initcheck.txt) and
+  [synccheck](validation/reverse-sweep-l4/synccheck.txt) reported zero
+  errors across 15 targeted cases. [Racecheck](validation/reverse-sweep-l4/racecheck.txt)
+  reported zero hazards for `eliminate_contacts` and `recover_contacts`.
+
+### Remaining bottleneck
+
+The two triangular sweeps together account for 63–77% of response
+cycles. For G1 support, elimination still leads at 1.75 ms per batch,
+followed by assembly at 1.14 ms. For H1 with distinct landing heights,
+ADMM takes 1.53 ms and elimination 1.48 ms. The next experiment should
+separate the serial torso panels from limb work in the cycle profile
+and check factor and column access costs before adding another schedule.
+
 ## Sparse hinge and contact assembly on 2026-12-19
 
 **Across 13 foot-contact workloads at 4,096 worlds, assembly took
