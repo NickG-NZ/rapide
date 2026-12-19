@@ -1,0 +1,137 @@
+<?xml version='1.0' encoding='utf-8'?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 695" width="1120" height="695">
+  <title>Nylon taslan, trial 2 at 2 seconds. Real and simulated sheet centreline, with and without hinge stiffness.</title>
+  <rect width="1120" height="695" fill="#f8fafc" />
+  <g font-family="system-ui, sans-serif" fill="#162d46">
+    <text x="34" y="45" fill="#162d46" text-anchor="start" font-size="29" font-weight="680">Nylon fling   /   2.00 s after the recording starts</text>
+    <text x="34" y="79" fill="#435771" text-anchor="start" font-size="17" font-weight="450">Trial 2     •     Side view of the nine marker rows     •     Both simulations use the same air drag</text>
+    <polyline points="38.00,114.00 64.00,114.00" stroke="#04766f" fill="none" stroke-width="3" stroke-dasharray="none" />
+    <circle cx="38" cy="114" r="4.5" fill="#04766f" />
+    <circle cx="64" cy="114" r="4.5" fill="#04766f" />
+    <text x="78" y="120" fill="#04766f" text-anchor="start" font-size="17" font-weight="550">Measured</text>
+    <polyline points="240.00,114.00 266.00,114.00" stroke="#e27a15" fill="none" stroke-width="5" stroke-dasharray="none" />
+    <circle cx="240" cy="114" r="6" fill="#e27a15" />
+    <circle cx="266" cy="114" r="6" fill="#e27a15" />
+    <text x="280" y="120" fill="#e27a15" text-anchor="start" font-size="17" font-weight="550">Rapide</text>
+    <polyline points="410.00,114.00 436.00,114.00" stroke="#282d57" fill="none" stroke-width="2" stroke-dasharray="7 5" />
+    <circle cx="410" cy="114" r="2.5" fill="#282d57" />
+    <circle cx="436" cy="114" r="2.5" fill="#282d57" />
+    <text x="450" y="120" fill="#282d57" text-anchor="start" font-size="17" font-weight="550">Rapide with zero bending stiffness</text>
+    <line x1="562" x2="562" y1="155" y2="661" stroke="#dce4ed" stroke-width="1" />
+    <text x="35" y="179" fill="#162d46" text-anchor="start" font-size="22" font-weight="650">Swing relative to the rod</text>
+    <text x="35" y="206" fill="#435771" text-anchor="start" font-size="15" font-weight="450">Distance ahead of the rod in millimetres</text>
+    <text x="595" y="179" fill="#162d46" text-anchor="start" font-size="22" font-weight="650">Bend within the sheet</text>
+    <text x="595" y="206" fill="#435771" text-anchor="start" font-size="15" font-weight="450">Distance from the straight line joining rows 1 and 9</text>
+    <line x1="166.0" x2="166.0" y1="246" y2="594" stroke="#435771" stroke-width="1" />
+    <text x="166.0" y="239" fill="#435771" text-anchor="middle" font-size="14" font-weight="450">0</text>
+    <line x1="244.0" x2="244.0" y1="246" y2="594" stroke="#dce4ed" stroke-width="1" />
+    <text x="244.0" y="239" fill="#435771" text-anchor="middle" font-size="14" font-weight="450">50</text>
+    <line x1="322.0" x2="322.0" y1="246" y2="594" stroke="#dce4ed" stroke-width="1" />
+    <text x="322.0" y="239" fill="#435771" text-anchor="middle" font-size="14" font-weight="450">100</text>
+    <line x1="400.0" x2="400.0" y1="246" y2="594" stroke="#dce4ed" stroke-width="1" />
+    <text x="400.0" y="239" fill="#435771" text-anchor="middle" font-size="14" font-weight="450">150</text>
+    <line x1="478.0" x2="478.0" y1="246" y2="594" stroke="#dce4ed" stroke-width="1" />
+    <text x="478.0" y="239" fill="#435771" text-anchor="middle" font-size="14" font-weight="450">200</text>
+    <line x1="158" x2="493" y1="250.0" y2="250.0" stroke="#dce4ed" stroke-width="1" />
+    <text x="145" y="254.0" fill="#435771" text-anchor="end" font-size="14" font-weight="450">0</text>
+    <line x1="158" x2="493" y1="362.5" y2="362.5" stroke="#dce4ed" stroke-width="1" />
+    <text x="145" y="366.5" fill="#435771" text-anchor="end" font-size="14" font-weight="450">150</text>
+    <line x1="158" x2="493" y1="475.0" y2="475.0" stroke="#dce4ed" stroke-width="1" />
+    <text x="145" y="479.0" fill="#435771" text-anchor="end" font-size="14" font-weight="450">300</text>
+    <line x1="158" x2="493" y1="587.5" y2="587.5" stroke="#dce4ed" stroke-width="1" />
+    <text x="145" y="591.5" fill="#435771" text-anchor="end" font-size="14" font-weight="450">450</text>
+    <text x="45" y="270" fill="#435771" text-anchor="start" font-size="14" font-weight="500">Drop</text>
+    <text x="45" y="290" fill="#435771" text-anchor="start" font-size="14" font-weight="500">(mm)</text>
+    <line x1="681" x2="681" y1="246" y2="594" stroke="#435771" stroke-width="1" />
+    <text x="681" y="239" fill="#435771" text-anchor="middle" font-size="14" font-weight="450">0</text>
+    <line x1="769" x2="769" y1="246" y2="594" stroke="#dce4ed" stroke-width="1" />
+    <text x="769" y="239" fill="#435771" text-anchor="middle" font-size="14" font-weight="450">4</text>
+    <line x1="857" x2="857" y1="246" y2="594" stroke="#dce4ed" stroke-width="1" />
+    <text x="857" y="239" fill="#435771" text-anchor="middle" font-size="14" font-weight="450">8</text>
+    <line x1="945" x2="945" y1="246" y2="594" stroke="#dce4ed" stroke-width="1" />
+    <text x="945" y="239" fill="#435771" text-anchor="middle" font-size="14" font-weight="450">12</text>
+    <line x1="1033" x2="1033" y1="246" y2="594" stroke="#dce4ed" stroke-width="1" />
+    <text x="1033" y="239" fill="#435771" text-anchor="middle" font-size="14" font-weight="450">16 mm</text>
+    <line x1="674" x2="1042" y1="250" y2="250" stroke="#dce4ed" stroke-width="1" />
+    <text x="660" y="254" fill="#435771" text-anchor="end" font-size="14" font-weight="450">Row 1</text>
+    <line x1="674" x2="1042" y1="292" y2="292" stroke="#dce4ed" stroke-width="1" />
+    <text x="660" y="296" fill="#435771" text-anchor="end" font-size="14" font-weight="450">Row 2</text>
+    <line x1="674" x2="1042" y1="334" y2="334" stroke="#dce4ed" stroke-width="1" />
+    <text x="660" y="338" fill="#435771" text-anchor="end" font-size="14" font-weight="450">Row 3</text>
+    <line x1="674" x2="1042" y1="376" y2="376" stroke="#dce4ed" stroke-width="1" />
+    <text x="660" y="380" fill="#435771" text-anchor="end" font-size="14" font-weight="450">Row 4</text>
+    <line x1="674" x2="1042" y1="418" y2="418" stroke="#dce4ed" stroke-width="1" />
+    <text x="660" y="422" fill="#435771" text-anchor="end" font-size="14" font-weight="450">Row 5</text>
+    <line x1="674" x2="1042" y1="460" y2="460" stroke="#dce4ed" stroke-width="1" />
+    <text x="660" y="464" fill="#435771" text-anchor="end" font-size="14" font-weight="450">Row 6</text>
+    <line x1="674" x2="1042" y1="502" y2="502" stroke="#dce4ed" stroke-width="1" />
+    <text x="660" y="506" fill="#435771" text-anchor="end" font-size="14" font-weight="450">Row 7</text>
+    <line x1="674" x2="1042" y1="544" y2="544" stroke="#dce4ed" stroke-width="1" />
+    <text x="660" y="548" fill="#435771" text-anchor="end" font-size="14" font-weight="450">Row 8</text>
+    <line x1="674" x2="1042" y1="586" y2="586" stroke="#dce4ed" stroke-width="1" />
+    <text x="660" y="590" fill="#435771" text-anchor="end" font-size="14" font-weight="450">Row 9</text>
+    <polyline points="183.50,294.12 206.57,330.22 230.94,366.15 258.65,401.53 290.39,435.62 326.82,469.42 363.23,502.74 401.10,536.89 437.32,569.50" stroke="#04766f" fill="none" stroke-width="3" stroke-dasharray="none" />
+    <circle cx="183.50001069142857" cy="294.1227481428571" r="4.5" fill="#04766f" />
+    <circle cx="206.56853008" cy="330.2249602857143" r="4.5" fill="#04766f" />
+    <circle cx="230.93996481142858" cy="366.1489942857143" r="4.5" fill="#04766f" />
+    <circle cx="258.6458964228571" cy="401.53479325" r="4.5" fill="#04766f" />
+    <circle cx="290.3920526457143" cy="435.61659667857145" r="4.5" fill="#04766f" />
+    <circle cx="326.82084994857144" cy="469.41705528571424" r="4.5" fill="#04766f" />
+    <circle cx="363.23359485142856" cy="502.7416440357143" r="4.5" fill="#04766f" />
+    <circle cx="401.0962654857143" cy="536.88501025" r="4.5" fill="#04766f" />
+    <circle cx="437.3169636914286" cy="569.4980185" r="4.5" fill="#04766f" />
+    <polyline points="681.00,250.00 812.83,292.00 925.30,334.00 988.66,376.00 984.44,418.00 916.31,460.00 842.86,502.00 760.51,544.00 681.00,586.00" stroke="#04766f" fill="none" stroke-width="3" stroke-dasharray="none" />
+    <circle cx="681.0" cy="250" r="4.5" fill="#04766f" />
+    <circle cx="812.8255257359151" cy="292" r="4.5" fill="#04766f" />
+    <circle cx="925.303056069605" cy="334" r="4.5" fill="#04766f" />
+    <circle cx="988.6632654464897" cy="376" r="4.5" fill="#04766f" />
+    <circle cx="984.43521516083" cy="418" r="4.5" fill="#04766f" />
+    <circle cx="916.3066321365736" cy="460" r="4.5" fill="#04766f" />
+    <circle cx="842.8581600880168" cy="502" r="4.5" fill="#04766f" />
+    <circle cx="760.5053441760109" cy="544" r="4.5" fill="#04766f" />
+    <circle cx="681.0" cy="586" r="4.5" fill="#04766f" />
+    <polyline points="167.40,287.51 169.04,325.01 170.85,362.51 172.73,400.01 174.71,437.51 176.86,475.00 179.12,512.49 181.51,549.97 184.09,587.45" stroke="#e27a15" fill="none" stroke-width="5" stroke-dasharray="none" />
+    <circle cx="167.40373946334086" cy="287.50781819839494" r="6" fill="#e27a15" />
+    <circle cx="169.044890907364" cy="325.01258653240654" r="6" fill="#e27a15" />
+    <circle cx="170.84601910168533" cy="362.5142021589903" r="6" fill="#e27a15" />
+    <circle cx="172.72503156389573" cy="400.0130148937488" r="6" fill="#e27a15" />
+    <circle cx="174.70871057461898" cy="437.50872936917546" r="6" fill="#e27a15" />
+    <circle cx="176.85853882323596" cy="475.0002420833952" r="6" fill="#e27a15" />
+    <circle cx="179.12336205048805" cy="512.4882846597648" r="6" fill="#e27a15" />
+    <circle cx="181.51037730430926" cy="549.9724391425866" r="6" fill="#e27a15" />
+    <circle cx="184.0949830735706" cy="587.4516682803759" r="6" fill="#e27a15" />
+    <polyline points="681.00,250.00 687.29,292.00 691.31,334.00 694.24,376.00 695.69,418.00 694.80,460.00 692.28,502.00 688.03,544.00 681.00,586.00" stroke="#e27a15" fill="none" stroke-width="5" stroke-dasharray="none" />
+    <circle cx="681.0" cy="250" r="6" fill="#e27a15" />
+    <circle cx="687.2862246563889" cy="292" r="6" fill="#e27a15" />
+    <circle cx="691.3147021625283" cy="334" r="6" fill="#e27a15" />
+    <circle cx="694.2430078930444" cy="376" r="6" fill="#e27a15" />
+    <circle cx="695.6933451364675" cy="418" r="6" fill="#e27a15" />
+    <circle cx="694.7980932934561" cy="460" r="6" fill="#e27a15" />
+    <circle cx="692.2789729492904" cy="502" r="6" fill="#e27a15" />
+    <circle cx="688.0341915278999" cy="544" r="6" fill="#e27a15" />
+    <circle cx="681.0" cy="586" r="6" fill="#e27a15" />
+    <polyline points="167.41,287.51 169.06,325.01 170.87,362.51 172.76,400.01 174.76,437.51 176.91,475.00 179.19,512.49 181.58,549.97 184.09,587.45" stroke="#282d57" fill="none" stroke-width="2" stroke-dasharray="7 5" />
+    <circle cx="167.41052995497637" cy="287.5077599406543" r="2.5" fill="#282d57" />
+    <circle cx="169.06177045397632" cy="325.01242471936837" r="2.5" fill="#282d57" />
+    <circle cx="170.87227232643326" cy="362.5139363750157" r="2.5" fill="#282d57" />
+    <circle cx="172.76160563579103" cy="400.01262795060006" r="2.5" fill="#282d57" />
+    <circle cx="174.75871080201097" cy="437.50817468874345" r="2.5" fill="#282d57" />
+    <circle cx="176.91194351085466" cy="474.99964384103237" r="2.5" fill="#282d57" />
+    <circle cx="179.18596771868795" cy="512.4875551860057" r="2.5" fill="#282d57" />
+    <circle cx="181.58002994835581" cy="549.971594004536" r="2.5" fill="#282d57" />
+    <circle cx="184.09020788909515" cy="587.4519835988447" r="2.5" fill="#282d57" />
+    <polyline points="681.00,250.00 687.12,292.00 691.00,334.00 693.76,376.00 695.00,418.00 694.04,460.00 691.37,502.00 687.00,544.00 681.00,586.00" stroke="#282d57" fill="none" stroke-width="2" stroke-dasharray="7 5" />
+    <circle cx="681.0" cy="250" r="2.5" fill="#282d57" />
+    <circle cx="687.1234918005845" cy="292" r="2.5" fill="#282d57" />
+    <circle cx="690.9993216515331" cy="334" r="2.5" fill="#282d57" />
+    <circle cx="693.76161436189" cy="376" r="2.5" fill="#282d57" />
+    <circle cx="695.0021257782" cy="418" r="2.5" fill="#282d57" />
+    <circle cx="694.0384279342209" cy="460" r="2.5" fill="#282d57" />
+    <circle cx="691.3690770710804" cy="502" r="2.5" fill="#282d57" />
+    <circle cx="687.0044442835846" cy="544" r="2.5" fill="#282d57" />
+    <circle cx="681.0" cy="586" r="2.5" fill="#282d57" />
+    <text x="35" y="638" fill="#162d46" text-anchor="start" font-size="17" font-weight="570">Bottom row    173.9 mm measured, 11.6 mm simulated</text>
+    <text x="595" y="638" fill="#162d46" text-anchor="start" font-size="17" font-weight="570">Middle row    13.8 mm measured, 0.7 mm simulated</text>
+    <text x="35" y="670" fill="#435771" text-anchor="start" font-size="15" font-weight="450">Source    GAUGE and Rapide    •    The two simulated curves nearly coincide in both plots.</text>
+  </g>
+</svg>
