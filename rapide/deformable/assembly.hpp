@@ -145,6 +145,23 @@ public:
     }
   }
 
+  /** Add a vertex-local contribution after assembly. Every free vertex
+   *  belongs to a triangle, so its complete 3x3 block is in the pattern. */
+  void add_vertex_block(int index, const Mat3 &block, bool exact,
+                        bool projected) {
+    const int base = 3 * index;
+    for (int j = 0; j < 3; ++j) {
+      for (int i = 0; i < 3; ++i) {
+        if (exact) {
+          exact_.coeffRef(base + i, base + j) += block(i, j);
+        }
+        if (projected) {
+          projected_.coeffRef(base + i, base + j) += block(i, j);
+        }
+      }
+    }
+  }
+
   const Sparse &exact() const { return exact_; }
   const Sparse &projected() const { return projected_; }
 

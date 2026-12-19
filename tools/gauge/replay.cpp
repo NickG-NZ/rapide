@@ -29,7 +29,7 @@ Vec3 edge(const Boundary &rods, int side, double v) {
 }
 
 void replay(int sides, int n, int substeps, int frames, double fps,
-            ShellMaterial material) {
+            ShellMaterial material, double drag) {
   const bool bending = sides == 2;
   const int nx = bending ? n : 10 * (n / 8);
   const auto mesh = rectangle_sheet(bending ? .4 : .5, .4, nx, n);
@@ -51,6 +51,7 @@ void replay(int sides, int n, int substeps, int frames, double fps,
   }
   ShellOptions options;
   options.max_newton_iterations = 300;
+  options.air_drag.coefficient = drag;
   ShellSimulator sim(Shell(mesh, material), initial, options);
   for (int j = 0; j <= n; ++j) {
     sim.pin(index(0, j));
@@ -103,16 +104,16 @@ void replay(int sides, int n, int substeps, int frames, double fps,
 int main() {
   try {
     int sides, n, substeps, frames;
-    double fps;
+    double fps, drag;
     ShellMaterial material;
     if (!(std::cin >> sides >> n >> substeps >> frames >> fps >>
           material.area_density >> material.stretch_mu >>
-          material.stretch_lambda >> material.bending_stiffness) ||
+          material.stretch_lambda >> material.bending_stiffness >> drag) ||
         (sides != 1 && sides != 2) || n < 8 || n > 256 || n % 8 ||
         substeps < 1 || frames < 1 || !(fps > 0)) {
       throw std::runtime_error("Invalid GAUGE replay parameters");
     }
-    replay(sides, n, substeps, frames, fps, material);
+    replay(sides, n, substeps, frames, fps, material, drag);
     return 0;
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

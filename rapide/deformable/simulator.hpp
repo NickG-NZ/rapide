@@ -1,6 +1,7 @@
 #pragma once
-#include "rapide/deformable/contact.hpp"
 #include "rapide/deformable/assembly.hpp"
+#include "rapide/deformable/contact.hpp"
+#include "rapide/deformable/drag.hpp"
 #include "rapide/deformable/multigrid.hpp"
 #include "rapide/deformable/patches.hpp"
 #include "rapide/deformable/shell.hpp"
@@ -84,8 +85,11 @@ struct ShellOptions {
   double contact_stiffness = 100;
   /** Throw when the iteration limit is reached; otherwise report it. */
   bool require_convergence = true;
+  /** Optional two-sided aerodynamic pressure during dynamic steps. */
+  AirDrag air_drag;
 
   void validate() const {
+    air_drag.validate();
     if (solver != ShellSolver::Newton && solver != ShellSolver::BlockDescent &&
         solver != ShellSolver::NewtonCG) {
       throw std::invalid_argument("Invalid shell solver");
@@ -143,7 +147,8 @@ struct ShellStepReport {
 /** Implicit-Euler shell dynamics: each step minimizes
  *    sum_i m_i/(2 dt^2) |x_i - xhat_i|^2 + E(x) - sum_i m_i g.x_i,
  *  with xhat = x + dt v, over the free vertices. Pinned vertices follow their
- *  targets kinematically. */
+ *  targets kinematically. With air drag enabled the potential also includes
+ *  the displacement-dependent dissipation in drag.hpp. */
 class ShellSimulator {
 public:
   Vec3 gravity{0, 0, -9.81};
@@ -215,6 +220,16 @@ public:
     if (!std::isfinite(dt) || dt <= 0 || !gravity.allFinite()) {
       throw std::invalid_argument("Invalid timestep or gravity");
     }
+    const auto &air = options_.air_drag;
+    air.validate();
+    if (air.coefficient > 0 && air.density > 0) {
+      if (!drag_) {
+        drag_.emplace();
+      }
+      drag_->prepare(shell_, x_, dt, air);
+    } else {
+      drag_.reset();
+    }
     inertia_ = 1 / (dt * dt);
     xhat_ = x_ + dt * v_;
     Eigen::Matrix3Xd y = initial_guess(dt);
@@ -247,6 +262,7 @@ public:
   /** Static equilibrium under gravity and pins from the current positions.
    *  Velocities are set to zero. */
   ShellStepReport solve_static() {
+    drag_.reset();
     inertia_ = 0;
     Eigen::Matrix3Xd y = x_;
     for (int i = 0; i < x_.cols(); ++i) {
@@ -269,6 +285,9 @@ public:
     for (int i = 0; i < y.cols(); ++i) {
       if (inertia_ > 0) {
         value += .5 * inertia_ * m(i) * (y.col(i) - xhat_.col(i)).squaredNorm();
+      }
+      if (drag_) {
+        value += drag_->energy(shell_, i, y.col(i));
       }
       value -= m(i) * gravity.dot(y.col(i));
     }
@@ -399,6 +418,9 @@ private:
       if (inertia_ > 0) {
         g.col(i) += inertia_ * m(i) * (y.col(i) - xhat_.col(i));
       }
+      if (drag_) {
+        g.col(i) += drag_->gradient(shell_, i, y.col(i));
+      }
       g.col(i) -= m(i) * gravity;
     }
     return g;
@@ -451,6 +473,20 @@ private:
     assembler_.reset();
     multigrid_stale_ = true;
     ldlt_.analyzed = false;
+  }
+
+  void assemble_hessian(const Eigen::Matrix3Xd &y, bool exact, bool projected,
+                        bool clamp_compression = false) {
+    assembler_->assemble(shell_, y, inertia_, exact, projected,
+                         clamp_compression);
+    if (drag_) {
+      for (int i = 0; i < y.cols(); ++i) {
+        if (dof_[i] >= 0) {
+          assembler_->add_vertex_block(
+              dof_[i], drag_->hessian(shell_, i, y.col(i)), exact, projected);
+        }
+      }
+    }
   }
 
   void newton(Eigen::Matrix3Xd &y, double scale) {
@@ -508,15 +544,14 @@ private:
         // CG uses the exact Hessian and handles indefiniteness; multigrid
         // needs a PSD one, filled in the same pass with the cheap
         // compression-clamped membrane (only the preconditioner uses it).
-        assembler_->assemble(shell_, y, inertia_, true, options_.multigrid,
-                             true);
+        assemble_hessian(y, true, options_.multigrid, true);
         exact = &with_contact(assembler_->exact(), exact_sum);
         if (options_.multigrid) {
           projected = &with_contact(assembler_->projected(), projected_sum);
         }
       } else {
         for (bool project : {false, true}) {
-          assembler_->assemble(shell_, y, inertia_, !project, project);
+          assemble_hessian(y, !project, project);
           const Sparse &hessian =
               project ? with_contact(assembler_->projected(), projected_sum)
                       : with_contact(assembler_->exact(), exact_sum);
@@ -715,6 +750,9 @@ private:
     const auto local_potential = [&](const Eigen::Matrix3Xd &z) {
       double value = shell_.element_energy(z, patch.triangles, patch.hinges);
       for (int v : free) {
+        if (drag_) {
+          value += drag_->energy(shell_, v, z.col(v));
+        }
         value -= m(v) * gravity.dot(z.col(v));
         if (inertia_ > 0) {
           value += .5 * inertia_ * m(v) * (z.col(v) - xhat_.col(v)).squaredNorm();
@@ -733,6 +771,12 @@ private:
         const int v = free[a];
         if (inertia_ > 0) {
           g.segment<3>(3 * a) += inertia_ * m(v) * (y.col(v) - xhat_.col(v));
+        }
+        if (drag_) {
+          g.segment<3>(3 * a) += drag_->gradient(shell_, v, y.col(v));
+          const Mat3 block = drag_->hessian(shell_, v, y.col(v));
+          h.block<3, 3>(3 * a, 3 * a) += block;
+          projected.block<3, 3>(3 * a, 3 * a) += block;
         }
         g.segment<3>(3 * a) -= m(v) * gravity;
         h.diagonal().segment<3>(3 * a).array() += inertia_ * m(v);
@@ -808,6 +852,12 @@ private:
           if (inertia_ > 0) {
             g += inertia_ * m(i) * (y.col(i) - xhat_.col(i));
           }
+          if (drag_) {
+            g += drag_->gradient(shell_, i, y.col(i));
+            const Mat3 block = drag_->hessian(shell_, i, y.col(i));
+            exact += block;
+            projected += block;
+          }
           g -= m(i) * gravity;
           exact.diagonal().array() += inertia_ * m(i);
           projected.diagonal().array() += inertia_ * m(i);
@@ -827,6 +877,9 @@ private:
             double value = shell_.vertex_energy(y, i) - m(i) * gravity.dot(p);
             if (inertia_ > 0) {
               value += .5 * inertia_ * m(i) * (p - xhat_.col(i)).squaredNorm();
+            }
+            if (drag_) {
+              value += drag_->energy(shell_, i, p);
             }
             y.col(i) = saved;
             return value;
@@ -879,6 +932,7 @@ private:
 
   Shell shell_;
   std::optional<SelfContact> contact_;
+  std::optional<DragPotential> drag_;
   std::optional<PatchSet> patches_;
   std::vector<int> local_; // patch-local vertex index scratch (-1 outside)
   Multigrid multigrid_;

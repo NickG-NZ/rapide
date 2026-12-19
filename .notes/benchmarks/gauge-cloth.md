@@ -8,6 +8,9 @@ changed predicted marker positions by 7.6–16.5 mm RMS. Doubling bending
 stiffness moved them by 0.82 mm. The biggest discrepancy in the one-rod
 experiment is the timing and size of the swing.
 
+The [air drag follow-up](gauge-drag.md) repeats the flinging experiment
+with two-sided pressure and a separate calibration set.
+
 ## Results without fitting
 
 We replayed all 120 bending and 135 flinging recordings from

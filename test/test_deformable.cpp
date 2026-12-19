@@ -218,6 +218,121 @@ TEST_CASE("Cylindrical bending matches Kirchhoff plate energy") {
   }
 }
 
+TEST_CASE("Quadratic air pressure uses end velocity and cannot reverse a sheet") {
+  const double dt = .08;
+  ShellOptions options;
+  options.air_drag = {1.3, 1.2, Vec3{.5, .25, -1}};
+  options.velocity_tolerance = 1e-10;
+  const auto &air = options.air_drag;
+  const double k = .5 * air.coefficient * air.density / cloth().area_density;
+  for (int cells : {1, 3}) {
+    auto mesh = rectangle_sheet(.3, .4, cells, cells);
+    if (cells == 3) {
+      for (auto &t : mesh.triangles) {
+        std::swap(t[1], t[2]);
+      }
+    }
+    for (double speed : {-10., 0., 3.}) {
+      ShellSimulator sim(Shell(mesh, cloth()), mesh.vertices, options);
+      sim.gravity.setZero();
+      const Vec3 u = air.velocity + Vec3{1, -2, speed};
+      sim.set_velocities(u.replicate(1, mesh.vertex_count()));
+      sim.step(dt);
+      // v + dt k |v| v = speed for the relative normal component.
+      const double v = 2 * speed / (1 + std::sqrt(1 + 4 * dt * k * std::abs(speed)));
+      const Vec3 expected{u.x(), u.y(), air.velocity.z() + v};
+      REQUIRE((sim.velocities().colwise() - expected).norm() < 1e-9);
+      sim.options().air_drag.coefficient = 0;
+      sim.step(dt);
+      REQUIRE((sim.velocities().colwise() - expected).norm() < 1e-9);
+    }
+  }
+}
+
+TEST_CASE("Air drag derivatives match the incremental potential on folded cloth") {
+  const auto mesh = rectangle_sheet(.3, .25, 3, 3);
+  const Shell shell(mesh, cloth());
+  const auto x = perturbed(mesh.vertices, .025, 102);
+  const auto y = perturbed(x, .01, 103);
+  DragPotential drag;
+  drag.prepare(shell, x, .01, {1.2, 1.1, Vec3{1, -.3, -.5}});
+  for (int i = 0; i < mesh.vertex_count(); ++i) {
+    const Vec3 g = drag.gradient(shell, i, y.col(i));
+    const Mat3 h = drag.hessian(shell, i, y.col(i));
+    REQUIRE(Eigen::SelfAdjointEigenSolver<Mat3>(h).eigenvalues().minCoeff() >
+            -1e-12);
+    for (int j = 0; j < 3; ++j) {
+      const double eps = 1e-7;
+      const Vec3 p = y.col(i) + eps * Vec3::Unit(j);
+      const Vec3 q = y.col(i) - eps * Vec3::Unit(j);
+      const double dg =
+          (drag.energy(shell, i, p) - drag.energy(shell, i, q)) / (2 * eps);
+      const Vec3 dh =
+          (drag.gradient(shell, i, p) - drag.gradient(shell, i, q)) / (2 * eps);
+      REQUIRE(std::abs(g(j) - dg) < 1e-10);
+      REQUIRE((h.col(j) - dh).norm() < 1e-8);
+    }
+  }
+}
+
+TEST_CASE("Drag agrees across shell solvers and respects prescribed motion") {
+  const auto mesh = rectangle_sheet(.3, .2, 4, 3);
+  const Shell shell(mesh, {.15, 30, 10, 2e-5});
+  Eigen::Matrix3Xd reference;
+  for (int mode = 0; mode < 5; ++mode) {
+    ShellOptions options;
+    options.air_drag = {1.5, 1.2, Vec3{.5, -.25, 3}};
+    options.solver = mode == 0 ? ShellSolver::Newton
+                     : mode <= 2 ? ShellSolver::NewtonCG
+                                 : ShellSolver::BlockDescent;
+    options.multigrid = mode == 2;
+    options.multigrid_options.coarse_size = 12;
+    options.patch_radius = mode == 4 ? 1 : 0;
+    options.velocity_tolerance = 1e-10;
+    ShellSimulator sim(shell, mesh.vertices, options);
+    sim.gravity.setZero();
+    const Vec3 target{0, 0, -.01};
+    sim.pin(0, target);
+    for (int step = 0; step < 3; ++step) {
+      const auto report = sim.step(.01);
+      REQUIRE(report.force_residual < 1e-8);
+      REQUIRE(sim.positions().col(0) == target);
+    }
+    if (mode == 0) {
+      reference = sim.positions();
+      REQUIRE(reference(2, mesh.vertex_count() - 1) > .01);
+    } else {
+      REQUIRE((sim.positions() - reference).norm() < 1e-8);
+    }
+  }
+}
+
+TEST_CASE("Static solves ignore wind and dynamic solves validate air parameters") {
+  const auto mesh = rectangle_sheet(.2, .2, 2, 2);
+  ShellSimulator sim(Shell(mesh, cloth()), mesh.vertices);
+  sim.gravity.setZero();
+  for (int i = 0; i < mesh.vertex_count(); ++i) {
+    if (i != 4) {
+      sim.pin(i);
+    }
+  }
+  auto &air = sim.options().air_drag;
+  air = {1.2, 1.2, Vec3{0, 0, 2}};
+  sim.step(.01);
+  REQUIRE(sim.positions()(2, 4) > 0);
+  sim.options().velocity_tolerance = 1e-10;
+  sim.solve_static();
+  REQUIRE((sim.positions() - mesh.vertices).norm() < 1e-8);
+  air.coefficient = -1;
+  REQUIRE_THROWS_AS(sim.step(.01), std::invalid_argument);
+  air.coefficient = 0;
+  air.density = std::numeric_limits<double>::infinity();
+  REQUIRE_THROWS_AS(sim.step(.01), std::invalid_argument);
+  air.density = 1.2;
+  air.velocity.x() = std::numeric_limits<double>::quiet_NaN();
+  REQUIRE_THROWS_AS(sim.options().validate(), std::invalid_argument);
+}
+
 TEST_CASE("Free fall preserves linear momentum under internal forces") {
   const auto mesh = rectangle_sheet(.4, .3, 6, 5);
   for (auto solver : {ShellSolver::Newton, ShellSolver::BlockDescent}) {
