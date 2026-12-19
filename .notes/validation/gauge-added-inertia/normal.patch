@@ -1,0 +1,78 @@
+--- a/rapide/deformable/simulator.hpp
++++ b/rapide/deformable/simulator.hpp
+@@ -226,7 +226,7 @@
+       if (!drag_) {
+         drag_.emplace();
+       }
+-      drag_->prepare(shell_, x_, dt, air);
++      drag_->prepare(shell_, x_, dt, air, x_ + dt * v_);
+     } else {
+       drag_.reset();
+     }
+--- a/rapide/deformable/drag.hpp
++++ b/rapide/deformable/drag.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <cstdlib>
+ #include "rapide/deformable/shell.hpp"
+
+ namespace rapide::deformable {
+@@ -24,7 +25,9 @@
+ class DragPotential {
+ public:
+   void prepare(const Shell &shell, const Eigen::Matrix3Xd &x, double dt,
+-               const AirDrag &air) {
++               const AirDrag &air, const Eigen::Matrix3Xd &prediction) {
++    const double fraction = std::stod(std::getenv("EXTRA_NORMAL_INERTIA"));
++    prediction_ = prediction;
+     origin_ = x.colwise() + dt * air.velocity;
+     faces_.resize(shell.triangles().size());
+     const double scale = air.density * air.coefficient / (12 * dt * dt);
+@@ -38,6 +41,8 @@
+         face.normal /= twice_area;
+       }
+       face.weight = scale * twice_area;
++      face.inertia = fraction * shell.material().area_density *
++                     shell.triangle_rests()[i].area / (3 * dt * dt);
+     }
+   }
+
+@@ -48,6 +53,8 @@
+       const auto &f = faces_[entry.element];
+       const double s = f.normal.dot(d);
+       sum += f.weight * std::abs(s) * s * s;
++      const double a = f.normal.dot(y - prediction_.col(i));
++      sum += 1.5 * f.inertia * a * a;
+     }
+     return sum / 3;
+   }
+@@ -59,6 +66,8 @@
+       const auto &f = faces_[entry.element];
+       const double s = f.normal.dot(d);
+       g += (f.weight * std::abs(s) * s) * f.normal;
++      const double a = f.normal.dot(y - prediction_.col(i));
++      g += (f.inertia * a) * f.normal;
+     }
+     return g;
+   }
+@@ -70,7 +79,7 @@
+       const auto &f = faces_[entry.element];
+       const double s = f.normal.dot(d);
+       h.noalias() +=
+-          (2 * f.weight * std::abs(s)) * f.normal * f.normal.transpose();
++          (2 * f.weight * std::abs(s) + f.inertia) * f.normal * f.normal.transpose();
+     }
+     return h;
+   }
+@@ -79,9 +88,10 @@
+   struct Face {
+     Vec3 normal;
+     double weight;
++    double inertia;
+   };
+   std::vector<Face> faces_;
+-  Eigen::Matrix3Xd origin_;
++  Eigen::Matrix3Xd origin_, prediction_;
+ };
+
+ } // namespace rapide::deformable
