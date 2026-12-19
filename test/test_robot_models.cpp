@@ -66,7 +66,8 @@ TEST_CASE("Sparse waves cover every pivot and respect shared rows") {
           }
         }
       }
-      const auto plan = plan_sparse(n, pairs);
+      auto plan = plan_sparse(n, pairs);
+      REQUIRE(mark_response_panels(n, plan));
       REQUIRE(int(plan.waves.size()) == robot.waves);
       std::vector<int> eliminated(n);
       int parallelism = 0;

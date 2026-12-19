@@ -48,15 +48,40 @@ as zeros. The full ADMM fallback writes those zeros explicitly, even when
 the previous contact in that slot belonged to a different link.
 
 A single warp per world factors the packed joint matrix and transforms
-the free RHS. A second kernel uses one warp per independent branch to
-solve for the contact responses. It skips zero updates in the forward
+the free RHS. A second kernel solves the contact responses on up to
+four independent branches. It skips zero updates in the forward
 sweep. In reverse, the first spare lane takes the free RHS. At exactly
 32 contact rows lane zero handles two columns. The factor, free RHS
 and up to 32 contact columns must fit in 48 KiB of shared memory.
-When space allows, a byte per coefficient caches its destination row.
+The scalar path caches one destination byte per coefficient when it fits.
 Larger working sets use full ADMM. A deficient pivot or more than 32
 active contact rows also routes that world to full ADMM. The original
 physical residuals gate commit. A failed check aborts the batch.
+
+For the response solves, `mark_response_panels` checks groups of five
+waves at model setup. Each branch must be idle throughout the group or
+comprise five consecutive pivots packed back to back. Their off-diagonal
+rows must be identical after removing the earlier pivots. The first column
+must include all four other panel rows. These checks ensure that every
+row used by a branch is in its first column. The wave scheduler already
+proves those columns disjoint. A single failed check keeps single-pivot
+waves for the whole model. The factorization schedule is unchanged.
+
+On a matching plan the five values stay in registers. The forward sweep
+saves the intermediate values before multiplying by the inverse pivots,
+and updates each external row once with the five contributions in pivot
+order. In reverse the `prefix` field counts external neighbors with lower
+row numbers. Process them first, then the panel triangle and then the
+higher-numbered neighbors so the sum has the same order as the scalar
+solve. The panel uses the first column's target list directly. The free
+right-hand side only needs the reverse sweep since factorization already
+transformed it.
+
+The panel kernel uses 16 lanes per branch for the ten-column hinge
+basis and for general systems with room for at most 15 response columns.
+The free response gets its own lane. A wider reservation uses 32 lanes
+per branch even when few contacts are active. Block barriers still
+synchronize every branch after each group of five pivots.
 
 For an all-hinge plan, the compact response kernel handles worlds with
 more than ten contact rows where every column touches exactly one of

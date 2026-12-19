@@ -800,7 +800,15 @@ void launch_responses(unsigned count, int rows, JointWorkspace jw,
                       cudaStream_t stream) {
   constexpr int threads = warp_rows * max_branches;
   const auto cached = bytes + jw.pair_count * sizeof(unsigned char);
-  if (cached <= shared_limit) {
+  if (jw.sparse.response_panels) {
+    // Reserve a lane for the free response in each half warp. The
+    // compact path always uses ten columns regardless of capacity.
+    static_assert(HingeBasis::columns < warp_rows / 2);
+    const int width =
+        compact || ws.stride - rows < warp_rows / 2 ? warp_rows / 2 : warp_rows;
+    eliminate_contacts<false, compact, true>
+        <<<count, width * max_branches, bytes, stream>>>(rows, jw, ws);
+  } else if (cached <= shared_limit) {
     eliminate_contacts<true, compact>
         <<<count, threads, cached, stream>>>(rows, jw, ws);
   } else {

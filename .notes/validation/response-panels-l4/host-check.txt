@@ -1,0 +1,3 @@
+Host arithmetic cross-check, mt19937 seed 424242, 1200 random graphs of 7 to 25 dense five-row blocks
+Accepted plans 1200, panels with external targets on both sides 9528 (including repeats over pitches)
+Compared 10552300 entries after scalar and panel substitutions at pitches 1, 10, 12 and 32. Zero mismatches.

@@ -17,6 +17,7 @@ struct StepStatus {
 
 struct SparseWorkspace {
   int wave_count = 0;
+  bool response_panels = false;
   SparseWave *waves = nullptr;
   SparseColumn *columns = nullptr;
   SparseUpdate *updates = nullptr;

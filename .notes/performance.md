@@ -1,5 +1,200 @@
 # Maximal-coordinate GPU performance
 
+## Five-row response solves on 2026-12-18
+
+**G1 gained 6.9–7.3% end to end, H1 gained 5.2–5.9% and ANYmal C
+gained 4.5–4.8% over 50 steps.** G1 support saved 0.40 ms per batch
+in joint elimination. The solver groups five consecutive joint pivots
+when their external dependencies match. It still solves for every
+joint and contact impulse in maximal coordinates.
+
+### Throughput with foot contacts
+
+The [baseline](validation/response-panels-l4/baseline.csv) is `eef33c0`.
+The [new executable](validation/response-panels-l4/final.csv) ran next
+on the [same L4](validation/response-panels-l4/gpu.txt). Both used the
+same passive sole-sphere workloads, 4,096 worlds, FP64, 1 ms steps,
+warm starts, configured penalty of 0.03, 1e-8 tolerances and the
+2,000-iteration cap. Each executable warmed up for ten steps, then
+reset the initial states before each of three timed trials. Throughput
+is the median in millions of world-steps/s. Wall time includes collision
+detection through integration and synchronization. Elimination is timed
+in a separate replay. Both time columns use milliseconds per batch.
+
+The 50-step benchmark uses the default joint stabilization of 0.01.
+
+| Workload | Before | After | Gain | Wall ms | Elimination ms | Elimination change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 0.699 | 0.750 | +7.3% | 5.86 → 5.46 | 2.43 → 2.03 | -16.3% |
+| G1 landing | 0.723 | 0.773 | +6.9% | 5.67 → 5.30 | 2.31 → 1.95 | -15.6% |
+| ANYmal C support | 1.265 | 1.322 | +4.5% | 3.24 → 3.10 | 1.22 → 1.10 | -10.2% |
+| ANYmal C landing | 1.325 | 1.389 | +4.8% | 3.09 → 2.95 | 1.14 → 1.01 | -11.6% |
+| H1 support | 0.725 | 0.763 | +5.2% | 5.65 → 5.37 | 1.93 → 1.66 | -13.9% |
+| H1 landing | 0.742 | 0.786 | +5.9% | 5.52 → 5.21 | 1.84 → 1.58 | -14.1% |
+
+The archived [Steel 0.4.0 trials](validation/feet-l4/steel.csv) on
+another L4 ran 1.27–1.93× faster at 32 iterations and 1.96–3.02× at
+12 iterations. Steel uses fixed iteration counts. The engines have
+different accuracy controls. This comparison covers passive support
+and oblique landing with eight starting heights repeated across the landing batch.
+
+The 200-step benchmark sets joint stabilization to 0.2. This time the
+[new solver](validation/response-panels-l4/extended.csv) ran before the
+[baseline](validation/response-panels-l4/baseline-extended.csv).
+
+| Workload | Before | After | Gain | Wall ms | Elimination ms | Elimination change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 0.665 | 0.736 | +10.7% | 6.16 → 5.56 | 2.42 → 2.03 | -16.4% |
+| G1 landing | 0.666 | 0.738 | +10.8% | 6.15 → 5.55 | 2.40 → 2.00 | -16.5% |
+| ANYmal C support | 1.201 | 1.299 | +8.1% | 3.41 → 3.15 | 1.22 → 1.09 | -10.5% |
+| ANYmal C landing | 1.029 | 1.087 | +5.6% | 3.98 → 3.77 | 1.20 → 1.07 | -10.8% |
+| H1 support | 0.706 | 0.763 | +8.0% | 5.80 → 5.37 | 1.92 → 1.66 | -13.8% |
+| H1 landing | 0.462 | 0.481 | +4.1% | 8.86 → 8.52 | 1.90 → 1.64 | -13.8% |
+
+Some gains in the longer runs exceed the measured device savings. On G1
+support the median batch time fell by 0.60 ms. Elimination accounts for
+0.40 ms and all other profiled stages together changed by less than
+0.01 ms. The remainder is outside the measured kernel improvement.
+Use the roughly 10–16% drop in elimination time as the repeatable result across
+the two durations.
+
+### What the response kernel spends time on
+
+The [phase traces](validation/response-panels-l4/phases.csv) split
+elimination into factorization and response construction with CUDA events.
+Within the latter, the percentages show the share of per-block GPU
+cycles measured with `clock64` around the two substitution sweeps, storing
+responses and forming the Schur product. Setup loads the factors and
+initializes the columns. The cycle counts sum over worlds with contacts.
+Separate blocks can run concurrently, so percentages describe how a
+block spends its cycles. The event timings include all worlds. The
+[scalar](validation/response-panels-l4/scalar-profile-gpu.txt),
+[full-warp panel](validation/response-panels-l4/full-warp-profile-gpu.txt)
+and [final panel](validation/response-panels-l4/panels-profile-gpu.txt)
+traces used separate L4 allocations with additional timing barriers. Use the paired
+runs above for speedups.
+
+| Support | Solver | Factor ms | Response ms | Setup | Forward | Back | Store | Schur |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | scalar | 0.77 | 1.65 | 8.9% | 40.1% | 39.5% | 0.9% | 10.5% |
+| G1 support | full-warp | 0.79 | 1.26 | 8.7% | 37.8% | 41.1% | 1.0% | 11.3% |
+| G1 support | panels | 0.79 | 1.23 | 18.8% | 26.3% | 29.4% | 1.9% | 23.6% |
+| ANYmal C support | scalar | 0.42 | 0.81 | 6.9% | 48.8% | 38.3% | 0.8% | 5.2% |
+| ANYmal C support | full-warp | 0.41 | 0.73 | 7.9% | 44.9% | 38.9% | 0.9% | 7.4% |
+| ANYmal C support | panels | 0.42 | 0.67 | 16.5% | 36.0% | 33.2% | 1.7% | 12.6% |
+| H1 support | scalar | 0.66 | 1.27 | 7.0% | 42.2% | 39.4% | 0.9% | 10.5% |
+| H1 support | full-warp | 0.66 | 1.04 | 7.4% | 38.8% | 40.8% | 1.0% | 12.1% |
+| H1 support | panels | 0.67 | 0.99 | 17.5% | 27.0% | 29.6% | 1.8% | 24.2% |
+
+The two triangular sweeps take 80–87% of the scalar kernel's cycles
+and 56–69% in the final panel kernel. With two branches sharing a warp,
+fewer threads share the setup and Schur work. These stages account for
+a larger fraction of the shorter response kernel.
+The [structural reach](validation/response-panels-l4/reach.csv) follows
+each unit load through the symbolic factor in wave order, treating every
+structurally present coefficient as nonzero. Across the five unit loads
+per incident hinge, G1 reaches 41–50 of 115 rows going forward. H1
+reaches 36–45 of 95. ANYmal C reaches 11–30 of 60. The reverse sweep
+can reach every row on all three models.
+
+The [panel check](gpu-admm.md) runs once at model setup. Five consecutive
+pivots must form a dense triangle with the same external rows, in the
+same order. A lane then updates five values in registers and synchronizes
+once per group. G1 drops from 50 to 10 barriers per sweep, H1 from
+45 to 9 and ANYmal C from 30 to 6. A branch uses 16 lanes for ten shared hinge
+responses or a general reservation of at most 15 columns, leaving space
+for the free response. Wider general systems retain 32 lanes. The sparse
+factorization, Schur product, ADMM and physical acceptance tests are
+unchanged.
+
+### Experiments and checks
+
+Compare variants within each run of the [experiment table](validation/response-panels-l4/experiments.csv).
+The [first prototype](validation/response-panels-l4/missing-forward-state.txt)
+failed because the backward sweep needed the unscaled forward values
+within each panel. The corrected `prototype` retained them. The
+`panels` run added automatic layout checks and exercised the scalar
+fallback. `limb` specialized the single-neighbor limb case. It changed
+elimination time by less than 0.01 ms in every case. `cache` copied panel
+descriptors and target row indices into shared memory. Throughput changed
+by less than 1% in either direction.
+
+A [second comparison](validation/response-panels-l4/full-warp-gpu.txt)
+with [one warp per branch](validation/response-panels-l4/full-warp-final.csv)
+gained 2.2–5.5% over the [scalar baseline](validation/response-panels-l4/full-warp-baseline.csv)
+at 50 steps. The corresponding 200-step
+[panel](validation/response-panels-l4/full-warp-extended.csv) and
+[baseline](validation/response-panels-l4/full-warp-baseline-extended.csv)
+trials gained 2.4–7.3%.
+
+Each of these last three experiments compared against the full-warp
+panel solver in the same run.
+
+- `half-group` paired branches in one warp and loaded contiguous blocks
+  of five external rows. It gained 1.0–2.5% in the standard benchmark.
+- `half` paired the branches and kept individual target indices. It
+  saved 0.02–0.08 ms of elimination time, with similar stage times to
+  `half-group`. The final solver keeps this simpler addressing scheme
+  so the external rows need not be contiguous.
+- `weights` cached five contact coefficients per column for the compact
+  Schur product. It moved elimination by less than 0.01 ms per batch.
+  The final build retains the existing product.
+
+### Validation
+
+All 12 workload and duration combinations had matching diagnostics at
+CSV precision, including mean and peak iterations, maximum residual,
+minimum sole gap, sampled joint gaps, root coordinates and total normal
+impulse. Each combination has three timed trials per executable and one
+separate diagnostic replay.
+The replay covers all worlds except the final joint gap check, which
+samples the first eight.
+
+All [41 CUDA cases](validation/response-panels-l4/cuda.txt),
+[ten packing cases](validation/response-panels-l4/packing.txt),
+[three robot model cases](validation/response-panels-l4/models.txt) and
+23 local CTest cases passed. The eight joint elimination cases passed
+[memcheck](validation/response-panels-l4/memcheck.txt),
+[initcheck](validation/response-panels-l4/initcheck.txt),
+[synccheck](validation/response-panels-l4/synccheck.txt) and
+[racecheck](validation/response-panels-l4/racecheck.txt).
+The capacity regression compares CPU and GPU states on both pivot paths
+while changing the contact count from 32 to 33 and back across worlds.
+
+An [additional host check](validation/response-panels-l4/host-check.txt)
+ran the device helper as ordinary C++ with floating-point contraction
+disabled. It compared the forward intermediates and reverse outputs
+against scalar substitution for 1,200 random graphs with 7–25 dense
+five-row blocks and four different column strides. All 10,552,300
+entries matched exactly. This isolates the indexing and arithmetic.
+The GPU tests cover synchronization and device execution.
+
+### Remaining costs
+
+On G1 support, joint elimination remains the largest stage at 2.03 ms
+per batch, followed by assembly at 1.49 ms. On the 200-step H1 landing
+the largest cost is still ADMM at 4.43 ms of an 8.52 ms step.
+
+A separate [assembly trace](validation/response-panels-l4/assembly.csv)
+uses CUDA events around each kernel in the 50-step replay. Times are
+mean milliseconds per 4,096-world batch.
+
+| Workload | Predict | Joint rows | Joint matrix | Contact assembly |
+| --- | ---: | ---: | ---: | ---: |
+| G1 support | 0.043 | 0.221 | 0.415 | 0.810 |
+| G1 landing | 0.042 | 0.221 | 0.415 | 0.712 |
+| ANYmal C support | 0.027 | 0.121 | 0.208 | 0.424 |
+| ANYmal C landing | 0.027 | 0.121 | 0.208 | 0.355 |
+| H1 support | 0.038 | 0.188 | 0.328 | 0.739 |
+| H1 landing | 0.037 | 0.189 | 0.328 | 0.632 |
+
+The contact kernel takes 54% of G1 support assembly. It computes the
+contact Jacobians and matrix entries and also scales the 945 stored joint
+coefficients per world. Test scaling during hinge matrix assembly for
+contact steps. This could save a read and write of every coefficient.
+Measure the net effect on assembly and wall time. Keep the unscaled
+joint-only path and validate both reduced and full-system ADMM.
+
 ## Loaded contact prediction on 2026-12-18
 
 **Throughput more than doubled for H1 over 200 steps.** Support rose

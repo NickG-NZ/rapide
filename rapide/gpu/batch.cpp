@@ -176,6 +176,7 @@ struct BatchSimulator::Impl {
     detail::SparsePlan plan;
     if (sparse && rows) {
       plan = detail::plan_sparse(rows, pairs);
+      ws.sparse.response_panels = detail::mark_response_panels(rows, plan);
       pairs.swap(plan.pairs);
       // The fixed encoding lets a warp recover both indices without
       // integer division by a runtime row count during elimination.

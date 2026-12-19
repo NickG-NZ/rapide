@@ -51,16 +51,16 @@ public product documentation.
   The [warm-start and LDLᵀ results](performance.md) cover a seven-contact
   box. Next measure mixed joint/contact mechanisms, contact reordering,
   changing loads and longer periods of sliding.
-- Profile the sparse solve inside each wave. Separate the forward updates,
-  back substitution and residual check before specializing the short
-  columns of the G1 limb chains.
 - The [foot-contact suite](performance.md) covers passive support and landing.
-  At 4,096 worlds, G1 support takes 1.49 ms in assembly and 2.42 ms
-  in joint elimination. The [split profile](validation/loaded-contacts-l4/elimination.csv)
-  puts two thirds of elimination in response solves and the Schur product.
-  Separate both triangular sweeps from the product. Check how many
-  entries are reachable from each of the ten incident hinge rows before
-  specializing the sparse traversal.
+  At 4,096 worlds, G1 support takes 1.49 ms in assembly and 2.03 ms
+  in joint elimination. The [response profile](validation/response-panels-l4/phases.csv)
+  attributes 56% of response cycles to the triangular sweeps after grouping
+  five pivots at a time. A single-neighbor specialization gave little benefit.
+- In the [assembly trace](validation/response-panels-l4/assembly.csv), the
+  contact kernel takes 0.81 ms for G1 support. Measure scaling the joint
+  coefficients when assembling the hinge matrix to avoid reading and
+  rewriting all 945 entries per world. Preserve the unscaled coefficients
+  for joint-only steps, the nonfinite checks and the full ADMM fallback.
 - H1 landing still spends 4.43 ms per batch in ADMM over 200 steps.
   Investigate the remaining slow steps during load transfer. Test
   alternating support with a reproducible torque trace, and track slip,

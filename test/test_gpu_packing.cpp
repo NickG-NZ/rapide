@@ -266,3 +266,35 @@ TEST_CASE("Sparse waves defer excess independent columns and pad idle lanes") {
     REQUIRE(plan.columns[i].end == 0);
   }
 }
+
+TEST_CASE("Sparse response panels require the same five pivots per branch") {
+  // A three-hinge chain with the middle hinge numbered first. The
+  // first panel has external rows before its triangle, the next after.
+  std::vector<int> pairs;
+  for (int i = 0; i < 15; ++i) {
+    for (int j = 0; j <= i; ++j) {
+      if (i / 5 == j / 5 || j / 5 == 0) {
+        pairs.push_back(i + 15 * j);
+      }
+    }
+  }
+  auto plan = packed::plan_sparse(15, pairs);
+  REQUIRE(packed::mark_response_panels(15, plan));
+  REQUIRE(plan.columns[0].prefix == 5);
+  REQUIRE(plan.columns[5 * packed::max_branches].prefix == 0);
+  auto broken = plan;
+  std::swap(broken.columns[packed::max_branches],
+            broken.columns[packed::max_branches + 1]);
+  REQUIRE_FALSE(packed::mark_response_panels(15, broken));
+  broken = plan;
+  ++broken.pairs[broken.columns[packed::max_branches].first + 1];
+  REQUIRE_FALSE(packed::mark_response_panels(15, broken));
+  // A multiple of five waves is insufficient for a diagonal system.
+  pairs.clear();
+  for (int i = 0; i < 20; ++i) {
+    pairs.push_back(i * 21);
+  }
+  auto diagonal = packed::plan_sparse(20, pairs);
+  REQUIRE(diagonal.waves.size() == 5);
+  REQUIRE_FALSE(packed::mark_response_panels(20, diagonal));
+}

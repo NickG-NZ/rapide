@@ -96,9 +96,91 @@ __device__ HingeBasis contact_basis(const JointWorkspace &jw,
   return {first, second, active};
 }
 
+// Column k retains the diagonal, the common external rows and the
+// remaining panel rows. Its packed length decreases by one each time.
+__device__ __forceinline__ int panel_start(SparseColumn head, int k) {
+  return head.first + k * (head.end - head.first) - k * (k - 1) / 2;
+}
+
+// One lane owns a right hand side. Keep the five values in registers
+// across the triangular solve. The scalar ordering within each sum is
+// important for redundant contact systems.
+template <bool backward>
+__device__ __forceinline__ void
+substitute_panel(SparseColumn head, const double *factor, const int *pairs,
+                 double *column, int pitch) {
+  const int count = head.end - head.first - panel_rows;
+  const int prefix = head.prefix;
+  double y[panel_rows];
+  bool loaded = false;
+#pragma unroll
+  for (int k = 0; k < panel_rows; ++k) {
+    y[k] = column[(head.row + k) * pitch];
+    loaded |= y[k] != 0.;
+  }
+  if (!backward && !loaded) {
+    return;
+  }
+  // Back substitution consumes lower-numbered external targets first.
+  if constexpr (backward) {
+    for (int i = 0; i < prefix; ++i) {
+      const int r = pairs[head.first + 1 + i] % max_joint_rows;
+      const double v = column[r * pitch];
+#pragma unroll
+      for (int k = 0; k < panel_rows; ++k) {
+        y[k] -= factor[panel_start(head, k) + 1 + i] * v;
+      }
+    }
+  }
+#pragma unroll
+  for (int step = 0; step < panel_rows; ++step) {
+    const int k = backward ? panel_rows - 1 - step : step;
+    const int first = panel_start(head, k);
+    if constexpr (!backward) {
+      // Store the unscaled intermediate for the reverse sweep.
+      column[(head.row + k) * pitch] = y[k];
+      y[k] *= factor[first];
+    }
+#pragma unroll
+    for (int j = k + 1; j < panel_rows; ++j) {
+      const double a = factor[first + prefix + j - k];
+      if constexpr (backward) {
+        y[k] -= a * y[j];
+      } else {
+        y[j] -= a * y[k];
+      }
+    }
+    if constexpr (backward) {
+#pragma unroll 5
+      for (int i = prefix; i < count; ++i) {
+        const int r = pairs[head.first + panel_rows + i] % max_joint_rows;
+        y[k] -= factor[first + panel_rows - k + i] * column[r * pitch];
+      }
+      y[k] *= factor[first];
+      column[(head.row + k) * pitch] = y[k];
+    }
+  }
+  if constexpr (!backward) {
+    // Read and write each external row just once for all five pivots.
+#pragma unroll 5
+    for (int i = 0; i < count; ++i) {
+      const int offset = i < prefix ? 1 : panel_rows;
+      const int r = pairs[head.first + offset + i] % max_joint_rows;
+      double v = column[r * pitch];
+#pragma unroll
+      for (int k = 0; k < panel_rows; ++k) {
+        const int slot =
+            panel_start(head, k) + (i < prefix ? 1 : panel_rows - k) + i;
+        v -= factor[slot] * y[k];
+      }
+      column[r * pitch] = v;
+    }
+  }
+}
+
 // In scaled coordinates write the system as [ A B ; B' C ]. Form
-// C - B' A^-1 B and c - B' A^-1 b with a warp per independent branch.
-template <bool cache_rows, bool compact>
+// C - B' A^-1 B and c - B' A^-1 b across independent branches.
+template <bool cache_rows, bool compact, bool panels = false>
 __global__ void eliminate_contacts(int nb, JointWorkspace jw,
                                    ContactWorkspace ws) {
   extern __shared__ double factor[];
@@ -117,7 +199,10 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
     return;
   }
   const int columns = compact ? HingeBasis::columns : m;
-  const int branch = lane / warp_rows, j = lane % warp_rows;
+  // Small response sets use half a warp per branch. Synchronization
+  // between waves always covers the entire block.
+  const int width = panels ? blockDim.x / max_branches : warp_rows;
+  const int branch = lane / width, j = lane % width;
   const auto plan = jw.sparse;
   // Both sweeps repeatedly look up the row of each coefficient.
   // Keep just that byte in shared memory when the block has room.
@@ -141,37 +226,45 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
     }
   }
   __syncthreads();
-  for (int k = 0; k < plan.wave_count; ++k) {
+  constexpr int step = panels ? panel_rows : 1;
+  for (int k = 0; k < plan.wave_count; k += step) {
     const auto col = plan.columns[k * max_branches + branch];
     if (col.end && j < columns) {
-      const double v = x[col.row * columns + j];
-      // Limbs outside the contact path can have an entirely zero column.
-      if (v != 0.) {
-        const double value = v * factor[col.first];
+      if constexpr (panels) {
+        substitute_panel<false>(col, factor, jw.pairs, x + j, columns);
+      } else {
+        const double v = x[col.row * columns + j];
+        // Limbs outside the contact path can have an entirely zero column.
+        if (v != 0.) {
+          const double value = v * factor[col.first];
 #pragma unroll 4
-        for (int i = col.first + 1; i < col.end; ++i) {
-          const int r = cache_rows ? target[i] : jw.pairs[i] % max_joint_rows;
-          x[r * columns + j] -= factor[i] * value;
+          for (int i = col.first + 1; i < col.end; ++i) {
+            const int r = cache_rows ? target[i] : jw.pairs[i] % max_joint_rows;
+            x[r * columns + j] -= factor[i] * value;
+          }
         }
       }
     }
     __syncthreads();
   }
-  // Assign the free response its own lane whenever possible. For 32
-  // active rows lane zero handles both columns before the wave barrier.
-  for (int k = plan.wave_count - 1; k >= 0; --k) {
+  // Lane zero handles the free response too at the 32-column limit.
+  for (int k = plan.wave_count - step; k >= 0; k -= step) {
     const auto col = plan.columns[k * max_branches + branch];
     if (col.end) {
-      for (int c = j; c <= columns; c += warp_rows) {
+      for (int c = j; c <= columns; c += width) {
         double *column = c == columns ? b : x + c;
         const int pitch = c == columns ? 1 : columns;
-        double v = column[col.row * pitch];
+        if constexpr (panels) {
+          substitute_panel<true>(col, factor, jw.pairs, column, pitch);
+        } else {
+          double v = column[col.row * pitch];
 #pragma unroll 4
-        for (int i = col.first + 1; i < col.end; ++i) {
-          const int r = cache_rows ? target[i] : jw.pairs[i] % max_joint_rows;
-          v -= factor[i] * column[r * pitch];
+          for (int i = col.first + 1; i < col.end; ++i) {
+            const int r = cache_rows ? target[i] : jw.pairs[i] % max_joint_rows;
+            v -= factor[i] * column[r * pitch];
+          }
+          column[col.row * pitch] = v * factor[col.first];
         }
-        column[col.row * pitch] = v * factor[col.first];
       }
     }
     __syncthreads();

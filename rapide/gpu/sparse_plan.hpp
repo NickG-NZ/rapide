@@ -16,6 +16,7 @@ static_assert(max_joint_rows * (max_joint_rows + 1) / 2 + max_joint_rows <=
 
 struct alignas(8) SparseColumn {
   SparseIndex first, end, row; // Diagonal first. Zero end denotes an idle lane.
+  SparseIndex prefix = 0; // External rows before the rest of a five-row panel.
 };
 struct alignas(8) SparseWave {
   int begin, end;
@@ -37,6 +38,64 @@ struct SparsePlan {
   // Group incident rows (or the first row per hinge) by body for application.
   std::vector<int> body_offsets, endpoints;
 };
+
+// Combine five waves only when each active branch is one dense triangular
+// panel with a common set of external rows. At the first wave the branches
+// already have disjoint supports, so no inter-branch barrier is needed
+// within such a panel. A failed check leaves the scalar schedule usable.
+inline constexpr int panel_rows = 5;
+
+inline bool mark_response_panels(int n, SparsePlan &plan) {
+  if (plan.waves.empty() || plan.waves.size() % panel_rows) {
+    return false;
+  }
+  for (std::size_t wave = 0; wave < plan.waves.size(); wave += panel_rows) {
+    for (int branch = 0; branch < max_branches; ++branch) {
+      const auto index = wave * max_branches + branch;
+      auto &head = plan.columns[index];
+      int prefix = 0;
+      if (head.end) {
+        if (head.end - head.first < panel_rows) {
+          return false;
+        }
+        while (head.first + 1 + prefix < head.end &&
+               plan.pairs[head.first + 1 + prefix] % n < head.row) {
+          ++prefix;
+        }
+        if (head.first + prefix + panel_rows > head.end) {
+          return false;
+        }
+        for (int j = 1; j < panel_rows; ++j) {
+          if (plan.pairs[head.first + prefix + j] % n != head.row + j) {
+            return false;
+          }
+        }
+      }
+      int next = head.end;
+      for (int j = 1; j < panel_rows; ++j) {
+        const auto col = plan.columns[index + j * max_branches];
+        if (!head.end && !col.end) {
+          continue;
+        }
+        if (col.first != next || col.row != head.row + j ||
+            col.end - col.first != head.end - head.first - j) {
+          return false;
+        }
+        // The first j internal rows have disappeared from the sorted
+        // off-diagonal list. Every other slot must have the same target.
+        for (int t = 1; t < col.end - col.first; ++t) {
+          const int slot = head.first + t + (t <= prefix ? 0 : j);
+          if (plan.pairs[col.first + t] % n != plan.pairs[slot] % n) {
+            return false;
+          }
+        }
+        next = col.end;
+      }
+      head.prefix = SparseIndex(prefix);
+    }
+  }
+  return true;
+}
 
 // Symbolic minimum-degree elimination, once per model. Include fill slots
 // in the factor but only physical couplings in the residual traversal.

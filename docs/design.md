@@ -354,10 +354,18 @@ Several contact points can share the same hinge. When each column of
 Schur complement, and recovers joint impulses as `y − Q (W p)`. This
 preserves every contact point and its individual friction cone.
 
-One warp per world factors the joint block. A separate kernel solves the
-response columns with one warp per independent branch in a wave and one
-lane per response column. A deficient pivot, excess shared-memory requirement
-or more than 32 active contact rows selects full-system ADMM. Before a
+One warp per world factors the joint block. A separate kernel assigns
+one lane per response column on each independent branch. For a run of
+five consecutive pivots with the same external neighbors, a lane can
+solve the triangular block in registers. The sparse plan checks the row
+order and dependencies across all branches before enabling this grouping.
+A grouped solve can share one warp between two branches when each needs
+at most 16 lanes, including the free response. Other layouts use the
+original single-pivot waves. Both paths keep the same accumulation
+order for each row and right-hand side.
+
+A deficient pivot, excess shared-memory requirement or more than
+32 active contact rows selects full-system ADMM. Before a
 world switches to the full system, the solver fills missing entries with
 zeros so an old contact cannot affect a new one.
 The full solve leaves joint multipliers free. Both paths project contact
