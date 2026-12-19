@@ -85,8 +85,8 @@ with CMake compile commands exported. From the repository root run
 PYTHONPATH=tools/gauge uv run --locked --group viewer python .notes/validation/gauge-damping/sweep.py
 ```
 
-The script builds in `build/damping` using copies of the headers, 50 mm
-cells and 120 Hz stepping. It checks the original trajectories at zero
+Build the Release `gauge_cloth` target. The current script uses its built-in
+normal response with 50 mm cells and 120 Hz stepping. It checks the original trajectories at zero
 extra inertia and damping, the previous inertia-only metrics and initial
 equilibria to 0.000001 mm. Results include the [two-fabric sweep](../validation/gauge-damping/sweep.csv),
 [Oxford refinement and quadratic controls](../validation/gauge-damping/oxford.csv)

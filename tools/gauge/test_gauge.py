@@ -127,6 +127,19 @@ class Replay(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             predict(BINARY, edges, material, 8, 4, drag=-1)
 
+    def test_normal_response_without_quadratic_drag(self):
+        edges = np.array([[[-200, 0, 500], [200, 0, 500]]] * 6)
+        edges[:, :, 1] = np.arange(6)[:, None] * 25
+        material = (0.15, 500, 200, 2e-5)
+        reference = predict(BINARY, edges, material, 8, 4)
+        for field in ("added_mass_ratio", "normal_damping_rate"):
+            with self.subTest(field=field):
+                changed = predict(BINARY, edges, material, 8, 4, **{field: 2})
+                np.testing.assert_array_equal(changed[0], reference[0])
+                self.assertGreater(np.linalg.norm(changed[-1] - reference[-1]), 1)
+                with self.assertRaises(RuntimeError):
+                    predict(BINARY, edges, material, 8, 4, **{field: -1})
+
     def test_sag_under_gravity(self):
         edges = np.array(
             [[[0, -200, 0], [0, 200, 0], [395, -200, 0], [395, 200, 0]]] * 2

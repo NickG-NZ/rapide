@@ -83,8 +83,8 @@ the following with a fresh `build/oxford` output directory.
 PYTHONPATH=tools/gauge uv run --locked --group viewer python .notes/validation/gauge-oxford/oxford.py
 ```
 
-The [script](../validation/gauge-oxford/oxford.py) builds the isolated
-damping model, fetches the probe and funnel inputs from the same dataset
+The [script](../validation/gauge-oxford/oxford.py) uses the built-in
+normal response, fetches the probe and funnel inputs from the same dataset
 revision, and regenerates the three CSV files. For existing replay outputs
 call `aggregate("bending")`, `aggregate("stretching")` and `funnel()`
 from that module. Each model must have the same recording and the same

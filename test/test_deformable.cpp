@@ -249,13 +249,72 @@ TEST_CASE("Quadratic air pressure uses end velocity and cannot reverse a sheet")
   }
 }
 
+TEST_CASE("Normal air inertia and damping have the flat sheet response") {
+  // The dry sheet carries its own weight. Added inertia slows acceleration,
+  // and linear pressure damps the final velocity relative to the wind.
+  const double dt = .03;
+  for (int cells : {1, 4}) {
+    auto mesh = rectangle_sheet(.4, .3, cells, cells);
+    if (cells == 4) {
+      for (auto &t : mesh.triangles) {
+        std::swap(t[1], t[2]);
+      }
+    }
+    for (double density : {0., .6, 1.2}) {
+      for (auto [ratio, rate] :
+           {std::pair{1.25, 0.}, std::pair{0., 3.}, std::pair{1.25, 3.}}) {
+        ShellOptions options;
+        options.velocity_tolerance = 1e-10;
+        options.air_drag = {0., density, Vec3{2, -1, .7}, ratio, rate};
+        ShellSimulator sim(Shell(mesh, cloth()), mesh.vertices, options);
+        sim.gravity = Vec3{.3, 0., -9.81};
+        Vec3 v{1., .5, -2.};
+        sim.set_velocities(v.replicate(1, mesh.vertex_count()));
+        const double mass = 1 + ratio * density / 1.2;
+        const double drag = dt * rate * density / 1.2;
+        for (int step = 0; step < 3; ++step) {
+          const auto report = sim.step(dt);
+          v.x() += dt * sim.gravity.x();
+          v.z() = (mass * v.z() + dt * sim.gravity.z() + drag * .7) /
+                  (mass + drag);
+          REQUIRE((sim.velocities().colwise() - v).norm() < 1e-9);
+          REQUIRE(report.elastic_energy < 1e-20);
+        }
+        sim.options().air_drag = {};
+        sim.step(dt);
+        v += dt * sim.gravity;
+        REQUIRE((sim.velocities().colwise() - v).norm() < 1e-9);
+      }
+    }
+  }
+}
+
+TEST_CASE("Invalid normal response is rejected before a shell step") {
+  const auto mesh = rectangle_sheet(.4, .3, 2, 2);
+  ShellSimulator sim(Shell(mesh, cloth()), mesh.vertices);
+  auto &air = sim.options().air_drag;
+  for (double invalid : {-1., std::numeric_limits<double>::infinity(),
+                         std::numeric_limits<double>::quiet_NaN()}) {
+    air.added_mass_ratio = invalid;
+    REQUIRE_THROWS_AS(sim.step(.01), std::invalid_argument);
+    air.added_mass_ratio = 0;
+    air.normal_damping_rate = invalid;
+    REQUIRE_THROWS_AS(sim.step(.01), std::invalid_argument);
+    air.normal_damping_rate = 0;
+  }
+  REQUIRE(sim.positions() == mesh.vertices);
+  REQUIRE(sim.velocities().isZero());
+}
+
 TEST_CASE("Air drag derivatives match the incremental potential on folded cloth") {
   const auto mesh = rectangle_sheet(.3, .25, 3, 3);
   const Shell shell(mesh, cloth());
   const auto x = perturbed(mesh.vertices, .025, 102);
   const auto y = perturbed(x, .01, 103);
   DragPotential drag;
-  drag.prepare(shell, x, .01, {1.2, 1.1, Vec3{1, -.3, -.5}});
+  const auto prediction = perturbed(x, .01, 104);
+  drag.prepare(shell, x, .01, {1.2, 1.1, Vec3{1, -.3, -.5}, .35, 2.},
+               prediction);
   for (int i = 0; i < mesh.vertex_count(); ++i) {
     const Vec3 g = drag.gradient(shell, i, y.col(i));
     const Mat3 h = drag.hessian(shell, i, y.col(i));
@@ -281,7 +340,7 @@ TEST_CASE("Drag agrees across shell solvers and respects prescribed motion") {
   Eigen::Matrix3Xd reference;
   for (int mode = 0; mode < 5; ++mode) {
     ShellOptions options;
-    options.air_drag = {1.5, 1.2, Vec3{.5, -.25, 3}};
+    options.air_drag = {1.5, 1.2, Vec3{.5, -.25, 3}, .5, 3.};
     options.solver = mode == 0 ? ShellSolver::Newton
                      : mode <= 2 ? ShellSolver::NewtonCG
                                  : ShellSolver::BlockDescent;
@@ -317,7 +376,7 @@ TEST_CASE("Static solves ignore wind and dynamic solves validate air parameters"
     }
   }
   auto &air = sim.options().air_drag;
-  air = {1.2, 1.2, Vec3{0, 0, 2}};
+  air = {1.2, 1.2, Vec3{0, 0, 2}, 1.25, 3.};
   sim.step(.01);
   REQUIRE(sim.positions()(2, 4) > 0);
   sim.options().velocity_tolerance = 1e-10;

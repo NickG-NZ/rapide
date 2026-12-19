@@ -2,13 +2,11 @@
 
 import csv
 import json
-import os
 import shlex
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from runpy import run_path
 
 import numpy as np
 from fetch import ROOT, fetch
@@ -19,13 +17,12 @@ CACHE = Path("build/oxford")
 SETTINGS = {"base": (0, 0), "combined": (1.25, 3)}
 
 
-def build():
-    run_path(str(OUT.parent / "gauge-damping/sweep.py"))["compile_probe"]()
+def build(target=CACHE):
     db = json.loads(Path("build/Release/compile_commands.json").read_text())
     replay = next(q for q in db if q["file"].endswith("tools/gauge/replay.cpp"))
     args = shlex.split(replay["command"])
-    flags = [args[0], "-Ibuild/damping", *args[1 : args.index("-o")]]
-    subprocess.run([*flags, OUT / "probe.cpp", "-o", CACHE / "probe"], check=True)
+    flags = args[: args.index("-o")]
+    subprocess.run([*flags, OUT / "probe.cpp", "-o", target / "probe"], check=True)
 
 
 def read(remote):
@@ -65,12 +62,10 @@ def run_probe(job):
     n, label, substeps = job
     fraction, rate = SETTINGS[label]
     truth, center, material, tip = probe_data(n)
-    params = (len(tip), substeps, *material, *center)
+    params = (len(tip), substeps, *material, fraction, rate, *center)
     payload = " ".join(map(str, params)) + "\n" + " ".join(map(str, (tip / 1000).flat))
     result = subprocess.run(
         [CACHE / "probe"], input=payload, text=True, capture_output=True,
-        env=dict(os.environ, EXTRA_NORMAL_INERTIA=str(fraction),
-                 NORMAL_DAMPING_RATE=str(rate)),
     )
     if result.returncode:
         raise RuntimeError(f"{job} {result.stderr}")
@@ -91,10 +86,9 @@ def bend():
     for label, (fraction, rate) in SETTINGS.items():
         subprocess.run(
             [sys.executable, "tools/gauge/run.py", "build/gauge", CACHE / label,
-             "--binary", "build/damping/replay", "--task", "bending",
-             "--fabric", "oxford", "--drag", "4.8"],
-            env=dict(os.environ, EXTRA_NORMAL_INERTIA=str(fraction),
-                     NORMAL_DAMPING_RATE=str(rate)), check=True,
+             "--task", "bending", "--fabric", "oxford", "--drag", "4.8",
+             "--added-mass-ratio", str(fraction), "--normal-damping-rate", str(rate)],
+            check=True,
         )
 
 

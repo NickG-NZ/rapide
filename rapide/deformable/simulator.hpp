@@ -85,7 +85,7 @@ struct ShellOptions {
   double contact_stiffness = 100;
   /** Throw when the iteration limit is reached; otherwise report it. */
   bool require_convergence = true;
-  /** Optional two-sided aerodynamic pressure during dynamic steps. */
+  /** Optional two-sided aerodynamic forces and inertia during dynamics. */
   AirDrag air_drag;
 
   void validate() const {
@@ -148,7 +148,7 @@ struct ShellStepReport {
  *    sum_i m_i/(2 dt^2) |x_i - xhat_i|^2 + E(x) - sum_i m_i g.x_i,
  *  with xhat = x + dt v, over the free vertices. Pinned vertices follow their
  *  targets kinematically. With air drag enabled the potential also includes
- *  the displacement-dependent dissipation in drag.hpp. */
+ *  the displacement-dependent terms in drag.hpp. */
 class ShellSimulator {
 public:
   Vec3 gravity{0, 0, -9.81};
@@ -206,9 +206,12 @@ public:
     if (!target.allFinite()) {
       throw std::invalid_argument("Nonfinite pin target");
     }
-    pinned_[check(vertex)] = 1;
+    // A moving attachment changes positions but preserves the free DOFs.
+    if (!pinned_[check(vertex)]) {
+      pinned_[vertex] = 1;
+      pattern_ready_ = false;
+    }
     targets_.col(vertex) = target;
-    pattern_ready_ = false;
   }
 
   void unpin(int vertex) {
@@ -222,16 +225,16 @@ public:
     }
     const auto &air = options_.air_drag;
     air.validate();
-    if (air.coefficient > 0 && air.density > 0) {
+    xhat_ = x_ + dt * v_;
+    if (air.enabled()) {
       if (!drag_) {
         drag_.emplace();
       }
-      drag_->prepare(shell_, x_, dt, air);
+      drag_->prepare(shell_, x_, dt, air, xhat_);
     } else {
       drag_.reset();
     }
     inertia_ = 1 / (dt * dt);
-    xhat_ = x_ + dt * v_;
     Eigen::Matrix3Xd y = initial_guess(dt);
     for (int i = 0; i < x_.cols(); ++i) {
       if (pinned_[i]) {
