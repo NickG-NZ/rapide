@@ -1014,8 +1014,16 @@ void launch_responses(unsigned count, int rows, JointWorkspace jw,
     static_assert(HingeBasis::columns < warp_rows / 2);
     const int width =
         compact || ws.stride - rows < warp_rows / 2 ? warp_rows / 2 : warp_rows;
-    eliminate_contacts<false, compact, true>
-        <<<count, width * max_branches, bytes, stream>>>(rows, jw, ws);
+    if (jw.sparse.serial_rows == 25) {
+      eliminate_contacts<false, compact, true, 25>
+          <<<count, width * max_branches, bytes, stream>>>(rows, jw, ws);
+    } else if (jw.sparse.serial_rows == 20) {
+      eliminate_contacts<false, compact, true, 20>
+          <<<count, width * max_branches, bytes, stream>>>(rows, jw, ws);
+    } else {
+      eliminate_contacts<false, compact, true>
+          <<<count, width * max_branches, bytes, stream>>>(rows, jw, ws);
+    }
   } else if (cached <= shared_limit) {
     eliminate_contacts<true, compact>
         <<<count, threads, cached, stream>>>(rows, jw, ws);

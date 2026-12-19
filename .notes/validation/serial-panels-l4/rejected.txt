@@ -1,0 +1,57 @@
+fuse/fixed
+g1 0 CUDA contact step was not committed: world=0, status=2, iterations=0, primal=0, dual=0, feasibility=0, complementarity=0, friction=0
+g1 1 CUDA contact step was not committed: world=0, status=3, iterations=1, primal=0, dual=0, feasibility=2.47744e-08, complementarity=0, friction=0
+h1 0 CUDA contact step was not committed: world=0, status=3, iterations=99, primal=2.82226e-09, dual=5.82364e-11, feasibility=0.699773, complementarity=3.62539e-10, friction=6.2598e-09
+h1 1 CUDA contact step was not committed: world=1, status=3, iterations=91, primal=7.3011e-09, dual=0, feasibility=1.54999e-08, complementarity=0, friction=0
+
+dense/all
+g1 0 CUDA contact step was not committed: world=0, status=3, iterations=13, primal=0, dual=7.94006e-09, feasibility=7.77685, complementarity=1.06508e-09, friction=7.85291e-09
+g1 1 CUDA contact step was not committed: world=0, status=3, iterations=14, primal=0, dual=4.72159e-09, feasibility=31.5478, complementarity=2.46845e-09, friction=4.66977e-09
+anymal_c 0 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.00114059, complementarity=2.36333e-05, friction=0.00107821
+anymal_c 1 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.0100667, complementarity=0.00139531, friction=0.00953225
+h1 0 CUDA contact step was not committed: world=0, status=2, iterations=0, primal=0, dual=0, feasibility=0, complementarity=0, friction=0
+h1 1 CUDA contact step was not committed: world=0, status=2, iterations=0, primal=0, dual=0, feasibility=0, complementarity=0, friction=0
+
+dense/dense
+anymal_c 0 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.00114059, complementarity=2.36333e-05, friction=0.00107821
+anymal_c 1 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.0100667, complementarity=0.00139531, friction=0.00953225
+
+dense/dual
+g1 0 CUDA contact step was not committed: world=0, status=3, iterations=13, primal=0, dual=7.94006e-09, feasibility=7.77685, complementarity=1.06508e-09, friction=7.85291e-09
+g1 1 CUDA contact step was not committed: world=0, status=3, iterations=14, primal=0, dual=4.72159e-09, feasibility=31.5478, complementarity=2.46845e-09, friction=4.66977e-09
+anymal_c 0 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.00114059, complementarity=2.36333e-05, friction=0.00107821
+anymal_c 1 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.0100667, complementarity=0.00139531, friction=0.00953225
+h1 0 CUDA contact step was not committed: world=0, status=2, iterations=0, primal=0, dual=0, feasibility=0, complementarity=0, friction=0
+h1 1 CUDA contact step was not committed: world=0, status=2, iterations=0, primal=0, dual=0, feasibility=0, complementarity=0, friction=0
+
+dense/pair
+anymal_c 0 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.00114059, complementarity=2.36333e-05, friction=0.00107821
+anymal_c 1 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.0100667, complementarity=0.00139531, friction=0.00953225
+
+dense/trio
+anymal_c 0 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.00114059, complementarity=2.36333e-05, friction=0.00107821
+anymal_c 1 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.0100667, complementarity=0.00139531, friction=0.00953225
+
+select/all
+anymal_c 0 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.00114059, complementarity=2.36333e-05, friction=0.00107821
+anymal_c 1 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.0100667, complementarity=0.00139531, friction=0.00953225
+
+select/dual
+anymal_c 0 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.00114059, complementarity=2.36333e-05, friction=0.00107821
+anymal_c 1 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.0100667, complementarity=0.00139531, friction=0.00953225
+
+select/forward
+anymal_c 0 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.00114059, complementarity=2.36333e-05, friction=0.00107821
+anymal_c 1 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.0100667, complementarity=0.00139531, friction=0.00953225
+
+select/select
+anymal_c 0 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.00114059, complementarity=2.36333e-05, friction=0.00107821
+anymal_c 1 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.0100667, complementarity=0.00139531, friction=0.00953225
+
+select/triple
+anymal_c 0 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.00114059, complementarity=2.36333e-05, friction=0.00107821
+anymal_c 1 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.0100667, complementarity=0.00139531, friction=0.00953225
+
+select/warp
+anymal_c 0 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.00114059, complementarity=2.36333e-05, friction=0.00107821
+anymal_c 1 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0, dual=0, feasibility=0.0100667, complementarity=0.00139531, friction=0.00953225

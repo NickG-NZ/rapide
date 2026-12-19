@@ -375,6 +375,10 @@ order and dependencies across all branches before enabling this grouping.
 For the full set of contact columns, one lane follows each column's
 precomputed path through these groups. The compact hinge basis and the
 reverse sweep use one lane per column on each independent branch.
+Where the last groups form a dense triangle or two overlapping triangles
+in pivot order, a lane can finish forward substitution across several
+groups in registers. The planner verifies the packed entries before
+selecting this specialization.
 A grouped solve can share one warp between two branches when each needs
 at most 16 lanes, including the free response. Other layouts use the
 original single-pivot waves. Both paths keep the same accumulation

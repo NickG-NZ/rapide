@@ -65,6 +65,7 @@ struct SparsePlan {
   std::vector<SparseWave> waves;
   std::vector<SparseColumn> columns; // max_branches per wave
   std::vector<SparseColumn> forward_paths;
+  SparseIndex serial_rows = 0; // Final pivots handled outside the forward paths.
   std::vector<SparseUpdate> updates;
   std::vector<int> offsets;
   std::vector<SparseTerm> terms;
@@ -130,14 +131,52 @@ inline bool mark_response_panels(int n, SparsePlan &plan) {
   return true;
 }
 
+// A dense 20-row triangle or two 15-row triangles sharing five pivots
+// can finish the forward solve in registers. Check the packed slots and
+// target order as well as the shape. Row numbers may jump between panels.
+inline SparseIndex serial_forward_rows(int n, const SparsePlan &plan) {
+  const int waves = static_cast<int>(plan.waves.size());
+  for (int rows : {25, 20}) {
+    if (waves < rows) {
+      continue;
+    }
+    const auto *tail = plan.columns.data() + (waves - rows) * max_branches;
+    int slot = tail->first;
+    bool matches = true;
+    for (int i = 0; i < rows && matches; ++i) {
+      const auto *wave = tail + i * max_branches;
+      // Wave branches are populated left to right. Only the first may
+      // be active here, including on the last pivot in each panel.
+      const int end = rows == 25 && i < 10 ? 15 : rows;
+      if (wave[1].end || wave->first != slot || wave->end != slot + end - i) {
+        matches = false;
+        break;
+      }
+      for (int j = i; j < end; ++j) {
+        if (plan.pairs[slot++] % n != tail[j * max_branches].row) {
+          matches = false;
+          break;
+        }
+      }
+    }
+    if (matches && slot == static_cast<int>(plan.pairs.size())) {
+      return SparseIndex(rows);
+    }
+  }
+  return 0;
+}
+
 // A right hand side supported on one panel can reach only that panel
 // and its later neighbors through the factor, including fill. Keep the
 // original wave order and a final, unrestricted path for wider supports.
 inline void plan_forward_paths(int n, SparsePlan &plan) {
   plan.forward_paths.clear();
+  plan.serial_rows = 0;
   if (!mark_response_panels(n, plan)) {
     return;
   }
+  plan.serial_rows = serial_forward_rows(n, plan);
+  const auto waves = plan.waves.size() - plan.serial_rows;
   static_assert(max_joint_rows / panel_rows <= 32);
   const int count = n / panel_rows;
   // The verified panels partition the rows into consecutive groups of
@@ -146,7 +185,7 @@ inline void plan_forward_paths(int n, SparsePlan &plan) {
   for (int source = 0; source <= count; ++source) {
     auto *next = plan.forward_paths.data() + source * count;
     unsigned reached = source == count ? ~0u : 1u << source;
-    for (std::size_t w = 0; w < plan.waves.size(); w += panel_rows) {
+    for (std::size_t w = 0; w < waves; w += panel_rows) {
       for (int branch = 0; branch < max_branches; ++branch) {
         const auto head = plan.columns[w * max_branches + branch];
         if (!head.end || !(reached & (1u << (head.row / panel_rows)))) {

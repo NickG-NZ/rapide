@@ -192,9 +192,60 @@ substitute_panel(SparseColumn head, const double *factor, const int *pairs,
   }
 }
 
+// Advance the first pivots of a packed lower triangle. Keep the unscaled
+// values for reverse substitution. Each target sees the same sequence
+// of multiply-subtracts as in the individual panels.
+template <int pivots, int rows>
+__device__ __forceinline__ void forward_triangle(const double *factor,
+                                                 double *y) {
+#pragma unroll
+  for (int i = 0; i < pivots; ++i) {
+    const int first = i * rows - i * (i - 1) / 2;
+    const double v = y[i] * factor[first];
+#pragma unroll
+    for (int j = i + 1; j < rows; ++j) {
+      y[j] -= factor[first + j - i] * v;
+    }
+  }
+}
+
+// One lane owns a response through the entire serial part. The planner
+// verified the order of the packed factor, including any fill entries.
+template <int rows>
+__device__ __forceinline__ void forward_serial(const SparseColumn *tail,
+                                              const double *factor,
+                                              double *column, int pitch) {
+  double y[rows];
+#pragma unroll
+  for (int i = 0; i < rows; i += panel_rows) {
+    const int row = tail[i * max_branches].row;
+#pragma unroll
+    for (int j = 0; j < panel_rows; ++j) {
+      y[i + j] = column[(row + j) * pitch];
+    }
+  }
+  if constexpr (rows == 25) {
+    // Two triangles share the middle panel. The first ten pivots
+    // update it and the second triangle consumes it exactly once.
+    forward_triangle<10, 15>(factor + tail->first, y);
+    forward_triangle<15, 15>(factor + tail[10 * max_branches].first, y + 10);
+  } else {
+    static_assert(rows == 20);
+    forward_triangle<20, 20>(factor + tail->first, y);
+  }
+#pragma unroll
+  for (int i = 0; i < rows; i += panel_rows) {
+    const int row = tail[i * max_branches].row;
+#pragma unroll
+    for (int j = 0; j < panel_rows; ++j) {
+      column[(row + j) * pitch] = y[i + j];
+    }
+  }
+}
+
 // In scaled coordinates write the system as [ A B ; B' C ]. Form
 // C - B' A^-1 B and c - B' A^-1 b across independent branches.
-template <bool cache_rows, bool compact, bool panels = false>
+template <bool cache_rows, bool compact, bool panels = false, int serial = 0>
 __global__ void eliminate_contacts(int nb, JointWorkspace jw,
                                    ContactWorkspace ws) {
   extern __shared__ double factor[];
@@ -265,7 +316,7 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
     }
     __syncthreads();
   } else {
-    for (int k = 0; k < plan.wave_count; k += step) {
+    for (int k = 0; k < plan.wave_count - serial; k += step) {
       const auto col = plan.columns[k * max_branches + branch];
       if (col.end && j < columns) {
         if constexpr (panels) {
@@ -285,6 +336,13 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
       }
       __syncthreads();
     }
+  }
+  if constexpr (serial) {
+    if (lane < columns) {
+      const auto *tail = plan.columns + (plan.wave_count - serial) * max_branches;
+      forward_serial<serial>(tail, factor, x + lane, columns);
+    }
+    __syncthreads();
   }
   // Lane zero handles the free response too at the 32-column limit.
   for (int k = plan.wave_count - step; k >= 0; k -= step) {

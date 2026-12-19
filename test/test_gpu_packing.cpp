@@ -347,6 +347,49 @@ TEST_CASE("Sparse response panels require the same five pivots per branch") {
   REQUIRE(diagonal.forward_paths.empty());
 }
 
+TEST_CASE("Serial response panels require the exact packed triangle order") {
+  for (const bool bridge : {false, true}) {
+    // Four limbs, each with one leaf and one inner hinge. The inner
+    // hinges meet at one body or two bodies joined by a fifth hinge.
+    const int n = bridge ? 45 : 40;
+    CAPTURE(n);
+    const auto bodies = [bridge](int panel) {
+      if (bridge && panel == 4) {
+        return std::array{0, 1};
+      }
+      const int k = panel - int(bridge && panel > 4);
+      const int limb = k / 2;
+      return std::array{k % 2 ? 6 + limb : int(bridge && limb >= 2), 2 + limb};
+    };
+    std::vector<int> pairs;
+    for (int i = 0; i < n; ++i) {
+      const auto [a, b] = bodies(i / 5);
+      for (int j = 0; j <= i; ++j) {
+        const auto [c, d] = bodies(j / 5);
+        if (a == c || a == d || b == c || b == d) {
+          pairs.push_back(i + n * j);
+        }
+      }
+    }
+    auto plan = packed::plan_sparse(n, pairs);
+    packed::plan_forward_paths(n, plan);
+    REQUIRE(plan.serial_rows == (bridge ? 25 : 20));
+    const int panels = n / 5;
+    // The unrestricted path still contains all four leaves. An input
+    // on an inner hinge starts directly in the register solve.
+    REQUIRE(plan.forward_paths[0].end == 0);
+    REQUIRE(plan.forward_paths[panels].end != 0);
+    REQUIRE(plan.forward_paths[panels + 1].end == 0);
+    REQUIRE(plan.forward_paths[panels * panels + 3].end != 0);
+    REQUIRE(plan.forward_paths[panels * panels + 4].end == 0);
+
+    // A matching length is insufficient if the target order changes.
+    const auto head = plan.columns[5 * packed::max_branches];
+    std::swap(plan.pairs[head.first + 5], plan.pairs[head.first + 6]);
+    REQUIRE(packed::serial_forward_rows(n, plan) == 0);
+  }
+}
+
 TEST_CASE("Sparse forward paths follow fill and skip disconnected branches") {
   // Panels 0-3 form a cycle with a fill edge from 1 to 3. Panels 4-5
   // are a separate chain, eliminated in parallel with the cycle.

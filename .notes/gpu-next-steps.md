@@ -51,13 +51,13 @@ public product documentation.
   The [warm-start and LDLᵀ results](performance.md) cover a seven-contact
   box. Next measure mixed joint/contact mechanisms, contact reordering,
   changing loads and longer periods of sliding.
-- With [packed joint responses](performance.md#packed-joint-responses-and-physical-residuals-on-2026-12-19),
-  G1 support at 4,096 worlds takes 1.75 ms for elimination and 1.14 ms
-  for assembly. The two triangular sweeps account for 63–77% of response
-  cycles across the three robots. Profile the serial torso panels and
-  independent limbs separately, including factor and column loads.
-  Removing barriers between limb panels alone did not help. Preserve the
-  accumulation order and [sparse forward paths](performance.md#sparse-forward-paths-and-h1-load-transfer-on-2026-12-19).
+- With [serial torso panels](performance.md#serial-torso-panels-on-2026-12-19),
+  G1 support at 4,096 worlds takes 1.65 ms for elimination and 1.14 ms
+  for assembly. The serial reverse panels still account for 20–31% of
+  response cycles across the three robots. Combining both sweeps slowed
+  every case. Measure register use, local-memory spills and shared-memory
+  stalls on the reverse sweep before choosing a new implementation.
+  Preserve the accumulation order and [sparse forward paths](performance.md#sparse-forward-paths-and-h1-load-transfer-on-2026-12-19).
 - [Scaling during sparse assembly](performance.md#scaling-during-sparse-joint-assembly-on-2026-12-18)
   brought the G1 support contact kernel from 0.81 to 0.59 ms. Caching
   contact rows in shared memory gave little benefit. For ANYmal C the

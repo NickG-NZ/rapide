@@ -1,5 +1,148 @@
 # Maximal-coordinate GPU performance
 
+## Serial torso panels on 2026-12-19
+
+**At 4,096 worlds, joint elimination took 2.5–7.2% less time in all
+26 comparisons against `4e762e7`. Full-step throughput rose by a
+median 1.3%.** The largest elimination gain was on G1. A separate
+200-step repeat improved throughput by 0.5–1.4% on every workload.
+Only forward substitution changed. The solver retains maximal
+coordinates, rigid joints, the FP64 pivot order and the original
+physical checks. These comparisons are between Rapide builds.
+
+### Foot contacts at 4,096 worlds
+
+The [benchmark](../examples/gpu_foot_benchmark.cpp) uses 1 ms steps,
+Coulomb friction, warm starts, penalty 0.03, 1e-8 tolerances and at most
+2,000 iterations. Joint stabilization is 0.01 over 50 steps and 0.2
+over 200. Landings alternate among eight heights except for the last
+row, which uses 4,096 distinct heights. After a ten-step warmup, each
+of three wall trials starts from a reset. Throughput is the median in
+millions of world-steps/s including detection, solve, integration and
+synchronization. Elimination times per batch come from a separate
+CUDA event replay. Absolute values are from the first GPU.
+
+The [first L4](validation/serial-panels-l4/gpu.txt) ran the 50-step
+[control](validation/serial-panels-l4/baseline.csv) and
+[new build](validation/serial-panels-l4/final.csv), then the 200-step
+[new build](validation/serial-panels-l4/extended.csv) and
+[control](validation/serial-panels-l4/baseline-extended.csv), followed
+by the distinct-height [control](validation/serial-panels-l4/baseline-distinct.csv)
+and [new build](validation/serial-panels-l4/distinct.csv).
+The [second L4](validation/serial-panels-l4/reverse-gpu.txt) reversed
+each pair. Its files start with `reverse-` in the
+[results directory](validation/serial-panels-l4/). Savings measure
+the percentage decrease in elimination time.
+
+| Workload | Steps | Throughput | Gain 1 | Gain 2 | Elimination ms | Saved 1 | Saved 2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 50 | 0.838 → 0.850 | +1.5% | +2.8% | 1.75 → 1.65 | 5.6% | 6.8% |
+| G1 landing | 50 | 0.860 → 0.878 | +2.1% | +2.9% | 1.70 → 1.59 | 6.6% | 6.0% |
+| ANYmal C support | 50 | 1.528 → 1.540 | +0.8% | +2.3% | 0.94 → 0.89 | 4.5% | 4.6% |
+| ANYmal C landing | 50 | 1.583 → 1.580 | -0.2% | +1.2% | 0.87 → 0.84 | 2.9% | 3.9% |
+| H1 support | 50 | 0.885 → 0.892 | +0.7% | +2.0% | 1.50 → 1.46 | 2.7% | 2.7% |
+| H1 landing | 50 | 0.859 → 0.867 | +1.0% | +0.4% | 1.46 → 1.41 | 3.0% | 2.6% |
+| G1 support | 200 | 0.831 → 0.829 | -0.3% | +1.6% | 1.75 → 1.65 | 5.4% | 7.2% |
+| G1 landing | 200 | 0.833 → 0.836 | +0.4% | +2.1% | 1.73 → 1.64 | 5.5% | 6.7% |
+| ANYmal C support | 200 | 1.519 → 1.517 | -0.1% | +1.8% | 0.92 → 0.90 | 2.5% | 4.2% |
+| ANYmal C landing | 200 | 1.212 → 1.229 | +1.4% | +1.7% | 0.91 → 0.88 | 3.7% | 3.9% |
+| H1 support | 200 | 0.883 → 0.884 | +0.1% | +2.8% | 1.50 → 1.45 | 3.0% | 2.6% |
+| H1 landing | 200 | 0.901 → 0.898 | -0.3% | +3.0% | 1.48 → 1.44 | 3.1% | 3.2% |
+| H1 distinct heights | 200 | 0.804 → 0.812 | +0.9% | +0.8% | 1.49 → 1.45 | 2.8% | 2.9% |
+
+Throughput increased in 22 of 26 pairs. Four runs on the first
+allocation were 0.1–0.3% slower, so we repeated the six standard
+200-step workloads on a [third L4](validation/serial-panels-l4/abba-gpu.txt)
+in [control](validation/serial-panels-l4/abba-a1.csv),
+[new](validation/serial-panels-l4/abba-b1.csv),
+[new](validation/serial-panels-l4/abba-b2.csv),
+[control](validation/serial-panels-l4/abba-a2.csv) order. Comparing
+medians of six trials per build, G1 improved 0.8% in support and 1.4%
+in landing. ANYmal C improved 0.5% and 0.6%, H1 0.9% and 1.3%.
+The full-step effect is small relative to run-to-run variation.
+
+### Serial forward substitution
+
+The [updated solver](../rapide/gpu/contact_schur.cuh) assigns one lane
+to each right-hand side across the last few forward panels. These
+pivots have only one active branch. The lane keeps the intermediate
+values in registers across the panel boundaries, updates each target
+in the original pivot order and writes the unscaled values back for
+reverse substitution. Factorization, the free response and the reverse
+sweep keep their previous schedules.
+
+The [planner](../rapide/gpu/sparse_plan.hpp) checks the packed factor
+at model setup. ANYmal C ends with a dense 20-row triangle. G1 and
+H1 each end with two 15-row triangles sharing five rows. The first
+ten pivots update the shared rows and the second triangle consumes
+them. The check requires consecutive slots, one active branch and
+the exact target order for every pivot. Other layouts retain the
+previous path. No model ID enters the decision.
+
+The [profile](validation/serial-panels-l4/phases.csv) covers 50 support
+and 50 landing steps per robot on separate [control](validation/serial-panels-l4/baseline-profile-gpu.txt)
+and [new](validation/serial-panels-l4/final-profile-gpu.txt) L4 allocations.
+CUDA events measure the full response kernel. Cycle counts below
+are means per world with contacts in support. They measure lane zero
+with `clock64`, including synchronization, so they indicate where
+the kernel waits or works. They do not measure full-step time.
+On the general path the control samples the first serial panel reached
+by column zero. The new code samples the transition after the parallel
+paths finish. The serial forward interval includes the wait at its end.
+
+| Robot | Response ms | All forward cycles | Serial forward cycles | All reverse cycles | Serial reverse cycles |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| G1 | 1.106 → 0.981 | 43,029 → 34,872 | 22,293 → 12,874 | 48,377 → 46,745 | 24,494 → 26,100 |
+| ANYmal C | 0.532 → 0.491 | 40,869 → 32,710 | 29,068 → 20,048 | 44,356 → 44,169 | 30,381 → 32,082 |
+| H1 | 0.929 → 0.873 | 43,897 → 36,020 | 25,296 → 16,229 | 49,026 → 48,353 | 26,830 → 28,729 |
+
+Serial forward cycles fell 31–42%. Serial reverse cycles rose 6–7%
+even though the complete reverse sweep stayed about level or fell
+slightly. Combining both sweeps across the entire serial section
+slowed complete steps by 5.8–8.2% in the [experiments](validation/serial-panels-l4/experiments.md).
+The [378 timing rows](validation/serial-panels-l4/experiments.csv)
+exclude [failed prototypes](validation/serial-panels-l4/rejected.txt).
+The physical checks caught both an incorrect packed offset and a
+general-path indexing error during development.
+
+### Verification
+
+- All non-timing fields matched at CSV precision across the two builds
+  and both timing orders. Maximum residual was 9.99966e-9, maximum
+  final joint gap 0.0373 mm and peak iteration count 1,689.
+- The [H1 replay](validation/serial-panels-l4/deltas.csv) recorded zero
+  difference in every component of body pose, linear and angular
+  velocity, joint and contact impulses, and in contact counts over
+  819,200 distinct-height world-steps. The [11 stress cases](validation/serial-panels-l4/stress.csv)
+  matched [previous diagnostics](validation/forward-paths-l4/stress.csv).
+  The low-stabilization case still has 0.306 mm final drift, above the
+  0.1 mm benchmark gate.
+- The [joint-only benchmark](validation/serial-panels-l4/robots.csv)
+  and its [control](validation/serial-panels-l4/baseline-robots.csv)
+  produced identical pose files in both orders through 65,536 worlds.
+- All 23 local CTest targets passed. The L4 passed
+  [45 CUDA cases](validation/serial-panels-l4/cuda.txt),
+  [13 packing cases](validation/serial-panels-l4/packing.txt) and
+  [three model cases](validation/serial-panels-l4/models.txt).
+  The added test builds both panel layouts with nonconsecutive hinge
+  numbers and rejects a matching-size triangle with swapped targets.
+- [Memcheck](validation/serial-panels-l4/memcheck.txt),
+  [initcheck](validation/serial-panels-l4/initcheck.txt) and
+  [synccheck](validation/serial-panels-l4/synccheck.txt) passed 15
+  targeted cases. [Racecheck](validation/serial-panels-l4/racecheck.txt)
+  reported zero hazards in the response kernel.
+
+### Remaining bottleneck
+
+For 50-step G1 support the largest stage is still elimination at
+1.65 ms per batch, followed by assembly at 1.14 ms. For H1 with
+distinct landing heights, ADMM takes 1.53 ms and elimination 1.45 ms.
+The serial reverse panels now account for 20–31% of response cycles.
+Before another change to the sweep order, measure register usage,
+local-memory spills and shared-memory stalls in reverse substitution.
+The current measurements establish the cost of fusion without
+explaining which resource limits it.
+
 ## Packed joint responses and physical residuals on 2026-12-19
 
 **At 4,096 worlds, full-step throughput rose by a median 2.0% across

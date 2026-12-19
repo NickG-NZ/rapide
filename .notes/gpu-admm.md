@@ -119,16 +119,32 @@ The panel kernel uses 16 lanes per branch for the ten-column hinge
 basis and for general systems with room for at most 15 response columns.
 The free response gets its own lane. A wider reservation uses 32 lanes
 per branch even when few contacts are active. The reverse sweep and
-the compact forward sweep synchronize after each group of five pivots.
+the branch-parallel part of the compact forward sweep synchronize
+after each group of five pivots.
+
+At setup, `serial_forward_rows` checks the last waves for one active
+branch with either a 20-row dense triangle or two 15-row triangles
+sharing a five-row panel. It verifies the packed offsets and every
+target in pivot order. For the overlapping triangles, only the first
+ten columns of the first triangle are stored before the full second
+triangle. This occupies 225 entries. The 20-row case uses 210 entries.
+Both layouts can jump in row number between panels. Model names and
+joint counts play no part in selection.
+
+One lane per response keeps those last 20 or 25 values in registers
+through forward substitution. It updates the shared middle panel
+before using it as a pivot and writes the unscaled values back for
+the normal reverse sweep. A failed layout check keeps the regular
+panel method. This affects neither factorization nor the free response.
 
 For general contact columns on a matching plan, `plan_forward_paths`
 follows the filled factor from each possible five-row source panel in
-wave order. Store a list of reachable panel heads per source, padded
-with empty entries. The last list covers all panels for columns that
-span several groups. This costs at most 5,200 bytes per model. One lane
-owns each column through forward substitution, skips empty spans and
-follows the list selected by the current contact bounds. Synchronize
-once before the reverse sweep, which still visits the entire factor.
+wave order up to the start of the serial solve. Each source has a list
+of reachable panel heads padded with empty entries. The last list
+covers the full prefix for columns that span several groups. This costs
+at most 5,200 bytes per model. One lane owns each column, skips empty
+spans and follows the list selected by the current contact bounds.
+The reverse sweep still visits the entire factor.
 
 For an all-hinge plan, the compact response kernel handles worlds with
 more than ten contact rows where every column touches exactly one of

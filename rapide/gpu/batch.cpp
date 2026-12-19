@@ -248,6 +248,7 @@ struct BatchSimulator::Impl {
                   "Upload sparse joint plan");
           };
           ws.sparse.wave_count = static_cast<int>(plan.waves.size());
+          ws.sparse.serial_rows = plan.serial_rows;
           upload(ws.sparse.waves, plan.waves);
           upload(ws.sparse.columns, plan.columns);
           upload(ws.sparse.forward_paths, plan.forward_paths);
