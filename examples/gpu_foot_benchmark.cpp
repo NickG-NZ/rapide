@@ -76,8 +76,12 @@ double elapsed(Clock::time_point start) {
       .count();
 }
 
-void run(const std::string &name, bool landing, bool probe, double penalty,
-         bool extended) {
+enum class Run { Standard, Probe, Extended, DistinctHeights };
+
+void run(const std::string &name, bool landing, Run mode, double penalty) {
+  const bool probe = mode == Run::Probe;
+  const bool distinct = mode == Run::DistinctHeights;
+  const bool extended = mode == Run::Extended || distinct;
   const int steps = extended ? 200 : 50;
   const int worlds = probe ? 8 : 4096;
   const auto model = examples::robot_model(name);
@@ -85,6 +89,15 @@ void run(const std::string &name, bool landing, bool probe, double penalty,
   std::vector<State> initial;
   for (int w = 0; w < worlds; ++w) {
     initial.push_back(examples::foot_start(model, feet, landing, w));
+    if (distinct) {
+      // Subdivide each of the eight 0.2 mm intervals. Preserve the first
+      // eight worlds exactly so the standard landings are still present.
+      const double offset = .0002 * (w / 8) / (worlds / 8);
+      auto &bodies = initial.back().bodies;
+      for (std::size_t i = 1; i < bodies.size(); ++i) {
+        bodies[i].pose.position.z() += offset;
+      }
+    }
   }
   Ground ground(model, feet, worlds);
   gpu::ContactSolverOptions options;
@@ -158,7 +171,7 @@ void run(const std::string &name, bool landing, bool probe, double penalty,
     const auto root = world_point(model, s, 1, Vec3::Zero());
     dz += root.z() - feet.height;
     x += root.x();
-    if (w < 8) {
+    if (distinct || w < 8) {
       const auto joints = maximal::assemble_constraints(model, s);
       closure = std::max(closure, joints.position_error());
     }
@@ -168,8 +181,10 @@ void run(const std::string &name, bool landing, bool probe, double penalty,
         std::isfinite(dz))) {
     throw std::runtime_error("Invalid final contact state");
   }
+  const char *scenario =
+      distinct ? "landing_distinct" : (landing ? "landing" : "support");
   for (int i = 0; i < (probe ? 1 : 3); ++i) {
-    std::cout << name << ',' << (landing ? "landing" : "support") << ','
+    std::cout << name << ',' << scenario << ','
               << worlds << ',' << penalty << ',' << i << ',' << steps << ','
               << wall[i] << ','
               << (wall[i] ? worlds * steps * 1000. / wall[i] : 0) << ','
@@ -185,10 +200,16 @@ void run(const std::string &name, bool landing, bool probe, double penalty,
 } // namespace
 
 int main(int argc, char **argv) {
-  const bool probe = argc == 3 && std::string(argv[1]) == "--probe";
-  const bool extended = argc == 2 && std::string(argv[1]) == "--extended";
-  if (argc != 1 && !probe && !extended) {
-    std::cerr << "Usage: gpu_foot_benchmark [--probe penalty | --extended]\n";
+  Run mode = Run::Standard;
+  if (argc == 3 && std::string(argv[1]) == "--probe") {
+    mode = Run::Probe;
+  } else if (argc == 2 && std::string(argv[1]) == "--extended") {
+    mode = Run::Extended;
+  } else if (argc == 2 && std::string(argv[1]) == "--distinct-heights") {
+    mode = Run::DistinctHeights;
+  } else if (argc != 1) {
+    std::cerr << "Usage: gpu_foot_benchmark [--probe penalty | --extended "
+                 "| --distinct-heights]\n";
     return 2;
   }
   std::cout
@@ -200,8 +221,12 @@ int main(int argc, char **argv) {
   int failures = 0;
   for (auto name : {"g1", "anymal_c", "h1"}) {
     for (bool landing : {false, true}) {
+      if (mode == Run::DistinctHeights &&
+          (!landing || std::string(name) != "h1")) {
+        continue;
+      }
       try {
-        run(name, landing, probe, probe ? std::stod(argv[2]) : .03, extended);
+        run(name, landing, mode, mode == Run::Probe ? std::stod(argv[2]) : .03);
       } catch (const std::exception &e) {
         std::cerr << name << ' ' << landing << ' ' << e.what() << std::endl;
         ++failures;

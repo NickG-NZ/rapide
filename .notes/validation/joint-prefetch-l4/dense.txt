@@ -1,0 +1,4 @@
+Filters: "GPU joint elimination handles*"
+Randomness seeded to: 3029555583
+===============================================================================
+All tests passed (44 assertions in 1 test case)

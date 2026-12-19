@@ -343,6 +343,7 @@ Run the CUDA executable locally or compare the two engines on Modal.
 ```bash
 build/Release/gpu_foot_benchmark > build/feet.csv
 build/Release/gpu_foot_benchmark --extended > build/feet-extended.csv
+build/Release/gpu_foot_benchmark --distinct-heights > build/feet-distinct.csv
 uv run --locked --group modal modal run tools/modal_cuda.py --feet --output-dir build/rapide-feet
 uv run --locked --group modal modal run tools/modal_steel.py --feet --output-dir build/steel-feet
 ```
@@ -363,6 +364,14 @@ Both use the same timestep, physical tolerances and iteration limit.
 Use the standard run for the matched Steel comparison.
 On Modal, pass `--extended-feet` to `tools/modal_cuda.py` to save
 `feet-extended.csv`. Combine it with `--feet` to measure both on one GPU.
+
+Use `--distinct-heights` with the executable or the Rapide Modal runner
+for a 200-step H1 landing with a different starting height in every
+world. The first eight worlds keep the standard heights. Each subsequent
+group of eight starts another 0.2/512 mm higher. This exercises grazing
+impacts between the usual samples. The replay checks final joint closure
+in all 4,096 worlds. The Modal runner saves the `landing_distinct` trials
+in `feet-distinct.csv`.
 
 ## Python tooling
 

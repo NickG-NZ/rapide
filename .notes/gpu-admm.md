@@ -51,10 +51,20 @@ as zeros. The full ADMM fallback writes those zeros explicitly, even when
 the previous contact in that slot belonged to a different link.
 
 A single warp per world checks the packed joint entries as it loads them,
-factors the matrix and transforms the free RHS. If the world needs full
-ADMM, the warp checks the original entries while expanding them into
-dense storage. A nonfinite entry fails the step before ADMM starts.
-A second kernel solves the contact responses on up to
+factors the matrix and transforms the free RHS. At the start of a
+nonempty pivot wave each lane fetches seven update descriptors. Loads
+past the end of a short wave repeat its last descriptor. The warp applies
+only the scheduled updates after the pivot barrier, then streams any
+remaining entries beyond 224. A wave with no updates still inverts and
+counts its pivots. Joint-only sparse solves use the same factorization.
+If the world needs full ADMM, the warp checks the original entries
+while expanding them into dense storage. A nonfinite entry fails the
+step before ADMM starts.
+
+A second kernel reverses the mapping of blocks to worlds to improve
+reuse of the most recently written factors. Correctness is independent
+of the order that blocks execute. The [L4 comparison](performance.md#sparse-joint-factorization-and-response-order-on-2026-12-19)
+measures both changes. The kernel solves the contact responses on up to
 four independent branches. It skips zero updates in the forward
 sweep. In reverse, the first spare lane takes the free RHS. At exactly
 32 contact rows lane zero handles two columns. The factor, free RHS

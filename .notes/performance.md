@@ -1,5 +1,207 @@
 # Maximal-coordinate GPU performance
 
+## Sparse joint factorization and response order on 2026-12-19
+
+**Joint elimination fell 6.4–12.6% per batch across the 4,096-world
+foot-contact benchmarks on two L4s.** End-to-end throughput rose 2.3–5.2%
+over 50 steps and 4.3–6.3% over 200 steps on the standard workloads.
+With 4,096 distinct H1 heights the gain was 1.6–1.7%. The solver
+prefetches the indices for each wave of sparse updates, then visits
+worlds in reverse block order when computing the contact responses.
+
+### Foot contacts on two L4s
+
+The [benchmark](../examples/gpu_foot_benchmark.cpp) measures passive
+support and landing. Both builds include the new `--distinct-heights`
+option, which reproduces the earlier [H1 height sweep](#distinct-height-stress-test).
+The baseline solver is `6aba96d`. All runs use FP64, maximal coordinates,
+rigid joints, 1 ms steps, warm starts, an initial penalty of 0.03,
+1e-8 tolerances and a 2,000-iteration cap. Joint stabilization is 0.01
+for 50 steps and 0.2 for 200 steps. The standard landings repeat eight
+heights. Each trial resets the initial states after a ten-step warmup.
+
+On the [first L4](validation/joint-prefetch-l4/gpu.txt), the 50-step
+[baseline](validation/joint-prefetch-l4/baseline.csv) ran before the
+[new build](validation/joint-prefetch-l4/final.csv), followed by the
+200-step [new](validation/joint-prefetch-l4/extended.csv) and
+[baseline](validation/joint-prefetch-l4/baseline-extended.csv) runs
+and the distinct-height [baseline](validation/joint-prefetch-l4/baseline-distinct.csv)
+and [new](validation/joint-prefetch-l4/distinct.csv) runs.
+The [second L4](validation/joint-prefetch-l4/reverse-gpu.txt) reversed
+each pair. It ran the 50-step [new](validation/joint-prefetch-l4/reverse-final.csv)
+and [baseline](validation/joint-prefetch-l4/reverse-baseline.csv),
+200-step [baseline](validation/joint-prefetch-l4/reverse-baseline-extended.csv)
+and [new](validation/joint-prefetch-l4/reverse-extended.csv), then
+distinct-height [new](validation/joint-prefetch-l4/reverse-distinct.csv)
+and [baseline](validation/joint-prefetch-l4/reverse-baseline-distinct.csv).
+
+Throughput is the median of three trials in millions of world-steps/s,
+including foot collision detection, integration and synchronization.
+Elimination time comes from a separate diagnostic replay in ms per batch.
+Absolute values refer to the first L4. The two percentage columns in each
+group give the relative change on each L4. Positive savings mean less
+GPU time.
+
+| Workload | Steps | Throughput | Gain 1 | Gain 2 | Elimination ms | Saved 1 | Saved 2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 50 | 0.783 → 0.809 | +3.4% | +4.6% | 2.04 → 1.81 | 11.3% | 10.9% |
+| G1 landing | 50 | 0.805 → 0.835 | +3.7% | +4.5% | 1.95 → 1.74 | 10.7% | 11.2% |
+| ANYmal C support | 50 | 1.338 → 1.394 | +4.2% | +4.8% | 1.10 → 1.01 | 7.5% | 8.6% |
+| ANYmal C landing | 50 | 1.406 → 1.457 | +3.6% | +5.2% | 1.01 → 0.94 | 7.4% | 8.0% |
+| H1 support | 50 | 0.844 → 0.864 | +2.3% | +3.5% | 1.65 → 1.53 | 7.1% | 7.2% |
+| H1 landing | 50 | 0.823 → 0.844 | +2.5% | +3.2% | 1.59 → 1.48 | 6.8% | 6.6% |
+| G1 support | 200 | 0.754 → 0.792 | +5.1% | +4.9% | 2.03 → 1.80 | 11.0% | 12.6% |
+| G1 landing | 200 | 0.754 → 0.795 | +5.4% | +5.9% | 2.00 → 1.79 | 10.6% | 10.4% |
+| ANYmal C support | 200 | 1.298 → 1.376 | +6.0% | +6.3% | 1.10 → 1.02 | 6.6% | 7.4% |
+| ANYmal C landing | 200 | 1.082 → 1.130 | +4.5% | +4.9% | 1.07 → 0.99 | 7.0% | 7.6% |
+| H1 support | 200 | 0.802 → 0.838 | +4.4% | +5.3% | 1.65 → 1.53 | 7.2% | 7.1% |
+| H1 landing | 200 | 0.809 → 0.847 | +4.7% | +4.3% | 1.64 → 1.52 | 7.2% | 6.4% |
+| H1 distinct heights | 200 | 0.603 → 0.612 | +1.6% | +1.7% | 1.63 → 1.52 | 6.9% | 6.9% |
+
+For G1 support over 50 steps the largest stages are now elimination
+at 1.81 ms and assembly at 1.31 ms. The 200-step H1 landing spends
+1.52 ms in elimination, 1.14 ms in assembly and 0.85 ms in ADMM.
+The distinct-height landing spends the same 1.52 ms in elimination,
+but ADMM costs 2.81 ms and dominates the step.
+
+### Joint-only comparison
+
+The [robot benchmark](../examples/gpu_robot_benchmark.cpp) uses the same
+factor routine, including in the rank-deficient inline-four mechanism.
+The [new build](validation/joint-prefetch-l4/robots.csv) ran before
+the [baseline](validation/joint-prefetch-l4/baseline-robots.csv) on the first
+L4. The second L4 ran the [baseline](validation/joint-prefetch-l4/reverse-baseline-robots.csv)
+before the [new build](validation/joint-prefetch-l4/reverse-robots.csv).
+The units and columns follow the previous table. Here solve
+time includes decomposition and reconstruction. The benchmark uses
+50 steps per trial with joint stabilization of 0.2.
+
+| Model | Worlds | Throughput | Gain 1 | Gain 2 | Solve ms | Saved 1 | Saved 2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| fr3 | 4,096 | 5.616 → 5.573 | -0.8% | -0.6% | 0.45 → 0.46 | -1.2% | -1.2% |
+| anymal_c | 4,096 | 3.961 → 3.970 | +0.2% | -0.7% | 0.60 → 0.60 | 0.3% | 0.4% |
+| g1_arms | 4,096 | 3.605 → 3.664 | +1.6% | +1.1% | 0.63 → 0.62 | 2.9% | 2.6% |
+| h1 | 4,096 | 2.480 → 2.568 | +3.5% | +1.6% | 0.88 → 0.83 | 5.7% | 5.2% |
+| g1 | 4,096 | 1.963 → 2.044 | +4.1% | +3.0% | 1.16 → 1.06 | 8.4% | 8.2% |
+| payload | 4,096 | 1.924 → 1.934 | +0.5% | -0.8% | 0.78 → 0.76 | 2.3% | 2.1% |
+| inline_four | 4,096 | 2.114 → 2.182 | +3.2% | +2.2% | 0.76 → 0.69 | 8.9% | 8.7% |
+| g1 | 8,192 | 1.894 → 1.958 | +3.4% | +2.3% | 2.40 → 2.24 | 6.8% | 5.2% |
+| g1 | 16,384 | 1.842 → 1.897 | +3.0% | +0.9% | 4.82 → 4.52 | 6.3% | 4.0% |
+| g1 | 32,768 | 1.809 → 1.863 | +3.0% | +0.4% | 9.78 → 9.22 | 5.7% | 3.2% |
+| g1 | 65,536 | 1.777 → 1.811 | +1.9% | +0.3% | 19.99 → 19.08 | 4.5% | 3.9% |
+
+G1 gained 3.0–4.1% at 4,096 worlds. At 65,536 worlds its solve time
+fell 3.9–4.5% while throughput gained 0.3–1.9%. Assembly took longer
+in the larger runs. The seven-joint FR3 arm lost 0.6–0.8% throughput
+with an extra 0.005 ms per batch in its 35-row solve. ANYmal C and the
+shared payload showed small changes in opposite directions across the
+two runs. A smaller prefetch group for short chains is worth measuring
+if the FR3 cost matters.
+
+### What changed in elimination
+
+The sparse factorization now reads seven update descriptors per lane
+before computing the pivot reciprocals. The largest wave on G1, H1 and
+ANYmal C contains 216 updates, from four independent pivots with nine
+neighbors each. The first 224 descriptors fit in one group. Short waves
+repeat the final valid index for otherwise idle lanes, which skip the
+arithmetic. Empty waves still process the pivots. Wider waves stream the
+remaining updates after the first group. The same code runs during
+joint-only solves. Pivot order, FP64 products, rank decisions, barriers
+and physical acceptance checks are unchanged.
+
+The response kernel maps blocks to worlds in the opposite order from
+factorization. This favors reuse of recently written factors in L2.
+Each block still reads and writes only its own world. No particular
+execution order is required. The timing and cycle measurements are
+consistent with better reuse, though they do not measure cache hit rate.
+
+The [instrumented replays](validation/joint-prefetch-l4/phases.csv)
+used CUDA events around the two stages. The [baseline](validation/joint-prefetch-l4/baseline-profile-gpu.txt)
+and [optimized](validation/joint-prefetch-l4/final-profile-gpu.txt) traces
+ran separately with added timing barriers. The table averages 50 support
+steps. The last three columns report fractions of response cycles from
+per-block `clock64` readings summed over worlds with contacts. Setup
+loads the factors and initializes the response columns. The remaining
+cycles cover storing the results and forming the Schur product.
+
+| Model | Factor ms | Response ms | Setup | Forward | Backward |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| G1 | 0.786 → 0.659 | 1.228 → 1.139 | 18.7 → 14.6% | 28.4% | 31.6% |
+| ANYmal C | 0.442 → 0.395 | 0.665 → 0.625 | 16.2 → 12.7% | 38.6% | 36.0% |
+| H1 | 0.655 → 0.582 | 0.990 → 0.935 | 17.4 → 13.0% | 29.0% | 31.8% |
+
+The triangular sweeps account for 60–75% of the remaining response
+cycles. On G1 the factorization still spends 76% of its cycles on pivots
+and updates. For the distinct-height H1 landing, a few slow contact
+solves remain the leading cost. The peak is 1,689 iterations with a
+mean of 2.83. Track this workload alongside the repeated-height cases.
+
+### Kernel experiments
+
+The [trial log](validation/joint-prefetch-l4/experiments.csv) records
+all three wall trials and the separate replay per workload. Each group
+ran the baseline first and compared variants in a single executable on
+one L4. Elimination timings guided the selection. Use the independent
+builds and reversed order above to assess full-step throughput.
+
+- [Pivot schedules](validation/joint-prefetch-l4/pivot-gpu.txt) tried
+  reading the first descriptor early, distributing wave bounds across
+  lanes, unrolling the wave loop and fetching four descriptors together.
+  The last change took G1 support from 2.025 to 1.926 ms.
+- [Group sizes](validation/joint-prefetch-l4/group-gpu.txt) tested three,
+  five and seven entries per lane. Seven reduced G1 support to 1.907 ms
+  from 2.031. Guarding individual loads cost more. Prefetching numerical
+  values too (`fast4` and `fast7`) slowed all six cases.
+- [Load timing](validation/joint-prefetch-l4/piped-gpu.txt) compared
+  guarded empty waves, loop unrolling, wave shuffles and moving the
+  pivot column load outside the active-lane branch. The final code uses
+  the early column load and skips descriptor loads on empty waves.
+- [Response variants](validation/joint-prefetch-l4/resp-gpu.txt) changed
+  loop unrolling, row assignment and which triangle supplied the coupling
+  coefficients. None gave a repeatable gain across the three models.
+  [Hub variants](validation/joint-prefetch-l4/hubs-gpu.txt) specialized
+  the reverse sweep for 5, 10 or 15 external rows. Staging ten external
+  values slowed all six cases. Summing external rows first (`reorder`)
+  changed diagnostics at CSV precision and gave little speed benefit.
+- [Memory layout](validation/joint-prefetch-l4/layout-gpu.txt) varied
+  alignment in doubles (`a`) and reversed the response (bit 0 of `r`)
+  or recovery (bit 1) block mapping. Reversing only the responses
+  saved 0.090 ms on G1 support and 0.049 ms on H1. Padding to 16 doubles
+  slowed ANYmal C. The final build keeps the original allocation sizes.
+- [World groups](validation/joint-prefetch-l4/tiles-gpu.txt) issued
+  factorization and responses for 512, 1,024, 2,048 or 4,096 worlds per
+  launch, with either response order. The single 4,096-world group with
+  reversed response mapping was fastest for all six elimination timings.
+
+### Validation
+
+- All non-timing fields matched at CSV precision across both builds and
+  both L4s on the 13 foot workloads and 11 joint-only configurations.
+  The foot runs matched the prior solver's standard and distinct-height
+  results. The maximum recorded physical residual was 9.99965521e-9.
+  The largest sampled final joint gap was 37.28 µm. The standard replay
+  checks closure on eight worlds. The distinct-height replay checks all
+  4,096 and reached 35.05 µm. The [eight-world probe](validation/joint-prefetch-l4/probe.csv)
+  also matched the baseline.
+- The joint-only benchmark checks each world against a CPU trajectory.
+  The pose files for the first eight worlds per model at 4,096 worlds
+  were byte-identical between executables on each GPU.
+- The [new regression](validation/joint-prefetch-l4/dense.txt) checks a
+  35-row moving hub with 629 updates in the first wave and none in the
+  last. The resulting state matches the CPU contact solve. The full
+  [CUDA suite](validation/joint-prefetch-l4/cuda.txt) passed 45 cases,
+  [packing](validation/joint-prefetch-l4/packing.txt) passed ten,
+  [robot models](validation/joint-prefetch-l4/models.txt) passed three
+  and local CTest passed 23.
+- On a [separate L4](validation/joint-prefetch-l4/sanitizer-gpu.txt),
+  [memcheck](validation/joint-prefetch-l4/memcheck.txt),
+  [initcheck](validation/joint-prefetch-l4/initcheck.txt),
+  [synccheck](validation/joint-prefetch-l4/synccheck.txt) and
+  [racecheck](validation/joint-prefetch-l4/racecheck.txt) reported no
+  errors or hazards on the moving hub, the chain tests and the 128-row
+  rank-deficient system.
+
 ## H1 contact load transfer on 2026-12-18
 
 **H1 landing gained 63.1–69.8% over 200 steps at 4,096 worlds.**

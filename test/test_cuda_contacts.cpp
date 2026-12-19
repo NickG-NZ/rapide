@@ -538,6 +538,38 @@ TEST_CASE(
   }
 }
 
+TEST_CASE("GPU joint elimination handles a dense wave and its empty tail") {
+  // All 35 rows share a moving body. The first pivot has 595 triangle
+  // updates and 34 RHS updates, well beyond the prefetched group. The
+  // last pivot has no updates but must still be inverted and counted.
+  ModelBuilder builder;
+  const auto hub = builder.add_body("hub", 2, Mat3::Identity());
+  for (int i = 0; i < 7; ++i) {
+    const auto link = builder.add_body("link" + std::to_string(i), 1 + .1 * i,
+                                       Mat3::Identity());
+    const Pose frame{{.1 * i, .2, -.1},
+                     rotation_increment(Vec3{.1, .02 * i, .3})};
+    builder.add_joint(JointType::Revolute, hub, link, frame, frame);
+  }
+  const auto model = builder.build();
+  auto state = model.initial_state;
+  state.bodies[hub].velocity = {.01, -.02, -.15};
+  state.bodies.back().omega = {.02, -.03, .04};
+  const HardContact point{0, hub, {.1, -.1, 0.}, Vec3::UnitZ(), 0., .6};
+  const auto expected =
+      reference(model, state, zero_forces(model), {point}, .001, {});
+  Contacts contacts(1, 1);
+  contacts.set(0, 0, point);
+  contacts.counts[0] = 1;
+  gpu::BatchSimulator batch(model, 1);
+  batch.set_states(std::array{state});
+  batch.step_with_contacts(.001, contacts.upload());
+  const auto report = batch.contact_reports()[0];
+  REQUIRE(report.eliminated_joints);
+  valid(report, {});
+  compare(batch.states()[0], expected);
+}
+
 TEST_CASE("GPU joint elimination switches between scaled and physical blocks") {
   for (bool mixed : {false, true}) {
     ModelBuilder builder;

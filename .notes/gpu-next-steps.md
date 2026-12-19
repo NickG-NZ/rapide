@@ -1,6 +1,6 @@
 # GPU backend working notes
 
-Updated 2026-12-18. These are implementation status and planning notes, not
+Updated 2026-12-19. These are implementation status and planning notes, not
 public product documentation.
 
 ## Current baseline
@@ -51,24 +51,24 @@ public product documentation.
   The [warm-start and LDLᵀ results](performance.md) cover a seven-contact
   box. Next measure mixed joint/contact mechanisms, contact reordering,
   changing loads and longer periods of sliding.
-- The [foot-contact suite](performance.md) covers passive support and landing.
-  At 4,096 worlds, G1 support takes 1.31 ms in assembly and 2.02 ms
-  in joint elimination. The [response profile](validation/response-panels-l4/phases.csv)
-  attributes 56% of response cycles to the triangular sweeps after grouping
-  five pivots at a time. A single-neighbor specialization gave little benefit.
+- [Sparse update prefetch and response order](performance.md#sparse-joint-factorization-and-response-order-on-2026-12-19)
+  brought G1 support to 1.81 ms in joint elimination at 4,096 worlds.
+  Assembly takes 1.31 ms. The [profile](validation/joint-prefetch-l4/phases.csv)
+  attributes 60% of G1 response cycles to the triangular sweeps. Test
+  whether the two independent leg loads can skip more of the forward
+  sweep using symbolic reach. Measure narrower update groups on short
+  chains given the 0.6–0.8% joint-only FR3 slowdown.
 - [Scaling during sparse assembly](performance.md#scaling-during-sparse-joint-assembly-on-2026-12-18)
   brought the G1 support contact kernel from 0.81 to 0.59 ms. Caching
   contact rows in shared memory gave little benefit. For ANYmal C the
-  elimination time offset the assembly savings. Profile the factor load
-  and response sweeps separately before tuning smaller systems.
+  elimination time offset the assembly savings in that comparison.
 - The [H1 load transfer predictor](performance.md#h1-contact-load-transfer-on-2026-12-18)
   reduced ADMM to 0.87 ms per batch in the 200-step landing benchmark.
-  Joint elimination is now the largest cost at 1.65 ms. In the
-  [4,096-height sweep](performance.md#distinct-height-stress-test)
-  ADMM still takes 2.82 ms. Profile the slow grazing impacts and keep
-  both benchmarks when evaluating convergence changes.
-  Test alternating support with a reproducible
-  torque trace, tracking slip, penetration, joint closure and foot loads.
+  Joint elimination now takes 1.52 ms. In the [4,096-height sweep](performance.md#distinct-height-stress-test)
+  ADMM still takes 2.81 ms. Use `--distinct-heights` alongside
+  `--extended` in `gpu_foot_benchmark` when tuning slow grazing impacts.
+  Test alternating support with a reproducible torque trace, tracking
+  slip, penetration, joint closure and foot loads.
 
 ## Limitations moved from the public docs (2026-12-08)
 

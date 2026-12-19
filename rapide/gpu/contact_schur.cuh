@@ -198,7 +198,10 @@ template <bool cache_rows, bool compact, bool panels = false>
 __global__ void eliminate_contacts(int nb, JointWorkspace jw,
                                    ContactWorkspace ws) {
   extern __shared__ double factor[];
-  const auto world = std::size_t(blockIdx.x), base = world * ws.stride;
+  // Reverse the factor kernel's block mapping to favor recently written
+  // factors in L2. Worlds are independent of the order blocks execute.
+  const std::size_t world = gridDim.x - 1 - blockIdx.x;
+  const auto base = world * ws.stride;
   const auto &report = ws.reports[world];
   if (!report.eliminated_joints) {
     return;
