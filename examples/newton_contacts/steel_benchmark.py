@@ -107,9 +107,13 @@ def check_loop(poses, steps):
     return gap.max(), error.max()
 
 
-def trials(model, control, solver, pipeline, dt, warmup, steps, *, reset_after_warmup=False):
+def trials(model, control, solver, pipeline, dt, warmup, steps, *, reset_after_warmup=False, body_forces=None):
     contacts = pipeline.contacts() if pipeline is not None else None
     a, b = model.state(), model.state()
+    if body_forces is not None:
+        # Constant world-frame wrenches at body COMs, resident for both graphs.
+        for state in (a, b):
+            state.body_f.assign(body_forces)
     assert warmup % 2 == steps % 2 == 0
 
     def step(src, dst):

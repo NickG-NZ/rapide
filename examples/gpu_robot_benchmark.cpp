@@ -1,3 +1,4 @@
+#include "examples/benchmark_sweep.hpp"
 #include "examples/models/robots.hpp"
 #include "rapide/gpu/batch.hpp"
 #include "rapide/maximal/backend.hpp"
@@ -12,7 +13,8 @@ using Clock = std::chrono::steady_clock;
 constexpr int steps = 50, trials = 3, variants = 8;
 constexpr double dt = .001;
 
-static void run(const examples::RobotCase &robot, int worlds, std::ostream &poses) {
+static void run(const examples::RobotCase &robot, int worlds, std::ostream &poses,
+                const examples::BenchmarkSweep *sweep = nullptr) {
   const std::string name = robot.name;
   const Model model = examples::robot_model(name);
   std::vector<State> initial, reference;
@@ -21,7 +23,11 @@ static void run(const examples::RobotCase &robot, int worlds, std::ostream &pose
   loads.reserve(worlds);
   SolverOptions options;
   options.stabilization = ConstraintStabilization::Baumgarte;
-  options.baumgarte_joint_factor = .2;
+  gpu::JointSolverOptions config;
+  if (!sweep || !sweep->defaults) {
+    config.baumgarte_factor = .2;
+  }
+  options.baumgarte_joint_factor = config.baumgarte_factor;
   for (int w = 0; w < variants; ++w) {
     initial.push_back(examples::robot_start(model, name, w));
     loads.push_back(examples::robot_forces(model, name, w));
@@ -41,8 +47,6 @@ static void run(const examples::RobotCase &robot, int worlds, std::ostream &pose
     loads.push_back(loads[w % variants]);
   }
 
-  gpu::JointSolverOptions config;
-  config.baumgarte_factor = .2;
   std::array<double, trials> wall{};
   double error = 0, residual = 0, gap = 0, angle = 0;
   {
@@ -80,7 +84,7 @@ static void run(const examples::RobotCase &robot, int worlds, std::ostream &pose
           }
           error = std::max(error, value);
         }
-        if (w < variants && worlds == 4096) {
+        if (w < variants && (sweep || worlds == 4096)) {
           const Vec3 origin = world_point(model, state, i, Vec3::Zero());
           const auto &q = a.pose.orientation;
           poses << name << ',' << worlds << ',' << w << ',' << i << ','
@@ -124,8 +128,8 @@ static void run(const examples::RobotCase &robot, int worlds, std::ostream &pose
 }
 
 int main(int argc, char **argv) try {
-  if (argc != 2) {
-    throw std::invalid_argument("Usage: gpu_robot_benchmark <poses.csv>");
+  if (argc != 2 && argc != 4) {
+    throw std::invalid_argument("Usage: gpu_robot_benchmark <poses.csv> [worlds preset]");
   }
   std::ofstream poses;
   poses.exceptions(std::ios::failbit | std::ios::badbit);
@@ -136,6 +140,22 @@ int main(int argc, char **argv) try {
             << "model,worlds,bodies,rows,rank,steps,trials,wall_ms,min_ms,max_ms,"
                "world_steps_per_second,rows_ms,matrix_ms,solve_ms,integration_ms,"
                "max_state_error,max_residual,max_gap,max_angle\n";
+  if (argc == 4) {
+    const examples::BenchmarkSweep sweep(argv[2], argv[3]);
+    int failures = 0;
+    for (const auto &robot : examples::robot_cases) {
+      if (sweep.worlds > 16384 && std::string_view(robot.name) != "g1") {
+        continue;
+      }
+      try {
+        run(robot, sweep.worlds, poses, &sweep);
+      } catch (const std::exception &e) {
+        std::cerr << robot.name << ' ' << e.what() << std::endl;
+        ++failures;
+      }
+    }
+    return failures != 0;
+  }
   for (const auto &robot : examples::robot_cases) {
     run(robot, 4096, poses);
   }

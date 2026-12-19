@@ -12,9 +12,10 @@ from newton.solvers import SolverSteel
 from steel_benchmark import trials
 
 
-def build(path, worlds, *, feet=None):
+def build(path, worlds, *, feet=None, payload=False):
     scene = newton.ModelBuilder()
     links, tree, speeds = [], [], []
+    origins = [wp.transform(wp.vec3(), wp.quat_identity())]
     for index, line in enumerate(path.read_text().splitlines(), 1):
         _, parent, *data = line.split()
         parent = int(parent)
@@ -27,6 +28,12 @@ def build(path, worlds, *, feet=None):
         inertia = inertia + np.triu(inertia, 1).T
         link = scene.add_link(mass=float(v[0]), com=wp.vec3(*v[1:4]), inertia=wp.mat33(inertia))
         links.append(link)
+        if payload:
+            attachment = wp.transform(wp.vec3(*v[10:13]), wp.quat(*v[13:17]))
+            child = wp.transform(wp.vec3(), wp.quat(*v[17:21]))
+            origins.append(wp.transform_multiply(
+                wp.transform_multiply(origins[parent], attachment), wp.transform_inverse(child)
+            ))
         if parent == -1:
             tree.append(scene.add_joint_free(child=link))
         else:
@@ -36,7 +43,23 @@ def build(path, worlds, *, feet=None):
                 parent_xform=wp.transform(wp.vec3(*v[10:13]), wp.quat(*v[13:17])),
                 child_xform=wp.transform(wp.vec3(), wp.quat(*v[17:21])),
             ))
+    if payload:
+        # A 1 kg link held at both G1 wrist origins, as in robots.hpp.
+        center = (origins[7].p + origins[14].p) * 0.5
+        links.append(scene.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * .015)))
+
+        def wrist_joint(wrist):
+            pose = origins[wrist]
+            return scene.add_joint_ball(
+                links[wrist - 1], links[-1], armature=0.0,
+                parent_xform=wp.transform(wp.vec3(), wp.quat_inverse(pose.q)),
+                child_xform=wp.transform(pose.p - center, wp.quat_identity()),
+            )
+
+        tree.append(wrist_joint(7))
     scene.add_articulation(tree)
+    if payload:
+        wrist_joint(14)  # The second wrist closes the loop.
     if feet is not None:
         cfg = scene.ShapeConfig(density=0, gap=.0005, mu=.6, mu_rolling=0, mu_torsional=0)
         scene.add_ground_plane(cfg=cfg)
@@ -51,7 +74,7 @@ def build(path, worlds, *, feet=None):
             shapes.append(shape)
     builder = newton.ModelBuilder()
     builder.replicate(scene, worlds)
-    if feet is None:
+    if feet is None and not payload:
         for w in range(worlds):
             for offset, index in speeds:
                 builder.joint_qd[w * len(scene.joint_qd) + offset] = 0.12 * ((index * 3 + w % 8) % 9 - 4)

@@ -1,11 +1,14 @@
+#include "examples/benchmark_sweep.hpp"
 #include "examples/models/four_bar.hpp"
 #include "rapide/gpu/batch.hpp"
 #include "rapide/maximal/backend.hpp"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <span>
 #include <string_view>
 
 using namespace rapide;
@@ -48,9 +51,9 @@ static double error(const std::vector<State> &a, const std::vector<State> &b) {
 // Independent 1-DOF reference for the tilted parallelogram. The two
 // rotating links each contribute 1/3 and the translating coupler 2 to the
 // effective inertia. Each trial starts at rest.
-static void check_four_bar(const std::vector<State> &states,
-                           const examples::FourBar &mechanism,
-                           const Pose &mount) {
+static std::array<double, 2>
+check_four_bar(const std::vector<State> &states,
+               const examples::FourBar &mechanism, const Pose &mount) {
   const auto inverse = mount.orientation.conjugate();
   const Vec3 gravity = inverse * Vec3{0, 0, -9.81};
   double gap = 0, angle_error = 0;
@@ -76,12 +79,17 @@ static void check_four_bar(const std::vector<State> &states,
   if (gap >= 1e-4 || angle_error >= 1e-4) {
     throw std::runtime_error("Benchmark four-bar closure or angle failed");
   }
+  return {gap, angle_error};
 }
 
 int main(int argc, char **argv) try {
-  const bool large = argc == 2 && std::string_view(argv[1]) == "--large";
+  const bool paired = argc == 3;
+  const examples::BenchmarkSweep sweep(paired ? argv[1] : "4096",
+                                       paired ? argv[2] : "tuned");
+  const bool large =
+      paired || (argc == 2 && std::string_view(argv[1]) == "--large");
   if (argc != 1 && !large) {
-    throw std::invalid_argument("Usage: gpu_joint_benchmark [--large]");
+    throw std::invalid_argument("Usage: gpu_joint_benchmark [--large | worlds preset]");
   }
   if (!gpu::cuda_available()) {
     throw std::runtime_error("CUDA device required");
@@ -91,16 +99,21 @@ int main(int argc, char **argv) try {
   const auto &model = mechanism.model;
   SolverOptions options;
   options.stabilization = ConstraintStabilization::Baumgarte;
-  options.baumgarte_joint_factor = .2;
+  options.baumgarte_joint_factor =
+      sweep.defaults ? gpu::JointSolverOptions{}.baumgarte_factor : .2;
   std::cout << std::setprecision(10);
   std::cout
       << "worlds,mode,steps,trials,wall_ms,min_wall_ms,max_wall_ms,transfer_ms,"
          "roundtrip_ms,world_steps_per_second,rows_ms,matrix_ms,decomposition_"
          "ms,reconstruction_ms,integration_ms,max_state_error,"
-         "stepping_world_steps_per_second\n";
-  const std::vector<int> sizes = large
+         "stepping_world_steps_per_second"
+      << (paired ? ",max_gap,max_angle" : "") << '\n';
+  std::vector<int> sizes = large
       ? std::vector<int>{4096, 8192, 16384, 32768, 65536}
       : std::vector<int>{1, 16, 128, 1024, 4096};
+  if (paired) {
+    sizes = {sweep.worlds};
+  }
   for (int worlds : sizes) {
     std::vector<State> initial;
     std::vector<Forces> forces(worlds, zero_forces(model));
@@ -123,7 +136,7 @@ int main(int argc, char **argv) try {
     // Only 129 initial states and loads are distinct. The large sweep
     // checks every final world against its corresponding CPU trajectory.
     if (large) {
-      for (int w = 0; w < 129; ++w) {
+      for (int w = 0; w < std::min(worlds, 129); ++w) {
         maximal::MaximalBackend cpu;
         cpu.setup(model, options);
         cpu.set_state(initial[w]);
@@ -202,13 +215,17 @@ int main(int argc, char **argv) try {
         {"gpu_mixed", Solver::MixedDirect},
         {"gpu_mixed_strict", Solver::MixedDirect, false},
     };
-    for (const auto &mode : modes) {
-      if (large && mode.solver != Solver::MixedDirect &&
+    const Mode single[] = {sweep.defaults ? Mode{"gpu_auto", Solver::Auto}
+                                          : Mode{"gpu_direct", Solver::Direct}};
+    const std::span<const Mode> selected = paired ? std::span<const Mode>(single)
+                                                 : std::span<const Mode>(modes);
+    for (const auto &mode : selected) {
+      if (!paired && large && mode.solver != Solver::MixedDirect &&
           mode.solver != Solver::Direct) {
         continue;
       }
       gpu::JointSolverOptions config;
-      config.baumgarte_factor = .2;
+      config.baumgarte_factor = options.baumgarte_joint_factor;
       config.reconstruction = mode.reconstruction;
       config.solver = mode.solver;
       config.pcg_fallback = config.direct_fallback = mode.fallback;
@@ -220,6 +237,7 @@ int main(int argc, char **argv) try {
       }
       std::vector<double> wall, transfers, total;
       double difference = 0;
+      std::array<double, 2> errors{};
       for (int trial = 0; trial < trials; ++trial) {
         const auto start = Clock::now();
         batch.set_states(initial);
@@ -235,7 +253,7 @@ int main(int argc, char **argv) try {
         total.push_back(elapsed_total);
         transfers.push_back(elapsed_total - elapsed);
         difference = std::max(difference, error(actual, expected));
-        check_four_bar(actual, mechanism, mount);
+        errors = check_four_bar(actual, mechanism, mount);
       }
       // Separate instrumented pass; event recording is absent from wall
       // timings.
@@ -277,7 +295,11 @@ int main(int argc, char **argv) try {
         std::cout << ',' << value / steps;
       }
       std::cout << ',' << difference << ','
-                << worlds * steps * 1000. / median(wall) << std::endl;
+                << worlds * steps * 1000. / median(wall);
+      if (paired) {
+        std::cout << ',' << errors[0] << ',' << errors[1];
+      }
+      std::cout << std::endl;
     }
   }
 } catch (const std::exception &e) {

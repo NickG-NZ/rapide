@@ -1,3 +1,4 @@
+#include "examples/benchmark_sweep.hpp"
 #include "examples/foot_collision.hpp"
 #include "examples/models/feet.hpp"
 #include "rapide/gpu/batch.hpp"
@@ -78,12 +79,14 @@ double elapsed(Clock::time_point start) {
 
 enum class Run { Standard, Probe, Extended, DistinctHeights };
 
-void run(const std::string &name, bool landing, Run mode, double penalty) {
+void run(const std::string &name, bool landing, Run mode,
+         const examples::BenchmarkSweep &sweep, double penalty,
+         std::ostream *poses) {
   const bool probe = mode == Run::Probe;
   const bool distinct = mode == Run::DistinctHeights;
   const bool extended = mode == Run::Extended || distinct;
   const int steps = extended ? 200 : 50;
-  const int worlds = probe ? 8 : 4096;
+  const int worlds = probe ? 8 : sweep.worlds;
   const auto model = examples::robot_model(name);
   const auto feet = examples::robot_feet(name);
   std::vector<State> initial;
@@ -101,8 +104,13 @@ void run(const std::string &name, bool landing, Run mode, double penalty) {
   }
   Ground ground(model, feet, worlds);
   gpu::ContactSolverOptions options;
-  options.warm_start = true;
-  options.penalty = penalty;
+  if (!sweep.defaults) {
+    options.warm_start = true;
+    options.penalty = penalty;
+  }
+  if (sweep.relaxed) {
+    options.tolerance = options.impulse_tolerance = 1e-5;
+  }
   if (extended) {
     // Limit positional drift as the unsupported bodies fall under gravity.
     options.joint_baumgarte = .2;
@@ -171,6 +179,16 @@ void run(const std::string &name, bool landing, Run mode, double penalty) {
     const auto root = world_point(model, s, 1, Vec3::Zero());
     dz += root.z() - feet.height;
     x += root.x();
+    if (poses && w < 8) {
+      for (std::size_t i = 1; i < s.bodies.size(); ++i) {
+        const auto origin = world_point(model, s, i, Vec3::Zero());
+        const auto &q = s.bodies[i].pose.orientation;
+        *poses << name << ',' << (landing ? "landing" : "support") << ','
+               << worlds << ',' << w << ',' << i << ',' << origin.x() << ','
+               << origin.y() << ',' << origin.z() << ',' << q.x() << ','
+               << q.y() << ',' << q.z() << ',' << q.w() << '\n';
+      }
+    }
     if (distinct || w < 8) {
       const auto joints = maximal::assemble_constraints(model, s);
       closure = std::max(closure, joints.position_error());
@@ -185,7 +203,7 @@ void run(const std::string &name, bool landing, Run mode, double penalty) {
       distinct ? "landing_distinct" : (landing ? "landing" : "support");
   for (int i = 0; i < (probe ? 1 : 3); ++i) {
     std::cout << name << ',' << scenario << ','
-              << worlds << ',' << penalty << ',' << i << ',' << steps << ','
+              << worlds << ',' << options.penalty << ',' << i << ',' << steps << ','
               << wall[i] << ','
               << (wall[i] ? worlds * steps * 1000. / wall[i] : 0) << ','
               << contacts / worlds << ',' << gap << ',' << dz / worlds << ','
@@ -199,17 +217,26 @@ void run(const std::string &name, bool landing, Run mode, double penalty) {
 }
 } // namespace
 
-int main(int argc, char **argv) {
+int main(int argc, char **argv) try {
   Run mode = Run::Standard;
+  const bool paired = argc == 4;
+  const examples::BenchmarkSweep sweep(paired ? argv[2] : "4096",
+                                       paired ? argv[3] : "tuned");
+  std::ofstream poses;
   if (argc == 3 && std::string(argv[1]) == "--probe") {
     mode = Run::Probe;
   } else if (argc == 2 && std::string(argv[1]) == "--extended") {
     mode = Run::Extended;
   } else if (argc == 2 && std::string(argv[1]) == "--distinct-heights") {
     mode = Run::DistinctHeights;
+  } else if (paired) {
+    poses.exceptions(std::ios::failbit | std::ios::badbit);
+    poses.open(argv[1]);
+    poses << std::setprecision(16)
+          << "model,case,worlds,world,body,x,y,z,qx,qy,qz,qw\n";
   } else if (argc != 1) {
     std::cerr << "Usage: gpu_foot_benchmark [--probe penalty | --extended "
-                 "| --distinct-heights]\n";
+                 "| --distinct-heights | poses.csv worlds preset]\n";
     return 2;
   }
   std::cout
@@ -226,7 +253,9 @@ int main(int argc, char **argv) {
         continue;
       }
       try {
-        run(name, landing, mode, mode == Run::Probe ? std::stod(argv[2]) : .03);
+        run(name, landing, mode, sweep,
+            mode == Run::Probe ? std::stod(argv[2]) : .03,
+            paired ? &poses : nullptr);
       } catch (const std::exception &e) {
         std::cerr << name << ' ' << landing << ' ' << e.what() << std::endl;
         ++failures;
@@ -234,4 +263,7 @@ int main(int argc, char **argv) {
     }
   }
   return failures != 0;
+} catch (const std::exception &e) {
+  std::cerr << e.what() << '\n';
+  return 1;
 }
