@@ -107,14 +107,18 @@ int main(int argc, char **argv) {
     int sides, n, substeps, frames;
     double fps;
     AirDrag air;
-    if (argc == 3) {
+    ShellMaterial material;
+    if (argc == 3 || argc == 4) {
       air.added_mass_ratio = std::stod(argv[1]);
       air.normal_damping_rate = std::stod(argv[2]);
+      if (argc == 4) {
+        material.membrane_damping_time = std::stod(argv[3]);
+      }
     } else if (argc != 1) {
       throw std::invalid_argument(
-          "Expected optional added mass ratio and damping rate");
+          "Usage: gauge_cloth [added_mass_ratio normal_damping_rate "
+          "[membrane_damping_time]]");
     }
-    ShellMaterial material;
     if (!(std::cin >> sides >> n >> substeps >> frames >> fps >>
           material.area_density >> material.stretch_mu >>
           material.stretch_lambda >> material.bending_stiffness >>

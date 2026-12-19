@@ -147,8 +147,8 @@ struct ShellStepReport {
 /** Implicit-Euler shell dynamics: each step minimizes
  *    sum_i m_i/(2 dt^2) |x_i - xhat_i|^2 + E(x) - sum_i m_i g.x_i,
  *  with xhat = x + dt v, over the free vertices. Pinned vertices follow their
- *  targets kinematically. With air drag enabled the potential also includes
- *  the displacement-dependent terms in drag.hpp. */
+ *  targets kinematically. The potential can also include membrane strain
+ *  damping and the normal air response in drag.hpp. */
 class ShellSimulator {
 public:
   Vec3 gravity{0, 0, -9.81};
@@ -225,6 +225,7 @@ public:
     }
     const auto &air = options_.air_drag;
     air.validate();
+    shell_.prepare_membranes(x_, dt, membranes_);
     xhat_ = x_ + dt * v_;
     if (air.enabled()) {
       if (!drag_) {
@@ -265,6 +266,7 @@ public:
   /** Static equilibrium under gravity and pins from the current positions.
    *  Velocities are set to zero. */
   ShellStepReport solve_static() {
+    membranes_.clear();
     drag_.reset();
     inertia_ = 0;
     Eigen::Matrix3Xd y = x_;
@@ -283,7 +285,7 @@ public:
   /** Incremental potential of the current step (or static potential),
    *  including the self-contact barrier. */
   double potential(const Eigen::Matrix3Xd &y) const {
-    double value = shell_.energy(y) + contact_energy(y);
+    double value = shell_.energy(y, membranes_) + contact_energy(y);
     const auto &m = shell_.masses();
     for (int i = 0; i < y.cols(); ++i) {
       if (inertia_ > 0) {
@@ -410,7 +412,7 @@ private:
   }
 
   Eigen::Matrix3Xd potential_gradient(const Eigen::Matrix3Xd &y) const {
-    Eigen::Matrix3Xd g = shell_.gradient(y);
+    Eigen::Matrix3Xd g = shell_.gradient(y, membranes_);
     add_contact(y, g, nullptr);
     const auto &m = shell_.masses();
     for (int i = 0; i < y.cols(); ++i) {
@@ -481,7 +483,7 @@ private:
   void assemble_hessian(const Eigen::Matrix3Xd &y, bool exact, bool projected,
                         bool clamp_compression = false) {
     assembler_->assemble(shell_, y, inertia_, exact, projected,
-                         clamp_compression);
+                         clamp_compression, membranes_);
     if (drag_) {
       for (int i = 0; i < y.cols(); ++i) {
         if (dof_[i] >= 0) {
@@ -751,7 +753,8 @@ private:
     const int k = static_cast<int>(free.size());
     double largest = 0;
     const auto local_potential = [&](const Eigen::Matrix3Xd &z) {
-      double value = shell_.element_energy(z, patch.triangles, patch.hinges);
+      double value =
+          shell_.element_energy(z, patch.triangles, patch.hinges, membranes_);
       for (int v : free) {
         if (drag_) {
           value += drag_->energy(shell_, v, z.col(v));
@@ -769,7 +772,7 @@ private:
       Eigen::MatrixXd h = Eigen::MatrixXd::Zero(3 * k, 3 * k);
       Eigen::MatrixXd projected = h;
       shell_.element_system(y, patch.triangles, patch.hinges, local_, g, h,
-                            projected);
+                            projected, membranes_);
       for (int a = 0; a < k; ++a) {
         const int v = free[a];
         if (inertia_ > 0) {
@@ -851,7 +854,7 @@ private:
           }
           Vec3 g;
           Mat3 exact, projected;
-          shell_.vertex_block(y, i, g, exact, projected);
+          shell_.vertex_block(y, i, g, exact, projected, membranes_);
           if (inertia_ > 0) {
             g += inertia_ * m(i) * (y.col(i) - xhat_.col(i));
           }
@@ -877,7 +880,8 @@ private:
           const auto local = [&](const Vec3 &p) {
             const Vec3 saved = y.col(i);
             y.col(i) = p;
-            double value = shell_.vertex_energy(y, i) - m(i) * gravity.dot(p);
+            double value =
+                shell_.vertex_energy(y, i, membranes_) - m(i) * gravity.dot(p);
             if (inertia_ > 0) {
               value += .5 * inertia_ * m(i) * (p - xhat_.col(i)).squaredNorm();
             }
@@ -935,6 +939,7 @@ private:
 
   Shell shell_;
   std::optional<SelfContact> contact_;
+  std::vector<StVKMembrane> membranes_;
   std::optional<DragPotential> drag_;
   std::optional<PatchSet> patches_;
   std::vector<int> local_; // patch-local vertex index scratch (-1 outside)

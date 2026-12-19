@@ -34,29 +34,52 @@ project_psd(const Eigen::Matrix<double, N, N> &matrix) {
 struct StVKMembrane {
   double mu = 0, lambda = 0;
 
-  double energy_density(const Mat32 &f) const {
-    const Eigen::Matrix2d e =
-        .5 * (f.transpose() * f - Eigen::Matrix2d::Identity());
+  // For an implicit Kelvin-Voigt step, add (tau / dt) W(E - E_old).
+  // A plain elastic material has zero weight and needs no history.
+  double damping_weight = 0;
+  Eigen::Matrix2d previous_strain = Eigen::Matrix2d::Zero();
+
+  static Eigen::Matrix2d strain(const Mat32 &f) {
+    return .5 * (f.transpose() * f - Eigen::Matrix2d::Identity());
+  }
+
+  double strain_energy(const Eigen::Matrix2d &e) const {
     return mu * e.squaredNorm() + .5 * lambda * e.trace() * e.trace();
   }
 
+  double energy_density(const Mat32 &f) const {
+    const auto e = strain(f);
+    const double stored = strain_energy(e);
+    if (damping_weight == 0) {
+      return stored;
+    }
+    return stored + damping_weight * strain_energy(e - previous_strain);
+  }
+
+  Eigen::Matrix2d elasticity(const Eigen::Matrix2d &e) const {
+    return 2 * mu * e + lambda * e.trace() * Eigen::Matrix2d::Identity();
+  }
+
+  Eigen::Matrix2d second_piola(const Mat32 &f) const {
+    Eigen::Matrix2d e = strain(f);
+    if (damping_weight != 0) {
+      e += damping_weight * (e - previous_strain);
+    }
+    return elasticity(e);
+  }
+
   /** First Piola-Kirchhoff stress dpsi/dF. */
-  Mat32 stress(const Mat32 &f) const {
-    const Eigen::Matrix2d e =
-        .5 * (f.transpose() * f - Eigen::Matrix2d::Identity());
-    return f * (2 * mu * e + lambda * e.trace() * Eigen::Matrix2d::Identity());
+  Mat32 stress(const Mat32 &f) const { return f * second_piola(f); }
+
+  Eigen::Matrix2d second_piola_differential(const Mat32 &f,
+                                            const Mat32 &df) const {
+    const Eigen::Matrix2d de = .5 * (df.transpose() * f + f.transpose() * df);
+    return (1 + damping_weight) * elasticity(de);
   }
 
   /** Directional derivative of the stress along dF. */
   Mat32 stress_differential(const Mat32 &f, const Mat32 &df) const {
-    const Eigen::Matrix2d e =
-        .5 * (f.transpose() * f - Eigen::Matrix2d::Identity());
-    const Eigen::Matrix2d de = .5 * (df.transpose() * f + f.transpose() * df);
-    const Eigen::Matrix2d s =
-        2 * mu * e + lambda * e.trace() * Eigen::Matrix2d::Identity();
-    const Eigen::Matrix2d ds =
-        2 * mu * de + lambda * de.trace() * Eigen::Matrix2d::Identity();
-    return df * s + f * ds;
+    return df * second_piola(f) + f * second_piola_differential(f, df);
   }
 };
 
@@ -133,10 +156,7 @@ inline Mat9 membrane_hessian(const StVKMembrane &material,
                              const Vec3 &x1, const Vec3 &x2,
                              bool clamp_compression = false) {
   const Mat32 f = deformation_gradient(rest, x0, x1, x2);
-  const Eigen::Matrix2d e =
-      .5 * (f.transpose() * f - Eigen::Matrix2d::Identity());
-  Eigen::Matrix2d s = 2 * material.mu * e +
-                      material.lambda * e.trace() * Eigen::Matrix2d::Identity();
+  Eigen::Matrix2d s = material.second_piola(f);
   if (clamp_compression) {
     Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eigen;
     eigen.computeDirect(s);
@@ -147,10 +167,7 @@ inline Mat9 membrane_hessian(const StVKMembrane &material,
   Mat9 result;
   for (int column = 0; column < 9; ++column) {
     const Mat32 df = edge_variation(column / 3, column % 3) * rest.dm_inverse;
-    const Eigen::Matrix2d de = .5 * (df.transpose() * f + f.transpose() * df);
-    const Eigen::Matrix2d ds =
-        2 * material.mu * de +
-        material.lambda * de.trace() * Eigen::Matrix2d::Identity();
+    const Eigen::Matrix2d ds = material.second_piola_differential(f, df);
     const Mat32 dg =
         rest.area * (df * s + f * ds) * rest.dm_inverse.transpose();
     result.col(column) << -dg.col(0) - dg.col(1), dg.col(0), dg.col(1);

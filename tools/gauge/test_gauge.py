@@ -1,4 +1,4 @@
-"""Offline checks. Build gauge_cloth first for the two solver replays."""
+"""Offline checks. Build gauge_cloth first for the solver replays."""
 
 import unittest
 from pathlib import Path
@@ -139,6 +139,19 @@ class Replay(unittest.TestCase):
                 self.assertGreater(np.linalg.norm(changed[-1] - reference[-1]), 1)
                 with self.assertRaises(RuntimeError):
                     predict(BINARY, edges, material, 8, 4, **{field: -1})
+
+    def test_membrane_damping_responds_to_moving_pins(self):
+        edges = np.array(
+            [[[0, -200, 0], [0, 200, 0], [400, -200, 0], [400, 200, 0]]] * 4
+        )
+        edges[1:, 2:, 0] += 10
+        material = (0.15, 500, 200, 2e-5)
+        elastic = predict(BINARY, edges, material, 8, 4)
+        damped = predict(BINARY, edges, material, 8, 4, membrane_damping_time=0.01)
+        np.testing.assert_array_equal(elastic[0], damped[0])
+        self.assertGreater(np.linalg.norm(elastic[1] - damped[1]), 0.01)
+        with self.assertRaises(RuntimeError):
+            predict(BINARY, edges, material, 8, 4, membrane_damping_time=-0.01)
 
     def test_sag_under_gravity(self):
         edges = np.array(

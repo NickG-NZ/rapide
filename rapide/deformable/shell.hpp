@@ -3,6 +3,7 @@
 #include "rapide/deformable/mesh.hpp"
 #include <Eigen/SparseCore>
 #include <algorithm>
+#include <span>
 #include <vector>
 
 namespace rapide::deformable {
@@ -13,6 +14,9 @@ struct ShellMaterial {
   double area_density = 0;
   double stretch_mu = 0, stretch_lambda = 0;
   double bending_stiffness = 0;
+  /** Kelvin-Voigt membrane viscosity divided by stiffness (seconds).
+   *  Zero gives a purely elastic membrane. */
+  double membrane_damping_time = 0;
 
   /** Isotropic Kirchhoff plate of thickness t: plane-stress Lame parameters
    *  times t and D = E t^3 / (12 (1 - nu^2)). */
@@ -32,7 +36,8 @@ struct ShellMaterial {
     if (!std::isfinite(area_density) || area_density <= 0 ||
         !std::isfinite(stretch_mu) || stretch_mu < 0 ||
         !std::isfinite(stretch_lambda) || stretch_lambda < 0 ||
-        !std::isfinite(bending_stiffness) || bending_stiffness < 0) {
+        !std::isfinite(bending_stiffness) || bending_stiffness < 0 ||
+        !std::isfinite(membrane_damping_time) || membrane_damping_time < 0) {
       throw std::invalid_argument("Invalid shell material");
     }
   }
@@ -110,16 +115,44 @@ public:
     return hinge_incidence_[vertex];
   }
 
-  /** Elastic energy of a subset of elements. */
+  /** Per-triangle incremental laws, frozen for the entire dynamic solve.
+   *  An empty span uses the ordinary elastic law, including for statics and
+   *  stored energy reports. The simulator owns the reusable history buffer. */
+  using Membranes = std::span<const StVKMembrane>;
+
+  void prepare_membranes(const Eigen::Matrix3Xd &x, double dt,
+                         std::vector<StVKMembrane> &laws) const {
+    const double tau = material_.membrane_damping_time;
+    if (!tau) {
+      laws.clear();
+      return;
+    }
+    check(x);
+    if (!(dt > 0) || !std::isfinite(dt) || !std::isfinite(tau / dt)) {
+      throw std::invalid_argument("Invalid membrane damping timestep");
+    }
+    laws.resize(triangles_.size());
+    for (size_t t = 0; t < triangles_.size(); ++t) {
+      const auto &v = triangles_[t];
+      auto &law = laws[t];
+      law = membrane_;
+      law.damping_weight = tau / dt;
+      law.previous_strain = StVKMembrane::strain(deformation_gradient(
+          triangle_rest_[t], x.col(v[0]), x.col(v[1]), x.col(v[2])));
+    }
+  }
+
+  /** Energy of a subset of elements, including any supplied damping. */
   double element_energy(const Eigen::Matrix3Xd &x,
                         const std::vector<int> &triangles,
-                        const std::vector<int> &hinges) const {
+                        const std::vector<int> &hinges,
+                        Membranes laws = {}) const {
     double sum = 0;
     for (int t : triangles) {
       const auto &v = triangles_[t];
-      sum += deformable::membrane_energy(membrane_, triangle_rest_[t],
-                                         x.col(v[0]), x.col(v[1]),
-                                         x.col(v[2]));
+      sum +=
+          deformable::membrane_energy(membrane_law(laws, t), triangle_rest_[t],
+                                      x.col(v[0]), x.col(v[1]), x.col(v[2]));
     }
     for (int h : hinges) {
       const auto &v = hinges_[h];
@@ -137,9 +170,9 @@ public:
   void element_system(const Eigen::Matrix3Xd &x,
                       const std::vector<int> &triangles,
                       const std::vector<int> &hinges,
-                      const std::vector<int> &local,
-                      Eigen::VectorXd &gradient, Eigen::MatrixXd &hessian,
-                      Eigen::MatrixXd &projected) const {
+                      const std::vector<int> &local, Eigen::VectorXd &gradient,
+                      Eigen::MatrixXd &hessian, Eigen::MatrixXd &projected,
+                      Membranes laws = {}) const {
     const auto scatter = [&](const auto &g, const auto &h, const auto &p,
                              const auto &v, int count) {
       for (int a = 0; a < count; ++a) {
@@ -163,10 +196,10 @@ public:
     for (int t : triangles) {
       const auto &v = triangles_[t];
       const auto &r = triangle_rest_[t];
+      const auto &law = membrane_law(laws, t);
       const Mat9 h =
-          membrane_hessian(membrane_, r, x.col(v[0]), x.col(v[1]), x.col(v[2]));
-      scatter(membrane_gradient(membrane_, r, x.col(v[0]), x.col(v[1]),
-                                x.col(v[2])),
+          membrane_hessian(law, r, x.col(v[0]), x.col(v[1]), x.col(v[2]));
+      scatter(membrane_gradient(law, r, x.col(v[0]), x.col(v[1]), x.col(v[2])),
               h, project_psd<9>(h), v, 3);
     }
     for (int e : hinges) {
@@ -180,13 +213,13 @@ public:
     }
   }
 
-  double membrane_energy(const Eigen::Matrix3Xd &x) const {
+  double membrane_energy(const Eigen::Matrix3Xd &x, Membranes laws = {}) const {
     double sum = 0;
     for (size_t t = 0; t < triangles_.size(); ++t) {
       const auto &v = triangles_[t];
-      sum += deformable::membrane_energy(membrane_, triangle_rest_[t],
-                                         x.col(v[0]), x.col(v[1]),
-                                         x.col(v[2]));
+      sum +=
+          deformable::membrane_energy(membrane_law(laws, t), triangle_rest_[t],
+                                      x.col(v[0]), x.col(v[1]), x.col(v[2]));
     }
     return sum;
   }
@@ -201,20 +234,22 @@ public:
     return sum;
   }
 
-  /** Elastic energy (membrane plus bending). */
-  double energy(const Eigen::Matrix3Xd &x) const {
+  /** Stored energy by default. Passing step laws adds membrane damping. */
+  double energy(const Eigen::Matrix3Xd &x, Membranes laws = {}) const {
     check(x);
-    return membrane_energy(x) + bending_energy(x);
+    return membrane_energy(x, laws) + bending_energy(x);
   }
 
-  /** Elastic energy gradient, one column per vertex. */
-  Eigen::Matrix3Xd gradient(const Eigen::Matrix3Xd &x) const {
+  /** Energy gradient, one column per vertex. */
+  Eigen::Matrix3Xd gradient(const Eigen::Matrix3Xd &x,
+                            Membranes laws = {}) const {
     check(x);
     Eigen::Matrix3Xd g = Eigen::Matrix3Xd::Zero(3, vertex_count());
     for (size_t t = 0; t < triangles_.size(); ++t) {
       const auto &v = triangles_[t];
-      const Vec9 ge = membrane_gradient(membrane_, triangle_rest_[t],
-                                        x.col(v[0]), x.col(v[1]), x.col(v[2]));
+      const Vec9 ge =
+          membrane_gradient(membrane_law(laws, t), triangle_rest_[t],
+                            x.col(v[0]), x.col(v[1]), x.col(v[2]));
       for (int k = 0; k < 3; ++k) {
         g.col(v[k]) += ge.segment<3>(3 * k);
       }
@@ -230,12 +265,12 @@ public:
     return g;
   }
 
-  /** Append the elastic Hessian as triplets over 3n DOFs. With `project`,
+  /** Append the energy Hessian as triplets over 3n DOFs. With `project`,
    *  each membrane element Hessian is clamped to PSD; otherwise it is exact.
    *  Bending always uses the PSD Gauss-Newton hinge Hessian. */
   void hessian_triplets(const Eigen::Matrix3Xd &x,
                         std::vector<Eigen::Triplet<double>> &out,
-                        bool project = true) const {
+                        bool project = true, Membranes laws = {}) const {
     check(x);
     const auto scatter = [&](const auto &h, const auto &v, int count) {
       for (int a = 0; a < count; ++a) {
@@ -251,7 +286,7 @@ public:
     };
     for (size_t t = 0; t < triangles_.size(); ++t) {
       const auto &v = triangles_[t];
-      const Mat9 h = membrane_hessian(membrane_, triangle_rest_[t],
+      const Mat9 h = membrane_hessian(membrane_law(laws, t), triangle_rest_[t],
                                       x.col(v[0]), x.col(v[1]), x.col(v[2]));
       scatter(project ? project_psd<9>(h) : h, v, 3);
     }
@@ -271,14 +306,16 @@ public:
    *  Gauss-Newton block at `hinge` + 144 e. Null outputs are skipped. */
   void element_hessians(const Eigen::Matrix3Xd &x, double *triangle_exact,
                         double *triangle_projected, double *hinge,
-                        bool clamp_compression = false) const {
+                        bool clamp_compression = false,
+                        Membranes laws = {}) const {
     check(x);
     if (triangle_exact || triangle_projected) {
       for (size_t t = 0; t < triangles_.size(); ++t) {
         const auto &v = triangles_[t];
+        const auto &law = membrane_law(laws, t);
         const Mat9 h =
             triangle_exact || !clamp_compression
-                ? membrane_hessian(membrane_, triangle_rest_[t], x.col(v[0]),
+                ? membrane_hessian(law, triangle_rest_[t], x.col(v[0]),
                                    x.col(v[1]), x.col(v[2]))
                 : Mat9::Zero();
         if (triangle_exact) {
@@ -287,9 +324,8 @@ public:
         if (triangle_projected) {
           Eigen::Map<Mat9>(triangle_projected + 81 * t) =
               clamp_compression
-                  ? membrane_hessian(membrane_, triangle_rest_[t],
-                                     x.col(v[0]), x.col(v[1]), x.col(v[2]),
-                                     true)
+                  ? membrane_hessian(law, triangle_rest_[t], x.col(v[0]),
+                                     x.col(v[1]), x.col(v[2]), true)
                   : project_psd<9>(h);
         }
       }
@@ -304,11 +340,11 @@ public:
     }
   }
 
-  /** Elastic gradient and Hessian block of one vertex, holding all other
+  /** Gradient and Hessian block of one vertex, holding all other
    *  vertices fixed: `hessian` is exact for the membrane, `projected` clamps
    *  each membrane contribution to PSD. Bending uses Gauss-Newton in both. */
   void vertex_block(const Eigen::Matrix3Xd &x, int vertex, Vec3 &gradient,
-                    Mat3 &hessian, Mat3 &projected) const {
+                    Mat3 &hessian, Mat3 &projected, Membranes laws = {}) const {
     gradient.setZero();
     hessian.setZero();
     projected.setZero();
@@ -316,8 +352,8 @@ public:
       const auto &v = triangles_[t];
       Vec3 g;
       Mat3 h;
-      membrane_vertex_block(membrane_, triangle_rest_[t], x.col(v[0]),
-                            x.col(v[1]), x.col(v[2]), local, g, h);
+      membrane_vertex_block(membrane_law(laws, t), triangle_rest_[t],
+                            x.col(v[0]), x.col(v[1]), x.col(v[2]), local, g, h);
       gradient += g;
       hessian += h;
       projected += project_psd<3>(h);
@@ -338,14 +374,15 @@ public:
     }
   }
 
-  /** Elastic energy of the elements incident to one vertex. */
-  double vertex_energy(const Eigen::Matrix3Xd &x, int vertex) const {
+  /** Energy of the elements incident to one vertex. */
+  double vertex_energy(const Eigen::Matrix3Xd &x, int vertex,
+                       Membranes laws = {}) const {
     double sum = 0;
     for (const auto &[t, local] : triangle_incidence_[vertex]) {
       const auto &v = triangles_[t];
-      sum += deformable::membrane_energy(membrane_, triangle_rest_[t],
-                                         x.col(v[0]), x.col(v[1]),
-                                         x.col(v[2]));
+      sum +=
+          deformable::membrane_energy(membrane_law(laws, t), triangle_rest_[t],
+                                      x.col(v[0]), x.col(v[1]), x.col(v[2]));
     }
     for (const auto &[e, local] : hinge_incidence_[vertex]) {
       const auto &v = hinges_[e];
@@ -356,6 +393,16 @@ public:
   }
 
 private:
+  const StVKMembrane &membrane_law(Membranes laws, size_t t) const {
+    if (laws.empty()) {
+      return membrane_;
+    }
+    if (laws.size() != triangles_.size()) {
+      throw std::invalid_argument("Membrane count does not match shell");
+    }
+    return laws[t];
+  }
+
   void check(const Eigen::Matrix3Xd &x) const {
     if (x.cols() != vertex_count()) {
       throw std::invalid_argument("Position count does not match shell");
