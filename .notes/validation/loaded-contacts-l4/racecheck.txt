@@ -1,0 +1,7 @@
+========= COMPUTE-SANITIZER
+Filters: "GPU joint elimination*"
+Randomness seeded to: 1132028029
+===============================================================================
+All tests passed (3496 assertions in 8 test cases)
+
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)

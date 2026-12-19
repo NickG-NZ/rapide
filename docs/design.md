@@ -366,6 +366,15 @@ impulses onto friction cones and apply the Coulomb correction unless
 use warp LDLᵀ for the shifted system. Larger systems use cooperative
 Cholesky. The caller supplies contact geometry in device buffers.
 
+With `ContactSolverOptions::warm_start`, the warp can use the previous
+impulses when the row layout matches. After joint elimination, frictional
+contacts that carried load on the last step also provide a sticking
+hypothesis. The solver estimates their impulses using the current reduced
+matrix, checks the guess against every current contact and starts ADMM
+on the full contact set. A point can lift off or regain load even if the
+number and order of contact slots stay fixed. All convergence tests use
+the original physical tolerances.
+
 ## Deformable shells
 
 `rapide/deformable/` simulates cloth and thin shells as triangle meshes with

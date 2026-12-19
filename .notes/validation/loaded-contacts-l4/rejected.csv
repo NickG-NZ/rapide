@@ -1,0 +1,3 @@
+variant,parameter,message
+force-fallback,1e-06,"h1 1 step 152 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=3.54535e-08, dual=2.43096e-07, feasibility=3.14842e-07, complementarity=1.5916e-08, friction=4.25304e-07"
+force-split,1e-06,"h1 1 step 151 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=4.11846e-09, dual=3.77621e-07, feasibility=3.67774e-07, complementarity=3.01506e-08, friction=3.19087e-07"

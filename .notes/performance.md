@@ -1,5 +1,196 @@
 # Maximal-coordinate GPU performance
 
+## Loaded contact prediction on 2026-12-18
+
+**Throughput more than doubled for H1 over 200 steps.** Support rose
+from 328,000 to 721,000 world-steps/s. Landing rose from 229,000 to
+466,000. The solver uses the previous load pattern to predict sticking
+and carries part of the ADMM penalty reduction into the next step.
+These changes improved all six workloads at both durations.
+
+### Sustained support and landing
+
+The [baseline](validation/loaded-contacts-l4/baseline-extended.csv) is
+`654ab7d`. Both versions ran on [one L4](validation/loaded-contacts-l4/gpu.txt).
+The [extended benchmark](validation/loaded-contacts-l4/extended.csv) uses
+4,096 worlds, FP64, 200 steps of 1 ms and joint stabilization of 0.2.
+Rates are medians of three trials in millions of world-steps/s. ADMM time
+is milliseconds per 4,096-world batch in a separate replay and includes
+predictor work. Iteration counts cover ADMM alone.
+
+| Workload | Before | After | Gain | Mean iterations | Peak iterations | ADMM ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 0.583 | 0.663 | +13.7% | 9.06 → 1.05 | 11 → 11 | 1.70 → 0.63 |
+| G1 landing | 0.600 | 0.671 | +11.8% | 8.67 → 1.47 | 84 → 84 | 1.56 → 0.66 |
+| ANYmal C support | 0.978 | 1.223 | +25.1% | 12.12 → 1.07 | 14 → 14 | 1.42 → 0.42 |
+| ANYmal C landing | 0.889 | 1.041 | +17.1% | 18.38 → 9.06 | 92 → 122 | 1.91 → 1.10 |
+| H1 support | 0.328 | 0.721 | +119.8% | 80.62 → 2.64 | 132 → 130 | 8.22 → 1.03 |
+| H1 landing | 0.229 | 0.466 | +104.0% | 130.36 → 28.96 | 1154 → 553 | 13.67 → 4.43 |
+
+### Standard comparison
+
+The [50-step baseline](validation/loaded-contacts-l4/baseline.csv) and
+[new build](validation/loaded-contacts-l4/final.csv) use the default joint
+stabilization of 0.01. Both durations use the same maximal-coordinate
+rigid joints, contact geometry, warm starts and configured penalty of
+0.03. Timing includes detection through integration and step synchronization.
+Each executable warms up for ten steps, then resets state before each trial.
+Landing varies initial height over eight values repeated across the batch.
+Support starts every world in the same pose.
+
+| Workload | Before | After | Gain | Steel 12 | Steel 32 | Steel 32 / Rapide |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 0.610 | 0.678 | +11.2% | 1.467 | 0.955 | 1.41× |
+| G1 landing | 0.647 | 0.707 | +9.2% | 1.764 | 1.159 | 1.64× |
+| ANYmal C support | 0.961 | 1.225 | +27.4% | 3.688 | 2.261 | 1.85× |
+| ANYmal C landing | 1.056 | 1.291 | +22.2% | 4.196 | 2.685 | 2.08× |
+| H1 support | 0.586 | 0.707 | +20.7% | 1.706 | 1.016 | 1.44× |
+| H1 landing | 0.564 | 0.724 | +28.4% | 2.082 | 1.252 | 1.73× |
+
+[Steel 0.4.0](validation/feet-l4/steel.csv) ran on a different L4 for
+50 steps with 12 or 32 fixed iterations. The rates give context for
+these passive sole-sphere tests. They do not establish equal accuracy
+or predict throughput for a walking controller, self-collision or 200 steps.
+
+### Where the savings come from
+
+On the [instrumented eight-world replay](validation/loaded-contacts-l4/h1-windows.csv)
+of H1 landing, the old solver rejected every warm start during steps 161–200.
+In the last 20 steps, 1.81 of eight points on average were unloaded.
+Peak slip on loaded points averaged 2.8e-9 m/s. The feet were nearly
+sticking while the point impulses continued to redistribute.
+
+1. **Predict which contacts stick.** Take the slots with positive normal
+   impulse on the previous step. Solve for the normal and both tangents
+   on those slots using the current reduced contact matrix. Reuse the
+   shifted LDLᵀ factor for one correction. Check all current cones and
+   screen the full projection, including the unloaded points. The
+   [predictor alone](validation/loaded-contacts-l4/predictor-extended.csv)
+   cut mean H1 landing iterations from 130.36 to 61.26, but raised the
+   peak from 1,154 to 1,228.
+2. **Reuse part of the penalty reduction.** For matching reduced systems
+   with friction, start at `min(configured, max(1e-4, previous))`. This
+   avoids repeating several factor changes on persistent contacts. It
+   also avoids carrying the smallest late penalties into the next impact.
+   In the last 20 H1 landing steps the mean number of full ADMM factors
+   fell from 11.47 to 4.31, with 46% of warm guesses passing the screen.
+   The predictor adds at most one restricted factorization per step.
+   ANYmal C landing's peak rose from 92 to 122 iterations.
+
+The [warm-start algorithm](gpu-admm.md) applies only when requested.
+The shift changes the initializer. Acceptance still checks the original
+physical problem, including all contacts. The benchmarks retain the 1e-8
+tolerances and 2,000-iteration cap.
+
+### Remaining work per batch
+
+Times below are milliseconds per batch over 50 steps. Stage measurements
+come from a separate replay. Wall time includes host work, detection,
+integration and synchronization.
+
+| Workload | Assembly | Eliminate | ADMM | Recover | Wall | Mean iterations | Peak iterations |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 1.49 → 1.49 | 2.41 → 2.42 | 1.39 → 0.64 | 0.66 → 0.66 | 6.71 → 6.04 | 7.66 → 1.20 | 11 → 11 |
+| G1 landing | 1.40 → 1.40 | 2.31 → 2.30 | 1.37 → 0.78 | 0.58 → 0.59 | 6.33 → 5.79 | 8.26 → 2.87 | 84 → 84 |
+| ANYmal C support | 0.79 → 0.78 | 1.23 → 1.21 | 1.45 → 0.44 | 0.50 → 0.51 | 4.26 → 3.34 | 12.74 → 1.26 | 14 → 14 |
+| ANYmal C landing | 0.71 → 0.71 | 1.13 → 1.13 | 1.35 → 0.52 | 0.44 → 0.44 | 3.88 → 3.17 | 12.41 → 2.61 | 66 → 66 |
+| H1 support | 1.29 → 1.30 | 1.92 → 1.93 | 2.46 → 1.23 | 0.60 → 0.60 | 6.99 → 5.79 | 16.40 → 4.56 | 130 → 130 |
+| H1 landing | 1.19 → 1.19 | 1.84 → 1.84 | 3.15 → 1.41 | 0.53 → 0.53 | 7.26 → 5.66 | 24.11 → 6.72 | 159 → 159 |
+
+A [separate event trace](validation/loaded-contacts-l4/elimination.csv)
+on the baseline splits joint elimination into factorization and the
+response solves plus Schur product. For support these took 0.80 and
+1.63 ms on G1, 0.42 and 0.79 ms on ANYmal C, and 0.67 and 1.25 ms on
+H1. The response solves and Schur product take about two thirds of this
+stage. A [two-lane substitution](validation/loaded-contacts-l4/kernel-trials.csv)
+saved 0.10 ms on G1 support. Packing the triangular contact factor cost
+slightly more ADMM time. Neither kernel change shipped. Compare each
+experiment to the `before` executable in the same run.
+
+Joint elimination now dominates all six 50-step cases. On G1 support
+it accounts for 2.42 ms of 6.04 ms, followed by assembly at 1.49 ms.
+Measure the forward and backward sweeps separately from the Schur product,
+then count which rows each unit load actually reaches. Over 200 steps,
+H1 landing still spends 4.43 ms of 8.78 ms in ADMM. The slow steps cluster
+around changes in which foot points carry the load.
+
+### Validation and scope
+
+Every timed workload passed the benchmark's physical checks in its
+diagnostic replay. Across both durations the largest change in final
+mean root x or z was below 5.3e-10 m. The final minimum sole gap changed
+by less than 1e-9 m, the maximum sampled joint gap by less than 4.6e-12 m
+and the mean total normal impulse by less than 1.47e-8 N·s. The largest
+sampled final joint gap was 37.27 µm. The joint gap check covers
+the first eight worlds. Aggregate agreement permits differences in how
+redundant points share the load.
+
+The [stabilization probes](validation/loaded-contacts-l4/stabilization.csv)
+tracked the final joint gap separately from impulse convergence. The
+200-step H1 landing finished within 577 iterations across joint stabilization
+values of 0.01, 0.2, 0.5 and 1.0. As before, the default 0.01 allowed
+more than 0.1 mm of drift in all six cases by 200 ms. At 0.2, 0.5 and
+1.0 every probe passed the 0.1 mm check. These eight-world runs logged
+the gap without aborting. Both timed benchmarks still enforce the gap
+threshold.
+
+All [41 CUDA cases](validation/loaded-contacts-l4/cuda.txt),
+[three model cases](validation/loaded-contacts-l4/models.txt) and
+[nine packing cases](validation/loaded-contacts-l4/packing.txt) passed.
+The new test alternates which five of ten contacts carry load while
+retaining 30 rows. It compares every state to the full CPU solve and
+checks one-iteration convergence on load changes with a stable pattern.
+The eight joint elimination cases passed
+[memcheck](validation/loaded-contacts-l4/memcheck.txt),
+[initcheck](validation/loaded-contacts-l4/initcheck.txt),
+[synccheck](validation/loaded-contacts-l4/synccheck.txt) and
+[racecheck](validation/loaded-contacts-l4/racecheck.txt).
+All 23 local CTest cases passed.
+
+The Modal client session expired before it saved the return value.
+The four timing CSVs and test output came from the streamed run log.
+The racecheck summary came from the same app's server log. The GPU
+record is the app configuration. Each timing CSV contains all 18
+expected rows. Throughput was checked against elapsed time and the
+world-step count for each trial.
+
+### Rejected predictors and penalty settings
+
+The [probe table](validation/loaded-contacts-l4/probes.csv) records
+selected 200-step, eight-world instrumented replays at 0.2 stabilization.
+They cover all eight distinct initial landing heights. The
+[window summaries](validation/loaded-contacts-l4/h1-windows.csv) exclude
+world-steps without contacts. Unloaded means normal impulse below
+1e-10 N·s. The rim count includes loaded points within 1e-9 N·s of the
+friction bound. Peak slip uses points with a scaled normal above 1e-9.
+
+- For `late-check` the parameter is the first iteration eligible for the
+  late penalty rule. The solver still checks every 25 iterations.
+  `late-check 200` is the baseline. In `carry` and `carry-after-25`
+  the parameter is a lower bound on the inherited penalty. The latter
+  requires at least 25 iterations on the preceding step. Carrying the
+  penalty alone left H1 landing above 124 iterations on average.
+- For `correct-old`, `refine`, `refine-twice`, `refine-thrice` and
+  `all-slots` the parameter is the diagonal shift. The first corrects
+  the old impulses. The middle three solve from zero on previously
+  loaded points and apply one, two or three corrections. The last
+  solves on every slot without refinement. Extra corrections gave
+  inconsistent gains. The [50-step](validation/loaded-contacts-l4/predictor-final.csv)
+  and [200-step](validation/loaded-contacts-l4/predictor-extended.csv)
+  predictor-only runs used [another L4](validation/loaded-contacts-l4/predictor-gpu.txt).
+- `force-fallback` and `force-split` forced a penalty of 1e-4 after
+  a rejected correction of the old impulses. The latter used 4e-5
+  with unloaded points. Both [hit the iteration cap](validation/loaded-contacts-l4/rejected.csv)
+  on H1 landing with a shift of 1e-6. `carry-fallback` instead reused the
+  previous penalty with a floor of 1e-4 after rejection.
+- The remaining variants use one refinement at 1e-6. The parameter
+  bounds penalty reuse from below on a feasible prediction
+  (`carry-on-prediction`), otherwise (`carry-without-prediction`), or
+  both (`carry-with-refinement`). `fixed-on-prediction` instead caps
+  the starting penalty on a feasible prediction. The selected
+  `carry-with-refinement` at 1e-4 had the lowest mean and peak H1
+  landing iterations among these settings.
+
 ## Shared hinge responses and contact convergence on 2026-12-18
 
 **G1 gained 17%, ANYmal C gained 30–31% and H1 gained 44–54% at 4,096

@@ -81,7 +81,8 @@ __device__ bool cholesky(const double *h, double *l, int n, int stride,
 // on the diagonal so repeated right hand sides need no divisions.
 template <int capacity>
 __device__ __forceinline__ bool warp_ldlt(const double *h, double *l, int n,
-                                          int stride, int pitch, double shift) {
+                                          int stride, int pitch, double shift,
+                                          unsigned active) {
   const int lane = threadIdx.x;
   double row[capacity];
 #pragma unroll
@@ -96,7 +97,9 @@ __device__ __forceinline__ bool warp_ldlt(const double *h, double *l, int n,
   for (int k = 0; k < capacity; ++k) {
     const double column = row[k];
     const double pivot = __shfl_sync(full_warp, column, k);
-    const double inverse = 1. / pivot;
+    // Zero inverse skips the update and forces this variable to zero
+    // in both substitutions, solving the active principal submatrix.
+    const double inverse = (active & (1u << k)) ? 1. / pivot : 0.;
     const double factor = column * inverse;
     valid = valid && pivot > 0 && finite(inverse) && finite(factor);
     l[lane * pitch + k] = lane == k ? inverse : factor;
@@ -111,21 +114,22 @@ __device__ __forceinline__ bool warp_ldlt(const double *h, double *l, int n,
 
 template <int width>
 __device__ bool factor_system(const double *h, double *l, int n, int stride,
-                              int pitch, double shift) {
+                              int pitch, double shift,
+                              unsigned active = full_warp) {
   if constexpr (width == warp_rows) {
     if (n == 0) {
       return true;
     }
     if (n <= 8) {
-      return warp_ldlt<8>(h, l, n, stride, pitch, shift);
+      return warp_ldlt<8>(h, l, n, stride, pitch, shift, active);
     }
     if (n <= 16) {
-      return warp_ldlt<16>(h, l, n, stride, pitch, shift);
+      return warp_ldlt<16>(h, l, n, stride, pitch, shift, active);
     }
     if (n <= 24) {
-      return warp_ldlt<24>(h, l, n, stride, pitch, shift);
+      return warp_ldlt<24>(h, l, n, stride, pitch, shift, active);
     }
-    return warp_ldlt<32>(h, l, n, stride, pitch, shift);
+    return warp_ldlt<32>(h, l, n, stride, pitch, shift, active);
   } else {
     return cholesky(h, l, n, stride, pitch, shift);
   }
@@ -479,11 +483,34 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
   if constexpr (small) {
     if (ws.previous && n > nb && ws.previous[world].rows == report.rows &&
         ws.previous[world].cones == cones) {
+      const auto &last = ws.previous[world];
+      double guess = lane < n ? last.impulses[offset + lane] / scale : 0.;
+      if (offset && cones && last.eliminated_joints) {
+        // Carry useful penalty reductions across steps. Avoid inheriting
+        // the very small shifts used late in a redundant contact solve.
+        rho = fmin(rho, fmax(1e-4, last.penalty));
+        // Predict sticking on previously loaded contacts only. Use the
+        // current Schur complement, including both tangents of each point.
+        const bool loaded =
+            lane < n && last.impulses[offset + 3 * (lane / 3)] > 0.;
+        const unsigned active = __ballot_sync(full_warp, loaded);
+        if (active &&
+            factor_system<width>(h, l, n, ws.stride, pitch, proximal, active)) {
+          // One refinement against the unshifted system reuses the factor:
+          // for y = (H + pI)^-1 rhs the active residual is p y.
+          double y = warp_solve(rhs, l, n, pitch);
+          y += warp_solve(proximal * y, l, n, pitch);
+          const double t1 = __shfl_down_sync(full_warp, y, 1);
+          const double t2 = __shfl_down_sync(full_warp, y, 2);
+          const bool inside = !normal || (y >= 0 && hypot(t1, t2) <= mu * y);
+          if (__all_sync(full_warp, finite(y) && inside)) {
+            guess = y;
+          }
+        }
+      }
       // Compute the scaled dual from the current stationarity equation.
       // Reordering or changing contacts can make an old impulse useless.
       // Test the ADMM fixed point against the new cones before reusing it.
-      const double guess =
-          lane < n ? ws.previous[world].impulses[offset + lane] / scale : 0.;
       double gradient = -rhs;
       for (int j = 0; j < n; ++j) {
         const double zj = __shfl_sync(full_warp, guess, j);

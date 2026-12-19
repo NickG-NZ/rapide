@@ -1,0 +1,9 @@
+App:         rapide-cuda
+App ID:      ap-XkwJjvtzReDfeuPwg0W2zG
+State:       stopped
+Stopped:     2026-12-18 19:59 PST
+Created:     2026-12-18 19:51 PST · nick-3
+
+Functions (1):
+  run        fu-4QVVOzwgSEgKQS0OMB30j5
+    1 × L4 GPU

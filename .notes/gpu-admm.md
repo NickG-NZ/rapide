@@ -108,10 +108,37 @@ the zero start. No previous-frame contact IDs are required. This option is
 off by default. The contact benchmark turns it on and includes its cost in
 the timed solve. Iteration counts refer to ADMM alone.
 
-With `ContactSolverOptions::warm_start` enabled, the warp first tries the
-last committed impulses for a matching number and layout of rows. It divides
-the impulses by the new scales to get `z`, computes `g = H z − rhs` in the
-new system, and applies the Coulomb normal correction where appropriate.
+With `ContactSolverOptions::warm_start` enabled, the warp checks the last
+committed solve for a matching number and layout of rows. For two consecutive
+joint-eliminated frictional systems, the warp predicts sticking at the
+points whose last normal impulse was positive. Include all three rows per
+loaded slot in the set `K`. Use the **current** scaled Schur matrix `H` and
+right-hand side `b` to compute
+
+```text
+A = H[K,K] + p I
+y = solve(A, b[K])
+z[K] = y + solve(A, p y)
+z[outside K] = 0
+```
+
+The proximal shift `p = 1e-6` stabilizes the factor at redundant points.
+The second solve reuses it for one refinement since `b[K] − H[K,K] y = p y`.
+Zero inverse pivots in the omitted columns implement the restricted solve
+without compacting or permuting rows. The predictor discards a nonfinite
+result, a failed factor or a violation of any cone. In those cases, for an
+empty set or on other warm-start paths, try the previous impulses divided
+by the new scales.
+
+Matching reduced frictional systems start with
+`ρ = min(options.penalty, max(1e-4, previous.penalty))`. This saves repeated
+balancing during sustained support. The floor limits how far a very small
+late penalty carries into the next step and never raises a smaller configured
+value. The warp picks this penalty before computing the dual. It keeps
+the penalty even if the projection rejects the seed.
+
+For either guess, compute `g = H z − b` on **every row**, including
+previously unloaded points, and apply the Coulomb normal correction.
 The initial scaled dual is `−g / ρ`. Reject the guess if projecting
 `z − g / ρ` changes any component of `z` by more than 1% of its largest
 absolute component. In that case the standard sticking predictor or zero
@@ -121,9 +148,10 @@ a poor predictor even when the number of rows matches.
 
 For this initial dual, the first shifted system already has solution
 `x = z`. Substituting the dual cancels the RHS and friction bias and
-leaves `(H + (ρ + proximal) I) z` on the right. Delay factorization until
-the second iteration if needed. The first projection, dual update and
-convergence checks still run. CG seeds always use the linear solve.
+leaves `(H + (ρ + proximal) I) z` on the right. Delay the full ADMM
+factorization until the second iteration if needed. The first projection,
+dual update and convergence checks still run. CG seeds always use the
+linear solve.
 
 Projection leaves bilateral multipliers unrestricted and projects contacts onto
 the nonnegative ray or circular friction cone. Coulomb friction uses the same

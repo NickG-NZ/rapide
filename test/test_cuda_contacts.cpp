@@ -792,6 +792,60 @@ TEST_CASE("GPU joint elimination follows changing shared hinge responses") {
   }
 }
 
+TEST_CASE("GPU joint elimination rechecks unloaded points in a warm start") {
+  ModelBuilder builder;
+  std::array<BodyId, 10> links{};
+  for (int i = 0; i < int(links.size()); ++i) {
+    const auto a =
+        builder.add_body("a" + std::to_string(i), 2, Mat3::Identity());
+    links[i] = builder.add_body("b" + std::to_string(i), 1, Mat3::Identity());
+    builder.add_joint(JointType::Revolute, a, links[i]);
+  }
+  const auto model = builder.build();
+  constexpr int worlds = 2;
+  gpu::BatchSimulator batch(model, worlds);
+  Contacts contacts(worlds, links.size());
+  gpu::ContactSolverOptions options;
+  options.warm_start = true;
+  options.penalty = .03;
+  auto states = std::vector<State>(worlds, model.initial_state);
+  batch.set_states(states);
+  for (int step = 0; step < 4; ++step) {
+    // Keep all 30 contact rows. Change the loads on odd steps and swap
+    // which half of the points carries weight halfway through the test.
+    std::vector<State> expected;
+    for (int w = 0; w < worlds; ++w) {
+      std::vector<HardContact> cs;
+      for (int j = 0; j < int(links.size()); ++j) {
+        const bool loaded = (w + j + step / 2) % 2 == 0;
+        const double gap = loaded ? -.002 * (step % 2) : .001;
+        cs.push_back({0, links[j], Vec3::Zero(), Vec3::UnitZ(), gap, .6});
+        contacts.set(w, j, cs.back());
+      }
+      contacts.counts[w] = cs.size();
+      expected.push_back(
+          reference(model, states[w], zero_forces(model), cs, .001, options));
+    }
+    batch.step_with_contacts(.001, contacts.upload(), options);
+    const auto reports = batch.contact_reports();
+    states = batch.states();
+    for (int w = 0; w < worlds; ++w) {
+      const auto &r = reports[w];
+      REQUIRE(r.eliminated_joints);
+      REQUIRE(r.rows == 80);
+      valid(r, options);
+      compare(states[w], expected[w]);
+      if (step % 2) {
+        REQUIRE(r.iterations == 1);
+      }
+      for (int j = 0; j < int(links.size()); ++j) {
+        REQUIRE((r.impulses[50 + 3 * j] > options.impulse_tolerance) ==
+                ((w + j + step / 2) % 2 == 0));
+      }
+    }
+  }
+}
+
 TEST_CASE(
     "GPU ADMM sustains oblique H1 landings with redundant foot contacts") {
   // The toe and heel impulses can keep redistributing after the consensus

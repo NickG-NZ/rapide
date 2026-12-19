@@ -23,6 +23,8 @@ public product documentation.
   including Coulomb friction and Baumgarte stabilization, with 160 total rows.
   The G1 bench uses 115 joint rows and 24 frictional contact rows.
   Eliminating the joint block reduces the ADMM step to 24 rows.
+  With warm starts enabled the warp predicts sticking on previously
+  loaded points and reuses a bounded penalty from the last solve.
 - A separate [native Newton narrow-phase prototype](newton-contact-prototype.md)
   evaluates geometry reuse. The [convex/mesh extension](newton-complex-contacts.md)
   queries exported GPU batch poses and packs contacts directly into the ADMM step.
@@ -53,13 +55,16 @@ public product documentation.
   back substitution and residual check before specializing the short
   columns of the G1 limb chains.
 - The [foot-contact suite](performance.md) covers passive support and landing.
-  G1 support spends 1.49 ms in assembly and 2.44 ms forming the reduced
-  system at 4,096 worlds. Its two feet now share ten hinge responses.
-  Profile factorization separately from both triangular sweeps and the
-  Schur product. Track the tail of H1 contact iteration counts over
-  longer runs alongside median throughput and joint closure.
-  Add controlled alternating support with a reproducible torque trace.
-  Track peak penetration, slip and load transfer over a full gait cycle.
+  At 4,096 worlds, G1 support takes 1.49 ms in assembly and 2.42 ms
+  in joint elimination. The [split profile](validation/loaded-contacts-l4/elimination.csv)
+  puts two thirds of elimination in response solves and the Schur product.
+  Separate both triangular sweeps from the product. Check how many
+  entries are reachable from each of the ten incident hinge rows before
+  specializing the sparse traversal.
+- H1 landing still spends 4.43 ms per batch in ADMM over 200 steps.
+  Investigate the remaining slow steps during load transfer. Test
+  alternating support with a reproducible torque trace, and track slip,
+  penetration, joint closure and per-point load throughout the gait.
 
 ## Limitations moved from the public docs (2026-12-08)
 

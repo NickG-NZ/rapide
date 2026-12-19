@@ -34,8 +34,9 @@ struct ContactSolverOptions {
   // Seed ADMM from up to eight CG iterations on a sticking hypothesis when
   // at most 32 rows remain. Reported iterations count ADMM only.
   bool sticking_predictor = false;
-  // Try previous impulses in slot order when at most 32 rows remain.
-  // A current-problem projection screens stale guesses before ADMM.
+  // Reuse contact slots when at most 32 rows remain. Reduced frictional
+  // systems first predict sticking on points that previously carried load.
+  // A current-problem projection screens guesses before ADMM.
   bool warm_start = false;
   // For >32 joint rows, eliminate full-rank joints before contact ADMM
   // when the remaining problem fits a warp and the factor fits shared memory.
