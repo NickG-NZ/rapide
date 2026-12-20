@@ -6,7 +6,7 @@
 
 ## Abstract
 
-Maximal coordinates simplify the representation of closed kinematic chains but require a coupled constraint solve at every timestep. We investigate whether block sparsity exposes sufficient GPU parallelism to make this formulation competitive with specialized articulated solvers.
+Maximal coordinates simplify closed-chain modeling but require a coupled constraint solve at every timestep. We exploit the block sparsity of the constraint matrix to parallelize elimination on GPUs, making maximal-coordinate simulation competitive with specialized articulated solvers.
 
 We present Rapide, a GPU simulator that represents each rigid body by its pose and twist. Rapide derives a parallel elimination schedule from the joint graph and reuses each world's joint factorization across contacts. We evaluate mixed-precision joint elimination with double-precision residuals in systems with and without frictional contact.
 
