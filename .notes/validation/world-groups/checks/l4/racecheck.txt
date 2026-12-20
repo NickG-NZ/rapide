@@ -1,0 +1,7 @@
+========= COMPUTE-SANITIZER
+Filters: "CUDA mixed sparse retries*","GPU grouped joint*"
+Randomness seeded to: 1739538575
+===============================================================================
+All tests passed (192737 assertions in 2 test cases)
+
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)

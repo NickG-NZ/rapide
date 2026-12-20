@@ -1,0 +1,132 @@
+--- a/rapide/gpu/batch.cpp
++++ b/rapide/gpu/batch.cpp
+@@ -5,0 +6 @@
++#include <cstdlib>
+@@ -99,0 +101,2 @@
++  std::vector<cudaEvent_t> group_events;
++  std::size_t group_size = 0;
+@@ -225,0 +229,7 @@
++      if (sparse && std::getenv("VARIANT")) {
++        group_size = std::atoi(std::getenv("VARIANT"));
++        if (group_size && options.profile) {
++          group_events.resize(5*((worlds+group_size-1)/group_size));
++          for(auto &e: group_events) check(cudaEventCreate(&e),"Group timing");
++        }
++      }
+@@ -417,0 +428 @@
++    for(auto e: group_events) if(e) cudaEventDestroy(e);
+@@ -696,0 +708,28 @@
++  if (p.group_size) {
++    for (std::size_t start=0,index=0; start<p.worlds; start+=p.group_size,++index) {
++      auto ws=p.ws;
++      ws.reports+=start;
++      if (start && ws.rejected)
++        check(cudaMemsetAsync(&p.failure->mixed,0,sizeof(int),p.stream),"Clear retry queue");
++      check(detail::launch_group(p.properties,p.joints,p.rows,p.current+start,p.forces+start,
++             p.candidate+start,p.count,p.worlds,std::min(p.group_size,p.worlds-start),
++             detail::pack_vector(gravity),dt,p.options,ws,p.failure,p.stream,
++             p.options.profile ? p.group_events.data()+5*index : nullptr),"Run world group");
++    }
++    detail::StepStatus failed{};
++    check(cudaMemcpyAsync(&failed,p.failure,sizeof(failed),cudaMemcpyDeviceToHost,p.stream),"Read group status");
++    check(cudaStreamSynchronize(p.stream),"Finish group step");
++    if(failed.integration || failed.solve) throw std::runtime_error("CUDA integration or joint solve failed; batch step was not committed");
++    StepTimings t;
++    float *vals[]={&t.rows_ms,&t.matrix_ms,&t.decomposition_ms,&t.integration_ms};
++    for(std::size_t i=0;i<p.group_events.size();i+=5) for(int j=0;j<4;++j) {
++      float ms;
++      check(cudaEventElapsedTime(&ms,p.group_events[i+j],p.group_events[i+j+1]),"Read group timing");
++      *vals[j]+=ms;
++    }
++    p.timings=t;
++    std::swap(p.current,p.candidate);
++    std::swap(p.committed_reports,p.ws.reports);
++    p.time+=dt;
++    return;
++  }
+--- a/rapide/gpu/kernels.cu
++++ b/rapide/gpu/kernels.cu
+@@ -88 +88,14 @@
+-template <bool revolute, bool compact = false, bool sparse_hinges = false>
++__global__ void predict_group(const BodyProperties *bodies, const double *state,
++                               const double *forces, double *next,
++                               std::size_t count, std::size_t pitch, std::size_t worlds,
++                               Vector gravity, double dt) {
++  const auto body = blockIdx.y;
++  const unsigned world = blockIdx.x * blockDim.x + threadIdx.x;
++  if (world < worlds) {
++    const auto i = body * pitch + world;
++    store_state(next, count, i, predict(bodies[body], load_state(state, count, i),
++                                      load_force(forces, count, i), gravity, dt));
++  }
++}
++
++template <bool revolute, bool compact = false, bool sparse_hinges = false, bool tile = false>
+@@ -95 +108 @@
+-       i < worlds * ws.joint_count; i += stride) {
++       i < (tile ? ws.jacobian.worlds : worlds * ws.joint_count); i += stride) {
+@@ -99,2 +112,2 @@
+-    const auto world = by_world ? i / ws.joint_count : i % worlds;
+-    const auto joint = by_world ? i % ws.joint_count : i / worlds;
++    const auto world = tile ? i : by_world ? i / ws.joint_count : i % worlds;
++    const auto joint = tile ? blockIdx.y : by_world ? i % ws.joint_count : i / worlds;
+@@ -619 +632 @@
+-template <bool compact, bool sparse = false>
++template <bool compact, bool sparse = false, bool tile = false>
+@@ -632,3 +645,4 @@
+-  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+-       i < count; i += stride) {
+-    const auto body = i / worlds, world = i % worlds;
++  for (std::size_t id = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
++       id < (tile ? ws.jacobian.worlds : count); id += stride) {
++    const auto body = tile ? blockIdx.y : id / worlds, world = tile ? id : id % worlds;
++    const auto i = tile ? body * worlds + world : id;
+@@ -853,0 +868,38 @@
++cudaError_t launch_group(const BodyProperties *bodies, const JointRow *joints, int rows,
++                         const double *state, const double *forces, double *next,
++                         std::size_t count, std::size_t pitch, std::size_t worlds,
++                         Vector gravity, double dt, JointSolverOptions options,
++                         JointWorkspace ws, StepStatus *failure, cudaStream_t stream,
++                         cudaEvent_t *events) {
++  const dim3 body_grid(blocks_for(worlds),count / pitch);
++  const dim3 joint_grid(blocks_for(worlds),ws.joint_count);
++  const double bias = options.baumgarte_factor / dt;
++  ws.jacobian.worlds = worlds;
++  if (events) cudaEventRecord(events[0],stream);
++  predict_group<<<body_grid,128,0,stream>>>(bodies,state,forces,next,count,pitch,worlds,gravity,dt);
++  if (ws.revolute_only) {
++    assemble_joint_rows<true,true,true,true><<<joint_grid,128,0,stream>>>(
++        bodies,joints,rows,next,count,pitch,bias,ws);
++  } else {
++    assemble_joint_rows<false,true,false,true><<<joint_grid,128,0,stream>>>(
++        bodies,joints,rows,next,count,pitch,bias,ws);
++  }
++  if (events) cudaEventRecord(events[1],stream);
++  if (ws.revolute_only) {
++    assemble_packed<true,false,2><<<(worlds+1)/2,512,0,stream>>>(bodies,joints,rows,ws);
++  } else {
++    assemble_packed<true,true,2><<<(worlds+1)/2,512,0,stream>>>(bodies,joints,rows,ws);
++  }
++  if (events) cudaEventRecord(events[2],stream);
++  launch_sparse(rows,worlds,options,ws,failure,stream);
++  if (events) cudaEventRecord(events[3],stream);
++  if (ws.revolute_only) {
++    apply_joint_impulses<true,true,true><<<body_grid,128,0,stream>>>(
++        bodies,joints,rows,next,count,pitch,dt,ws,failure);
++  } else {
++    apply_joint_impulses<false,true,true><<<body_grid,128,0,stream>>>(
++        bodies,joints,rows,next,count,pitch,dt,ws,failure);
++  }
++  if (events) cudaEventRecord(events[4],stream);
++  return cudaGetLastError();
++}
+--- a/rapide/gpu/kernels.hpp
++++ b/rapide/gpu/kernels.hpp
+@@ -85,0 +86,7 @@
++cudaError_t launch_group(const BodyProperties *bodies, const JointRow *joints, int rows,
++                         const double *state, const double *forces, double *next,
++                         std::size_t count, std::size_t pitch, std::size_t worlds,
++                         Vector gravity, double dt, JointSolverOptions options,
++                         JointWorkspace ws, StepStatus *failure, cudaStream_t stream,
++                         cudaEvent_t *events);
++

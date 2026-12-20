@@ -1,0 +1,61 @@
+--- a/rapide/gpu/batch.cpp
++++ b/rapide/gpu/batch.cpp
+@@ -102,0 +103,3 @@
++  int workers = 1;
++  cudaStream_t queues[8]{};
++  cudaEvent_t finished[8]{};
+@@ -230,0 +234,9 @@
++        workers = std::max(1, int(group_size / 1000000));
++        group_size %= 1000000;
++        if (workers > 8 || (workers>1 && (workers-1)*group_size >= worlds))
++          throw std::invalid_argument("Invalid worker count");
++        queues[0]=stream;
++        for (int w=1;w<workers;++w) {
++          check(cudaStreamCreateWithFlags(queues+w,cudaStreamNonBlocking),"Create group stream");
++          check(cudaEventCreateWithFlags(finished+w,cudaEventDisableTiming),"Create group event");
++        }
+@@ -245 +257 @@
+-      allocate(failure, 1);
++      allocate(failure, workers);
+@@ -427,0 +440,7 @@
++    for(int w=1;w<workers;++w) {
++      if(queues[w]) {
++        cudaStreamSynchronize(queues[w]);
++        cudaStreamDestroy(queues[w]);
++      }
++      if(finished[w])cudaEventDestroy(finished[w]);
++    }
+@@ -712,2 +731,15 @@
+-      if (start && ws.rejected)
+-        check(cudaMemsetAsync(&p.failure->mixed,0,sizeof(int),p.stream),"Clear retry queue");
++      const int w=index%p.workers;
++      const auto stream=p.queues[w];
++      const std::size_t off=w*p.group_size;
++      ws.jacobian.data+=off*p.rows*(ws.revolute_only?6:9);
++      ws.matrix+=off*ws.pair_count;
++      ws.scale+=off*p.rows;
++      ws.impulses+=off*p.rows;
++      ws.rhs+=off*p.rows;
++      if(ws.rejected)ws.rejected+=off;
++      if(ws.sparse.scratch)ws.sparse.scratch+=off*(ws.pair_count+p.rows);
++      if(index < p.workers) {
++        if(w) check(cudaMemsetAsync(p.failure+w,0,sizeof(*p.failure),stream),"Clear group status");
++      }else if(ws.rejected){
++        check(cudaMemsetAsync(&p.failure[w].mixed,0,sizeof(int),stream),"Clear retry queue");
++      }
+@@ -716 +748 @@
+-             detail::pack_vector(gravity),dt,p.options,ws,p.failure,p.stream,
++             detail::pack_vector(gravity),dt,p.options,ws,p.failure+w,stream,
+@@ -719,2 +751,6 @@
+-    detail::StepStatus failed{};
+-    check(cudaMemcpyAsync(&failed,p.failure,sizeof(failed),cudaMemcpyDeviceToHost,p.stream),"Read group status");
++    for(int w=1;w<p.workers;++w){
++      check(cudaEventRecord(p.finished[w],p.queues[w]),"Group ready");
++      check(cudaStreamWaitEvent(p.stream,p.finished[w]),"Wait group");
++    }
++    detail::StepStatus failed[8]{};
++    check(cudaMemcpyAsync(failed,p.failure,sizeof(*failed)*p.workers,cudaMemcpyDeviceToHost,p.stream),"Read group status");
+@@ -722 +758,2 @@
+-    if(failed.integration || failed.solve) throw std::runtime_error("CUDA integration or joint solve failed; batch step was not committed");
++    for(int w=0;w<p.workers;++w)
++      if(failed[w].integration || failed[w].solve) throw std::runtime_error("CUDA integration or joint solve failed; batch step was not committed");

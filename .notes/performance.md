@@ -1,5 +1,101 @@
 # Maximal-coordinate GPU performance
 
+## Concurrent world groups on 2026-12-19
+
+**At 32,768 worlds, Rapide reached 95.9% of Steel throughput on L4
+and 61.4% on RTX PRO 6000 Blackwell.** The new mixed solver improved
+by 19.2% and 9.6% respectively against the previous executable on the
+same GPU. On independent allocations the gains were 17.1% and 9.9%.
+
+[Protocol and raw data](validation/world-groups/protocol.md) ·
+[Summary](validation/world-groups/summary.csv) ·
+[Fixed mixed settings](validation/world-groups/speedup.csv) ·
+[Selected pairs](validation/world-groups/best.csv) ·
+[Tight limits](validation/world-groups/tight.csv) ·
+[All 540 pairs](validation/world-groups/pairs.csv)
+
+### Full-step throughput
+
+The first percentage compares mixed Rapide `ce50ef8` to `30890da` at
+fixed settings. The remaining columns compare Rapide with Steel 0.4.0,
+first with both engines at their defaults and then with their fastest
+passing presets. Each number is a geometric mean of seven model ratios.
+Each batch runs a single mechanism without contacts for 50 steps of 1 ms.
+Throughput uses the median of three trials. Both engines ran on the
+same GPU for each comparison.
+
+| GPU | Worlds | Mixed gain | Defaults / Steel | Best / Steel | Tight / Steel |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RTX PRO 6000 | 4,096 | 8.0% | 63.6% | 86.8% | 86.8% |
+| RTX PRO 6000 | 16,384 | 11.1% | 44.4% | 62.1% | 62.1% |
+| RTX PRO 6000 | 32,768 | 9.6% | 44.0% | 61.4% | 61.4% |
+| L4 | 4,096 | 6.8% | 47.0% | 58.0% | 58.0% |
+| L4 | 16,384 | 13.8% | 53.8% | 72.5% | 72.5% |
+| L4 | 32,768 | 19.2% | 68.8% | 95.9% | 95.9% |
+
+[Separate runs](validation/world-groups/repeat.csv) bracketed the new build
+with two controls. At 8,192 worlds Rapide gained 9.9% on RTX and 12.4% on L4.
+Those runs did not include Steel. The default Rapide solver remains FP64.
+
+From 4,096 to 32,768 worlds the two GPUs show different scaling.
+On L4 the geometric mean of absolute Rapide rates rose by 0.2% while
+Steel fell by 39.4%. On RTX, Rapide rose by 26.6% and Steel by 78.9%.
+These comparisons use the best passing presets at each size. Increasing
+world count alone does little for Rapide throughput on L4.
+
+### Millions of world-steps/s at 32,768 worlds
+
+| Model | RTX Rapide / Steel | Ratio | L4 Rapide / Steel | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Franka FR3 | 43.91 / 82.95 | 52.9% | 10.29 / 13.42 | 76.7% |
+| ANYmal C | 26.10 / 43.17 | 60.5% | 5.94 / 6.12 | 97.0% |
+| G1 dual arm | 26.90 / 44.10 | 61.0% | 6.07 / 6.02 | 100.9% |
+| H1 | 16.92 / 26.70 | 63.4% | 3.80 / 3.73 | 102.0% |
+| G1 | 13.30 / 21.82 | 60.9% | 3.02 / 2.98 | 101.3% |
+| Bimanual payload | 20.04 / 22.50 | 89.1% | 4.37 / 3.46 | 126.5% |
+| Inline-four | 19.17 / 38.96 | 49.2% | 4.39 / 5.79 | 75.8% |
+
+On L4, G1, H1 and the dual arms were within 2% of Steel. Treat these as
+near ties. G1 measured 3.02 million on the primary allocation and 2.93
+million in the independent repeat. The payload's 26.5% lead was larger.
+Franka and the inline-four still trailed by about a quarter. The strongest
+RTX result was the payload at 4,096 worlds, 16.64 versus 13.13 million
+world-steps/s.
+
+### What changed
+
+Running small groups one after another helped L4 and hurt Blackwell.
+At 32,768 worlds the [serial 4,096-world groups](validation/world-groups/pilots.csv)
+gained 7.4% on L4 and lost 17.4% on RTX. Running independent groups
+concurrently let the GPU work on different stages of several groups at
+once. For RTX the chosen group size is 2,048 worlds and the stream
+count rises to eight. L4 uses two streams with 1,024 or 2,048 worlds
+per group. The planner uses GPU architecture, batch size and sparse
+matrix size. The 4,096-world RTX Franka run stays on the original path
+because splitting it lost 9.9% in the pilot.
+
+The solver keeps maximal body states, the FP64 physical matrix,
+one mixed correction, the 1e-8 tolerance and per-world FP64 retries.
+Each stream reuses its own scratch buffers. Full-batch storage is still
+reserved for contact solves. States and reports commit together only
+after every group succeeds. Summed CUDA-event stage times now include
+overlap across streams and cannot be interpreted as a wall-time breakdown.
+
+All primary mixed replays completed **37,273,600 world-steps without a retry**.
+Maximum state error against CPU was 1.52e-12 and physical residual was
+at most 1.06e-12. Sampled poses were identical to the previous build at
+CSV precision. All 42 selected pairs also passed tight limits of 0.05 mm
+on anchor gaps and position differences and 0.5 mrad on angular
+differences across eight distinct starts. The engines use their own
+solver settings.
+
+### Next measurement
+
+Profile the overlapping kernels on RTX using a GPU timeline. Measure
+idle gaps between groups and memory traffic for Franka, G1 and the
+inline-four. A timeline can distinguish work hidden by another stream
+from work that extends the step. The current event totals cannot.
+
 ## Matrix-free residuals and 32,768 worlds on 2026-12-19
 
 **At 32,768 worlds Rapide reached 56.2% of Steel throughput on RTX PRO

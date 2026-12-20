@@ -1,0 +1,4 @@
+Filters: "CUDA sparse*","CUDA mixed sparse*","CUDA branch elimination*","CUDA cranktrain*"
+Randomness seeded to: 3900919329
+===============================================================================
+All tests passed (556696 assertions in 8 test cases)
