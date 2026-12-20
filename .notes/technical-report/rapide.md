@@ -6,7 +6,7 @@
 
 An impulse at either wrist of a humanoid can move its torso. How much of the work on the two arms can a GPU perform in parallel? We hypothesize that the sparse block structure of maximal-coordinate dynamics exposes enough parallelism to make large batches of rigid mechanisms competitive with specialized articulated solvers.
 
-Rapide stores a pose and velocity for each body. It uses the joint graph to schedule independent eliminations, reuses the schedule across thousands of worlds, and reuses each world's joint factorization across contacts. On suitable GPUs, it estimates joint impulses in single precision and checks the original equations in double precision. In a matched experiment, parallel elimination raised full-step throughput by 48% for G1 and 6% for a serial arm. Longer rollouts exposed hinge drift even when the velocity solve passed.
+Rapide stores each body's pose and velocity, schedules independent eliminations from the joint graph and reuses each world's joint factorization across contacts. Even when it estimates impulses in single precision, it checks the original equations in double precision. Parallel elimination raised full-step throughput by 48% for G1 and 6% for a serial arm. On NVIDIA H100, Rapide outperformed Steel 0.4.0 on all 13 workloads at 4,096 worlds and on 9 of 13 at 32,768 worlds. Longer rollouts exposed hinge drift even when the velocity solve passed.
 
 ![G1 body graph and the corresponding joint block matrix](figures/structure.png)
 
@@ -129,11 +129,11 @@ Both trajectories diverged substantially later. The FR3 angular closure error re
 
 # 5 | Benchmark results
 
-**Rapide led Steel 0.4.0 in every tested case in both H100 suites at 4,096 worlds.** Its geometric mean throughput advantage was 27% across seven joint-only mechanisms and 36% across six foot-contact tasks. At 16,384 worlds the H100 joint-only mean was near parity, with Steel ahead in six cases.
+**On H100, Rapide beat Steel 0.4.0 in all 13 cases at 4,096 worlds and 9 of 13 at 32,768 worlds.** At 32,768 worlds, Rapide’s geometric mean throughput lead was 15% for joints and 11% for foot contacts, compared with 27% and 36% at 4,096 worlds.
 
 ## Joint-only stepping
 
-We time five trees (FR3, ANYmal C, G1 arms, H1 and G1) and two closed loops (a bimanual payload and an inline-four cranktrain). Each pair meets the tight 50-step limits [2, 7].
+At 32,768 worlds on H100, Rapide led on ANYmal C, G1 arms, H1, G1 and the bimanual payload. Steel led on FR3 and the inline-four. At 16,384 worlds the mean was near parity, with Steel ahead in six cases. All pairs met the tight 50-step limits [2, 7].
 
 | GPU | Worlds | Rapide | Steel | Ratio | Rapide faster |
 | --- | ---: | ---: | ---: | ---: | ---: |
