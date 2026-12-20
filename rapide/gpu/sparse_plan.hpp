@@ -18,6 +18,16 @@ struct alignas(8) SparseColumn {
   SparseIndex first, end, row; // Diagonal first. Zero end denotes an idle lane.
   SparseIndex prefix = 0; // External rows before the rest of a five-row panel.
 };
+// Each lane visits every eighth off-diagonal entry. Include the first
+// two destinations with the pivot to avoid dependent index loads on
+// short columns. Longer columns continue through the original pair list.
+inline constexpr int lanes_per_column = 32 / max_branches;
+struct alignas(8) SubstitutionLane {
+  SparseIndex first;
+  std::uint8_t row, length; // Includes diagonal. Zero length denotes an idle lane.
+  std::uint8_t targets[2];
+};
+static_assert(sizeof(SubstitutionLane) == 8);
 struct alignas(8) SparseWave {
   int begin, end;
 };
@@ -76,6 +86,7 @@ struct SparsePlan {
   std::vector<int> pairs;
   std::vector<SparseWave> waves;
   std::vector<SparseColumn> columns; // max_branches per wave
+  std::vector<SubstitutionLane> substitutions; // 32 lanes per wave
   std::vector<SparseColumn> forward_paths;
   SparseIndex serial_rows = 0; // Final pivots handled outside the forward paths.
   std::vector<SparseUpdate> updates;
@@ -281,6 +292,24 @@ inline SparsePlan plan_sparse(int n, const std::vector<int> &physical) {
       for (int j = first + 1; j < end; ++j) {
         graph[(plan.pairs[i] % n) * n + plan.pairs[j] % n] = 1;
       }
+    }
+  }
+
+  // Store the substitution schedule in lane order for a coalesced read
+  // per wave. Relative lengths let lanes check bounds without the offset.
+  plan.substitutions.reserve(plan.columns.size() * lanes_per_column);
+  for (const auto &col : plan.columns) {
+    for (int lane = 0; lane < lanes_per_column; ++lane) {
+      SubstitutionLane item{col.first, std::uint8_t(col.row),
+                            std::uint8_t(col.end - col.first), {}};
+      int i = col.first + 1 + lane;
+      for (auto &target : item.targets) {
+        if (i < col.end) {
+          target = std::uint8_t(plan.pairs[i] % n);
+        }
+        i += lanes_per_column;
+      }
+      plan.substitutions.push_back(item);
     }
   }
 

@@ -812,9 +812,12 @@ TEST_CASE("CUDA mixed direct retries dropped independent pivots in double") {
 }
 
 TEST_CASE("CUDA sparse joints match CPU across the warp boundary") {
-  const int count = GENERATE(7, 23);
+  const int count = GENERATE(7, 9, 23);
   const bool sliders = GENERATE(false, true);
   ModelBuilder builder;
+  // A moving hub gives 45 dense columns, including nonzero terms past
+  // the two prefetched targets per lane and a partial final wave batch.
+  const auto hub = count == 9 ? builder.add_body("hub", 2., Mat3::Identity()) : 0;
   for (int i = 0; i < count; ++i) {
     const auto id = builder.add_body("link" + std::to_string(i), 1 + .02 * i,
                                      Mat3::Identity(), {}, {.01, .02, .03});
@@ -824,7 +827,7 @@ TEST_CASE("CUDA sparse joints match CPU across the warp boundary") {
     // the current orientation and can couple even at different axis indices.
     const auto kind = sliders && i % 3 ? JointType::Prismatic
                                        : JointType::Revolute;
-    builder.add_joint(kind, id - 1, id, frame, frame);
+    builder.add_joint(kind, hub ? hub : id - 1, id, frame, frame);
   }
   const auto model = builder.build();
   gpu::JointSolverOptions config;
@@ -860,13 +863,7 @@ TEST_CASE("CUDA sparse joints match CPU across the warp boundary") {
     for (int r = 5 * count; r < gpu::max_joint_rows; ++r) {
       REQUIRE(reports[w].impulses[r] == 0);
     }
-    for (int i = 1; i <= count; ++i) {
-      const auto &a = states[w].bodies[i], &b = cpu.state().bodies[i];
-      REQUIRE((a.pose.position - b.pose.position).norm() < 1e-8);
-      REQUIRE(a.pose.orientation.angularDistance(b.pose.orientation) < 1e-8);
-      REQUIRE((a.velocity - b.velocity).norm() < 1e-8);
-      REQUIRE((a.omega - b.omega).norm() < 1e-8);
-    }
+    check_joint_state(states[w], cpu.state());
   }
 }
 

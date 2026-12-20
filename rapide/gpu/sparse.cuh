@@ -1,38 +1,74 @@
 // Included inside rapide::gpu::detail in kernels.cu.
 
-// Each eight-lane group handles one independent column. Forward correction
-// scatters into disjoint targets, and back substitution reduces each column.
+// In a forward sweep the pivot is known and we scatter its contribution.
+// A reverse sweep gathers from the same entries to solve for the pivot.
+template <bool forward, class Scalar>
+__device__ __forceinline__ void substitute_entry(Scalar coefficient, Scalar &rhs,
+                                                 Scalar &value) {
+  if constexpr (forward) {
+    rhs -= coefficient * value;
+  } else {
+    value += coefficient * rhs;
+  }
+}
+
 template <bool forward, class Scalar>
 __device__ __forceinline__ void sparse_substitute(const SparseWorkspace &plan,
                                                   const int *pairs,
                                                   const Scalar *factor,
                                                   Scalar *rhs) {
-  constexpr int width = 32 / max_branches;
-  const int lane = threadIdx.x, group = lane / width, local = lane % width;
-  const unsigned mask = ((1u << width) - 1) << (group * width);
-  for (int step = 0; step < plan.wave_count; ++step) {
-    const int k = forward ? step : plan.wave_count - 1 - step;
-    const auto col = plan.columns[k * max_branches + group];
-    if (col.end) {
-      if constexpr (forward) {
-        const Scalar value = rhs[col.row] * factor[col.first];
-        for (int i = col.first + 1 + local; i < col.end; i += width) {
-          rhs[pairs[i] % max_joint_rows] -= factor[i] * value;
-        }
-      } else {
-        Scalar sum = 0;
-        for (int i = col.first + 1 + local; i < col.end; i += width) {
-          sum += factor[i] * rhs[pairs[i] % max_joint_rows];
-        }
-        for (int shift = width / 2; shift; shift /= 2) {
-          sum += __shfl_down_sync(mask, sum, shift, width);
-        }
-        if (local == 0) {
-          rhs[col.row] = (rhs[col.row] - sum) * factor[col.first];
+  constexpr int width = lanes_per_column;
+  // Shorter groups keep fewer records live on SM89. On both targets
+  // one less wave in FP64 avoids a slowdown on small sparse systems.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+  constexpr int batch = std::is_same_v<Scalar, float> ? 4 : 3;
+#else
+  constexpr int batch = std::is_same_v<Scalar, float> ? 8 : 7;
+#endif
+  const int lane = threadIdx.x, local = lane % width;
+  const unsigned mask = ((1u << width) - 1) << (lane - local);
+  for (int step = 0; step < plan.wave_count; step += batch) {
+    // Only the indices are independent across waves. Fetch them together,
+    // then consume numerical values after the preceding wave commits.
+    SubstitutionLane work[batch];
+#pragma unroll
+    for (int j = 0; j < batch; ++j) {
+      const int k = forward ? step + j : plan.wave_count - 1 - step - j;
+      const int wave = step + j < plan.wave_count ? k : 0;
+      work[j] = plan.substitutions[wave * 32 + lane];
+    }
+#pragma unroll
+    for (int j = 0; j < batch; ++j) {
+      if (step + j >= plan.wave_count) {
+        break;
+      }
+      const auto col = work[j];
+      const int first = col.first + 1 + local;
+      Scalar value = 0;
+      if (forward && col.length) {
+        value = rhs[col.row] * factor[col.first];
+      }
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        const int i = first + k * width;
+        if (1 + local + k * width < col.length) {
+          substitute_entry<forward>(factor[i], rhs[col.targets[k]], value);
         }
       }
+      const int end = col.first + col.length;
+      for (int i = first + 2 * width; i < end; i += width) {
+        substitute_entry<forward>(factor[i], rhs[pairs[i] % max_joint_rows], value);
+      }
+      if constexpr (!forward) {
+        for (int shift = width / 2; shift; shift /= 2) {
+          value += __shfl_down_sync(mask, value, shift, width);
+        }
+        if (local == 0 && col.length) {
+          rhs[col.row] = (rhs[col.row] - value) * factor[col.first];
+        }
+      }
+      __syncwarp();
     }
-    __syncwarp();
   }
 }
 

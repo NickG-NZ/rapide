@@ -256,6 +256,15 @@ successive rows so adjacent lanes read adjacent indices while preserving
 each row's summation order. It omits fill entries from the residual.
 A rejected FP64 sparse solve rolls back the batch.
 
+For triangular solves the planner stores one eight-byte record per lane
+per wave, shared by every world. Each record gives the pivot, column
+bounds and the first two neighboring rows assigned to that lane. This
+covers the first 16 off-diagonal entries per column. Wider columns
+continue through the packed pair list. Each warp reads eight waves
+together in FP32 and seven in FP64. SM89 uses four and three respectively.
+The warp executes the numerical updates in order and synchronizes after
+every wave, including in the last partial group.
+
 The smaller PCG and direct kernels use one lane per row of `A`. PCG applies
 conjugate gradients to the diagonally scaled system. Direct uses symmetric
 elimination in model order and sets the impulse of each skipped pivot to

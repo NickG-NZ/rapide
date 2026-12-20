@@ -252,6 +252,7 @@ struct BatchSimulator::Impl {
           ws.sparse.serial_rows = plan.serial_rows;
           upload(ws.sparse.waves, plan.waves);
           upload(ws.sparse.columns, plan.columns);
+          upload(ws.sparse.substitutions, plan.substitutions);
           upload(ws.sparse.forward_paths, plan.forward_paths);
           upload(ws.sparse.couplings, couplings);
           upload(ws.sparse.updates, plan.updates);
@@ -427,6 +428,7 @@ struct BatchSimulator::Impl {
     cudaFree(ws.reports);
     cudaFree(ws.sparse.waves);
     cudaFree(ws.sparse.columns);
+    cudaFree(ws.sparse.substitutions);
     cudaFree(ws.sparse.forward_paths);
     cudaFree(ws.sparse.couplings);
     cudaFree(ws.sparse.updates);

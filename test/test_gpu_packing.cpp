@@ -349,6 +349,34 @@ TEST_CASE("Sparse waves defer excess independent columns and pad idle lanes") {
   }
 }
 
+TEST_CASE("Sparse substitution lanes cover independent and wide columns") {
+  // One 23-row clique and two short cliques. The second neighbor of a
+  // lane is eight slots past its first. The wide column also has a tail.
+  constexpr int n = 37;
+  std::vector<int> pairs;
+  for (int i = 0; i < n; ++i) {
+    const int start = i < 23 ? 0 : (i < 32 ? 23 : 32);
+    for (int j = start; j <= i; ++j) {
+      pairs.push_back(i + j * n);
+    }
+  }
+  const auto plan = packed::plan_sparse(n, pairs);
+  REQUIRE(plan.substitutions.size() == 32 * plan.waves.size());
+  constexpr int width = packed::lanes_per_column;
+  for (std::size_t i = 0; i < plan.substitutions.size(); ++i) {
+    const auto &col = plan.columns.at(i / width);
+    const auto &lane = plan.substitutions[i];
+    REQUIRE(lane.first == col.first);
+    REQUIRE(lane.length == col.end - col.first);
+    REQUIRE(lane.row == col.row);
+    auto slot = col.first + 1 + i % width;
+    for (const auto target : lane.targets) {
+      REQUIRE(target == (slot < col.end ? plan.pairs.at(slot) % n : 0));
+      slot += width;
+    }
+  }
+}
+
 TEST_CASE("Sparse response panels require the same five pivots per branch") {
   // A three-hinge chain with the middle hinge numbered first. The
   // first panel has external rows before its triangle, the next after.

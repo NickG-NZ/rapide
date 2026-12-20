@@ -249,15 +249,15 @@ Run the packing tests, CUDA parity/rollback tests, and 1,024-world example:
 
 ```bash
 uv run --locked --group modal modal run tools/modal_cuda.py
-# Use an A100 for subsequent double-precision performance investigations:
-uv run --locked --group modal modal run tools/modal_cuda.py --gpu A100
+uv run --locked --group modal modal run tools/modal_cuda.py --gpu RTX-PRO-6000 --output-dir build/modal-rtx
 ```
 
 The default GPU is an L4. The script uses an NVIDIA CUDA 12.8.1 development
 image, installs the locked build dependencies, and compiles the selected C++
 targets during image construction, before allocating the execution GPU. Modal
-caches those image layers; source changes rebuild the C++ layer. The binaries
-include architectures 80 and 89 for A100 and L4.
+caches those image layers and rebuilds the C++ layer when the source changes.
+The binaries include native code for A100 (SM80), L4 (SM89) and RTX PRO 6000
+Blackwell (SM120).
 
 Successful runs download device information, test logs, and `rollout.csv` into
 `build/modal/`; `result.json` records success. Use `--output-dir PATH` to change
@@ -352,7 +352,8 @@ every final world against a CPU maximal-coordinate reference.
 ### Comparing passing presets on one GPU
 
 Run the full preset sweep on the same GPU for both engines. Select
-`--gpu A100` to repeat on a second device. The final two commands use NumPy.
+`--gpu RTX-PRO-6000` or `--gpu A100` to repeat on another device.
+The final two commands use NumPy.
 
 ```bash
 uv run --locked --group modal modal run -m tools.modal_homogeneous --gpu L4 --study best --worlds 4096

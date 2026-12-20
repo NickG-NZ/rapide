@@ -21,6 +21,7 @@ struct SparseWorkspace {
   SparseIndex serial_rows = 0;
   SparseWave *waves = nullptr;
   SparseColumn *columns = nullptr;
+  SubstitutionLane *substitutions = nullptr;
   SparseColumn *forward_paths = nullptr;
   RowCoupling *couplings = nullptr;
   SparseUpdate *updates = nullptr;

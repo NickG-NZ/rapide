@@ -58,7 +58,7 @@ image = image.run_commands(
     f"{UV} cmake -S . -B build/Release -G Ninja "
     "-DCMAKE_TOOLCHAIN_FILE=build/Release/generators/conan_toolchain.cmake "
     "-DCMAKE_BUILD_TYPE=Release -DRAPIDE_WITH_CUDA=ON "
-    "'-DCMAKE_CUDA_ARCHITECTURES=80;89'",
+    "'-DCMAKE_CUDA_ARCHITECTURES=80;89;120'",
     f"{UV} cmake --build build/Release --parallel 2 "
     "--target test_gpu_packing test_cuda test_robot_models gpu_batch_rollout gpu_joint_benchmark gpu_robot_benchmark gpu_foot_benchmark",
 )
@@ -166,9 +166,9 @@ def main(output_dir: str = "build/modal", gpu: str = "L4", benchmark: bool = Fal
          newton: bool = False, warm_start: bool = False, robots: bool = False,
          large: bool = False, feet: bool = False, extended_feet: bool = False,
          distinct_heights: bool = False):
-    """Run validation on L4 (or A100) and download its artifacts."""
-    if gpu not in ("L4", "A100"):
-        raise ValueError("Supported GPU choices are L4 and A100")
+    """Run validation on a selected GPU and download its artifacts."""
+    if gpu not in ("L4", "A100", "RTX-PRO-6000"):
+        raise ValueError("Supported GPU choices are L4, A100 and RTX-PRO-6000")
     if newton and (robots or large or feet or extended_feet or distinct_heights):
         raise ValueError("Run robot, scaling and foot benchmarks separately from --newton")
     if warm_start and not (newton and benchmark):
