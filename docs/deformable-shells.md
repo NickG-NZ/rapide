@@ -1,33 +1,128 @@
 # Cloth and thin shells
 
-`rapide/deformable/` simulates cloth and other thin sheets as triangle meshes.
-Every timestep is posed as one minimization problem; two interchangeable
-solvers find the minimum:
+`rapide::deformable::ShellSimulator` advances a triangle mesh on the CPU
+using double precision. It runs independently of the rigid-body simulator.
+Use it to drape a sheet under gravity, drive vertices along prescribed
+paths or simulate folds with frictionless self-contact.
 
-- **Newton**: a sparse direct solve of the whole system. It is the accurate
-  reference and the solver that supports intersection-free self-contact.
-- **Block descent**: one vertex at a time, in parallel color groups. This is
-  the form that maps onto a GPU.
+| `ShellOptions::solver` | How it solves a step | Self-contact |
+|---|---|---|
+| `ShellSolver::Newton` (default) | Sparse direct factorization on the free vertices | Yes |
+| `ShellSolver::NewtonCG` | Conjugate gradients with block Jacobi or optional multigrid | Yes |
+| `ShellSolver::BlockDescent` | Local Newton updates on vertices or patches in color order | No |
 
-Newton's linear solve is either a sparse direct factorization or conjugate
-gradients with a smoothed-aggregation multigrid preconditioner, which keeps
-the iteration count flat as meshes get finer.
-[Solving the timestep](deformable-solvers.md) explains both, with the
-measurements.
-
-This page explains the model and both algorithms from the ground up, in the
-order the code uses them. The headers are short and match the equations
-here: `mesh.hpp` (meshes, hinges), `elements.hpp` (per-element energies and
-derivatives), `shell.hpp` (assembly), `contact.hpp` (distances, barrier, CCD,
-broad phase) and `simulator.hpp` (timestep and solvers).
+All three minimize the same implicit Euler potential for a given set of
+forces. Start with direct Newton as a reference. See
+[Solving the timestep](deformable-solvers.md) for the linear solvers and
+[cloth examples](examples.md#cloth-and-thin-shells) for comparisons and recordings.
 
 | Drop onto a hammock | Wringing | Folding |
 |---|---|---|
 | [![drop](media/cloth-drop.png)](media/cloth-drop.mp4) | [![twist](media/cloth-twist.png)](media/cloth-twist.mp4) | [![fold](media/cloth-fold.png)](media/cloth-fold.mp4) |
 
-Each video compares the same scene with and without self-contact (click a
-still to play it). They are recorded with `examples/cloth_record.cpp` and
-drawn with `tools/viewer/render_cloth.py`.
+Click a still to compare the same motion with and without self-contact.
+These examples use the isotropic material in
+[`cloth_record.cpp`](../examples/cloth_record.cpp). The
+[Oxford hammock replay](examples.md#oxford-hammock) uses different material
+parameters, a finer mesh and an experimental friction model.
+
+## Usage
+
+This C++20 example releases a horizontal sheet held at two corners. The
+reported force is the largest imbalance at any free vertex.
+
+```cpp
+#include "rapide/deformable/simulator.hpp"
+#include <iostream>
+
+int main() {
+  using namespace rapide::deformable;
+  auto mesh = rectangle_sheet(0.4, 0.3, 8, 6);
+  ShellMaterial cloth{0.15, 2000., 500., 2e-5};  // kg/m², μ, λ, D
+  ShellOptions options;
+  options.contact_distance = 0.003;             // 3 mm activation distance
+  ShellSimulator sim(Shell(mesh, cloth), mesh.vertices, options);
+  sim.pin(0);
+  sim.pin(8);                                   // second corner at y = 0
+  for (int k = 0; k < 12; ++k) {
+    const auto report = sim.step(1.0 / 120);
+    std::cout << report.iterations << " iterations, "
+              << report.force_residual << " N\n";
+  }
+}
+```
+
+### Mesh and state
+
+- `TriangleMesh::vertices` is a 3×N matrix in metres, one column per vertex.
+  Each triangle is a triple of zero-based indices. Use consistently wound,
+  nondegenerate faces with at most two faces per edge. Every vertex must
+  belong to a triangle.
+- `rectangle_sheet(width, height, nx, ny)` splits each rectangular cell into
+  two triangles with alternating diagonals. Index $(i,j)$ is $j(n_x+1)+i$.
+  `equilateral_sheet(width, height, spacing)` uses staggered rows and rounds
+  the dimensions to whole cells. Both start in the XY plane.
+- `Shell` compiles the **rest** geometry and a single material. Each triangle
+  contributes a third of its rest mass to each corner. Disconnected pieces in
+  one mesh can contact one another. They share the material and air settings.
+- The simulator takes a separate matrix of **initial** positions in the same
+  vertex order. Use `positions()` and `velocities()` to read the state.
+  Velocities start at zero. `set_velocities(v)` accepts a finite 3×N matrix
+  in m/s and clears the acceleration history. Gravity defaults to
+  `{0, 0, -9.81}` m/s².
+- `pin(i)` fixes a vertex where it is. `pin(i, target)` prescribes its position
+  at the end of the next solve. The target persists until updated or released
+  with `unpin(i)`. During a dynamic step the pin velocity follows its displacement.
+
+Choose the solver, contact mode, multigrid and patch layout **before
+construction**. The constructor validates the options and builds the
+required topology. Changing `sim.options()` later does not repeat this
+setup. You can adjust the step tolerances, iteration budgets and air
+parameters between steps.
+
+### Dynamics and static equilibrium
+
+`step(h)` takes a finite, positive timestep in seconds. The default
+`ShellOptions::initial_guess` is `InitialGuess::Inertial`, which starts at
+$x_n + h v_n$. `Previous` starts at $x_n$. `Adaptive` adds $h^2$ times
+the previous acceleration along gravity to the inertial guess, clamping
+that component to $[0,\lVert g\rVert]$.
+The choice affects convergence and can change the motion under a fixed
+iteration budget. The inertial term always uses $x_n + h v_n$.
+
+`solve_static()` starts at the current positions with pin targets applied.
+It balances gravity, elasticity and any enabled contact barrier, omitting
+inertia, membrane damping and air response. It clears velocities and
+acceleration on success. Constrain the sheet enough to remove rigid
+motion and start from a feasible shape. For slack cloth a small downward
+sag can help the solve find the hanging equilibrium. Static solves apply
+new pin targets directly. Use dynamic steps for collision-checked pin motion.
+
+### Reading a solve report
+
+Both calls return a `ShellStepReport`. `sim.report()` gives a reference to
+the simulator's latest report.
+
+| Field | Meaning |
+|---|---|
+| `converged`, `iterations` | Whether a stopping test passed and the number of Newton iterations or block sweeps |
+| `update_norm` | Largest proposed Newton displacement before line search or CCD, or largest local update in the last sweep before extrapolation. Dynamic solves divide by $h$ (m/s). Static solves report metres. |
+| `force_residual` | Maximum Euclidean norm of the final free-vertex potential gradient (N), excluding pin reactions |
+| `elastic_energy` | Stored membrane and hinge energy (J) |
+| `contact_pairs`, `min_distance` | Final pairs strictly inside the barrier and minimum distance (m) over all broad-phase candidates. The distance is infinite with no candidates or contact disabled. |
+| `projected_iterations` | Direct Newton iterations that retried with projected membrane Hessians |
+| `cg_iterations`, `negative_curvature`, `multigrid_builds` | Total CG iterations, CG solves stopped on nonpositive curvature and full hierarchy builds during this solve |
+| `chebyshev_restarts` | Rejected extrapolations during block descent |
+
+The default `velocity_tolerance` is $10^{-6}$ m/s for dynamics and
+$10^{-6}$ m for statics. By default `require_convergence` is true.
+The outer iteration caps are `max_newton_iterations = 100` and
+`max_block_iterations = 20000`. Exhausting the budget throws before
+positions and velocities change. The report can describe the failed
+attempt. With `require_convergence = false` a finite last iterate is accepted
+even when `converged` is false. Check the residual as well as the update,
+especially for stiff cloth. This switch leaves other errors, such as
+unsafe pin motion or a failed direct factorization, in effect.
 
 ## 1. A timestep is a minimization
 
@@ -48,35 +143,31 @@ $$
 \qquad \hat x = x_n + h\,v_n ,
 $$
 
-and we take the **minimizer**. $\hat x$ is where each vertex would go if no
-force acted; the first term is a spring of stiffness $m_i/h^2$ pulling it back
-toward that prediction, and $E$ is the stored elastic (and contact) energy.
+where $\hat x$ is the force-free prediction. The first term acts like a
+spring of stiffness $m_i/h^2$ pulling each vertex toward that prediction.
+Here $E$ includes stored elastic energy, any enabled contact barrier and
+the optional air and membrane damping potentials below. The dynamic terms
+use history frozen at the start of the step.
+`sim.potential(y)` evaluates the full objective at trial positions $y$
+using the prepared data for the current solve.
 
 ![Contours of the incremental potential for one particle on a spring](assets/deformable/timestep.svg)
 
-Afterwards the velocity is simply $v_{n+1} = (x_{n+1} - x_n)/h$.
-
-Why pose it this way:
-
-- **Stability.** Any decrease of $\Phi$ is progress, so a solver can use line
-  search and never blow up, even with very stiff cloth and large steps.
-- **One framework for everything.** Membrane, bending and contact are each
-  just another energy term; adding one means providing its value, gradient
-  and Hessian.
-- **Damping.** Implicit Euler dissipates a little energy each step, mostly in
-  high-frequency wrinkles. That is acceptable for cloth and keeps the result
-  free of jitter.
-
-Pinned vertices are removed from the unknowns and placed at their targets
-before each solve, so scripted motion (a hand moving a corner) enters as a
-boundary condition.
+The solver minimizes $\Phi$ over the free vertices with pins at their
+targets, then sets $v_{n+1} = (x_{n+1} - x_n)/h$. Folds can give several
+local minima. Line search controls the change in $\Phi$ during a solve.
+It cannot guarantee a unique fold or stable motion after a truncated solve.
+Implicit Euler also introduces numerical damping, particularly in fast
+wrinkles. Refine the timestep before attributing decay to the material.
 
 ### Optional aerodynamic drag
 
 `ShellOptions::air_drag` models a thin sheet in still air or a uniform
 wind. All three response terms default to zero. Changes apply at the next
 dynamic step. Static solves ignore airflow. Setting the density to zero
-disables all three terms.
+disables all three terms. The default wind is zero and the default density
+is 1.2 kg/m³. Inputs must be finite, with nonnegative density, coefficients
+and damping rate.
 
 ```cpp
 rapide::deformable::ShellOptions options;
@@ -126,9 +217,10 @@ excludes all three.
 
 ## 2. Stretching: the membrane energy
 
-Each triangle stores its rest shape in its own plane: the 2×2 matrix $D_m$
-whose columns are two rest edges. In the current configuration the same two
-edges form a 3×2 matrix $D_s$. The **deformation gradient**
+Each triangle stores its rest shape in a 2×2 matrix $D_m$. Its columns
+are two rest edges expressed in the triangle's plane. In the current
+configuration the same two edges form a 3×2 matrix $D_s$. The
+**deformation gradient**
 
 $$
 F = D_s D_m^{-1} \qquad (3\times 2)
@@ -154,28 +246,32 @@ E_\text{membrane} = A\left(\mu\,\lVert\varepsilon\rVert_F^2
 $$
 
 $\mu$ and $\lambda$ are thickness-integrated Lamé parameters in N/m.
-`ShellMaterial::plate(E, nu, t, rho)` derives them from a Young's modulus,
-Poisson ratio and thickness:
+`ShellMaterial::plate(E, nu, t, rho)` derives them from Young's modulus,
+Poisson ratio and thickness using plane stress.
 
 $$
 \mu = \frac{E\,t}{2(1+\nu)}, \quad
 \lambda = \frac{E\,t\,\nu}{1-\nu^2}.
 $$
 
-The second $\lambda$ is the plane-stress value appropriate for a thin sheet.
-Cloth is usually specified directly, e.g. `{0.15 kg/m², μ = 2000 N/m,
-λ = 500 N/m, D = 2e-5 N·m}`.
+For `plate`, supply $E$ in Pa, $0 \le \nu < 0.5$, $t$ in metres and
+volumetric density $\rho$ in kg/m³.
+The resulting `area_density` is $\rho t$. To specify cloth directly, set
+a positive `area_density` in kg/m² and nonnegative `stretch_mu`,
+`stretch_lambda` and `bending_stiffness`. The example above uses
+$0.15$ kg/m², $2000$ N/m, $500$ N/m and $2\times10^{-5}$ N·m.
 
-The gradient comes from the first Piola–Kirchhoff stress
-$P = F(2\mu\varepsilon + \lambda\operatorname{tr}(\varepsilon) I)$:
-$\partial E/\partial D_s = A\,P\,D_m^{-\mathsf T}$, distributed to the three
-vertices. `membrane_hessian` is the exact 9×9 second derivative.
+The first Piola–Kirchhoff stress is
+$P = F(2\mu\varepsilon + \lambda\operatorname{tr}(\varepsilon) I)$.
+The solver distributes $\partial E/\partial D_s = A\,P\,D_m^{-\mathsf T}$
+to the three vertices. `membrane_hessian` is the exact 9×9 second derivative.
 
-> **Membrane locking.** Cloth barely stretches, so $\mu$ is large compared
-> with bending. A coarse mesh of constant-strain triangles cannot crumple
-> without stretching some triangle, so it acts like stiff paper. In the drop
-> scene a 3 cm mesh froze as a 16 cm pile; at 1.5 cm it collapsed to 4 cm as
-> expected. Use edge lengths that are small compared with the folds you want.
+> **Mesh resolution.** A coarse mesh can appear too stiff in bending because
+> a fold also strains the triangles. Try halving the spacing while preserving
+> rest geometry, mass and pin locations before tuning $D$. With contact,
+> refinement also changes the density of barrier pairs. The
+> [Oxford drop comparison](../.notes/benchmarks/hammock-sensitivity.md)
+> illustrates how to separate mesh, mass and bending changes.
 
 ### Woven materials
 
@@ -196,6 +292,8 @@ Shell sheet(mesh, fabric, rapide::Vec3::UnitX());
 
 When only one stretch response is known, keep the axial stiffness and
 Poisson coupling of an isotropic material and replace its shear modulus.
+`with_shear_modulus` returns an orthotropic copy and preserves mass,
+bending and damping. An already orthotropic input keeps its normal block.
 
 ```cpp
 ShellMaterial base{0.15, 2000., 500., 2e-5};
@@ -233,9 +331,9 @@ still uses a single bending stiffness.
 ### Optional internal damping
 
 `ShellMaterial::membrane_damping_time` sets the ratio of in-plane
-viscosity to elastic stiffness, $\tau$ in seconds. It defaults to zero.
-To model a sheet with a measured ratio, set the field before building the
-shell. This example uses an illustrative 1 ms.
+viscosity to elastic stiffness, $\tau$ in seconds. It must be finite and
+nonnegative and defaults to zero. Set it before building the shell. This
+example uses an illustrative 1 ms.
 
 ```cpp
 rapide::deformable::ShellMaterial sheet{0.15, 2000., 500., 2e-5};
@@ -267,8 +365,8 @@ and this material time describe different mechanisms.
 ## 3. Bending: the hinge energy
 
 Bending lives on interior edges. Each edge $e$ with its two adjacent
-triangles forms a **hinge** stencil $(v_0, v_1, v_2, v_3)$: the edge is
-$v_0 v_1$, and $v_2$ and $v_3$ are the opposite vertices.
+triangles forms a **hinge** stencil $(v_0, v_1, v_2, v_3)$. The edge joins
+$v_0$ and $v_1$, and $v_2$ and $v_3$ are the opposite vertices.
 
 ![A hinge: two triangles sharing an edge, folded by the dihedral angle](assets/deformable/hinge.svg)
 
@@ -279,99 +377,106 @@ $$
 E_\text{bend} = \frac{D}{2}\,(\theta - \theta_0)^2\,\frac{\lvert e\rvert^2}{A_1 + A_2},
 $$
 
-where $D$ is the bending stiffness (N·m; $D = E t^3 / 12(1-\nu^2)$ for a
-plate) and $\theta_0$ the rest angle, so curved rest shapes are supported.
-The factor $\lvert e\rvert^2/(A_1+A_2)$ makes the energy independent of mesh
-resolution.
+where the angle difference is wrapped modulo $2\pi$ to the shortest
+rotation. The edge length, areas and rest angle $\theta_0$ come from the
+rest mesh, so curved rest shapes are supported. The bending stiffness $D$
+has units of N·m. For a plate, $D = E t^3 / [12(1-\nu^2)]$.
 
-**Calibration.** The coefficient $D/2$ was fixed by measurement, not by the
-usual first-order argument. Bending equilateral meshes onto an exact cylinder
-of curvature $\kappa$ gives $\sum \theta^2 \lvert e\rvert^2/(A_1+A_2) \to
-\kappa^2$ per unit area, so the hinge energy reproduces Kirchhoff plate
-bending $\tfrac{D}{2}\kappa^2$ exactly. A first-order derivation predicts half
-of that because it ignores how each triangle tilts with its opposite vertex's
-sagitta. On spheres the sum is $\tfrac43\kappa^2$, which behaves like a plate
-with $\nu = -\tfrac13$. For cloth this is harmless, because doubly curved
-shapes are dominated by membrane cost. Right-triangle grids are anisotropic
-under this energy, so use `equilateral_sheet` when measuring.
+**Calibration.** On equilateral meshes wrapped onto a cylinder of curvature
+$\kappa$, the measured sum of $(\theta-\theta_0)^2\lvert e\rvert^2/(A_1+A_2)$
+per unit rest area approaches $\kappa^2$. This gives the Kirchhoff bending
+energy density $D\kappa^2/2$. On spheres the corresponding limit is
+$4\kappa^2/3$, equivalent to a bending Poisson ratio of $-1/3$. This discrete
+hinge model has one scalar stiffness even for woven materials. Right-triangle
+grids have directional bias, so prefer `equilateral_sheet` for bending tests.
 
 The gradient uses the standard closed form for $\partial\theta/\partial x$.
 Writing the energy as $k(\theta-\theta_0)^2$ with
-$k = D\lvert e\rvert^2 / 2(A_1+A_2)$, the Hessian is the Gauss–Newton term
+$k = D\lvert e\rvert^2 / [2(A_1+A_2)]$, the solver uses the
+Gauss–Newton approximation
 $2k\,\nabla\theta\,\nabla\theta^\mathsf{T}$, which is always positive
 semidefinite.
 
 ## 4. Newton's method (reference solver)
 
-Newton minimizes $\Phi$ by repeatedly solving the linear system
+At each iteration Newton computes a direction on the free vertices,
 
 $$
-\left(\frac{M}{h^2} + \nabla^2 E(x)\right)\Delta x = -\nabla\Phi(x)
+H\Delta x = -\nabla\Phi(x), \qquad
+H = M/h^2 + H_\text{membrane} + H_\text{bend} + H_\text{air} + H_\text{contact}.
 $$
 
-with a sparse $LDL^\mathsf{T}$ factorization, then stepping $x \leftarrow x
-+ \alpha\,\Delta x$. Three details make it robust and fast.
+The gradient includes all enabled terms. The membrane Hessian includes
+strain damping when active. Bending uses Gauss–Newton, air contributes
+positive semidefinite (PSD) diagonal blocks and each contact Hessian is
+projected to PSD. The inertia and dynamic terms drop out for static solves.
 
-**Projection on demand.** $\Delta x$ only points downhill if the matrix is
-positive definite. The StVK Hessian is indefinite under compression, which is
-exactly what cloth does when it wrinkles. A common fix is to always replace
-each element's Hessian with its nearest positive semidefinite matrix
-(clamping negative eigenvalues). That is safe but discards curvature
-information, and Newton then converges only linearly. Here each iteration
-first factors the **exact** Hessian and checks that every pivot of $D$ is
-positive. Only if one is not does it retry with per-element projection. On
-the hanging-cloth benchmark this cut the worst step from 50 iterations to 17
-and the mean from 9.7 to 6.1. Clamping eigenvalues to their absolute value
-instead was worse, with a mean of 13.
+**Projection on demand.** Compressed triangles can give the membrane
+Hessian negative curvature. Direct Newton first factors $H$ with the exact
+membrane Hessians using sparse $LDL^\mathsf{T}$. If factorization fails or
+a pivot is nonpositive, it retries with each 9×9 membrane Hessian projected
+to PSD by clamping negative eigenvalues to zero. A second failure throws.
+This preserves useful curvature when the assembled matrix is already
+positive definite. [Newton-CG](deformable-solvers.md#4-b-newton-cg)
+uses the same unprojected membrane blocks and truncates the linear solve
+on nonpositive curvature.
 
-**Line search.** Armijo backtracking halves $\alpha$ until
+**Line search.** Starting at the CCD-safe fraction (one without contact),
+Armijo backtracking halves $\alpha$ until
 
 $$
 \Phi(x + \alpha\Delta x) \le \Phi(x) + 10^{-4}\,\alpha\,\nabla\Phi^\mathsf{T}\Delta x .
 $$
 
-Near convergence the predicted decrease falls below the rounding error of
-$\Phi$ itself, and the comparison becomes noise. If the predicted decrease is
-smaller than $10^3\,\epsilon\,(1+\lvert\Phi\rvert)$, the step is taken
-without the test.
+The search allows up to 40 halvings. If the predicted decrease at unit
+step is at most $10^3\,\epsilon_\text{machine}(1+|\Phi|)$, roundoff can
+dominate the comparison and the solver takes the CCD-safe step directly.
 
-**Stopping.** The solve ends when the largest vertex update, divided by $h$,
-falls below `velocity_tolerance` (m/s). The tolerance is in velocity units
-because positions are $h\,v$.
+**Stopping.** When $\max_i\lVert\Delta x_i\rVert/h$ is at most
+`velocity_tolerance`, the solver takes the CCD-limited update without
+backtracking and reports convergence. This test uses the original
+direction so that a tiny line-search fraction cannot mimic convergence.
 
-## 5. Block descent (GPU-oriented solver)
+## 5. Block descent
 
-Newton needs a global sparse factorization each iteration, which is hard to
-parallelize. Block descent instead minimizes $\Phi$ **one vertex at a time**,
-holding the others fixed. Each vertex update is a tiny 3×3 Newton step:
+Block descent holds all but one block of vertices fixed while taking a
+local Newton step. With the default `patch_radius = 0`, each block is one
+free vertex. Its update solves a 3×3 system,
 
 $$
-H_i\,\delta_i = -g_i, \qquad
-H_i = \frac{m_i}{h^2} I + \nabla^2_{x_i x_i} E, \qquad
-g_i = \frac{m_i}{h^2}(x_i - \hat x_i) + \nabla_{x_i}E - m_i g .
+H_{ii}\delta_i = -\nabla_{x_i}\Phi .
 $$
 
-Only the triangles and hinges touching vertex $i$ contribute to $H_i$ and
-$g_i$. `Shell::vertex_block` returns both the exact block and its projected
-version. The update uses a Cholesky factorization of the exact block when it
-is positive definite and the projected block otherwise. It then backtracks on
-the vertex's local potential, so every update lowers the global $\Phi$ and
-the method cannot diverge. Without this backtracking, stiff membranes made it
-overshoot and blow up.
+`Shell::vertex_block` gathers the incident triangles and hinges, including
+any membrane damping. The simulator adds inertia, gravity and air response.
+It tries Cholesky with the exact membrane blocks, retries with projected
+blocks if needed and skips the update if both fail. It backtracks on the
+local potential for up to 20 halvings.
 
-**Coloring makes it parallel.** Two vertices can be updated at the same time
-if no energy term involves both. A greedy graph coloring over all triangle
-and hinge stencils assigns colors so that vertices of one color never share
-an element. One **sweep** updates each color in turn, and every vertex within
-a color in parallel; on a GPU that is one kernel launch per color.
+**Coloring.** A greedy graph coloring over triangle and hinge stencils
+ensures that vertices of one color share no element. One sweep visits each
+color in turn. Updates of a single color are independent, though the CPU
+implementation loops over them sequentially.
 
 ![Greedy coloring of a sheet: no two vertices of one color share a triangle or hinge](assets/deformable/coloring.svg)
 
-**Chebyshev acceleration.** Plain block descent removes local error quickly
-but needs thousands of sweeps to remove smooth, sheet-wide error (about 4,300
-per step on a tensioned hanging sheet). Chebyshev semi-iterative acceleration
-(Wang 2015) extrapolates over the last two iterates. After a short delay of
-plain sweeps,
+**Patch updates.** Set `patch_radius` to a positive graph distance in
+edge hops to group neighboring vertices. `patch_overlap` adds rings of
+neighbors (default zero). Each patch takes up to `patch_newton_iterations`
+dense Newton steps per sweep (default one) with pin positions held fixed.
+Overlapping patches can update a vertex more than once per sweep. The
+patch coloring keeps same-color patches from sharing an element.
+
+**Stopping.** After each sweep the largest local update is tested against
+the same scaled tolerance as Newton. Set `force_tolerance` above zero to
+also accept a sweep when the maximum free-vertex residual force is at most
+that many newtons. This extra test costs a gradient evaluation and is off
+by default. It has no effect on either Newton solver.
+
+**Chebyshev acceleration.** Local steps can take many sweeps to remove
+smooth, sheet-wide errors. Set `chebyshev_rho` in $(0,1)$ to extrapolate
+over the last two iterates. Zero disables acceleration. The first attempt
+is on sweep `chebyshev_delay` (default 10), after the stopping test.
 
 $$
 \omega_1 = \frac{2}{2-\rho^2}, \qquad
@@ -382,21 +487,25 @@ $$
 where $\tilde x^{(k+1)}$ is the result of the plain sweep and $\rho$ is an
 estimate of the sweep's convergence rate. If an extrapolated iterate raises
 $\Phi$, it is discarded in favor of the plain sweep and the recurrence
-restarts. This keeps aggressive values of $\rho$ safe.
+restarts. The comparison uses the potential before the sweep.
 
 ![Sweeps to convergence against the Chebyshev rho](assets/deformable/chebyshev.svg)
 
-With $\rho = 0.999$ the sweep count drops 34-fold, to 124. At a fixed budget
-of 100 sweeps per step, plain block descent leaves enough error to inject
-energy: the cloth flips above its pins. The Chebyshev version stays close to
-the Newton reference.
+The plot shows a tensioned sheet at a fixed tolerance. A larger $\rho$
+can increase the number of restarts. Check several values against the
+force residual and wall time on your own mesh. See the
+[stability experiments](../.notes/deformable-plan.md#block-descent-stability-2026-12-07)
+for the effects of truncating a solve.
 
 ## 6. Intersection-free self-contact
 
-Self-contact keeps every point of the sheet away from every other triangle,
-and every edge away from every other edge, at all times. This follows
-Incremental Potential Contact (IPC, Li et al. 2020) and has three parts: a
-barrier energy, exact distances, and steps that are never allowed to cross.
+Set `contact_distance` above zero when constructing either Newton solver
+to enable frictionless point–triangle and edge–edge contact. Zero (the
+default) disables contact. Block descent rejects a positive distance.
+The implementation in [`contact.hpp`](../rapide/deformable/contact.hpp)
+uses an IPC logarithmic barrier and continuous collision detection (CCD).
+The barrier acts between nearby surfaces, including different connected
+components of the same mesh.
 
 ### 6.1 Barrier energy
 
@@ -408,26 +517,24 @@ E_\text{contact} = \frac{\kappa}{\hat d^{\,2}} \sum_\text{pairs} b(d^2),
 b(s) = -(s - \hat s)^2 \ln\frac{s}{\hat s}, \quad \hat s = \hat d^{\,2}.
 $$
 
-The pair term is zero for $d \ge \hat d$, so distant geometry costs nothing.
-Below $\hat d$ it grows smoothly, with continuous first and second
-derivatives at $\hat d$, and it reaches infinity at $d = 0$. A minimizer of
-$\Phi$ can therefore never have touching geometry, as long as the solver
-never jumps across the barrier (6.3). In the code, $\hat d$ is
-`contact_distance` (for example 3 mm) and $\kappa$ is `contact_stiffness`.
-Working with squared distance avoids square roots and keeps the derivatives
-polynomial.
+The pair term vanishes for $d \ge \hat d$, with continuous first and
+second derivatives at $\hat d$. It grows without bound as $d$ approaches
+zero. `contact_distance` is the activation distance $\hat d$ in metres.
+A 3 mm setting allows gaps below 3 mm during contact. The scale
+$\kappa$ is `contact_stiffness` (default 100 N/m) **per pair**. Changing
+the mesh can change the number of pairs carrying a load.
 
 ![The barrier energy grows without bound as distance goes to zero](assets/deformable/barrier.svg)
 
 ### 6.2 Distances between primitives
 
-Two kinds of pairs cover every way two triangle meshes can meet:
-**point–triangle** (a vertex against a triangle that does not contain it) and
-**edge–edge** (two edges that share no vertex).
+The solver checks **point–triangle** pairs (a vertex against a triangle
+that does not contain it) and **edge–edge** pairs (two edges that share
+no vertex).
 
 The closest point can lie on different features, and each needs a different
 formula. For point–triangle, project the point into the triangle's plane and
-check which region it falls in:
+check which region it falls in.
 
 ![Closest-feature regions of a point against a triangle](assets/deformable/regions.svg)
 
@@ -438,28 +545,29 @@ check which region it falls in:
 | vertex | point to point |
 
 Edge–edge is classified the same way, from the closest parameters on the two
-segments: interior–interior is line–line distance, and the other cases fall
+segments. Interior–interior uses line–line distance. Other cases fall
 back to point–line or point–point. Nearly parallel edges use their endpoint
 distances.
 
 Each formula is a smooth function of at most 12 coordinates. Its exact
-gradient and Hessian come from forward-mode automatic differentiation:
+gradient and Hessian come from forward-mode automatic differentiation.
 `Jet` carries a value, a 12-vector gradient and a 12×12 Hessian through
-ordinary arithmetic. The pair's contribution to $\Phi$ is then
+ordinary arithmetic. The unscaled barrier derivatives are
 
 $$
 \nabla b = b'(s)\,\nabla s, \qquad
 \nabla^2 b = b''(s)\,\nabla s\,\nabla s^\mathsf{T} + b'(s)\,\nabla^2 s ,
 $$
 
-and the 12×12 Hessian is projected to positive semidefinite before assembly.
+and both derivatives are scaled by $\kappa/\hat d^2$. The solver projects
+the 12×12 Hessian to PSD before assembly.
 
 ### 6.3 Never step through: continuous collision detection
 
 A Newton step $\Delta x$ is a straight-line motion. If it is long enough, a
 vertex could jump over a triangle in a single step, landing on the far side
 where the barrier is finite again. To prevent this, every step is limited to
-the largest fraction $\alpha \in (0, 1]$ that is proven collision-free.
+a conservative fraction $\alpha \in [0, 1]$ of the proposed motion.
 
 **Additive CCD** (Li et al. 2021) computes this fraction conservatively for
 each pair. First subtract the pair's common motion and bound the remaining
@@ -471,88 +579,66 @@ Stop when the distance would fall below 10% of the starting gap.
 ![Additive CCD advances safely toward a triangle and stops short](assets/deformable/ccd.svg)
 
 The step fraction for the whole mesh is the minimum over all pairs whose
-swept boxes overlap. The Armijo line search then starts from that fraction,
-not from 1.
+swept boxes overlap. This fraction bounds the subsequent line search.
 
 ### 6.4 Finding nearby pairs
 
-A uniform hash grid holds the bounding boxes of triangles and edges, inflated
-by $\hat d$. Its cell size is the mean edge length plus margin. Querying each
-vertex box against triangle boxes, and each edge box against edge boxes,
-gives candidate pairs. Pairs that share a vertex are skipped: they are
-neighbors in the mesh, not contacts. For CCD the boxes cover the whole swept
-motion from $x$ to $x + \Delta x$.
+A uniform hash grid holds the bounding boxes of triangles and edges.
+For barrier evaluations the boxes expand by $\hat d$ on each side and
+the cell size is the mean edge length plus $2\hat d$. For CCD the boxes
+span the motion from $x$ to $x + \Delta x$ with zero extra margin.
+Vertex–triangle and edge–edge queries exclude pairs that share a vertex.
+
+**Large trial motions.** The grid covers the full proposed direction
+before CCD or backtracking shortens it. A large Newton-CG direction can
+therefore consume substantial memory even on a small mesh. Start with
+direct Newton for folds with moving pins. If Newton-CG uses too much
+memory, try a smaller timestep or the
+[multigrid preconditioner](deformable-solvers.md#5-the-multigrid-preconditioner).
+Check the resulting motion and residuals again.
 
 ### 6.5 The timestep with contact
 
-```text
-step(h):
-    x̂ ← x_n + h v_n
-    move pinned vertices to their targets            (fail if this alone collides)
-    y ← start + CCD-limited fraction of (x̂ − start)   (a safe initial guess)
-    repeat
-        assemble ∇Φ and Hessian, including barrier pairs within d̂
-        factor exact Hessian; if not positive definite, refactor projected
-        Δ ← −H⁻¹ ∇Φ
-        if max |Δᵢ| / h ≤ tol: y ← y + CCD(y, Δ)·Δ; stop
-        α ← CCD(y, Δ)                                 (largest safe fraction)
-        while Φ(y + αΔ) > Φ(y) + 1e-4 α ∇Φ·Δ: α ← α/2
-        y ← y + αΔ
-    v_{n+1} ← (y − x_n)/h;  x_{n+1} ← y
-```
+Start with a separated mesh. The constructor checks for edge crossings
+through triangle interiors using `count_self_intersections`. This check
+can miss coplanar overlaps or touching boundaries.
 
-The simulation starts intersection-free, and the constructor checks this.
-Every accepted step is then CCD-limited, so the mesh stays intersection-free
-throughout. The tests check this with an exact segment–triangle crossing
-count (`count_self_intersections`) after every step.
+1. Freeze strain history and air data at $x_n$ and form $\hat x$.
+2. Move pins to their targets with free vertices fixed. Reject the step
+   if CCD limits that motion. Smaller increments can help when pins move
+   rapidly.
+3. Advance free vertices toward the chosen initial guess by a CCD-safe
+   fraction. Keep the pins fixed during the solve.
+4. At each Newton iteration evaluate the barrier at the current positions,
+   assemble the system, solve for a direction and limit it by CCD. Apply
+   the stopping and line-search rules in §4.
+5. On acceptance update positions and velocities once. CCD checks the
+   sequence of solver motions. Straight interpolation between recorded
+   frames can follow a different path.
 
 ## 7. Validation
 
-`test/test_deformable.cpp` and `test/test_deformable_contact.cpp` check:
+After a [Release build](development.md#building), run the two shell test
+suites from the repository root.
 
-- **Derivatives:** every element gradient and Hessian against finite
-  differences, and distance jets in every closest-feature region.
-- **Physics:**
-  - uniform stretch against the analytic StVK energy
-  - independent warp, weft and shear loads, frame orientation and the
-    isotropic limit
-  - invariance to rigid motion;
-  - cylinder bending against plate theory;
-  - a clamped plate against cantilever theory, with first-order convergence
-    under refinement;
-  - free fall conserving momentum.
-- **Solvers:** Newton and block descent (plain and Chebyshev) reach the same
-  equilibrium to $10^{-8}$; a hanging cloth converges in fewer than 25 Newton
-  iterations.
-- **Contact:**
-  - distances match brute-force sampling;
-  - the barrier's derivatives are correct;
-  - CCD stops before impact and does not block separating motion;
-  - the broad phase finds every pair within the margin;
-  - a folding scene that tangles without contact stays intersection-free
-    with it.
-
-## Usage
-
-```cpp
-#include "rapide/deformable/simulator.hpp"
-using namespace rapide::deformable;
-
-auto mesh = equilateral_sheet(0.6, 0.6, 0.02);        // width, height, edge
-ShellMaterial cloth{0.15, 2000, 500, 2e-5};           // kg/m², μ, λ, D
-ShellOptions options;
-options.contact_distance = 3e-3;                      // enable self-contact
-ShellSimulator sim(Shell(mesh, cloth), mesh.vertices, options);
-sim.pin(corner);                                      // hold a vertex
-for (int k = 0; k < 240; ++k) {
-  sim.pin(corner, target(k));                         // move it (optional)
-  const auto& report = sim.step(1.0 / 60);            // iterations, residual, contacts
-}
+```bash
+uv run --locked ctest --preset conan-release -R '^deformable(_contact)?$' --output-on-failure
 ```
 
-To use block descent, set `options.solver = ShellSolver::BlockDescent`,
-`options.max_block_iterations` (the sweep budget) and
-`options.chebyshev_rho` (e.g. 0.999). To regenerate this page's figures, run
+- [Shell tests](../test/test_deformable.cpp) check element derivatives,
+  invariance, plate bending, warp and weft orientation, independent shear,
+  membrane relaxation and air response. They also compare the solvers on
+  a tensioned sheet and check assembly and multigrid reuse.
+- [Contact tests](../test/test_deformable_contact.cpp) cover distance
+  derivatives, barrier support, CCD and broad-phase coverage. A folding
+  test counts crossings with contact enabled and disabled.
+- [GAUGE replay](examples.md#measured-cloth-motion) compares predicted
+  free-marker positions with measured motion. Marker errors include the
+  effects of material choices, attachment geometry and discretization.
+  The solver's force residual measures how well the discrete equations
+  were solved.
+
+To regenerate the diagrams, run
 `uv run --with matplotlib --with numpy python tools/docs/deformable_figures.py`.
 
 ## References

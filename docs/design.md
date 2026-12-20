@@ -493,12 +493,21 @@ Only the full convergence checks can accept the timestep.
 
 ## Deformable shells
 
-`rapide/deformable/` simulates cloth and thin shells as triangle meshes with
-implicit Euler posed as energy minimization, membrane and bending elasticity and
-intersection-free IPC self-contact. It is independent of the rigid-body model and
-simulator. See [Cloth and thin shells](deformable-shells.md) for the model and
-[Solving the timestep](deformable-solvers.md) for the direct and multigrid
-solvers.
+[`ShellSimulator`](deformable-shells.md#usage) advances triangle meshes on
+the CPU, independently of the rigid-body `Model`, `State` and `Simulator`.
+It minimizes an implicit Euler potential with kinematic pins, isotropic
+or woven membranes and elastic dihedral hinges. Dynamic steps can add
+strain damping, two-sided drag, linear normal damping and added normal
+inertia. A static solve finds equilibrium under gravity and prescribed
+positions.
+
+[Direct Newton and Newton-CG](deformable-solvers.md) support frictionless
+self-contact through an IPC barrier and continuous collision detection.
+Newton-CG uses block Jacobi by default and can use multigrid. For sheets
+without self-contact, [block descent](deformable-shells.md#5-block-descent)
+updates one vertex or patch at a time. See the
+[cloth examples](examples.md#cloth-and-thin-shells) for simulator comparisons,
+recordings and measured marker replay.
 
 ## Architecture
 
@@ -535,16 +544,17 @@ rapide/
 │   ├── plane_manifold.hpp Analytic box/cylinder manifolds against planes
 │   └── loop_terrain.hpp   Loop-tire contact against Coal terrain
 ├── gpu/                  CUDA batch simulator, joint and contact kernels
-├── deformable/           Cloth and thin shells: elements, assembly, contact,
-│                         multigrid, simulator
+├── deformable/           CPU shells, materials, air, self-contact, assembly,
+│                         vertex and patch updates, multigrid, simulator
 └── visualization/        Shared body-state recording export
 ```
 
 Runnable programs are in `examples/` (described in [examples.md](examples.md)),
 with shared models in `examples/models/` and the Newton GPU contact bridge in
 `examples/newton_contacts/`. Tests are in `test/` (Catch2, one file per module),
-Meshcat playback and cloth rendering in `tools/viewer/`, the CUDA Modal runner in
-`tools/modal_cuda.py`, and documentation figure scripts in `tools/docs/`.
+Meshcat playback and cloth rendering in `tools/viewer/`, GAUGE textile replay
+in `tools/gauge/`, the CUDA Modal runner in `tools/modal_cuda.py`, and
+documentation figure scripts in `tools/docs/`.
 
 ### Internal ABA tree convention
 

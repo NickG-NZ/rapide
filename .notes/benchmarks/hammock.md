@@ -4,7 +4,10 @@
 [60 fps replay](../validation/hammock/drop.mp4) ·
 [Quarter-speed comparison](../validation/hammock/compare.mp4)
 
-The [README scene](../../examples/cloth_record.cpp) releases a vertical
+The README now shows the [three-second fine Oxford replay](hammock-satin.md#three-second-replay).
+This earlier comparison uses the original mesh for both sheets.
+
+The [original recorder](../../examples/cloth_record.cpp) releases a vertical
 36 cm square with its lower edge 3 cm above a 60 cm hammock. Both fall
 from rest. Four fixed corners hold up the red sheet. The same 504 hammock
 vertices and 725 falling vertices start at the same positions in all

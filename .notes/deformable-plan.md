@@ -1,6 +1,35 @@
 # Deformable simulation plan
 
-Started 2026-12-06. Working plan, not public documentation.
+Started 2026-12-06. Updated 2026-12-20. The dated experiments below
+describe the builds used at the time. See the [shell API](../docs/deformable-shells.md)
+and [solver guide](../docs/deformable-solvers.md) for current behavior.
+
+## Current scope
+
+- **CPU shells.** Implicit Euler and static equilibrium, prescribed vertices,
+  isotropic or orthotropic StVK membranes, scalar elastic hinges, optional
+  Kelvin–Voigt membrane damping, quadratic drag, linear normal air damping
+  and added normal mass. All dissipative material and air terms are opt-in.
+- **Solvers.** Direct Newton and Newton-CG support frictionless IPC contact
+  within a mesh, including between disconnected pieces. CG uses block Jacobi
+  or multigrid. Vertex and patch block descent support Chebyshev acceleration
+  and an optional force test on meshes without contact. CUDA rigid-body
+  batches and the CPU shell simulator have separate state and solvers.
+- **Material validation.** Start with the [GAUGE protocol](benchmarks/gauge-cloth.md),
+  [air and damping comparison](benchmarks/gauge-response.md) and
+  [independent shear results](benchmarks/gauge-shear.md). The standard replay
+  scores free markers during bending and flinging. The
+  [Oxford probe and funnel checks](benchmarks/gauge-oxford.md) and
+  [free ball drop](benchmarks/gauge-drop.md) use separate experiments.
+- **Rigid contact prototypes.** [Sphere impact](benchmarks/rigid-cloth.md),
+  [gripper slip](benchmarks/gripper.md) and [angled pulls](benchmarks/angled-grip.md)
+  use dedicated test fixtures. General rigid coupling and friction remain
+  outside the shell API.
+- **Hammock.** The [initial Oxford drop](benchmarks/hammock.md) compares
+  friction and material choices. The [mesh study](benchmarks/hammock-sensitivity.md)
+  isolates spacing, mass and bending changes. The [three-second replays](benchmarks/hammock-satin.md)
+  use the fine Oxford hammock. Sliding friction, the Accelerate factorization
+  and separate satin properties are local to the experiment.
 
 ## Goal
 
@@ -24,14 +53,13 @@ jointly solved with articulated robots.
 
 ## Models
 
-| Component | Model |
-|---|---|
-| Cloth membrane | Constant-strain triangle, St. Venant-Kirchhoff (isotropic now, orthotropic warp/weft later), per-element PSD projection |
-| Bending | Discrete-shell hinge energy `D (theta - theta0)^2 |e|^2 / (2 (A1 + A2))` |
-| Strain limiting | Inequality constraints on triangle principal stretch via ALM (milestone 3) |
-| Cables | Discrete elastic rods / Cosserat rods (stretch, shear, bend, twist) |
-| Volumes | Stable neo-Hookean tetrahedra |
-| Contact | ALM normal + Coulomb cone friction; vertex-triangle and edge-edge; conservative displacement bounds or CCD-filtered steps |
+| Component | Implemented in `rapide/deformable/` | Research or planned work |
+|---|---|---|
+| Cloth membrane | Constant-strain triangles, isotropic or orthotropic elasticity, independent shear, strain damping | Principal stretch limits and coarse-mesh locking |
+| Bending | Rest dihedral hinges, scalar stiffness, Gauss–Newton Hessian | Exact curvature in strongly folded states |
+| Air | Local normal drag, damping and inertia | Transfer of fitted parameters across motion and scale |
+| Contact | Point–triangle and edge–edge IPC barriers with CCD | Sliding friction, rigid coupling and conservative bounds for block descent |
+| Cables and volumes | Outside the shell model | Discrete elastic rods and stable neo-Hookean tetrahedra |
 
 Bending normalization (measured numerically on equilateral meshes with
 vertices on the exact surface): `sum theta^2 |e|^2/(A1+A2)` approaches `k^2`
@@ -46,24 +74,23 @@ equilateral meshes for validation.
 
 ## Milestones
 
-1. **CPU reference (in progress).** `rapide/deformable/`: shell mesh, StVK
-   membrane, hinge bending, pinned/kinematic vertices, implicit Euler with
-   Newton + sparse LDLT + backtracking line search. Validation: derivative
-   checks, rigid invariance, analytic stretch, cylinder bending vs plate theory,
-   free-fall momentum, static drape convergence.
-2. **Block-descent solver.** VBD-style colored per-vertex 3x3 Newton on the same
-   energy (CPU prototype first, then CUDA). Measure error vs the reference as a
-   function of iterations and time; Chebyshev acceleration; warm starts.
-3. **Contact and constraints.** ALM Coulomb contact against rigid shapes, then
-   GPU self-collision (hash grid/BVH, margin-based reuse), intersection-free
-   bounds, strain limiting.
-4. **Rigid coupling.** Articulations as exact blocks in the sweep (reuse dense
-   per-articulation factorization). Redesign GPU layout beyond the 128-row,
-   one-block-per-world limit. Fallback: Newton + PCG (MAS preconditioner) on
-   stalled coupled regions.
-5. **Rods and volumes.** Discrete elastic rods; stable neo-Hookean tetrahedra.
-6. **Benchmarks.** Speed vs Newton VBD/AVBD; accuracy vs an IPC reference and
-   CPU Newton. Scenes: cloth grasp, cable insertion, garment fold, Cusick drape.
+1. **CPU reference (implemented).** Implicit Euler with sparse Newton
+   and backtracking supports kinematic pins, membrane and hinge elasticity.
+   Tests cover derivatives, rigid invariance, analytic stretch, plate
+   bending, free-fall momentum and static drape convergence.
+2. **Block descent (CPU implemented).** Vertex and patch updates, initial
+   guesses, residual stopping and Chebyshev acceleration. CUDA remains open.
+3. **Contact and constraints (partial).** CPU self-contact uses an IPC
+   barrier and CCD. Rigid Coulomb contact, GPU self-collision, conservative
+   local bounds and strain limiting remain research goals.
+4. **Rigid coupling (prototypes).** The impact and grasp fixtures above
+   cover specific contact geometries. The proposed general solver would
+   treat articulations as blocks and use Newton-CG on stalled regions.
+5. **Rods and volumes (planned).** Discrete elastic rods and stable
+   neo-Hookean tetrahedra.
+6. **Benchmarks (partial).** Measured cloth motion, impact, grasp and
+   hammock studies are linked above. Cable insertion, garment folding and
+   Cusick drape remain proposed scenes.
 
 ## Status
 
@@ -340,21 +367,56 @@ Implemented both remedies for the slow convergence above.
   LDLT, products) and CG (~15 V-cycles); next gains come from threading or
   the GPU, not from more CPU restructuring.
 
+### Newton-CG with self-contact (2026-12-20)
+
+The [folding regression](../test/test_deformable_contact.cpp) uses direct
+Newton. It passed at 60 Hz. To check the documented Newton-CG option,
+repeat its contact-enabled branch with `solver = ShellSolver::NewtonCG`.
+Use the same 0.4 m square, 50 mm spacing, two moving pins, 3 mm barrier,
+$10^{-4}$ m/s tolerance and 2.5 s of motion. Keep the built-in CG defaults.
+The 99 vertices leave 291 unknowns after pinning. These are extra checks
+on the CPU, compiled with Apple Clang 17 at `-O2 -DNDEBUG`.
+
+**Memory risk.** I stopped the unmodified block Jacobi case at 60 Hz
+when the process reached about 8 GB of resident memory. The grid in
+[`SelfContact::candidates`](../rapide/deformable/contact.hpp) inserts
+swept triangle and edge boxes for the entire proposed Newton direction.
+This happens before CCD limits the motion and before the Armijo test.
+
+In a temporary diagnostic build, count the product of the inclusive
+cell spans in each dimension before a `HashGrid::visit` loop. Stop before
+a grid would visit three million cells in total, counting repeated visits.
+At step 17, Newton iteration 3, the largest absolute component of the
+proposed direction was 6.24 m. The grid exceeded the diagnostic limit at
+a cell size of 50.09 mm. No previous accepted step had an active contact
+pair. This establishes excessive work in the broad phase. The unmodified
+run had no instrumentation to locate the exact memory peak.
+
+| Preconditioner | Rate | Result | Steps with active pairs |
+|---|---:|---|---:|
+| Block Jacobi | 60 Hz | Diagnostic limit at step 17 | 0 through step 16 |
+| Block Jacobi | 120 Hz | 300 steps converged | 40 |
+| Multigrid, `coarse_size = 300` | 60 Hz | 150 steps converged | 24 |
+| Multigrid, `coarse_size = 60` | 60 Hz | 150 steps converged | 6 |
+
+The multigrid checks used a separate limit of 25,000 cells per box.
+Neither reached it. Size 300 gives a dense solve on the only level for
+this small mesh. Size 60 exercises coarsening. All three completed runs
+had positive candidate separation and zero detected edge–triangle
+crossings after every step. Changing the preconditioner or timestep
+can change which fold develops. These counts do not establish physical
+accuracy. The diagnostic limits exist only in the local checks.
+
 ### Next steps
 
-1. Contact friction (smoothed Coulomb, lagged), the edge-edge mollifier,
-   and per-vertex conservative CCD bounds so block descent supports
-   self-contact.
-2. Milestone 2 on CPU: adaptive rho, VBD's adaptive initial guess, and a
-   residual-based stopping criterion; measure sweeps-to-tolerance against
-   stiffness ratio and resolution. Consider AVBD-style ALM for the
-   stiff membrane (treat stretch as a stiff constraint) and a multilevel or
-   Newton-PCG fallback.
-3. Exact hinge Hessian (for strongly folded states), orthotropic StVK, and
-   a remedy for membrane locking on coarse meshes (see drop scene).
-   Contact cost: Jet Hessians and broad-phase rebuilds dominate the
-   1-10 s/step on contact-heavy scenes.
-4. Plane/rigid-shape contact with Coulomb friction, reusing
-   `maximal::project_friction_cone`.
-5. CUDA port of `elements.hpp` and the colored sweep; needs a GPU host
-   (Modal), so run only with approval for the cost.
+1. Validate the experimental sliding law with measured forces and slip.
+   Separate contact discretization from mesh locking in fold studies.
+2. Bound the swept grid cost for large Newton-CG trial motions while
+   preserving CCD coverage. Evaluate local bounds for block descent and
+   the treatment of nearly parallel edges.
+3. Check fitted air response and directional stiffness on independent
+   drives, sizes and warp, weft and bias tests.
+4. Extend fixture-specific rigid contact to general body geometry and
+   joints while tracking gap, force and torque errors.
+5. Evaluate CUDA assembly and colored sweeps on a GPU host (Modal) with
+   approval for the cost.

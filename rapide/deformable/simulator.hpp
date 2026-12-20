@@ -12,30 +12,22 @@
 
 namespace rapide::deformable {
 
-/** Newton is the reference: sparse LDLT with a backtracking line search. It
- *  uses the exact membrane Hessian when the system (with inertia) is positive
- *  definite and falls back to per-element PSD projection otherwise; always
- *  projecting discards the negative curvature of compressed (wrinkling)
- *  triangles and degrades Newton to slow linear convergence.
- *  BlockDescent is the GPU-oriented solver: colored per-vertex 3x3 Newton
- *  updates on the same incremental potential (vertex block descent), with
- *  optional Chebyshev acceleration across sweeps. Both stop on the same
- *  stationarity criterion. */
-/** Newton: sparse direct LDL^T solve per iteration (reference).
- *  NewtonCG: the same Newton iteration with the linear system solved by
- *  block-Jacobi preconditioned conjugate gradients on the exact Hessian,
- *  stopped early on negative curvature (truncated Newton). Factorization-free:
- *  every operation is a sparse product, a dot product or a 3x3 block solve.
- *  BlockDescent: per-vertex 3x3 Newton updates in parallel color groups. */
+/** CPU solvers for the same incremental potential.
+ *  - Newton uses sparse LDL^T. It projects the membrane Hessians to PSD
+ *    only if the first factorization fails or has a nonpositive pivot.
+ *  - NewtonCG uses truncated CG with block Jacobi or an optional multigrid
+ *    V-cycle. Nonpositive curvature stops the inner solve.
+ *  - BlockDescent updates vertices or patches by color, with optional
+ *    Chebyshev acceleration.
+ *  Both Newton variants support frictionless self-contact. */
 enum class ShellSolver { Newton, BlockDescent, NewtonCG };
 
-/** Starting point of each timestep's solve. With an exact solve the result
- *  does not depend on it; with a truncated solve (a fixed block-descent
- *  sweep budget) the leftover error does:
- *  - Inertial: x_n + h v_n. Leftover error behaves like explicit Euler and
- *    can inject energy.
- *  - Previous: x_n. Leftover error lags the motion and dissipates.
- *  - Adaptive: x_n + h v_n + h^2 a, with a the part of the previous step's
+/** Initial free-vertex positions for a dynamic solve. The starting point
+ *  can affect which local minimum is reached and how much error remains
+ *  after a fixed number of iterations.
+ *  - Inertial starts at x_n + h v_n.
+ *  - Previous starts at x_n.
+ *  - Adaptive adds h^2 a to Inertial, with a the part of the previous step's
  *    acceleration along gravity, clamped to [0, |g|] (Vertex Block Descent,
  *    Chen et al. 2024). */
 enum class InitialGuess { Inertial, Previous, Adaptive };
@@ -43,26 +35,25 @@ enum class InitialGuess { Inertial, Previous, Adaptive };
 struct ShellOptions {
   ShellSolver solver = ShellSolver::Newton;
   InitialGuess initial_guess = InitialGuess::Inertial;
-  /** Converged when the largest vertex update divided by dt is below this
+  /** Converged when the largest vertex update divided by dt is at most this
    *  (m/s). Static solves use it as a displacement tolerance (m). */
   double velocity_tolerance = 1e-6;
   int max_newton_iterations = 100;
   int max_block_iterations = 20000;
-  /** NewtonCG: CG stops when the preconditioned residual norm falls below
-   *  this fraction of its initial value, or after max_cg_iterations. */
+  /** NewtonCG stops the inner solve at this relative preconditioned
+   *  residual norm, on nonpositive curvature or after max_cg_iterations. */
   double cg_relative_tolerance = 1e-3;
   int max_cg_iterations = 2000;
-  /** NewtonCG: precondition CG with a smoothed-aggregation multigrid V-cycle
-   *  built from the PSD-projected Hessian, instead of block Jacobi. With
-   *  `multigrid_options.patch_smoother`, the fine level smooths with the
-   *  patches given by patch_radius and patch_overlap. */
+  /** Enable a smoothed-aggregation V-cycle for NewtonCG. The hierarchy
+   *  uses compression-clamped membrane stresses. Enabling patch_smoother
+   *  requires a positive patch_radius at construction. */
   bool multigrid = false;
   MultigridOptions multigrid_options;
   /** Estimated spectral radius of one block-descent sweep for Chebyshev
    *  acceleration (Wang 2015); 0 disables it. Accelerated sweeps that raise
    *  the potential are discarded and the recurrence restarts. */
   double chebyshev_rho = 0;
-  /** Plain sweeps before Chebyshev acceleration starts. */
+  /** First sweep eligible for extrapolation after starting or restarting. */
   int chebyshev_delay = 10;
   /** Block descent over patches instead of single vertices: aggregates of
    *  this graph radius (hops), grown by `patch_overlap` rings, each solved by
@@ -71,19 +62,20 @@ struct ShellOptions {
   int patch_radius = 0;
   int patch_overlap = 0;
   int patch_newton_iterations = 1;
-  /** Block descent also stops once the largest residual force (N) is below
-   *  this; 0 disables the check (it costs one gradient evaluation a sweep). */
+  /** An optional second stopping test for block descent. Accept a sweep
+   *  when the largest residual force (N) is at most this value. Zero
+   *  disables the extra gradient evaluation. */
   double force_tolerance = 0;
-  /** Self-contact activation distance (m); 0 disables self-contact. With
-   *  self-contact the Newton solver keeps the mesh intersection-free: an IPC
-   *  log barrier acts on point-triangle and edge-edge pairs closer than this,
-   *  and every step is limited by continuous collision detection. */
+  /** Self-contact activation distance (m), zero to disable. Set before
+   *  construction. Newton and NewtonCG use a frictionless IPC barrier
+   *  within this distance and limit solver motions with CCD. */
   double contact_distance = 0;
   /** Barrier scale (N/m): the barrier energy is
    *  contact_stiffness / contact_distance^2 * b(d^2), with b the IPC
    *  barrier on squared distance. */
   double contact_stiffness = 100;
-  /** Throw when the iteration limit is reached; otherwise report it. */
+  /** Throw on outer nonconvergence. If false, accept the finite last
+   *  iterate with converged = false. */
   bool require_convergence = true;
   /** Optional two-sided aerodynamic forces and inertia during dynamics. */
   AirDrag air_drag;
@@ -131,10 +123,13 @@ struct ShellStepReport {
   /** NewtonCG with multigrid: full hierarchy setups (aggregation and
    *  prolongator smoothing); other Newton iterations only refresh it. */
   int multigrid_builds = 0;
-  /** Final largest vertex update (divided by dt for dynamic steps). */
+  /** Largest Newton direction before CCD and backtracking, or largest
+   *  local update in the last sweep before extrapolation. Divide by dt
+   *  for dynamics (m/s). Static solves report metres. */
   double update_norm = 0;
   /** Largest free-vertex residual force (N) of the incremental potential. */
   double force_residual = 0;
+  /** Stored membrane and hinge energy (J), excluding dissipation and contact. */
   double elastic_energy = 0;
   /** Self-contact pairs inside the barrier at the solution, and the
    *  smallest distance among broad-phase candidate pairs (infinite without
@@ -187,6 +182,8 @@ public:
   const Eigen::Matrix3Xd &positions() const { return x_; }
   const Eigen::Matrix3Xd &velocities() const { return v_; }
   const ShellStepReport &report() const { return report_; }
+  /** Adjust tolerances, budgets or air between solves. Configure solver,
+   *  contact mode and patch topology at construction. */
   ShellOptions &options() { return options_; }
   bool pinned(int vertex) const { return pinned_.at(vertex); }
 
@@ -201,7 +198,8 @@ public:
   /** Pin a vertex at its current position. */
   void pin(int vertex) { pin(vertex, x_.col(check(vertex))); }
 
-  /** Pin a vertex; it reaches `target` at the end of the next step. */
+  /** Prescribe a target for the next solve. It persists until changed or
+   *  released with unpin(). */
   void pin(int vertex, const Vec3 &target) {
     if (!target.allFinite()) {
       throw std::invalid_argument("Nonfinite pin target");
@@ -244,7 +242,7 @@ public:
     }
     if (contact_) {
       // Start from an intersection-free point: move pins first, then advance
-      // free vertices toward the inertial prediction as far as CCD allows.
+      // free vertices toward the chosen initial guess as far as CCD allows.
       Eigen::Matrix3Xd start = x_;
       for (int i = 0; i < x_.cols(); ++i) {
         if (pinned_[i]) {
@@ -263,8 +261,9 @@ public:
     return report_;
   }
 
-  /** Static equilibrium under gravity and pins from the current positions.
-   *  Velocities are set to zero. */
+  /** Static equilibrium under gravity and pins. The initial guess applies
+   *  targets directly without a CCD sweep. Omits inertia, air and strain
+   *  damping. Clears velocity and acceleration on success. */
   ShellStepReport solve_static() {
     membranes_.clear();
     drag_.reset();
@@ -633,11 +632,6 @@ private:
     }
   }
 
-  /** Block-Jacobi preconditioned CG for H d = b from d = 0. Stops at the
-   *  relative tolerance, the iteration limit, or on a direction of
-   *  nonpositive curvature (Steihaug): then it returns the iterate so far,
-   *  which is a descent direction, or the preconditioned gradient if no
-   *  iteration completed. */
   /** Multigrid preconditioner over the free vertices at positions y. */
   void build_multigrid(const Eigen::Matrix3Xd &y,
                        const Eigen::SparseMatrix<double> &projected) {
@@ -683,6 +677,9 @@ private:
                      patches ? &patches_->colors : nullptr);
   }
 
+  /** Preconditioned CG for H d = b from d = 0. On nonpositive curvature
+   *  return the current iterate, or the preconditioned right-hand side
+   *  if no iteration completed. */
   Eigen::VectorXd conjugate_gradient(const Eigen::SparseMatrix<double> &h,
                                      const Eigen::VectorXd &b,
                                      const Multigrid *multigrid = nullptr) {
@@ -839,7 +836,7 @@ private:
       }
       double largest = 0;
       if (patches_) {
-        // Patches of one color share no element: this loop is parallel.
+        // Patches of one color share no element and can run independently.
         for (const auto &color : patches_->colors) {
           for (int p : color) {
             largest = std::max(largest, solve_patch(y, patches_->patches[p]));
@@ -847,7 +844,7 @@ private:
         }
       } else
       for (const auto &color : shell_.colors()) {
-        // Vertices in one color share no element: this loop is parallel.
+        // Vertices of one color share no element and can run independently.
         for (int i : color) {
           if (pinned_[i]) {
             continue;

@@ -4,6 +4,7 @@ docs/deformable-solvers.md.
 Usage: uv run --with matplotlib --with numpy python tools/docs/deformable_figures.py
 Writes docs/assets/deformable/*.svg.
 """
+from io import StringIO
 from pathlib import Path
 
 import matplotlib
@@ -52,9 +53,16 @@ def bare(ax):
 
 def save(fig, name):
     OUT.mkdir(parents=True, exist_ok=True)
-    fig.savefig(OUT / name, bbox_inches='tight', pad_inches=.08,
+    stream = StringIO()
+    fig.savefig(stream, format='svg', bbox_inches='tight', pad_inches=.08,
                 facecolor='white', metadata={'Date': None})
     plt.close(fig)
+    # Matplotlib appends spaces to SVG path lines. Avoid whitespace-only
+    # changes to existing figures and trim new output for git diff --check.
+    path = OUT / name
+    svg = stream.getvalue().replace(' \n', '\n')
+    if not path.exists() or path.read_text().replace(' \n', '\n') != svg:
+        path.write_text(svg)
 
 
 def timestep():
@@ -392,12 +400,12 @@ def solver_steps():
     bare(ax)
     mid, w = 5, 6.4
     box(ax, (mid, 12.7), w, .8,
-        r'Predict  $\hat x = x_n + h v_n + h^2 g$,  start from guess $y$')
+        r'Predict $\hat x = x_n + h v_n$, apply pins and initialize $y$')
     box(ax, (mid, 11.5), w, .8,
-        r'Gradient  $\nabla\Phi(y) = \frac{M}{h^2}(y-\hat x) + \nabla E(y)$')
+        r'$\nabla\Phi(y) = \frac{M}{h^2}(y-\hat x) + \nabla E(y) - M g$')
     box(ax, (mid, 10.1), w, 1.2,
-        'Assemble $H = M/h^2 + \\nabla^2 E(y)$ into the fixed pattern\n'
-        'element pass (own slots)  $\\rightarrow$  gather pass (per nonzero)')
+        'Assemble $H$ on the free vertices\n'
+        'Combine element, inertia, air and contact blocks')
     arrow(ax, (mid, 12.3), (mid, 11.9))
     arrow(ax, (mid, 11.1), (mid, 10.7))
     # Two linear solvers.
@@ -407,29 +415,28 @@ def solver_steps():
     ax.text(right, top + .05, 'B. Multigrid-preconditioned CG', ha='center',
             va='bottom', fontsize=11, weight='bold', color=ORANGE)
     box(ax, (left, 7.1), 4.5, 3.2,
-        'symbolic $LDL^T$ (once per pin set)\n'
-        'numeric $LDL^T$ of the exact $H$\n'
-        'all pivots $D_{ii} > 0$?\n'
-        'no: refactor projected $H$\n'
-        r'$\Delta y = -H^{-1}\nabla\Phi$', fc=FILL, ec=BLUE)
+        'Analyze sparsity as needed\n'
+        'Factor $H$ with sparse $LDL^T$\n'
+        'If a pivot fails, project the\n'
+        'membrane blocks and refactor\n'
+        r'Solve $H\Delta y = -\nabla\Phi$', fc=FILL, ec=BLUE)
     box(ax, (right, 7.1), 4.5, 3.2,
-        'hierarchy stale?  rebuild $P$\n'
-        'else refresh $A_{\\ell+1} = P^T\\!A_\\ell P$\n'
-        'CG on exact $H$, one V-cycle\n'
-        'per iteration as preconditioner\n'
-        r'stop: $\|r\| \leq 10^{-3}\|r_0\|$ or $p^T\!Hp \leq 0$',
+        'Build or refresh the hierarchy\n'
+        'Apply a V-cycle to each residual\n'
+        'Stop on relative tolerance,\n'
+        'nonpositive curvature or\n'
+        'the CG iteration limit',
         fc=FILL2, ec=ORANGE)
     arrow(ax, (mid, 9.5), (left, top + .45))
     arrow(ax, (mid, 9.5), (right, top + .45))
     arrow(ax, (left, 5.5), (mid, 4.95))
     arrow(ax, (right, 5.5), (mid, 4.95))
     box(ax, (mid, 4.55), w, .8,
-        r'Safe fraction $\alpha_{\max}$ from CCD (self-contact only)')
+        r'Test $\max_i \|\Delta y_i\| / h \leq$ tolerance before scaling')
     box(ax, (mid, 3.35), w, .8,
-        r'Armijo backtracking:  $\Phi(y+\alpha\Delta y) \leq'
-        r' \Phi(y) + 10^{-4}\alpha\nabla\Phi^T\Delta y$')
+        r'Limit $\alpha$ by CCD, then backtrack if needed')
     box(ax, (mid, 2.15), w, .8,
-        r'Converged?  $\max_i \|\Delta y_i\| / h \leq$ tolerance')
+        r'Update $y \leftarrow y + \alpha\Delta y$. Did the tolerance test pass?')
     box(ax, (mid, .75), w, .8,
         r'$x_{n+1} = y$,   $v_{n+1} = (y - x_n)/h$')
     arrow(ax, (mid, 4.15), (mid, 3.75))
@@ -441,7 +448,7 @@ def solver_steps():
     loop = 10.25
     ax.plot([edge, loop, loop], [2.15, 2.15, 11.5], color=MUTED, lw=1.3)
     arrow(ax, (loop, 11.5), (edge, 11.5), color=MUTED, lw=1.3)
-    ax.text(loop + .12, 6.9, 'no: next Newton iteration', rotation=90,
+    ax.text(loop + .12, 6.9, 'no, repeat Newton iteration', rotation=90,
             fontsize=9, color=MUTED, ha='left', va='center')
     save(fig, 'solver-steps.svg')
 

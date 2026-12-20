@@ -1,6 +1,10 @@
 # Examples
 
-Examples are standalone executables under `build/Release/`. Rollouts write CSV or summary diagnostics to stdout and, with `--record`, a JSON recording for the [Meshcat viewer](#meshcat-playback). Build instructions are in [development.md](development.md).
+Examples are standalone executables under `build/Release/`. Rigid-body
+rollouts write CSV or summary diagnostics to stdout and, with `--record`,
+a JSON recording for the [Meshcat viewer](#meshcat-playback). The
+[cloth examples](#cloth-and-thin-shells) use a separate mesh renderer.
+See [development.md](development.md#building) for build instructions.
 
 ## Four-bar linkage (closed loop)
 
@@ -111,6 +115,137 @@ and spring compression. A vertical-disturbance test verifies suspension travel
 and damping back to equilibrium. The initial velocities can be
 changed through `build_bike(forward_speed, lateral_speed, drop_height)`.
 
+
+## Cloth and thin shells
+
+The [shell simulator](deformable-shells.md#usage) runs on the CPU. After
+a Release build, try a short hanging-sheet comparison. Spacing is in
+metres. The second argument is the number of timesteps and the third is
+the block-descent sweep budget per step.
+
+```bash
+./build/Release/cloth_hang 0.05 4 100
+```
+
+Compare the number of unconverged steps and the maximum force residual
+in newtons. A low sweep budget can make the cloth appear softer. Small
+differences can also lead to different folds, so trajectory separation
+alone is a poor convergence test.
+
+| Command in `build/Release/` | What it measures |
+|---|---|
+| `cloth_convergence 60 0.05` | Residual versus sweep count and CG tolerance from the same Newton state |
+| `cloth_stability 100 0.05 0.1 inertial:0:1 previous:0.999:1` | Energy increases, residual and trajectory error over 0.1 s. Each block-descent case sets the initial guess, Chebyshev coefficient and substeps. |
+| `cloth_patches 0.05 1 1 0.999 1e-5 100` | Patch sweeps and time with radius one, one overlap ring, a $10^{-5}$ N target and a 100-sweep cap |
+| `cloth_multigrid 0.05 mg 2 1 1 1 2 1` | Two timed steps after one second of warmup, reusing the hierarchy |
+
+For [`cloth_multigrid`](../examples/cloth_multigrid.cpp), choose `direct`,
+`jacobi`, `mg` or `mg-patch` after the spacing. The remaining arguments are
+patch radius, overlap, aggregate radius, smoothing steps, timed steps and
+reuse (1 or 0). Only `mg-patch` uses the patch dimensions. For repeated
+comparisons, set `CLOTH_STATE_CACHE` to a writable directory to save the
+warmup positions and velocities. The filename depends only on spacing,
+so use a new directory if the scene or solver changes. See
+[Newton and Newton-CG](deformable-solvers.md) for the algorithms.
+
+### Recording and rendering cloth
+
+[`cloth_record`](../examples/cloth_record.cpp) writes triangle indices,
+pins, vertex positions and diagnostics at 60 Hz over four seconds. It
+accepts `hang`, `shake`, `drop` or `twist`. The following commands record
+the same moving pins twice, then render both runs side by side. The
+[renderer](../tools/viewer/render_cloth.py) needs FFmpeg with libx264
+on the path and writes an MP4 plus a midpoint PNG.
+
+```bash
+mkdir -p build/recordings
+./build/Release/cloth_record hang newton 1 build/recordings/free.json
+./build/Release/cloth_record hang contact 1 build/recordings/contact.json
+uv run --locked --group viewer python tools/viewer/render_cloth.py \
+  build/recordings/free.json build/recordings/contact.json \
+  --output build/recordings/hang.mp4
+```
+
+`newton` uses direct Newton without contact. `contact` enables the 3 mm
+frictionless barrier. Both require a positive sweep argument but ignore
+its value. `block` uses it as a sweep cap and accepts an optional
+Chebyshev coefficient after the output path. The recorder allows
+unconverged steps. Inspect `iterations` and `residual` in each frame
+before using a recording as a numerical reference.
+
+### Oxford hammock
+
+The [three-second Oxford drop](media/oxford-hammock-drop.mp4) in the README
+releases an upright 36 cm square above a 60 cm hammock held at four corners.
+The 120 Hz solve uses 7.5 mm edges on the falling sheet and 15 mm edges
+on the hammock. Both pieces share the following [woven material](deformable-shells.md#woven-materials).
+
+| Input | Oxford replay value |
+|---|---|
+| Areal density | 1.76818 kg/m² |
+| Warp and weft stiffness | 2904.55425 N/m each |
+| Poisson ratio and independent shear modulus | 0.3 and 2904.55425 N/m |
+| Bending stiffness | $4.77659 \times 10^{-5}$ N·m |
+| Membrane damping time | 0 s |
+| Still air density and drag coefficient | 1.2 kg/m³ and 4.8 |
+| Added normal mass ratio and linear damping rate | 1 and 3 s⁻¹ |
+
+The [replay setup](../.notes/benchmarks/hammock.md#what-went-into-the-replay)
+combines GAUGE material inputs, air coefficients fitted to flings and an
+assumed cloth sliding friction coefficient of 0.3. It uses an experimental
+solver copy with a 3 mm barrier and a sparse Cholesky factorization from
+Apple Accelerate. The standard `cloth_record drop contact` scene uses isotropic
+cloth, coarser meshes, no air forces and frictionless contact. For the
+README replay follow the [fine mesh build](../.notes/benchmarks/hammock-sensitivity.md#reproduction)
+and [three-second recording instructions](../.notes/benchmarks/hammock-satin.md#reproduction).
+The satin comparison also uses experimental per-sheet materials. These
+drops illustrate sensitivity to the model and mesh. There is no matching
+physical drop recording for an accuracy score.
+
+### Measured cloth motion
+
+[`tools/gauge`](../tools/gauge/) replays measured rod motion to test the
+free cloth against motion capture. Build the optional `gauge_cloth` target
+explicitly. The example below uses the Oxford air fit from trial 1 and
+reports **trial 2** separately. The first command after the build uses
+`curl` to cache just the selected motion files and task metadata.
+
+```bash
+uv run --locked cmake --build --preset conan-release --target gauge_cloth
+uv run --locked --group viewer python tools/gauge/fetch.py build/gauge \
+  --task flinging --fabric oxford --trials 2
+uv run --locked --group viewer python tools/gauge/run.py build/gauge build/oxford \
+  --task flinging --fabric oxford --trials 2 --measured-shear \
+  --drag 4.8 --added-mass-ratio 1 --normal-damping-rate 3
+uv run --locked --group viewer python tools/gauge/report.py build/oxford --first-trial 2
+```
+
+`run.py` needs a fresh output directory for each configuration. It writes
+one NumPy archive per trial and `trials.csv`. The report pools the squared
+3D errors across free markers and frames and takes the square root, in
+millimetres. `--first-trial 2` writes `summary-from-2.csv`. The measured
+cloth markers are used to identify tracks and score predictions. Only
+rod trajectories drive the simulation. Direct Newton first solves a
+static equilibrium, then advances with prescribed edge motion and no
+self-contact. By default four substeps per 30 Hz frame give 120 Hz,
+and eight cells across 400 mm give a 50 mm mesh.
+
+- `flinging` drives one edge and scores 63 markers from 0 through 6 s.
+- `bending` drives two edges and scores 14 markers up to the first frame
+  with a rod-center gap below 100 mm, excluding that frame. Change the task
+  in both fetch and run commands.
+- Without the optional flags, the replay uses isotropic stiffness and no
+  air or membrane damping. `--measured-shear` supplies independent shear
+  with equal warp and weft stiffnesses. `--membrane-damping-time` is in
+  seconds. Use separate runs for fabrics with different air coefficients.
+
+After building `gauge_cloth`, run the measurement and replay tests with
+`uv run --locked --group viewer python -m unittest discover -s tools/gauge`.
+
+See the [measurement protocol](../.notes/benchmarks/gauge-cloth.md),
+[air calibration](../.notes/benchmarks/gauge-response.md) and
+[measured shear comparison](../.notes/benchmarks/gauge-shear.md) for the
+material mapping, assumptions and validation results.
 
 ## Meshcat playback
 
