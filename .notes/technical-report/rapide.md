@@ -2,8 +2,7 @@
 
 *A block-sparse solver for rigid-body dynamics in maximal coordinates*
 
-**Nick Goodson**\
-Independent Researcher
+**Nick Goodson**
 
 *Technical report draft · 20 December 2026*
 
