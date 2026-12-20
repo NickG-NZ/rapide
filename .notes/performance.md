@@ -1,5 +1,58 @@
 # Maximal-coordinate GPU performance
 
+## Deferred joint back substitution on RTX PRO 6000, 20 December 2026
+
+[Method and runs](validation/deferred-rtx/protocol.md) ·
+[Paired gains](validation/deferred-rtx/speedup.csv) ·
+[All presets](validation/deferred-rtx/pairs.csv) ·
+[Selected results](validation/deferred-rtx/best.csv) ·
+[Stage timings](validation/deferred-rtx/stages.csv)
+
+**Rapide gained 3.2% at 4,096 worlds and 3.5% at 32,768.** A second
+allocation measured 3.0% and 2.9%. All six frictional foot cases
+improved at both sizes on each allocation. The largest repeated gain
+was on G1 landing, 5.7% and 5.8%. Use the same-penalty comparison to
+measure the code change.
+
+`286b8f7` builds the contact system from forward substitution alone.
+Each pair of contact directions can skip joint panels unreachable
+from either column. Once friction is solved, a single backward sweep
+recovers the combined joint load. Profiling replays put the reduction
+in elimination time at about 15%. Recovery time increased by 25–35%.
+Overlapping events measure work within stages. Full-step timings use
+the wall clock.
+
+The new path runs on grouped SM120 batches with a verified 20- or
+25-row serial section, at most 1,024 packed joint coefficients and
+up to 32 reserved contact rows. Other layouts and larger allocations
+retain the earlier solves. There is no change to the contact limits,
+FP64 arithmetic or the 1e-8 tolerances. Floating-point ordering changes
+slightly. Sampled positions changed by at most 7.02e-12 m versus the
+previous tuned build. All 54 CUDA and 23 local tests passed. The
+distinct-height H1 stress run still reached 1,689 of 2,000 iterations.
+
+The following rates use millions of world-steps/s. A separate paired
+allocation ran both Rapide presets and all eight Steel v0.4.0 presets.
+Select the fastest passing Steel and compatible Rapide settings for
+each model and case, then take the geometric mean. Each run uses
+one model, 50 steps of 1 ms and Coulomb friction 0.6. The timings
+include collision detection and synchronization. Rapide uses a
+dedicated sphere–plane detector and Steel uses Newton collision
+detection. Neither engine runs rendering or controllers.
+
+| Worlds | Rapide | Steel | Rapide / Steel | Both at defaults |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 4.63 | 6.46 | 71.6% | 67.9% |
+| 32,768 | 5.17 | 10.46 | 49.4% | 47.8% |
+
+All six selected pairs passed at both sizes. The default ratio
+includes H1 landing, which exceeded the 0.5 mm position agreement
+limit at 0.528 mm. Steel led all six cases. The largest gap remains
+ANYmal C landing at 32,768 worlds, 7.49 versus 21.54 million
+world-steps/s. The next useful measurement is how much of the
+new recovery time goes to the reverse sweep, reloading the original
+coefficients and verifying the equations.
+
 ## RTX PRO 6000 contact and friction update, 20 December 2026
 
 [Protocol and raw results](validation/rtx-contacts/protocol.md) ·

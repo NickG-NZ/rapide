@@ -1,0 +1,7 @@
+worlds,stage,new_over_old
+4096,eliminate_ms,0.84905065259
+4096,recover_ms,1.3484753672
+4096,admm_ms,0.99112294467
+32768,eliminate_ms,0.84613755149
+32768,recover_ms,1.2514570138
+32768,admm_ms,0.99251561467
