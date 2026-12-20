@@ -1152,7 +1152,15 @@ void launch_responses(unsigned count, int rows, JointWorkspace jw,
                       cudaStream_t stream) {
   constexpr int threads = warp_rows * max_branches;
   const auto cached = bytes + jw.pair_count * sizeof(unsigned char);
-  if (jw.sparse.forward_paths) {
+  if (defer_substitution(rows, jw, ws)) {
+    if (jw.sparse.serial_rows == 25) {
+      eliminate_contacts<false, compact, true, 25, true>
+          <<<count, threads, bytes, stream>>>(rows, jw, ws);
+    } else {
+      eliminate_contacts<false, compact, true, 20, true>
+          <<<count, threads, bytes, stream>>>(rows, jw, ws);
+    }
+  } else if (jw.sparse.forward_paths) {
     // Reserve a lane for the free response in each half warp. The
     // compact path always uses ten columns regardless of capacity.
     static_assert(HingeBasis::columns < warp_rows / 2);
@@ -1256,8 +1264,13 @@ cudaError_t launch_contact_step(
   }
   if (eliminate) {
     launch_contact_rows(joint_rows, ws.stride, [&]<int threads>() {
-      recover_contacts<threads><<<count, threads, 0, stream>>>(
-          joint_rows, contacts, options, jw, ws, failure);
+      if (defer_substitution(joint_rows, jw, ws)) {
+        recover_contacts<threads, true><<<count, threads, 0, stream>>>(
+            joint_rows, contacts, options, jw, ws, failure);
+      } else {
+        recover_contacts<threads, false><<<count, threads, 0, stream>>>(
+            joint_rows, contacts, options, jw, ws, failure);
+      }
     });
   }
   if ((status = mark(4)) != cudaSuccess) {

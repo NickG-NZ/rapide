@@ -107,6 +107,7 @@ struct BatchSimulator::Impl {
   std::size_t group_size = 0;
   std::size_t contact_group_size = 0;
   int contact_streams = 1;
+  bool prefer_deferred = false;
   cudaStream_t queues[max_streams] = {};
   cudaEvent_t ready[max_streams] = {};
   std::vector<std::array<cudaEvent_t, 6>> group_events;
@@ -413,6 +414,7 @@ struct BatchSimulator::Impl {
       // groups for the reduced contact kernels.
       contact_group_size = worlds >= 8192 ? 512 : 1024;
       contact_streams = worlds >= 8192 ? 8 : 4;
+      prefer_deferred = true;
       if (mixed_sparse && (worlds >= 16384 || ws.pair_count > 256)) {
         group_size = 2048;
         stream_count = std::min<std::size_t>(max_streams, worlds / group_size);
@@ -629,6 +631,7 @@ struct BatchSimulator::Impl {
     }
     detail::ContactWorkspace next;
     next.stride = stride;
+    next.prefer_deferred = prefer_deferred;
     try {
       const auto slots =
           contact_group_size ? contact_group_size * contact_streams : worlds;

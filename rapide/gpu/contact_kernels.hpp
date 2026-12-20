@@ -12,6 +12,7 @@ struct ContactEndpoints {
 
 struct ContactWorkspace {
   int stride = 0;
+  bool prefer_deferred = false;
   // One conservative 32-bit set of contact endpoints per scratch world.
   unsigned *body_mask = nullptr;
   ContactEndpoints *ids = nullptr;

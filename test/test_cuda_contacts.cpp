@@ -801,6 +801,55 @@ TEST_CASE("GPU joint elimination declines a rank-deficient joint block") {
   valid(report, {});
 }
 
+TEST_CASE("GPU small and wide workspaces agree on branched contact loads") {
+  // On SM120 these plans exercise the 20-row and overlapping 25-row
+  // tails. Increasing the reserved capacity selects the full response
+  // solve, without changing the contacts or the initial state.
+  const auto name = GENERATE("anymal_c", "g1");
+  const auto model = examples::robot_model(name);
+  const auto feet = examples::robot_feet(name);
+  const auto state = examples::foot_start(model, feet, false, 0);
+  constexpr int worlds = 4096;
+  gpu::BatchSimulator batch(model, worlds);
+  std::vector<State> initial(worlds, state);
+  for (auto &s : initial) {
+    for (std::size_t i = 1; i < s.bodies.size(); ++i) {
+      s.bodies[i].velocity = {.035, -.02, -.1};
+    }
+  }
+  const auto run = [&](int slots) {
+    batch.set_states(initial);
+    Contacts contacts(worlds, slots);
+    for (int w = 0; w < worlds; ++w) {
+      // Each group contains unloaded, partially and fully loaded worlds.
+      const int points = w % (feet.spheres.size() + 1);
+      for (int i = 0; i < points; ++i) {
+        const auto &sphere = feet.spheres[i];
+        Vec3 point = world_point(model, state, sphere.body, sphere.center);
+        point.z() -= sphere.radius;
+        contacts.set(w, i, {0, sphere.body, point, Vec3::UnitZ(), 0., .6});
+      }
+      contacts.counts[w] = points;
+    }
+    gpu::ContactSolverOptions options;
+    options.penalty = .03;
+    batch.step_with_contacts(.001, contacts.upload(), options);
+    const auto reports = batch.contact_reports();
+    for (int w = 0; w < worlds; ++w) {
+      REQUIRE(reports[w].eliminated_joints);
+      REQUIRE(reports[w].contacts == contacts.counts[w]);
+      valid(reports[w], options);
+    }
+    return batch.states();
+  };
+  const auto small = run(int(feet.spheres.size()));
+  const auto wide = run(11);
+  for (int w = 0; w < worlds; ++w) {
+    CAPTURE(name, w);
+    compare(small[w], wide[w]);
+  }
+}
+
 TEST_CASE("GPU joint elimination preserves every G1 foot impulse") {
   const int points = GENERATE(8, 11, 16, 22, 32);
   const auto model = examples::robot_model("g1");

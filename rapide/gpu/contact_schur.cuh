@@ -259,13 +259,25 @@ __device__ __forceinline__ void forward_serial(const SparseColumn *tail,
   }
 }
 
-// Each tile solves up to one warp of right-hand sides against the same
-// joint factor. Only the first tile back-substitutes the free response b.
+constexpr int cache_limit = 1024;
+
+// Only use the deferred layout for verified serial tails and one tile.
+// Recovery caches the entire factor before reusing that space to verify
+// the original joint matrix. Both launches must choose the same layout.
+bool defer_substitution(int nb, const JointWorkspace &jw,
+                        const ContactWorkspace &ws) {
+  return ws.prefer_deferred && jw.sparse.forward_paths &&
+         (jw.sparse.serial_rows == 20 || jw.sparse.serial_rows == 25) &&
+         ws.stride - nb <= warp_rows && jw.pair_count <= cache_limit;
+}
+
+// Each tile has up to one warp of right-hand sides. When paths is set,
+// stop after forward substitution and record each column's support.
 template <bool cache_rows, bool compact, bool panels, int serial>
 __device__ __forceinline__ void solve_columns(
     int nb, const JointWorkspace &jw, const ContactWorkspace &ws,
     std::size_t base, const double *h, double *factor, int start, int columns,
-    HingeBasis basis) {
+    HingeBasis basis, unsigned *paths = nullptr) {
   const int stride = ws.stride, lane = threadIdx.x;
   double *b = factor + jw.pair_count;
   double *x = b + nb;
@@ -295,11 +307,16 @@ __device__ __forceinline__ void solve_columns(
   }
   __syncthreads();
   constexpr int step = panels ? panel_rows : 1;
-  if constexpr (panels && !compact) {
+  if (panels && (!compact || paths)) {
     // Each contact column has a single owner, so it can follow its own
     // path without waiting for other branches between panels.
     if (lane < columns) {
-      const auto span = ws.ids[base + nb + start + lane];
+      auto span = ws.ids[base + nb + start + lane];
+      if constexpr (compact) {
+        span.first = basis.row(lane);
+        span.end = span.first + 1;
+      }
+      unsigned support = 0;
       if (span.first < span.end) {
         const int count = nb / panel_rows;
         const int first = span.first / panel_rows;
@@ -310,8 +327,17 @@ __device__ __forceinline__ void solve_columns(
           if (!col.end) {
             break;
           }
+          support |= (1u << (col.row / panel_rows));
           substitute_panel<false>(col, factor, jw.pairs, x + lane, columns);
         }
+      }
+      if (paths) {
+        for (int k = 0; k < serial; k += panel_rows) {
+          const auto *tail = plan.columns + (plan.wave_count - serial) * max_branches;
+          const int r = tail[k * max_branches].row;
+          support |= (1u << (r / panel_rows));
+        }
+        paths[lane] = support;
       }
     }
     __syncthreads();
@@ -343,6 +369,9 @@ __device__ __forceinline__ void solve_columns(
       forward_serial<serial>(tail, factor, x + lane, columns);
     }
     __syncthreads();
+  }
+  if (paths) {
+    return;
   }
   // Lane zero handles the free response too at the 32-column limit.
   for (int k = plan.wave_count - step; k >= 0; k -= step) {
@@ -414,7 +443,8 @@ __device__ void eliminate_wide_contacts(int nb, int m, const JointWorkspace &jw,
 
 // In scaled coordinates write the system as [ A B ; B' C ]. Form
 // C - B' A^-1 B and c - B' A^-1 b across independent branches.
-template <bool cache_rows, bool compact, bool panels = false, int serial = 0>
+template <bool cache_rows, bool compact, bool panels = false, int serial = 0,
+          bool deferred = false>
 __global__ void eliminate_contacts(int nb, JointWorkspace jw,
                                    ContactWorkspace ws) {
   extern __shared__ double factor[];
@@ -439,7 +469,7 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
   for (int i = lane; i < jw.pair_count + nb; i += blockDim.x) {
     factor[i] = ws.factor[base * stride + i];
   }
-  if constexpr (!compact) {
+  if constexpr (!compact && !deferred) {
     if (m > warp_rows) {
       // Forward paths omit the serial tail. Use the same plan for every tile.
       eliminate_wide_contacts<cache_rows, panels, serial>(nb, m, jw, ws, base,
@@ -447,17 +477,88 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
       return;
     }
   }
-  solve_columns<cache_rows, compact, panels, serial>(nb, jw, ws, base, h,
-                                                     factor, 0, columns, basis);
-  // Pack each response column into nb consecutive doubles, followed by b.
-  // A lane keeps the same joint row across columns. The reduced matrix
-  // starts at nb * stride, beyond (columns + 1) * nb even at warp capacity.
   double *response = ws.factor + base * stride;
-  for (int r = lane; r < nb; r += blockDim.x) {
-    response[columns * nb + r] = b[r];
+  double *gram = nullptr;
+  if constexpr (deferred) {
+    static_assert(panels && (serial == 20 || serial == 25));
+    __shared__ double diagonal[max_joint_rows];
+    __shared__ unsigned paths[warp_rows + 1];
+    if constexpr (compact) {
+      constexpr int width = HingeBasis::columns;
+      __shared__ double values[width * (width + 1)];
+      gram = values;
+    }
+    if (lane == 0) {
+      paths[columns] = ~0u; // The free RHS can touch any joint.
+    }
+    solve_columns<false, compact, true, serial>(nb, jw, ws, base, h, factor,
+                                               0, columns, basis, paths);
+    // With A = L D L', the reduced system needs Y' D^-1 [Y, f]
+    // for Y = L^-1 B (or L^-1 E) and f = L^-1 b. Save Y after the
+    // unmodified packed factor and f so recovery can solve only once.
+    for (int i = lane; i < jw.sparse.wave_count * max_branches; i += blockDim.x) {
+      const auto col = jw.sparse.columns[i];
+      if (col.end) {
+        diagonal[col.row] = factor[col.first];
+      }
+    }
+    // The factor has at most nb*(nb+1)/2 entries. Since nb > 32,
+    // factor, f and Y fit below the reduced matrix at nb * stride.
+    double *saved = response + jw.pair_count + nb;
+    for (int r = lane; r < nb; r += blockDim.x) {
+      for (int c = 0; c < columns; ++c) {
+        saved[c * nb + r] = x[r * columns + c];
+      }
+    }
+    __syncthreads();
+    // One lane per upper-triangle element, then the RHS. Structural
+    // zeros outside either column's reachable panels contribute nothing.
+    for (int t = lane; t < columns * (columns + 3) / 2; t += blockDim.x) {
+      const int c = int((sqrtf(float(8 * t + 1)) - 1.f) * .5f);
+      const int r = t - c * (c + 1) / 2;
+      const int i = r + c * columns;
+      const double *v = c == columns ? b : x + c;
+      const int pitch = c == columns ? 1 : columns;
+      double sum = 0.;
+      unsigned used = paths[r] & paths[c];
+      while (used) {
+        const int row = (__ffs(used) - 1) * panel_rows;
+        used &= used - 1;
+#pragma unroll
+        for (int j = 0; j < panel_rows; ++j) {
+          const int k = row + j;
+          sum += (x[k * columns + r] * diagonal[k]) * v[k * pitch];
+        }
+      }
+      if constexpr (compact) {
+        gram[i] = sum;
+        if (r != c && c < columns) {
+          gram[r * columns + c] = sum;
+        }
+      } else {
+        double *out = response + nb * stride;
+        const double value =
+            (c == m ? rhs[nb + r] : h[(nb + r) * stride + nb + c]) - sum;
+        out[i] = value;
+        if (r != c && c < columns) {
+          out[r * m + c] = value;
+        }
+      }
+    }
+    if constexpr (!compact) {
+      return;
+    }
+    __syncthreads();
+  } else {
+    solve_columns<cache_rows, compact, panels, serial>(nb, jw, ws, base, h,
+                                                       factor, 0, columns, basis);
+    // Pack each response column into nb consecutive doubles, followed by b.
+    for (int r = lane; r < nb; r += blockDim.x) {
+      response[columns * nb + r] = b[r];
 #pragma unroll 5
-    for (int c = 0; c < columns; ++c) {
-      response[c * nb + r] = x[r * columns + c];
+      for (int c = 0; c < columns; ++c) {
+        response[c * nb + r] = x[r * columns + c];
+      }
     }
   }
   if constexpr (compact) {
@@ -471,7 +572,9 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
       double v = 0.;
 #pragma unroll
       for (int j = 0; j < HingeBasis::width; ++j) {
-        v += x[r * columns + offset + j] * h[(nb + c) * stride + start + j];
+        const double a = deferred ? gram[(offset + j) * columns + t]
+                                  : x[r * columns + offset + j];
+        v += a * h[(nb + c) * stride + start + j];
       }
       factor[i] = v;
     }
@@ -486,7 +589,8 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
 #pragma unroll
       for (int j = 0; j < HingeBasis::width; ++j) {
         const int r = span.first + j;
-        v -= h[row * stride + r] * (c == m ? b[r] : factor[(t + j) * m + c]);
+        const double free = deferred ? gram[columns * columns + t + j] : b[r];
+        v -= h[row * stride + r] * (c == m ? free : factor[(t + j) * m + c]);
       }
     } else {
       for (int r = span.first; r < span.end; ++r) {
@@ -503,9 +607,44 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
   }
 }
 
+// One warp solves for the combined load. In the verified serial tail,
+// column entries correspond to consecutive pivots in elimination order.
+// A 25-row tail has two overlapping triangles, so stop at col.end.
+__device__ void reverse_contact_load(const JointWorkspace &jw,
+                                     const double *factor, double *z) {
+  const int lane = threadIdx.x;
+  const int rows = jw.sparse.serial_rows;
+  const int tail = jw.sparse.wave_count - rows;
+  const auto *columns = jw.sparse.columns;
+  const auto col = columns[(tail + (lane < rows ? lane : 0)) * max_branches];
+  double v = z[col.row];
+  const double inv = factor[col.first];
+#pragma unroll 4
+  for (int j = rows - 1; j >= 0; --j) {
+    const double pivot = __shfl_sync(full_warp, v * inv, j);
+    const int slot = col.first + j - lane;
+    if (lane < j && slot < col.end) {
+      v -= factor[slot] * pivot;
+    }
+  }
+  if (lane < rows) {
+    z[col.row] = v * inv;
+  }
+  __syncwarp();
+  for (int k = tail - panel_rows; k >= 0; k -= panel_rows) {
+    if (lane < max_branches) {
+      const auto head = columns[k * max_branches + lane];
+      if (head.end) {
+        substitute_panel<true>(head, factor, jw.pairs, z, 1);
+      }
+    }
+    __syncwarp();
+  }
+}
+
 // Recover joint impulses, then verify the uncondensed physical equations,
 // including cone feasibility, complementarity and Coulomb stationarity.
-template <int threads>
+template <int threads, bool deferred>
 __global__ void recover_contacts(int nb, DeviceContactBatch input,
                                  ContactSolverOptions options,
                                  JointWorkspace jw, ContactWorkspace ws,
@@ -521,13 +660,13 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
   // Both endpoints of each off-diagonal term need the same coefficient.
   // Load the packed matrix in order before the first barrier. Bound the
   // cache at 8 KiB and read larger matrices directly during verification.
-  constexpr int cache_limit = 1024;
   __shared__ double coefficients[cache_limit];
   const double *matrix = jw.matrix + world * jw.pair_count;
-  const bool cached = jw.pair_count <= cache_limit;
+  const bool cached = deferred || jw.pair_count <= cache_limit;
+  const double *packed = ws.factor + base * ws.stride;
   if (cached) {
     for (int i = lane; i < jw.pair_count; i += threads) {
-      coefficients[i] = matrix[i];
+      coefficients[i] = deferred ? packed[i] : matrix[i];
     }
   }
   const double scale = lane < n ? ws.scale[base + lane] : 1.;
@@ -554,8 +693,9 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
   }
   if (lane < nb) {
     const int width = basis.active ? HingeBasis::columns : m;
-    const double *response = ws.factor + base * ws.stride + lane;
-    double v = response[width * nb];
+    const double *response =
+        packed + lane + (deferred ? jw.pair_count + nb : 0);
+    double v = packed[lane + (deferred ? jw.pair_count : width * nb)];
     if (basis.active) {
 #pragma unroll
       for (int j = 0; j < HingeBasis::columns; ++j) {
@@ -567,7 +707,21 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
         v -= response[j * nb] * z[nb + j];
       }
     }
-    report.impulses[lane] = ws.impulses[base + lane] = v * scale;
+    z[lane] = v;
+  }
+  if constexpr (deferred) {
+    // Finish D and L' only after subtracting the actual contact load.
+    __syncthreads();
+    if (lane < warp_rows) {
+      reverse_contact_load(jw, coefficients, z);
+    }
+    __syncthreads();
+    for (int i = lane; i < jw.pair_count; i += threads) {
+      coefficients[i] = matrix[i];
+    }
+  }
+  if (lane < nb) {
+    report.impulses[lane] = ws.impulses[base + lane] = z[lane] * scale;
     z[lane] = report.impulses[lane] / scale;
   }
   __syncthreads();
