@@ -25,8 +25,7 @@ from newton.solvers import SolverSteel, SolverVBD
 from newton.solvers.experimental.coupled import SolverCoupledProxy as Proxy
 
 
-def run(method, load, speed, hz=1000, mu=0.5, refine=1):
-    name = key(method, load, speed, hz, mu, refine)
+def setup(method, mu, refine):
     full = "surface" in method
     steel = "steel" in method
     it = 40 if "iter" in method else 10
@@ -132,6 +131,13 @@ def run(method, load, speed, hz=1000, mu=0.5, refine=1):
     np.testing.assert_allclose(
         a.body_q.numpy()[:, 2], sign * (HALF[2] + SKIN + CLEARANCE), atol=1e-7
     )
+    return m, solver, a, c, ctrl, (None if steel else pipeline), contacts, pins
+
+
+def run(method, load, speed, hz=1000, mu=0.5, refine=1):
+    name = key(method, load, speed, hz, mu, refine)
+    _m, solver, a, c, ctrl, pipeline, contacts, pins = setup(method, mu, refine)
+    sign = np.array([1.0, -1.0])
     history = []
     trajectory = schedule(hz, speed, load)
     for i, (t, dist, cmd) in enumerate(trajectory):
