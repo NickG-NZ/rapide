@@ -124,6 +124,21 @@ def picture(panels, k):
 
 def mesh_impact():
     """Play the first 0.7 seconds at one sixth speed, with only the mesh change."""
+    pair(
+        [
+            ("matched/sliding", "Original grid", "15 mm sheet   /   30 mm hammock"),
+            ("matched/fine", "Half spacing", "7.5 mm sheet   /   15 mm hammock"),
+        ],
+        SRC / "mesh-impact.mp4",
+        "Oxford cloth",
+        84,
+        6,
+    )
+
+
+def pair(views, path, caption, last, slowdown):
+    """Compare two matched drops, using every saved state through last."""
+    assert len(views) == 2 and HZ % slowdown == 0
     cmd = [
         *FF,
         "-f",
@@ -133,39 +148,34 @@ def mesh_impact():
         "-s",
         "1920x828",
         "-r",
-        "20",
+        str(HZ // slowdown),
         "-i",
         "-",
         *H264,
-        SRC / "mesh-impact.mp4",
+        path,
     ]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE) as enc:
-        for k in range(85):
+        for k in range(last + 1):
             im = Image.new("RGB", (1920, 828), BG)
             d = ImageDraw.Draw(im)
-            for j, (name, label, spacing) in enumerate(
-                [
-                    ("sliding", "Original grid", "15 mm sheet   /   30 mm hammock"),
-                    ("fine", "Half spacing", "7.5 mm sheet   /   15 mm hammock"),
-                ]
-            ):
+            for j, (name, label, detail) in enumerate(views):
                 start = j * 960
-                with Image.open(OUT / "matched" / name / f"{k:03d}.png") as view:
+                with Image.open(OUT / name / f"{k:03d}.png") as view:
                     im.paste(view.crop((0, 0, 960, 708)), (start, 70))
                 d.text((start + 30, 36), label, INK, BIG, anchor="lm")
-                d.text((start + 930, 36), spacing, MUTED, VAL, anchor="rm")
+                d.text((start + 930, 36), detail, MUTED, VAL, anchor="rm")
             d.line((960, 6, 960, 777), LINE, width=2)
             d.rectangle((0, 778, 1920, 828), fill=INK)
             d.text(
                 (30, 803),
-                "Rapide    /    Oxford cloth    /    120 Hz",
+                f"Rapide    /    {caption}    /    {HZ} Hz",
                 "white",
                 VAL,
                 anchor="lm",
             )
             d.text(
                 (1890, 803),
-                f"1/6 speed     /     {k / HZ:.3f} s",
+                f"1/{slowdown} speed     /     {k / HZ:.3f} s",
                 "white",
                 VAL,
                 anchor="rm",

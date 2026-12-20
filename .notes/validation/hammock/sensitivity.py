@@ -61,8 +61,13 @@ def measure(name):
         )
         assert len(af) == len(bf) * (4 if Path(name).name == "fine" else 1)
     np.testing.assert_array_equal(x[0, pins], ref[0, p0])
+    return motion(name, x, base, f)
+
+
+def motion(name, x, base, faces):
+    """Score the blue sheet and check each step against the recorder."""
     q = x[:, base:]
-    triangles = f[f[:, 0] >= base] - base
+    triangles = faces[faces[:, 0] >= base] - base
     areas, _ = size(q[0], triangles)
     z = q[:, :, 2]
     bottom = z[0].min()

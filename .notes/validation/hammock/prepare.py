@@ -67,3 +67,63 @@ if fast:
         "direction = ldlt_.solve(rhs);", "direction = std::move(direct);"
     )
 out.write_text(text)
+
+
+# Two disjoint meshes share the same contact solve. Supply the second
+# component's precomputed masses, hinges and membrane law in our local copy.
+def patch_header(name, changes):
+    code = src.with_name(name).read_text()
+    for before, after in changes:
+        assert code.count(before) == 1
+        code = code.replace(before, after)
+    out.with_name(name).write_text(code)
+
+
+patch_header(
+    "shell.hpp",
+    [
+        (
+            "  ShellMaterial material_;",
+            """  friend struct TwoSheets;
+  std::vector<StVKMembrane> sheet_laws_;
+  ShellMaterial material_;""",
+        ),
+        (
+            "      return membrane_;",
+            "      return sheet_laws_.empty() ? membrane_ : sheet_laws_[t];",
+        ),
+    ],
+)
+patch_header(
+    "drag.hpp",
+    [
+        (
+            "struct AirDrag {",
+            """struct AirDrag {
+  struct Upper {
+    int first_vertex;
+    double area_density, normal_damping_rate, added_mass_ratio;
+  };
+  std::optional<Upper> upper;""",
+        ),
+        (
+            "has_inertia_ = air.added_mass_ratio > 0;",
+            """has_inertia_ = air.added_mass_ratio > 0 ||
+                   (air.upper && air.upper->added_mass_ratio > 0);""",
+        ),
+        (
+            "      const double mass = fraction * shell.material().area_density *",
+            """      const auto *top = air.upper && a >= air.upper->first_vertex
+                            ? &*air.upper : nullptr;
+      const double mass = fraction * (top ? top->area_density : shell.material().area_density) *""",
+        ),
+        (
+            "air.normal_damping_rate * mass",
+            "(top ? top->normal_damping_rate : air.normal_damping_rate) * mass",
+        ),
+        (
+            "air.added_mass_ratio * mass",
+            "(top ? top->added_mass_ratio : air.added_mass_ratio) * mass",
+        ),
+    ],
+)
