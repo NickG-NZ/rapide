@@ -1,0 +1,13 @@
+Kamino PADMM status per world-step, CPU, 8 worlds. 'tight' = tolerance 1e-8, 2000 iterations; default = 1e-6, 200.
+anymal_c_fall.kamino-tight   steps  3000 converged  99.94%  iterations mean   62 max  2000  accepted residual median 0.0e+00 p99 8.7e-09 max 4.0e-07  none
+anymal_c_fall.kamino         steps  3000 converged 100.00%  iterations mean   37 max   107  accepted residual median 4.4e-07 p99 9.9e-07 max 1.0e-06  none
+brick_drop.kamino-tight      steps  1500 converged  99.89%  iterations mean   18 max  2000  accepted residual median 8.4e-09 p99 9.8e-09 max 1.0e-06  none
+brick_drop.kamino            steps  1500 converged 100.00%  iterations mean   10 max    75  accepted residual median 5.3e-07 p99 7.3e-07 max 1.0e-06  none
+g1_drop.kamino-tight         steps  1500 converged  99.76%  iterations mean   65 max  2000  accepted residual median 6.5e-10 p99 9.8e-09 max 2.7e-06  none
+g1_drop.kamino               steps  1500 converged  99.58%  iterations mean   37 max   200  accepted residual median 3.5e-07 p99 1.0e-06 max 7.3e-03  none
+g1_stand.kamino-tight        steps  2000 converged 100.00%  iterations mean   35 max   171  accepted residual median 3.6e-10 p99 9.6e-09 max 1.0e-08  none
+g1_stand.kamino              steps  2000 converged 100.00%  iterations mean   23 max    73  accepted residual median 8.5e-07 p99 1.0e-06 max 1.0e-06  none
+g1_walk.kamino-tight         steps  4000 converged  99.74%  iterations mean   66 max  2000  accepted residual median 5.2e-09 p99 9.9e-09 max 1.1e-06  none
+g1_walk.kamino               steps  4000 converged 100.00%  iterations mean   42 max   200  accepted residual median 5.2e-07 p99 1.0e-06 max 4.1e-04  none
+h1_fall.kamino-tight         steps  3000 converged  98.43%  iterations mean  116 max  2000  accepted residual median 2.9e-09 p99 2.5e-08 max 1.1e-05  none
+h1_fall.kamino               steps  3000 converged  99.90%  iterations mean   43 max   200  accepted residual median 6.1e-07 p99 1.0e-06 max 3.1e-03  none
