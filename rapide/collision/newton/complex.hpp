@@ -1,10 +1,11 @@
 #pragma once
 #include "rapide/gpu/contacts.hpp"
+#include <array>
 #include <cstdint>
 #include <cuda_runtime_api.h>
 #include <span>
 
-namespace rapide::gpu::experimental {
+namespace rapide::collision::newton {
 // Native Warp mesh/BVH ownership. Construct and destroy outside graph capture,
 // on the same current CUDA device/context. Mesh vertices are local float32 xyz.
 // For convex queries, the vertices are interpreted as their convex hull.
@@ -19,11 +20,18 @@ public:
 
   double radius() const { return radius_; }
 
+  // Mean of the vertices, an interior point of their convex hull, and the
+  // half-extents about it of the box enclosing every vertex.
+  const std::array<double, 3> &center() const { return center_; }
+
+  const std::array<double, 3> &half_extent() const { return half_extent_; }
+
 private:
   std::uint64_t id_ = 0;
   float *points_ = nullptr;
   int *triangles_ = nullptr;
   double radius_ = 0;
+  std::array<double, 3> center_{}, half_extent_{};
 };
 
 // Explicit independent pairs sharing meshes. Mesh A is either a convex hull or
@@ -46,6 +54,6 @@ void newton_complex_contacts(int pairs, const NewtonMesh &a,
 // before handing the buffers to BatchSimulator::step_with_contacts.
 void pack_newton_contacts(int worlds, int capacity, int body_a, int body_b,
                           double friction, const int *counts,
-                          const double *geometry, DeviceContact *contacts,
+                          const double *geometry, gpu::DeviceContact *contacts,
                           cudaStream_t stream = nullptr);
-} // namespace rapide::gpu::experimental
+} // namespace rapide::collision::newton

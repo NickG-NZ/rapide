@@ -1,0 +1,22 @@
+{
+  "status": "passed",
+  "gpu": "L4",
+  "newton": true,
+  "benchmark": false,
+  "robots": false,
+  "large": false,
+  "feet": false,
+  "extended_feet": false,
+  "distinct_heights": false,
+  "warm_start": false,
+  "artifacts": [
+    "gpu.txt",
+    "native-dependencies.txt",
+    "newton.txt",
+    "complex-dependencies.txt",
+    "complex.txt",
+    "cuda.txt",
+    "admm.txt",
+    "shapes.txt"
+  ]
+}

@@ -1,4 +1,4 @@
-#include "complex.hpp"
+#include "rapide/collision/newton/complex.hpp"
 #include "rapide/gpu/batch.hpp"
 #include <algorithm>
 #include <cmath>
@@ -8,7 +8,7 @@
 
 using namespace rapide;
 using namespace rapide::gpu;
-using namespace rapide::gpu::experimental;
+using namespace rapide::collision::newton;
 
 namespace {
 void check(cudaError_t e) {

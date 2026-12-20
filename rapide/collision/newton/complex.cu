@@ -1,7 +1,8 @@
 #include "aot.h"
-#include "complex.hpp"
+#include "rapide/collision/newton/complex.hpp"
 #include "version.h"
 #include "warp.h"
+#include <algorithm>
 #include <cmath>
 #include <mutex>
 #include <stdexcept>
@@ -11,7 +12,7 @@
 #undef float
 #undef int
 
-namespace rapide::gpu::experimental {
+namespace rapide::collision::newton {
 namespace {
 void checked(cudaError_t error) {
   if (error != cudaSuccess) {
@@ -36,6 +37,14 @@ NewtonMesh::NewtonMesh(std::span<const float> points,
       squared += double(points[i + axis]) * points[i + axis];
     }
     radius_ = std::max(radius_, std::sqrt(squared));
+  }
+  const double vertices = double(points.size() / 3);
+  for (size_t i = 0; i < points.size(); ++i) {
+    center_[i % 3] += points[i] / vertices;
+  }
+  for (size_t i = 0; i < points.size(); ++i) {
+    half_extent_[i % 3] =
+        std::max(half_extent_[i % 3], std::abs(points[i] - center_[i % 3]));
   }
   for (int index : triangles) {
     if (index < 0 || size_t(index) >= points.size() / 3) {
@@ -116,4 +125,4 @@ void newton_complex_contacts(int pairs, const NewtonMesh &a,
       wp::array_t<wp::int32>(status, pairs),
       wp::array_t<wp::float64>(contacts, pairs * capacity * 7));
 }
-} // namespace rapide::gpu::experimental
+} // namespace rapide::collision::newton

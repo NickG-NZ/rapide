@@ -1,7 +1,7 @@
 #pragma once
 #include <cuda_runtime_api.h>
 
-namespace rapide::gpu::experimental {
+namespace rapide::collision::newton {
 // A narrow-phase interoperability prototype, not a dynamics/contact solver.
 // All pointers refer to caller-owned device memory on the current CUDA device.
 // Each pair belongs to one world; caller retains world/body IDs by pair index.
@@ -20,4 +20,4 @@ namespace rapide::gpu::experimental {
 void newton_contacts(int pairs, const int *kinds, const double *geometry,
                      double margin, int *counts, double *contacts,
                      cudaStream_t stream = nullptr);
-} // namespace rapide::gpu::experimental
+} // namespace rapide::collision::newton

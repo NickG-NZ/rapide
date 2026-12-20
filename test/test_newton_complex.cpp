@@ -1,4 +1,4 @@
-#include "complex.hpp"
+#include "rapide/collision/newton/complex.hpp"
 #include "rapide/gpu/batch.hpp"
 #include <algorithm>
 #include <array>
@@ -8,8 +8,8 @@
 #include <string>
 #include <vector>
 
-using rapide::gpu::experimental::newton_complex_contacts;
-using rapide::gpu::experimental::NewtonMesh;
+using rapide::collision::newton::newton_complex_contacts;
+using rapide::collision::newton::NewtonMesh;
 
 namespace {
 void checked(cudaError_t error) {

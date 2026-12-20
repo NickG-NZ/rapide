@@ -726,6 +726,31 @@ void BatchSimulator::copy_pair_poses_to_device(
   check(cudaStreamSynchronize(p.stream), "Finish GPU pose export");
 }
 
+void BatchSimulator::copy_poses_to_device(
+    double *destination, std::size_t destination_entries) const {
+  const auto &p = *impl_;
+  const std::size_t bodies = p.model.bodies.size();
+  if (!destination ||
+      destination_entries !=
+          detail::checked_product(detail::checked_product(p.worlds, bodies),
+                                  7)) {
+    throw std::invalid_argument("Invalid GPU pose export buffer size");
+  }
+  DeviceScope scope(p.device);
+  cudaPointerAttributes attributes{};
+  check(cudaPointerGetAttributes(&attributes, destination),
+        "Inspect pose export buffer");
+  if (attributes.type != cudaMemoryTypeDevice ||
+      attributes.device != p.device) {
+    throw std::invalid_argument(
+        "Pose export requires memory on the simulator CUDA device");
+  }
+  detail::launch_copy_poses(p.current, p.count, p.worlds, bodies, destination,
+                            p.stream);
+  check(cudaGetLastError(), "Export GPU body poses");
+  check(cudaStreamSynchronize(p.stream), "Finish GPU pose export");
+}
+
 std::vector<JointSolveReport> BatchSimulator::joint_reports() const {
   const auto &p = *impl_;
   std::vector<JointSolveReport> reports(p.worlds);

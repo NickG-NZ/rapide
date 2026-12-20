@@ -1,4 +1,4 @@
-#include "bridge.hpp"
+#include "rapide/collision/newton/bridge.hpp"
 #include <array>
 #include <cmath>
 #include <iostream>
@@ -159,7 +159,7 @@ int main() {
     check(cudaMemcpy(d_geometry.data, geometry.data(),
                      geometry.size() * sizeof(double), cudaMemcpyHostToDevice));
     const auto launch = [&] {
-      rapide::gpu::experimental::newton_contacts(
+      rapide::collision::newton::newton_contacts(
           pairs, d_kinds.data, d_geometry.data, margin, d_counts.data,
           d_contacts.data, stream);
       check(cudaGetLastError());
@@ -203,7 +203,7 @@ int main() {
     check(cudaGraphExecDestroy(executable));
     check(cudaGraphDestroy(graph));
     check(cudaStreamDestroy(stream));
-    rapide::gpu::experimental::newton_contacts(0, nullptr, nullptr, 0, nullptr,
+    rapide::collision::newton::newton_contacts(0, nullptr, nullptr, 0, nullptr,
                                                nullptr);
     std::cout
         << "PASS: " << worlds << " worlds, " << pairs

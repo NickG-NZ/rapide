@@ -45,13 +45,18 @@ image = image.add_local_dir(
 image = image.add_local_file(
     ROOT / "CMakeLists.txt", f"{REMOTE}/CMakeLists.txt", copy=True
 )
+# The root CMakeLists.txt declares this target, so its source must exist.
+image = image.add_local_file(
+    ROOT / "tools/gauge/replay.cpp", f"{REMOTE}/tools/gauge/replay.cpp", copy=True
+)
 for directory in ("rapide", "examples", "test"):
     image = image.add_local_dir(
         ROOT / directory,
         f"{REMOTE}/{directory}",
         copy=True,
         ignore=lambda p: "__pycache__" in p.parts or p.suffix == ".pyc"
-        or "newton_contacts" in p.parts,
+        or "newton_contacts" in p.parts or "newton" in p.parts
+        or p.name.startswith("test_newton_"),
     )
 image = image.run_commands(
     # Conan runs before CMakeLists.txt is copied, so no root preset is generated.
@@ -64,15 +69,22 @@ image = image.run_commands(
 )
 
 newton_image = image.run_commands("uv sync --locked --group newton-prototype")
-newton_image = newton_image.add_local_dir(
-    ROOT / "examples/newton_contacts", f"{REMOTE}/examples/newton_contacts",
-    copy=True, ignore=["__pycache__", "*.pyc"],
-).run_commands(
+for directory in ("rapide/collision/newton", "examples/newton_contacts"):
+    newton_image = newton_image.add_local_dir(
+        ROOT / directory, f"{REMOTE}/{directory}",
+        copy=True, ignore=["__pycache__", "*.pyc"],
+    )
+NEWTON_TESTS = ("contacts", "complex", "admm", "shapes")
+for test in NEWTON_TESTS:
+    newton_image = newton_image.add_local_file(
+        ROOT / f"test/test_newton_{test}.cpp", f"{REMOTE}/test/test_newton_{test}.cpp", copy=True
+    )
+newton_image = newton_image.run_commands(
     "uv run --locked --group newton-prototype cmake -S . -B build/Release "
     "-DRAPIDE_WITH_NEWTON_CONTACTS=ON "
     f"-DPython3_EXECUTABLE={REMOTE}/.venv/bin/python",
     "uv run --locked --group newton-prototype cmake --build build/Release "
-    "--parallel 2 --target test_newton_contacts test_newton_complex test_newton_admm gpu_contact_benchmark",
+    "--parallel 2 --target " + " ".join(f"test_newton_{test}" for test in NEWTON_TESTS) + " gpu_contact_benchmark",
 )
 
 
@@ -80,7 +92,7 @@ newton_image = newton_image.add_local_dir(
 def validate_newton(benchmark: bool = False, warm_start: bool = False) -> dict[str, str]:
     """Exercise Newton-generated kernels from a native executable on a real GPU."""
     artifacts = {}
-    binary = f"{REMOTE}/build/Release/examples/newton_contacts/test_newton_contacts"
+    binary = f"{REMOTE}/build/Release/test_newton_contacts"
     for name, command in {
         "gpu.txt": ["nvidia-smi"],
         "native-dependencies.txt": ["ldd", binary],
@@ -89,6 +101,7 @@ def validate_newton(benchmark: bool = False, warm_start: bool = False) -> dict[s
         "complex.txt": [binary.replace("test_newton_contacts", "test_newton_complex")],
         "cuda.txt": [f"{REMOTE}/build/Release/test_cuda"],
         "admm.txt": [binary.replace("test_newton_contacts", "test_newton_admm")],
+        "shapes.txt": [binary.replace("test_newton_contacts", "test_newton_shapes")],
     }.items():
         result = subprocess.run(command, capture_output=True, text=True, timeout=120)
         print(result.stdout, end="", flush=True)
@@ -97,7 +110,7 @@ def validate_newton(benchmark: bool = False, warm_start: bool = False) -> dict[s
         result.check_returncode()
         artifacts[name] = result.stdout
     if benchmark:
-        command = [binary.replace("test_newton_contacts", "gpu_contact_benchmark")]
+        command = [f"{REMOTE}/build/Release/examples/newton_contacts/gpu_contact_benchmark"]
         if warm_start:
             command.append("--warm-start")
         result = subprocess.run(

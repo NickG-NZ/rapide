@@ -1,17 +1,17 @@
-#include "complex.hpp"
+#include "rapide/collision/newton/complex.hpp"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
-namespace rapide::gpu::experimental {
+namespace rapide::collision::newton {
 namespace {
 __global__ void pack(int worlds, int capacity, int a, int b, double mu,
                      const int *counts, const double *geometry,
-                     DeviceContact *output) {
+                     gpu::DeviceContact *output) {
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < worlds * capacity;
        i += blockDim.x * gridDim.x) {
     const int world = i / capacity, slot = i % capacity;
-    DeviceContact contact{};
+    gpu::DeviceContact contact{};
     if (counts[world] >= 0 && counts[world] <= capacity &&
         slot < counts[world]) {
       const double *g = geometry + i * 7;
@@ -24,7 +24,7 @@ __global__ void pack(int worlds, int capacity, int a, int b, double mu,
 
 void pack_newton_contacts(int worlds, int capacity, int a, int b, double mu,
                           const int *counts, const double *geometry,
-                          DeviceContact *contacts, cudaStream_t stream) {
+                          gpu::DeviceContact *contacts, cudaStream_t stream) {
   if (worlds < 1 || worlds > 1000000 || capacity < 1 || capacity > 128 ||
       a < 0 || b < 0 || a == b || !std::isfinite(mu) || mu < 0 || mu > 1e6 ||
       !counts || !geometry || !contacts) {
@@ -34,4 +34,4 @@ void pack_newton_contacts(int worlds, int capacity, int a, int b, double mu,
   pack<<<blocks, 128, 0, stream>>>(worlds, capacity, a, b, mu, counts, geometry,
                                    contacts);
 }
-} // namespace rapide::gpu::experimental
+} // namespace rapide::collision::newton

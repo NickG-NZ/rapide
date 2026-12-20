@@ -46,6 +46,8 @@ image = image.add_local_dir(ROOT / "conan/profiles", f"{REMOTE}/conan/profiles",
     "-o '&:with_coal=False' -o '&:with_tests=False' --build=missing",
 )
 image = image.add_local_file(ROOT / "CMakeLists.txt", f"{REMOTE}/CMakeLists.txt", copy=True)
+# The root CMakeLists.txt declares this target, so its source must exist.
+image = image.add_local_file(ROOT / "tools/gauge/replay.cpp", f"{REMOTE}/tools/gauge/replay.cpp", copy=True)
 for directory in ("rapide", "examples"):
     image = image.add_local_dir(
         ROOT / directory, f"{REMOTE}/{directory}", copy=True,

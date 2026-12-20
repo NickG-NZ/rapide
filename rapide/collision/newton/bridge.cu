@@ -1,12 +1,12 @@
 #include "aot.h"
-#include "bridge.hpp"
+#include "rapide/collision/newton/bridge.hpp"
 #include "newton_generated.cu"
 #include <cmath>
 #include <stdexcept>
 #undef float
 #undef int
 
-namespace rapide::gpu::experimental {
+namespace rapide::collision::newton {
 void newton_contacts(int pairs, const int *kinds, const double *geometry,
                      double margin, int *counts, double *contacts,
                      cudaStream_t stream) {
@@ -27,4 +27,4 @@ void newton_contacts(int pairs, const int *kinds, const double *geometry,
       float(margin), wp::array_t<wp::int32>(counts, pairs),
       wp::array_t<wp::float64>(contacts, pairs * 28));
 }
-} // namespace rapide::gpu::experimental
+} // namespace rapide::collision::newton
