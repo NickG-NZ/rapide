@@ -24,9 +24,12 @@ H264 = [
 ]
 
 
-def frames(case, start=0, stop=120):
+def frames(case, start=0, stop=120, fps=60):
     folder = OUT / case
-    step = CASES[case] // 60
+    with (folder / "scene.txt").open() as f:
+        _, _, hz = map(int, f.readline().split())
+    assert hz % fps == 0
+    step = hz // fps
     render = [OUT / "view", folder, str(step * start), str(step * stop), str(step)]
     command = [
         *FF,
@@ -50,30 +53,29 @@ def frames(case, start=0, stop=120):
             raise RuntimeError(case)
 
 
-def export():
-    source = OUT / "sliding" / "%03d.png"
-    sp.run([*FF, "-framerate", "60", "-i", source, *H264, SRC / "drop.mp4"], check=True)
-    # Use exactly frames 0, 3, ..., 117. The GIF loops at t = 2 s.
+def export(case="sliding", stem="drop", fps=60):
+    source = OUT / case / "%03d.png"
+    assert fps % 60 == 0
+    rate = [*FF, "-framerate", str(fps), "-i", source]
+    movie = f"select='not(mod(n,{fps // 60}))',setpts=N/(60*TB)"
+    sp.run([*rate, "-vf", movie, "-r", "60", *H264, SRC / (stem + ".mp4")], check=True)
+    # The GIF loops at t = 2 s, without repeating the sample at the boundary.
     graph = (
-        "select='not(mod(n,3))*lt(n,120)',setpts=N/(20*TB),"
+        f"select='not(mod(n,{fps // 20}))*lt(n,{2 * fps})',setpts=N/(20*TB),"
         "scale=480:420:flags=lanczos,split[a][b];"
         "[a]palettegen=stats_mode=full:max_colors=256[p];"
         "[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle"
     )
     sp.run(
         [
-            *FF,
-            "-framerate",
-            "60",
-            "-i",
-            source,
+            *rate,
             "-filter_complex",
             graph,
             "-r",
             "20",
             "-loop",
             "0",
-            SRC / "drop.gif",
+            SRC / (stem + ".gif"),
         ],
         check=True,
     )

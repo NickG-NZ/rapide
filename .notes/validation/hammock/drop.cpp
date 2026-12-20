@@ -1,6 +1,7 @@
 // The README scene in examples/cloth_record.cpp with the GAUGE Oxford
 // fabric and air response. Both sheets share one self-contact solve.
 #include "rapide/deformable/simulator.hpp"
+#include "refine.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -21,20 +22,31 @@ static TriangleMesh sheet(double side, double spacing) {
 
 int main(int argc, char **argv) {
   try {
-    if (argc != 4) {
+    if (argc != 4 && argc != 5) {
       throw std::invalid_argument(
-          "drop original|oxford|sliding fps output-directory");
+          "drop original|oxford|sliding|soft|light|fine fps output-directory "
+          "[steps]");
     }
     const std::string mode = argv[1];
     const int hz = std::stoi(argv[2]);
-    const bool oxford = mode == "oxford" || mode == "sliding";
+    const bool study = mode == "soft" || mode == "light" || mode == "fine";
+    const bool oxford = mode == "oxford" || mode == "sliding" || study;
     if ((!oxford && mode != "original") || hz < 60 || hz % 60 != 0) {
       throw std::invalid_argument(
-          "Expected original, oxford or sliding and a multiple of 60 Hz");
+          "Invalid case or rate. Expected a multiple of 60 Hz");
+    }
+    const int steps = argc == 5 ? std::stoi(argv[4]) : 2 * hz;
+    if (steps < 1 || steps > 2 * hz) {
+      throw std::invalid_argument("Invalid step count");
     }
     auto mesh = sheet(.60, .03);
+    auto top = sheet(.36, .015);
+    const int pin_candidates = mesh.vertex_count();
+    if (mode == "fine") {
+      mesh = bisect_edges(mesh);
+      top = bisect_edges(top);
+    }
     const int base = mesh.vertex_count();
-    const auto top = sheet(.36, .015);
     const double bottom = top.vertices.row(1).minCoeff();
     const double angle = std::numbers::pi / 6;
     const Vec3 warp{std::cos(angle), std::sin(angle), 0};
@@ -52,7 +64,7 @@ int main(int argc, char **argv) {
     ShellMaterial cloth{.15, 2000, 500, 2e-5};
     ShellOptions opt;
     opt.contact_distance = .003;
-    if (mode == "sliding") {
+    if (mode == "sliding" || study) {
       opt.sliding_mu = .3;
     }
     opt.velocity_tolerance = 1e-4;
@@ -62,6 +74,12 @@ int main(int argc, char **argv) {
       cloth = ShellMaterial{1.76818, E / (2 * (1 + nu)), E * nu / (1 - nu * nu),
                             4.77659e-5}
                   .with_shear_modulus(E);
+      if (mode == "soft") {
+        cloth.bending_stiffness *= .1;
+      }
+      if (mode == "light") {
+        cloth.area_density *= .1;
+      }
       opt.air_drag.coefficient = 4.8;
       opt.air_drag.added_mass_ratio = 1;
       opt.air_drag.normal_damping_rate = 3;
@@ -81,7 +99,7 @@ int main(int argc, char **argv) {
     for (double y : {.3, -.3}) {
       for (double x : {-.3, .3}) {
         Eigen::Index idx;
-        (mesh.vertices.leftCols(base).colwise() - Vec3{x, y, 0})
+        (mesh.vertices.leftCols(pin_candidates).colwise() - Vec3{x, y, 0})
             .colwise()
             .squaredNorm()
             .minCoeff(&idx);
@@ -99,7 +117,8 @@ int main(int argc, char **argv) {
         << "step,time_s,iterations,update_m_s,residual_N,contacts,min_distance_"
            "mm,intersections,hammock_low_mm,top_low_mm,top_high_mm,top_speed_"
            "rms_m_s,elastic_mJ\n";
-    for (int i = 0; i <= 2 * hz; ++i) {
+    const SelfContact topology(mesh.triangles);
+    for (int i = 0; i <= steps; ++i) {
       if (i) {
         sim.step(1. / hz);
       }
@@ -110,7 +129,7 @@ int main(int argc, char **argv) {
           throw std::runtime_error("Pin moved");
         }
       }
-      const int count = count_self_intersections(p, mesh.triangles);
+      const int count = crossings(p, topology, mesh.triangles);
       if (count || (i && (!r.converged || !(r.min_distance > 0)))) {
         throw std::runtime_error("Invalid contact step " + std::to_string(i));
       }
