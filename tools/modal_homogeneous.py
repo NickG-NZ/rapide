@@ -41,10 +41,11 @@ def run_benchmarks(sizes: list[int], study: str, root: Path, steel_python: Path)
             ("robot", ["fr3", "anymal_c", "g1_arms", "h1", "g1", "payload", "inline_four"]),
             ("foot", ["g1_feet", "anymal_c_feet", "h1_feet"]),
         ):
-            if study == "contacts":
+            if study in ("contacts", "friction"):
                 if group != "foot":
                     continue
-                names = [name + "_study" for name in names]
+                suffix = "_study" if study == "contacts" else "_sweep"
+                names = [name + suffix for name in names]
             if study == "joints" and group == "foot":
                 continue
             if study == "joints" and group == "robot":
@@ -55,14 +56,14 @@ def run_benchmarks(sizes: list[int], study: str, root: Path, steel_python: Path)
                 loops = {"four_bar", "payload", "inline_four"}
                 names = [name + "_study" if group == "foot" or name in loops else name
                          for name in names]
-            if worlds > 16384 and group != "robot":
+            if worlds > 16384 and group != "robot" and study != "friction":
                 continue
             if worlds > 32768:
                 names = ["g1"]
             prefix = f"{worlds}/{group}/"
             with tempfile.TemporaryDirectory() as tmp:
                 presets = ["default", "tuned"]
-                if group == "foot":
+                if group == "foot" and study != "friction":
                     presets.append("relaxed")
                 if group in ("joint", "robot") and study in ("best", "sparse"):
                     presets.append("mixed")
@@ -100,11 +101,11 @@ def main(gpu: str = "L4", worlds: str = "4096,1024,16384,65536",
         raise ValueError("Use multiples of eight from 8 to 65536")
     output = Path(output_dir) / gpu.lower()
     if study:
-        folders = {"joints": "repeat", "contacts": "repeat-contact",
+        folders = {"joints": "repeat", "contacts": "repeat-contact", "friction": "friction",
                    "best": "best", "sparse": "sparse"}
         if study not in folders:
-            raise ValueError("Use --study joints, contacts, best or sparse")
-        limit = 32768 if study == "sparse" else 16384
+            raise ValueError("Use --study joints, contacts, friction, best or sparse")
+        limit = 32768 if study in ("sparse", "friction") else 16384
         if max(sizes) > limit:
             raise ValueError(f"Use --study {study} up to {limit} worlds")
         output = output.parent / folders[study] / output.name
