@@ -6,9 +6,11 @@
 
 ## Abstract
 
-An impulse at either wrist of a humanoid can move its torso. How much of the work on the two arms can a GPU perform in parallel? We hypothesize that the sparse block structure of maximal-coordinate dynamics exposes enough parallelism to make large batches of rigid mechanisms competitive with specialized articulated solvers.
+An impulse at either wrist of a humanoid can move its torso. How much work on the two arms can a GPU perform in parallel? We hypothesize that block sparsity lets maximal-coordinate solvers compete with specialized articulated solvers on large batches of mechanisms.
 
-Rapide stores each body's pose and velocity, schedules independent eliminations from the joint graph and reuses each world's joint factorization across contacts. Even when it estimates impulses in single precision, it checks the original equations in double precision. Parallel elimination raised full-step throughput by 48% for G1 and 6% for a serial arm. On NVIDIA H100, Rapide outperformed Steel 0.4.0 on all 13 workloads at 4,096 worlds and on 9 of 13 at 32,768 worlds. Longer rollouts exposed hinge drift even when the velocity solve passed.
+We present Rapide, a GPU simulator that exploits this sparsity to solve rigid joint constraints in parallel. Rapide tracks each body's pose and twist, schedules independent eliminations from the joint graph and reuses each world's joint factorization across contacts. Even when it estimates impulses in single precision, it checks the original equations in double precision.
+
+Parallel elimination raised full-step throughput by 48% for G1 and 6% for a serial arm. On NVIDIA H100, Rapide outperformed Steel 0.4.0 on all 13 workloads at 4,096 worlds and on 9 of 13 at 32,768 worlds. Longer rollouts exposed hinge drift even when the velocity solve passed.
 
 ![G1 body graph and the corresponding joint block matrix](figures/structure.png)
 
