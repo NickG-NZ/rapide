@@ -1,5 +1,79 @@
 # Maximal-coordinate GPU performance
 
+## Mixed-precision contact elimination on RTX PRO 6000, 20 December 2026
+
+[Method and runs](validation/mixed-contact-rtx/protocol.md) ·
+[Fixed penalty](validation/mixed-contact-rtx/speedup.csv) ·
+[Stage timings](validation/mixed-contact-rtx/stages.csv) ·
+[Stress runs](validation/mixed-contact-rtx/stress.csv) ·
+[Steel comparison](validation/mixed-contact-rtx/best.csv)
+
+**ANYmal C gained 15–18% in support and 7–10% on landing.** The
+six-case geometric mean improved 3.3% at 4,096 worlds and 4.3% at
+32,768. A second RTX allocation measured 4.0% and 5.9%. G1 and H1
+retained FP64. Their changes were within 1% on the first allocation.
+
+`c0fcbdd` solves for the change from the previous impulse. Direct
+FP32 elimination retried every support step in the pilot. Computing
+the initial residual in FP64 made the correction small enough for
+FP32 factorization, forward substitution and Schur products to work
+on ANYmal C. ADMM still projects the full contact impulse. Assembly,
+body state, recovery arithmetic and integration remain FP64. Rapide
+verifies the original equations at the same 1e-8 tolerances.
+A rejected world retries in FP64 with the full iteration budget.
+
+The table uses millions of world-steps/s, a fixed penalty of 0.03,
+50 steps of 1 ms, and the previous `286b8f7` build as the control.
+
+| Worlds | ANYmal C case | FP64 | Mixed enabled | Gain | Accepted | Retried |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | Support | 6.57 | 7.57 | 15.2% | 98% | 0% |
+| 4,096 | Landing | 6.57 | 7.06 | 7.5% | 90% | 6% |
+| 32,768 | Support | 7.67 | 9.03 | 17.8% | 98% | 0% |
+| 32,768 | Landing | 7.73 | 8.49 | 9.8% | 90% | 6% |
+
+The fractions count all world-steps including flight. Cold starts
+and changed row counts or cone layouts go directly to FP64. The
+predictor is limited to warm-started grouped SM120 batches with the
+verified 20-row serial section and at most 12 reserved contact rows.
+Wider contact allocations remain supported. Disable the predictor
+with `mixed_elimination = false`.
+
+All 55 CUDA and 23 local tests passed. Against the old tuned build
+the largest sampled position change was 3.18e-12 m or less. At
+32,768 worlds ANYmal C elimination time fell by 42% in support and
+32% in landing. Recovery took 16–23% longer. The largest remaining
+costs on landing are FP64 assembly and the friction solve.
+
+In the [200-step check](validation/mixed-contact-rtx/stress.csv)
+against forced FP64 at 4,096 worlds, ANYmal C gained 17.0% in support,
+4.2% in landing and 6.3% with 4,096 distinct landing heights. About
+13.7% of world-steps retried during the distinct-height test. Its
+peak residual was 9.999972e-9 or less over 819,200 world-steps.
+
+### Paired Steel v0.4.0 results
+
+The second allocation ran both Rapide presets and all eight Steel
+presets. Rates below are geometric means in millions of world-steps/s
+over G1, H1 and ANYmal C support and landing. Use the fastest passing
+Steel and compatible Rapide preset per case. The runs include
+collision detection and synchronization. Rapide's detector is
+specialized for sphere–plane contacts. Steel uses Newton collision
+detection. The comparison excludes full-body collision and rendering.
+
+| Worlds | Rapide | Steel | Rapide / Steel | Both at defaults |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 4.85 | 6.54 | 74.2% | 70.7% |
+| 32,768 | 5.62 | 10.54 | 53.4% | 51.6% |
+
+Steel remained faster in all six cases at both sizes. All selected
+pairs passed the endpoint checks. At defaults H1 landing exceeded
+the position threshold at 0.528 mm against 0.5 mm. The largest gap
+remains ANYmal C landing at 32,768 worlds, 8.58 versus 22.05 million
+world-steps/s. Target assembly and the reduced contact solve next.
+The low acceptance of the four-iteration predictor on G1 and H1
+makes a blanket rollout unattractive.
+
 ## Deferred joint back substitution on RTX PRO 6000, 20 December 2026
 
 [Method and runs](validation/deferred-rtx/protocol.md) ·
