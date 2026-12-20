@@ -1,0 +1,9 @@
+========= COMPUTE-SANITIZER
+Filters: "GPU contact groups*","GPU grouped joint steps*","GPU joint elimination retains*","GPU joint elimination preserves*"
+Randomness seeded to: 3506677087
+===============================================================================
+All tests passed (6908 assertions in 4 test cases)
+
+========= ERROR SUMMARY: 0 errors
+
+exit=0

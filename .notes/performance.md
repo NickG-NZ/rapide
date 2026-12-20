@@ -1,5 +1,88 @@
 # Maximal-coordinate GPU performance
 
+## Contact and friction throughput, 20 December 2026
+
+[Protocol and raw runs](validation/contact-throughput/protocol.md) ·
+[Summary](validation/contact-throughput/summary.csv) ·
+[Per-case results](validation/contact-throughput/best.csv) ·
+[Fixed-preset changes](validation/contact-throughput/speedup.csv) ·
+[Dense contacts](validation/contact-throughput/wide.csv)
+
+**Rapide leads on H100 across the six-case average. RTX PRO 6000 and
+L4 still trail Steel 0.4.0 on every case.** We measured support and
+oblique landings for G1, ANYmal C and H1, with 1 ms steps, Coulomb
+friction 0.6, foot collision detection and synchronization at every
+step. Each batch contains one model. These are short physics rollouts
+on a flat plane. Rapide has a dedicated sphere–plane detector. Steel
+uses Newton's collision pipeline. Neither run includes rendering.
+
+### Full-step throughput
+
+Millions of world-steps/s, geometric mean across six cases. Each
+individual rate uses the median of three 50-step trials. Gain compares
+Rapide builds at penalty 0.03 on the same GPU allocation. The two
+engine rates use the fastest passing Steel preset and then the fastest
+compatible Rapide preset for each case. The baseline sweep covered
+eight Steel presets. The paired rerun included all baseline winners.
+See [all preset pairs](validation/contact-throughput/pairs.csv).
+
+| GPU | Worlds | Rapide gain | Rapide | Steel | Rapide / Steel | Cases faster |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| RTX PRO 6000 | 4,096 | +14.8% | 4.26 | 6.54 | 65.1% | 0/6 |
+| RTX PRO 6000 | 32,768 | +9.9% | 4.72 | 10.47 | 45.1% | 0/6 |
+| L4 | 4,096 | +5.5% | 1.13 | 2.21 | 51.0% | 0/6 |
+| L4 | 32,768 | +14.5% | 1.14 | 1.81 | 62.7% | 0/6 |
+| H100 | 4,096 | +7.4% | 6.34 | 4.67 | 135.9% | 6/6 |
+| H100 | 32,768 | +4.6% | 8.01 | 7.18 | 111.5% | 4/6 |
+
+The two H100 losses at 32,768 worlds are ANYmal C support and landing.
+On RTX at that size, ANYmal C reaches 33% and 31% respectively. The
+next target is the cost per world of smaller articulated systems.
+[Single-stream baseline profiles](validation/contact-throughput/shares.csv)
+put 54–61% of the standard step in assembly and joint elimination,
+16–20% in contact ADMM and 1–6% in detection. Overlapping group timings
+cannot be added to estimate end-to-end latency.
+
+With both engines at defaults, five of six cases pass at each size
+and GPU. H1 landing differs by approximately 0.528 mm at the worst
+link, beyond the 0.5 mm agreement threshold. The selected pairs pass
+all six cases. The worst sampled anchor gap is 0.0238 mm for Rapide
+and 0.00036 mm for Steel. Worst penetration is below 0.000001 mm for
+Rapide and 0.0783 mm for Steel. These measure different errors.
+Matching endpoints does not establish identical friction forces or
+equal numerical tolerances.
+
+### Changes and tradeoffs
+
+* `c85ec65` runs independent groups of worlds on concurrent CUDA streams
+  on SM89 and SM120. Each stream reuses one contact scratch allocation.
+  On G1 at 32,768 worlds the matrix and factor alone drop from 9.43 GiB
+  to 1.18 GiB on RTX and 0.295 GiB on L4. H100 kept the full batch after
+  smaller groups lost throughput. Body state, reports, warm starts and
+  rollback remain per original world, with a single batch commit.
+* The same change uses the sparse plan to factor independent five-row
+  joint panels in FP64. It stores the contact-to-joint block once,
+  materializes the transpose for fallback, packs small contact systems
+  by column and writes joint reports in parallel. No per-robot solver
+  dispatch, contact-point pruning or reduced row capacity was added.
+  Both Rapide tolerances remain 1e-8. The largest sampled position
+  change against the previous tuned build was 6.3e-12 m. Arithmetic
+  order and iteration counts can differ.
+* `f125cb0` reuses earlier row coefficients across four columns during
+  Cholesky factorization of 33–96 reduced rows. It adds 4.6% on RTX,
+  6.0% on L4 and 4.5% on H100 for 32 frictional points per world,
+  relative to the grouped build. All 24 dense and mixed-density
+  measurements improved and their recorded diagnostics agreed. The
+  standard Steel comparison has at most 24 contact rows and gets no
+  credit for these additional gains.
+
+The slowest [distinct-height H1 landing](validation/contact-throughput/confirm/rtx-pro-6000/distinct.csv)
+still reached 1,689 of 2,000 iterations. For [32 points in every G1
+world](validation/contact-throughput/stress/dense-control.csv), ADMM
+alone took about three quarters of the old step. A better warm start
+for wide contacts and the high-iteration landing tail are separate
+targets from the ANYmal C throughput gap.
+
 ## FR3 accuracy against Steel 0.4.0, 20 December 2026
 
 [Matched one-second replay and reference checks](validation/fr3-accuracy/protocol.md)
