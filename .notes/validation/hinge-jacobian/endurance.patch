@@ -1,0 +1,36 @@
+--- a/examples/gpu_robot_benchmark.cpp
++++ b/examples/gpu_robot_benchmark.cpp
+@@ -13 +13 @@
+-constexpr int steps = 50, trials = 3, variants = 8;
++constexpr int steps = 250, trials = 3, variants = 8;
+@@ -56 +55,0 @@
+-  std::size_t retries = 0;
+@@ -109,15 +107,0 @@
+-    // Count all retries on a separate replay, outside both timings.
+-    if (mixed) {
+-      batch.set_states(initial);
+-      for (int k = 0; k < steps; ++k) {
+-        batch.step(dt);
+-        for (const auto &report : batch.joint_reports()) {
+-          retries += report.used_fallback;
+-          residual = std::max(residual, report.stabilization_error);
+-          if (report.rank != robot.rank ||
+-              !(report.stabilization_error <= config.velocity_tolerance)) {
+-            throw std::runtime_error(name + " bad replay diagnostics");
+-          }
+-        }
+-      }
+-    }
+@@ -148,3 +132 @@
+-  if (mixed) {
+-    std::cout << ',' << retries;
+-  }
++
+@@ -169 +151 @@
+-            << (mixed ? ",fallback_world_steps" : "") << '\n';
++            << '\n';
+@@ -173,0 +156,4 @@
++      const std::string_view model = robot.name;
++      if (model == "fr3" || model == "inline_four" || model == "payload") {
++        continue;
++      }

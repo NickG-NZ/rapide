@@ -1,0 +1,7 @@
+========= COMPUTE-SANITIZER
+Filters: "CUDA grouped hinge*","CUDA branch elimination retries*","GPU grouped joint steps alternate*"
+Randomness seeded to: 3913122144
+===============================================================================
+All tests passed (1757450 assertions in 3 test cases)
+
+========= ERROR SUMMARY: 0 errors

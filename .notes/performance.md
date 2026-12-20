@@ -1,5 +1,82 @@
 # Maximal-coordinate GPU performance
 
+## One Jacobian and reuse of the checked velocities, 20 December 2026
+
+**At 32,768 worlds the four larger hinge models gained 11.0% on RTX
+PRO 6000 and 7.5% on L4.** The production kernel writes one exact
+Jacobian. Integration uses the velocity changes from the last FP64
+constraint check. This saves 86.25 MiB of scratch space for G1 on RTX
+PRO 6000 and 10.78 MiB on L4 at that size. The joint formulation,
+tolerances and timestep are unchanged.
+
+[Protocol and raw results](validation/hinge-jacobian/protocol.md) ·
+[Summary](validation/hinge-jacobian/summary.csv) ·
+[Matched controls](validation/hinge-jacobian/speedup.csv) ·
+[Fusion trials](validation/hinge-jacobian/experiments.csv) ·
+[Tight pairs](validation/hinge-jacobian/tight.csv) ·
+[Longer rollout](validation/hinge-jacobian/arms.csv)
+
+### Throughput against the previous build and Steel 0.4.0
+
+The gain columns compare the same mixed preset against the previous
+binary on the same GPU. The four eligible models are ANYmal C, G1
+arms, H1 and G1. The full set adds FR3, the bimanual payload and the
+inline-four. Steel percentages are geometric means over all seven
+models. 100% means parity. Each run uses homogeneous batches without
+contacts, rendering or controllers. All devices use a 1 ms step.
+
+| Device | Worlds | Four-model gain | Seven-model gain | Defaults vs Steel | Tight vs Steel |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RTX PRO 6000 | 4,096 | +6.2% | +3.6% | 61.2% | 96.4% |
+| RTX PRO 6000 | 16,384 | +11.4% | +7.0% | 44.0% | 70.3% |
+| RTX PRO 6000 | 32,768 | +11.0% | +6.1% | 44.0% | 69.4% |
+| L4 | 4,096 | +6.3% | +3.5% | 46.6% | 66.8% |
+| L4 | 16,384 | +6.9% | +3.9% | 55.5% | 84.2% |
+| L4 | 32,768 | +7.5% | +4.5% | 68.0% | 107.9% |
+
+The tight comparison selects the fastest passing Steel preset, then the
+fastest compatible Rapide preset. It requires at most 0.05 mm of joint
+separation and inter-engine position difference and 0.5 mrad orientation
+difference after 50 ms. All 42 selected pairs pass. Default pairs pass
+the standard checks. The default inline-four misses the tight limits.
+
+At 4,096 worlds G1 reached 99.4% of Steel on RTX PRO 6000. At 32,768
+it rose from 15.12 to 17.40 million world-steps/s against 21.91 million
+for Steel. The L4 result at 32,768 was 3.93 against 3.03 million.
+H100 ran regression tests only because the affected path is disabled
+on that architecture.
+
+### Why row and matrix assembly still run separately
+
+The fastest fused variant in the second sweep at 32,768 worlds lost
+5.6% on RTX and 1.2% on L4 against the single-Jacobian implementation.
+On RTX its combined prediction and assembly intervals shortened, but
+the concurrent solve intervals grew. Keeping the kernels separate lets
+them choose different thread counts and register budgets. The GPU
+stores the final velocity changes in the matrix space once the solve
+finishes. An FP64 retry rebuilds that matrix and refreshes the changes.
+
+### Longer rollouts and joint closure
+
+The primary mixed replays checked 37.27 million world-steps without
+a retry. The maximum physical velocity residual was below 4.51e-12.
+Across a separate 250-step check on all four eligible models, maximum
+differences from the FP64 CPU solver stayed below 2.11e-11 for state
+and 3.68e-12 for impulses.
+
+**G1 arms failed the 250 ms closure check on both builds.** Both
+produced the same 0.196 mm maximum anchor separation. In the CPU
+reference an angular row first crossed the 1e-4 rad limit at 138 ms.
+A [CPU timestep sweep](validation/hinge-jacobian/closure.csv) kept
+the 0.2 stabilization factor and passed at 0.25 ms. We kept the
+1 ms benchmark unchanged. The next accuracy target is reducing pose
+drift while preserving the velocity solve and checking every step.
+
+The 250-step timing excludes G1 arms. Across ANYmal C, H1 and G1
+the new build gained 13.2% on RTX PRO 6000 and 5.3% on L4 at 32,768
+worlds in the old, new, new, old repeat. These gains compare Rapide
+builds only.
+
 ## FP32 matrix assembly with FP64 physical checks, 20 December 2026
 
 **Rapide reached parity on L4 at 32,768 worlds. RTX PRO 6000 still

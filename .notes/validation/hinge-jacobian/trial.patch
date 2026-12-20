@@ -1,0 +1,185 @@
+--- a/rapide/gpu/kernels.hpp
++++ b/rapide/gpu/kernels.hpp
+@@ -24 +24 @@
+-  int body_count = 0;
++  int body_count = 0, probe = 0;
+--- a/rapide/gpu/batch.cpp
++++ b/rapide/gpu/batch.cpp
+@@ -7,0 +8 @@
++#include <cstdlib>
+@@ -97 +98 @@
+-  detail::Vector *angular_rows = nullptr;
++  bool hinge_refinement = false;
+@@ -272,2 +273 @@
+-            allocate(angular_rows, detail::checked_product(
+-                                      group_size * stream_count, 2 * rows));
++            hinge_refinement = true;
+@@ -437,3 +437,3 @@
+-    if (angular_rows) {
+-      local.refinement = {angular_rows + 2 * offset * rows, properties, joints,
+-                          static_cast<int>(model.bodies.size())};
++    if (hinge_refinement) {
++      local.refinement = {reinterpret_cast<detail::Vector *>(local.jacobian.data), properties, joints,
++                          static_cast<int>(model.bodies.size()), std::getenv("FUSE") ? std::atoi(std::getenv("FUSE")) : 3};
+@@ -616 +615,0 @@
+-    cudaFree(angular_rows);
+--- a/rapide/gpu/kernels.cu
++++ b/rapide/gpu/kernels.cu
+@@ -95 +95 @@
+-          bool grouped = false>
++          bool grouped = false, bool interleaved=false>
+@@ -102 +102 @@
+-       i < (grouped ? ws.jacobian.worlds : worlds * ws.joint_count);
++       i < (interleaved ? ws.jacobian.worlds*ws.joint_count : grouped ? ws.jacobian.worlds : worlds * ws.joint_count);
+@@ -107,2 +107,2 @@
+-    const auto world = grouped ? i : (by_world ? i / ws.joint_count : i % worlds);
+-    const auto joint = grouped ? blockIdx.y
++    const auto world = interleaved ? i/ws.joint_count : grouped ? i : (by_world ? i / ws.joint_count : i % worlds);
++    const auto joint = interleaved ? i%ws.joint_count : grouped ? blockIdx.y
+@@ -129,2 +129,7 @@
+-        ws.jacobian.store(world, first + j, 0, row.angular_a);
+-        ws.jacobian.store(world, first + j, 1, row.angular_b);
++        if(grouped && sparse_hinges && ws.refinement.angular){
++          ws.refinement.angular[world*2*rows+first+j]=row.angular_a;
++          ws.refinement.angular[world*2*rows+rows+first+j]=row.angular_b;
++        } else {
++          ws.jacobian.store(world, first + j, 0, row.angular_a);
++          ws.jacobian.store(world, first + j, 1, row.angular_b);
++        }
+@@ -183 +188 @@
+-template <bool sparse, bool explicit_axes, int group, bool float_matrix>
++template <bool sparse, bool explicit_axes, int group, bool float_matrix, bool fused=false>
+@@ -186 +191,2 @@
+-                 const JointWorkspace &ws) {
++                 const JointWorkspace &ws, const double *state=nullptr,
++                 std::size_t count=0,std::size_t stride=0,double bias=0) {
+@@ -188,2 +194,2 @@
+-  static_assert(group == 1 || (sparse && group == 2));
+-  static_assert(!float_matrix || (sparse && !explicit_axes && group == 2));
++  static_assert(group == 1 || (sparse && (group == 2 || fused)));
++  static_assert(!float_matrix || (sparse && !explicit_axes && (group == 2 || fused)));
+@@ -200,2 +206,30 @@
+-  const bool active = group == 1 || world < ws.jacobian.worlds;
+-  if (active && i < rows) {
++  const bool active = (group == 1 && !fused) || world < ws.jacobian.worlds;
++  if constexpr (fused) {
++    if (active && i < ws.joint_count) {
++      const int first = 5 * i;
++      const auto &id = joints[first];
++      const auto a = load_state(state, count, id.a * stride + world);
++      const auto b = load_state(state, count, id.b * stride + world);
++      const auto g = joint_geometry(id, a, b, true);
++#pragma unroll
++      for (int j = 0; j < 5; ++j) {
++        JointRow descriptor{};
++        descriptor.axis = j % 3;
++        descriptor.angular = j >= 3;
++        const auto row = assemble_row<true>(descriptor, g);
++        double rhs = -dot(row.angular_a, a.omega);
++        if (j < 3) rhs += component(a.velocity, j);
++        rhs -= dot(row.angular_b, b.omega);
++        if (j < 3) rhs -= component(b.velocity, j);
++        const int r = first + j;
++        ws.rhs[o + r] = rhs - bias * row.residual;
++        ws.refinement.angular[2 * o + r] = row.angular_a;
++        ws.refinement.angular[2 * o + rows + r] = row.angular_b;
++        angular[r * group + lane] = make_float3(row.angular_a.x,row.angular_a.y,row.angular_a.z);
++        angular[(r + capacity) * group + lane] = make_float3(row.angular_b.x,row.angular_b.y,row.angular_b.z);
++      }
++    }
++    __syncthreads();
++  }
++  for (int r = i; active && r < rows; r += blockDim.x / group) {
++    const int i = r;
+@@ -213,3 +247 @@
+-      const auto exact = ws.jacobian.load(world, i, side);
+-      const Triple v{Real(exact.x), Real(exact.y), Real(exact.z)};
+-      Triple u;
++      Triple v, u;
+@@ -217 +249,7 @@
+-        ws.refinement.angular[2 * o + side * rows + i] = exact;
++        if constexpr (fused) {
++          v = angular[k * group + lane];
++        } else {
++          const auto exact = ws.refinement.angular[2 * o + side * rows + i];
++          v = make_float3(exact.x,exact.y,exact.z);
++          angular[k * group + lane] = v;
++        }
+@@ -219,0 +258,2 @@
++        const auto exact = ws.jacobian.load(world, i, side);
++        v = make_double3(exact.x,exact.y,exact.z);
+@@ -222,2 +262,2 @@
+-      }
+-      angular[k * group + lane] = v;
++        angular[k * group + lane] = v;
++      }
+@@ -300,0 +341,6 @@
++}
++
++template <int group>
++__global__ void assemble_fused(const BodyProperties *bodies,const JointRow *joints,
++    int rows,JointWorkspace ws,const double *state,std::size_t count,std::size_t stride,double bias) {
++  assemble_entries<true,false,group,true,true>(bodies,joints,rows,ws,state,count,stride,bias);
+@@ -670 +716 @@
+-template <bool compact, bool sparse = false, bool grouped = false>
++template <bool compact, bool sparse = false, bool grouped = false,bool reuse=false>
+@@ -692 +738,7 @@
+-        accumulate_joint_impulses<compact>(ws, world, body, rows,
++        if constexpr (reuse) {
++          const auto *delta = reinterpret_cast<const Vector *>(ws.matrix+world*ws.pair_count);
++          angular=delta[body];
++          linear=delta[body+ws.refinement.body_count];
++        } else if(grouped && compact && ws.refinement.angular) {
++          accumulate_joint_impulses<true,true>(ws,world,body,rows,ws.impulses+world*rows,angular,linear,ws.refinement.angular+world*2*rows);
++        } else accumulate_joint_impulses<compact>(ws, world, body, rows,
+@@ -723,2 +775,2 @@
+-      result.omega = result.omega + bodies[body].inverse_inertia * angular;
+-      result.velocity = result.velocity + linear * bodies[body].inverse_mass;
++      result.omega = result.omega + (reuse ? angular : bodies[body].inverse_inertia * angular);
++      result.velocity = result.velocity + (reuse ? linear : linear * bodies[body].inverse_mass);
+@@ -801 +853,3 @@
+-    if (ws.revolute_only) {
++    if (ws.refinement.probe >= 10) {
++      apply_joint_impulses<true,true,true,true><<<grid,128,0,stream>>>(bodies,joints,rows,next,count,worlds,dt,ws,failure);
++    } else if (ws.revolute_only) {
+@@ -848 +902,18 @@
+-    if (ws.revolute_only) {
++    if (ws.refinement.angular && ws.refinement.probe%10 >= 2 && ws.refinement.probe%10 <= 6) {
++      if(rows_done) {
++        auto status = cudaEventRecord(rows_done, stream);
++        if(status != cudaSuccess) return status;
++      }
++      const int test = ws.refinement.probe%10;
++#define LAUNCH(G,T) assemble_fused<G><<<(ws.jacobian.worlds+G-1)/G,T,0,stream>>>(bodies,joints,rows,ws,predicted,count,worlds,bias)
++      if(test == 2) LAUNCH(1,128);
++      if(test == 3) LAUNCH(2,256);
++      if(test == 4) LAUNCH(4,256);
++      if(test == 5) LAUNCH(4,128);
++      if(test == 6) LAUNCH(2,128);
++#undef LAUNCH
++      return cudaSuccess;
++    } else if (ws.refinement.angular && ws.refinement.probe%10 == 7) {
++      assemble_joint_rows<true,true,true,true,true><<<blocks_for(ws.jacobian.worlds * ws.joint_count),128,0,stream>>>(
++          bodies,joints,rows,predicted,count,worlds,bias,ws);
++    } else if (ws.revolute_only) {
+--- a/rapide/gpu/sparse.cuh
++++ b/rapide/gpu/sparse.cuh
+@@ -244,0 +245,11 @@
++  if(ref.probe >= 10) {
++    auto *delta = reinterpret_cast<Vector *>(ws.matrix + base);
++    if constexpr(float_matrix) {
++      if(lane<ref.body_count) {
++        delta[lane]=velocity[lane];
++        delta[lane+ref.body_count]=velocity[lane+ref.body_count];
++      }
++    } else if constexpr(!mixed) {
++      hinge_response(ws,rows,jac,impulse,delta);
++    }
++  }
+--- a/examples/gpu_robot_benchmark.cpp
++++ b/examples/gpu_robot_benchmark.cpp
+@@ -110 +110 @@
+-    if (mixed) {
++    if (false && mixed) {
+@@ -173,0 +174 @@
++      if (std::string_view(robot.name)=="fr3" || std::string_view(robot.name)=="inline_four" || std::string_view(robot.name)=="payload") continue;

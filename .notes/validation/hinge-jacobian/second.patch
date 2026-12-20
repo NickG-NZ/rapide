@@ -1,0 +1,90 @@
+--- a/rapide/gpu/kernels.cu
++++ b/rapide/gpu/kernels.cu
+@@ -102 +102 @@
+-       i < (interleaved ? ws.jacobian.worlds*ws.joint_count : grouped ? ws.jacobian.worlds : worlds * ws.joint_count);
++       i < (interleaved ? ((ws.jacobian.worlds+3)/4)*4*ws.joint_count : grouped ? ws.jacobian.worlds : worlds * ws.joint_count);
+@@ -107,2 +107,2 @@
+-    const auto world = interleaved ? i/ws.joint_count : grouped ? i : (by_world ? i / ws.joint_count : i % worlds);
+-    const auto joint = interleaved ? i%ws.joint_count : grouped ? blockIdx.y
++    const auto world = interleaved ? ((i/4/ws.joint_count)*4+i%4) : grouped ? i : (by_world ? i / ws.joint_count : i % worlds);
++    const auto joint = interleaved ? ((i/4)%ws.joint_count) : grouped ? blockIdx.y
+@@ -109,0 +110 @@
++    if(interleaved && world>=ws.jacobian.worlds)continue;
+@@ -188 +189 @@
+-template <bool sparse, bool explicit_axes, int group, bool float_matrix, bool fused=false>
++template <bool sparse, bool explicit_axes, int group, bool float_matrix, bool fused=false, bool direct=false, bool contiguous=false>
+@@ -228,6 +229,27 @@
+-        angular[r * group + lane] = make_float3(row.angular_a.x,row.angular_a.y,row.angular_a.z);
+-        angular[(r + capacity) * group + lane] = make_float3(row.angular_b.x,row.angular_b.y,row.angular_b.z);
+-      }
+-    }
+-    __syncthreads();
+-  }
++        if constexpr(direct) {
++          float d = 0;
++#pragma unroll
++          for(int side=0;side<2;++side){
++            const int k = r + side * capacity;
++            const int bid = side ? id.b : id.a;
++            const auto exact = side ? row.angular_b : row.angular_a;
++            const auto v = make_float3(exact.x,exact.y,exact.z);
++            const auto u = float_response(bodies[bid].inverse_inertia,v);
++            const float m = bodies[bid].inverse_mass;
++            angular[k * group + lane] = v;
++            response[k * group + lane] = u;
++            if (!lane) inverse_mass[k] = m;
++            d += (v.x*u.x + v.y*u.y + v.z*u.z) + (j<3 ? m:0.f);
++          }
++          const float scale_r = d > 0 ? 1.f/sqrt(d) : 1.f;
++          scale[r * group+lane] = scale_r;
++          ws.scale[o+r] = scale_r;
++        } else {
++          angular[r * group + lane] = make_float3(row.angular_a.x,row.angular_a.y,row.angular_a.z);
++          angular[(r + capacity) * group + lane] = make_float3(row.angular_b.x,row.angular_b.y,row.angular_b.z);
++        }
++      }
++    }
++    if constexpr(!direct) __syncthreads();
++  }
++  if constexpr(!direct)
+@@ -280,0 +303,5 @@
++  {
++  const int lane = contiguous ? threadIdx.x / (blockDim.x/group) : threadIdx.x%group;
++  const int i = contiguous ? threadIdx.x % (blockDim.x/group) : threadIdx.x/group;
++  const auto world = std::size_t(blockIdx.x)*group+lane;
++  const bool active = (group == 1 && !fused) || world < ws.jacobian.worlds;
+@@ -343,2 +370,3 @@
+-template <int group>
+-__global__ void assemble_fused(const BodyProperties *bodies,const JointRow *joints,
++}
++template <int group,bool direct,bool contiguous,int regs>
++__global__ void __maxnreg__(regs) assemble_fused(const BodyProperties *bodies,const JointRow *joints,
+@@ -346,3 +374,2 @@
+-  assemble_entries<true,false,group,true,true>(bodies,joints,rows,ws,state,count,stride,bias);
+-}
+-
++  assemble_entries<true,false,group,true,true,direct,contiguous>(bodies,joints,rows,ws,state,count,stride,bias);
++}
+@@ -902 +929 @@
+-    if (ws.refinement.angular && ws.refinement.probe%10 >= 2 && ws.refinement.probe%10 <= 6) {
++    if (ws.refinement.angular && ws.refinement.probe >= 20) {
+@@ -907,7 +934,12 @@
+-      const int test = ws.refinement.probe%10;
+-#define LAUNCH(G,T) assemble_fused<G><<<(ws.jacobian.worlds+G-1)/G,T,0,stream>>>(bodies,joints,rows,ws,predicted,count,worlds,bias)
+-      if(test == 2) LAUNCH(1,128);
+-      if(test == 3) LAUNCH(2,256);
+-      if(test == 4) LAUNCH(4,256);
+-      if(test == 5) LAUNCH(4,128);
+-      if(test == 6) LAUNCH(2,128);
++      const int test = ws.refinement.probe;
++#define LAUNCH(G,T,D,C,R) assemble_fused<G,D,C,R><<<(ws.jacobian.worlds+G-1)/G,T,0,stream>>>(bodies,joints,rows,ws,predicted,count,worlds,bias)
++      if(test == 20) LAUNCH(4,128,false,false,128);
++      if(test == 21) LAUNCH(4,128,false,false,96);
++      if(test == 22) LAUNCH(4,128,false,true,128);
++      if(test == 23) LAUNCH(4,128,true,false,128);
++      if(test == 24) LAUNCH(4,128,true,true,128);
++      if(test == 25) LAUNCH(2,64,true,false,128);
++      if(test == 26) LAUNCH(1,32,true,false,144);
++      if(test == 27) LAUNCH(4,128,true,false,168);
++      if(test == 28) LAUNCH(2,64,false,false,128);
++      if(test == 29) LAUNCH(1,32,false,false,128);

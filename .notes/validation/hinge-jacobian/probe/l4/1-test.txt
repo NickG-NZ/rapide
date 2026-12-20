@@ -1,0 +1,4 @@
+Filters: "CUDA grouped hinge*","CUDA branch elimination retries*"
+Randomness seeded to: 2461645217
+===============================================================================
+All tests passed (1755576 assertions in 2 test cases)
