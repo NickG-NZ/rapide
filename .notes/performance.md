@@ -109,6 +109,39 @@ are [logical array volumes](validation/blackwell-timeline/traffic.csv).
 Both Nsight Compute versions failed to initialize counters on Modal.
 Actual DRAM traffic, cache hit rates and SM utilization remain unknown.
 
+### Cross-check against A100 at 4,096 worlds
+
+The archived A100 and RTX runs include the same Rapide solver source.
+`4f881e3` added only notes to `b1a01ed`. Using that control on RTX
+avoids attributing subsequent kernel improvements to the GPU. Results
+are geometric means of millions of world-steps/s over the same seven
+homogeneous joint-only models, on separate allocations.
+
+| Solver | A100 SXM4 80 GB | RTX PRO 6000 Blackwell Server | RTX / A100 |
+| --- | ---: | ---: | ---: |
+| Rapide tuned FP64 | 11.55 | 10.42 | 0.90× |
+| Rapide mixed | 9.44 | 12.15 | 1.29× |
+| Steel 0.4.0 FP32 | 9.71 | 20.18 | 2.08× |
+
+Use the [A100 precision comparison](validation/sparse-mixed/precision.csv)
+and the old columns in the [RTX FP64](validation/sparse-substitution/fp64.csv)
+and [RTX mixed](validation/sparse-substitution/speedup.csv) controls.
+For Steel take `steel_steps_s` in the [A100](validation/sparse-mixed/pairs.csv)
+and [RTX](validation/sparse-substitution/pairs.csv) pairs at 4,096,
+filtering to Rapide tuned, Steel tuned on trees, reuse1 on the payload
+and eps0.001 on the inline-four. These are short-run comparisons. There
+is no corresponding current-build A100 measurement at 32,768 worlds.
+
+On [A100 SXM 80 GB](https://www.nvidia.com/en-us/data-center/a100/),
+peak conventional FP32 and FP64 throughput are 19.5 and 9.7 TFLOPS.
+The [RTX PRO 6000 Server](https://www.nvidia.com/en-eu/data-center/rtx-pro-6000-blackwell-server-edition/)
+offers 120 TFLOPS FP32 and about 1.88 TFLOPS FP64, derived from the
+[GB202 FP64 ratio](https://www.nvidia.com/content/dam/en-zz/Solutions/design-visualization/quadro-product-literature/pdf/NVIDIA-RTX-Blackwell-PRO-GPU-Architecture-v1_1.pdf#page=8).
+Mixed precision costs 18.3% throughput on A100 and gains 16.6% on RTX
+in this comparison. Its extra refinement work buys less on a device
+with strong FP64. Peak rates alone cannot quantify how much of the
+gap comes from arithmetic, memory access or scheduling.
+
 ## Concurrent world groups on 2026-12-19
 
 **At 32,768 worlds, Rapide reached 95.9% of Steel throughput on L4
