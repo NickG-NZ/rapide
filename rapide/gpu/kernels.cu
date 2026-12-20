@@ -1,4 +1,5 @@
 #include "rapide/gpu/sparse_factor.cuh"
+#include "rapide/gpu/sparse_branch.cuh"
 #include "rapide/gpu/sparse_impulse.cuh"
 #include "rapide/gpu/kernels.hpp"
 #include "rapide/gpu/warp_cg.cuh"

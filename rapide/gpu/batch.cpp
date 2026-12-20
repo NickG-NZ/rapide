@@ -181,6 +181,9 @@ struct BatchSimulator::Impl {
     if (sparse && rows) {
       plan = detail::plan_sparse(rows, pairs);
       detail::plan_forward_paths(rows, plan);
+      if (mixed_sparse) {
+        detail::plan_branch_panels(rows, plan);
+      }
       pairs.swap(plan.pairs);
       couplings.reserve(pairs.size());
       for (int pair : pairs) {
@@ -249,6 +252,8 @@ struct BatchSimulator::Impl {
                   "Upload sparse joint plan");
           };
           ws.sparse.wave_count = static_cast<int>(plan.waves.size());
+          ws.sparse.branch_groups = int(plan.branches.size() / detail::max_branches);
+          upload(ws.sparse.branches, plan.branches);
           ws.sparse.serial_rows = plan.serial_rows;
           upload(ws.sparse.waves, plan.waves);
           upload(ws.sparse.columns, plan.columns);
@@ -428,6 +433,7 @@ struct BatchSimulator::Impl {
     cudaFree(ws.reports);
     cudaFree(ws.sparse.waves);
     cudaFree(ws.sparse.columns);
+    cudaFree(ws.sparse.branches);
     cudaFree(ws.sparse.substitutions);
     cudaFree(ws.sparse.forward_paths);
     cudaFree(ws.sparse.couplings);

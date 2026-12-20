@@ -1066,7 +1066,7 @@ TEST_CASE("CUDA selective retries preserve each solve level and roll back "
 }
 
 TEST_CASE("CUDA branch elimination matches robot impulses and states") {
-  const auto name = GENERATE("g1", "anymal_c", "g1_arms", "payload");
+  const auto name = GENERATE("g1", "anymal_c", "g1_arms", "payload", "fr3", "h1");
   const auto model = examples::robot_model(name);
   const int worlds = 9;
   gpu::JointSolverOptions config;
@@ -1104,6 +1104,43 @@ TEST_CASE("CUDA branch elimination matches robot impulses and states") {
       REQUIRE(std::abs(reports[w].impulses[r] -
                        cpu.report().constraint_impulses[r]) < 1e-8);
     }
+  }
+}
+
+TEST_CASE("CUDA branch elimination retries a skipped pivot inside a chain") {
+  ModelBuilder builder;
+  for (int i = 0; i < 7; ++i) {
+    // The second hinge's translation pivots drop below the mixed cutoff
+    // once the first hinge fixes the light link's linear velocity.
+    const auto id = builder.add_body("link" + std::to_string(i),
+                                     i ? 1e5 : 1., Mat3::Identity());
+    builder.add_joint(JointType::Revolute, id - 1, id);
+  }
+  const auto model = builder.build();
+  gpu::JointSolverOptions config;
+  config.solver = gpu::JointSolver::MixedDirect;
+  config.direct_fallback = GENERATE(false, true);
+  gpu::BatchSimulator batch(model, 3, 0, config);
+  std::vector<Forces> loads(3, zero_forces(model));
+  loads[1][2].force = {1e5, 0., 0.};
+  batch.set_forces(loads);
+  if (!config.direct_fallback) {
+    REQUIRE_THROWS_AS(batch.step(.001, Vec3::Zero()), std::runtime_error);
+    REQUIRE(batch.time() == 0.);
+    for (const auto &state : batch.states()) {
+      check_joint_state(state, model.initial_state);
+    }
+    return;
+  }
+  batch.step(.001, Vec3::Zero());
+  const auto reports = batch.joint_reports();
+  for (int w = 0; w < 3; ++w) {
+    REQUIRE(reports[w].used_fallback == (w == 1));
+    REQUIRE(reports[w].rank == (w == 1 ? 35 : 32));
+    REQUIRE(reports[w].stabilization_error <= config.velocity_tolerance);
+  }
+  for (const auto &state : batch.states()) {
+    check_joint_state(state, model.initial_state);
   }
 }
 

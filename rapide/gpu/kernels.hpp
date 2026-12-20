@@ -17,6 +17,8 @@ struct StepStatus {
 
 struct SparseWorkspace {
   int wave_count = 0;
+  int branch_groups = 0;
+  BranchPanel *branches = nullptr;
   bool scale_matrix = false; // Set on the contact launch's workspace copy.
   SparseIndex serial_rows = 0;
   SparseWave *waves = nullptr;

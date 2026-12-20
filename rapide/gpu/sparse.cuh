@@ -12,7 +12,7 @@ __device__ __forceinline__ void substitute_entry(Scalar coefficient, Scalar &rhs
   }
 }
 
-template <bool forward, class Scalar>
+template <bool forward, bool panels, class Scalar>
 __device__ __forceinline__ void sparse_substitute(const SparseWorkspace &plan,
                                                   const int *pairs,
                                                   const Scalar *factor,
@@ -23,7 +23,8 @@ __device__ __forceinline__ void sparse_substitute(const SparseWorkspace &plan,
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
   constexpr int batch = std::is_same_v<Scalar, float> ? 4 : 3;
 #else
-  constexpr int batch = std::is_same_v<Scalar, float> ? 8 : 7;
+  // Keep the register footprint down when the same warp handles panels.
+  constexpr int batch = panels ? 4 : (std::is_same_v<Scalar, float> ? 8 : 7);
 #endif
   const int lane = threadIdx.x, local = lane % width;
   const unsigned mask = ((1u << width) - 1) << (lane - local);
@@ -74,7 +75,7 @@ __device__ __forceinline__ void sparse_substitute(const SparseWorkspace &plan,
 
 // One warp owns a world. Float factors fit in shared memory even for a
 // full triangle. Double factors may require scratch for dense graphs.
-template <class Scalar, bool use_scratch>
+template <class Scalar, bool use_scratch, bool panels>
 __device__ __forceinline__ void
 solve_sparse_world(int rows, std::size_t world, JointSolverOptions options,
                    const JointWorkspace &ws, StepStatus *failure,
@@ -106,7 +107,18 @@ solve_sparse_world(int rows, std::size_t world, JointSolverOptions options,
 
   const Scalar cutoff = mixed ? fmax(options.rank_threshold, 1e-4)
                               : options.rank_threshold;
-  const int rank = factor_sparse(plan, factor, cutoff, valid);
+  auto tail = plan;
+  int rank = 0;
+  if constexpr (panels) {
+    static_assert(mixed && !use_scratch);
+    rank = factor_branches(plan, factor, rhs, cutoff, valid);
+    const int skip = plan.branch_groups * panel_rows;
+    tail.wave_count -= skip;
+    tail.waves += skip;
+    tail.columns += skip * max_branches;
+    tail.substitutions += skip * 32;
+  }
+  rank += factor_sparse(tail, factor, cutoff, valid);
   auto &report = ws.reports[world];
   double *impulse;
   if constexpr (mixed) {
@@ -120,9 +132,15 @@ solve_sparse_world(int rows, std::size_t world, JointSolverOptions options,
   double error = 0;
   for (int pass = 0; pass < (mixed ? 2 : 1); ++pass) {
     if (pass) {
-      sparse_substitute<true>(plan, ws.pairs, factor, rhs);
+      if constexpr (panels) {
+        substitute_branches<true>(plan, factor, rhs);
+      }
+      sparse_substitute<true, panels>(tail, ws.pairs, factor, rhs);
     }
-    sparse_substitute<false>(plan, ws.pairs, factor, rhs);
+    sparse_substitute<false, panels>(tail, ws.pairs, factor, rhs);
+    if constexpr (panels) {
+      substitute_branches<false>(plan, factor, rhs);
+    }
     for (int r = lane; r < rows; r += 32) {
       const double s = mixed ? ws.scale[offset + r] : scale[r];
       const double delta = double(rhs[r]) * s;
@@ -175,10 +193,24 @@ __global__ void solve_sparse(int rows, JointSolverOptions options,
   const unsigned count = ws.selection ? failure->mixed : gridDim.x;
   for (unsigned slot = blockIdx.x; slot < count; slot += gridDim.x) {
     const auto world = ws.selection ? ws.selection[slot] : slot;
-    solve_sparse_world<Scalar, use_scratch>(rows, world, options, ws, failure,
-                                            storage);
+    solve_sparse_world<Scalar, use_scratch, false>(
+        rows, world, options, ws, failure, storage);
     __syncwarp();
   }
+}
+
+// Only the first mixed attempt uses panels. Every block owns one world.
+// On SM120 the extra live panel values can push short systems past an
+// occupancy threshold. Leave the scalar kernels and other targets alone.
+__global__ void
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+__maxnreg__(80)
+#endif
+solve_sparse_branches(int rows, JointSolverOptions options, JointWorkspace ws,
+                      StepStatus *failure) {
+  extern __shared__ double storage[];
+  solve_sparse_world<float, false, true>(rows, blockIdx.x, options, ws, failure,
+                                         storage);
 }
 
 static void launch_sparse(int rows, std::size_t worlds, JointSolverOptions options,
@@ -190,7 +222,12 @@ static void launch_sparse(int rows, std::size_t worlds, JointSolverOptions optio
                       limit * sizeof(double) <= 48 * 1024);
     const int bytes = rows * sizeof(double) +
                       (ws.pair_count + rows) * sizeof(float);
-    solve_sparse<float><<<worlds, 32, bytes, stream>>>(rows, options, ws, failure);
+    if (ws.sparse.branch_groups) {
+      solve_sparse_branches<<<worlds, 32, bytes, stream>>>(
+          rows, options, ws, failure);
+    } else {
+      solve_sparse<float><<<worlds, 32, bytes, stream>>>(rows, options, ws, failure);
+    }
     if (!options.direct_fallback) {
       return;
     }

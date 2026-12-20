@@ -260,7 +260,7 @@ For triangular solves the planner stores one eight-byte record per lane
 per wave, shared by every world. Each record gives the pivot, column
 bounds and the first two neighboring rows assigned to that lane. This
 covers the first 16 off-diagonal entries per column. Wider columns
-continue through the packed pair list. Each warp reads eight waves
+continue through the packed pair list. The general kernel reads eight waves
 together in FP32 and seven in FP64. SM89 uses four and three respectively.
 The warp executes the numerical updates in order and synchronizes after
 every wave, including in the last partial group.
@@ -317,6 +317,18 @@ the warp traverses the saved columns in forward order, updating disjoint
 neighbor rows within each wave, then performs back substitution again.
 Rejected worlds repeat the solve with SparseDirect using the original
 FP64 inputs. There is no dense eigendecomposition for these systems.
+
+The mixed solver groups the first waves into five-row panels when each
+branch has exactly one five-row neighbor. The planner checks the packed
+locations of both triangles and the block connecting them. Up to four
+independent panels run together. Within each eight-lane group, five lanes
+hold one row each of these blocks in registers. They exchange pivot values
+and right-hand sides directly, then write the factors and the updated
+neighbor block to shared memory. Branches synchronize after five pivots.
+The first incompatible group ends this optimization. The remaining waves
+use the ordinary sparse schedule with four waves of index lookahead.
+Substitution traverses the same panels in forward or reverse order.
+The original FP64 matrix remains available for residual checks and retries.
 
 With retries enabled, each rejected warp appends its original world index
 to a device queue with one atomic increment. MixedDirect queues the

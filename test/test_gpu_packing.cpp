@@ -388,6 +388,45 @@ TEST_CASE("Sparse substitution lanes cover independent and wide columns") {
   }
 }
 
+TEST_CASE("Sparse branch panels stop at the first incompatible wave") {
+  // Two independent three-joint chains. In the first, the middle joint
+  // sorts first. In the second, it sorts between the other two.
+  constexpr int n = 30;
+  std::vector<int> pairs;
+  for (int i = 0; i < n; ++i) {
+    for (int j = 0; j <= i; ++j) {
+      const int a = i / 5, b = j / 5;
+      if (a == b || (a < 3 && b == 0) || (b >= 3 && a == b + 1)) {
+        pairs.push_back(i + n * j);
+      }
+    }
+  }
+  auto plan = packed::plan_sparse(n, pairs);
+  packed::plan_branch_panels(n, plan);
+  REQUIRE(plan.branches.size() == 2 * packed::max_branches);
+  const auto &first = plan.branches[0], &second = plan.branches[1];
+  REQUIRE(first.row == 5);
+  REQUIRE(first.neighbor == 0);
+  REQUIRE(first.width == 10);
+  REQUIRE(first.prefix == 0);
+  REQUIRE(second.row == 15);
+  REQUIRE(second.neighbor == 20);
+  REQUIRE(plan.branches[2].row == plan.branches[2].neighbor);
+  REQUIRE(plan.branches[packed::max_branches].neighbor == 10);
+
+  // A changed destination inside a later panel invalidates that group
+  // without invalidating the already verified prefix.
+  const auto col = plan.columns[6 * packed::max_branches];
+  ++plan.pairs[col.end - 1];
+  packed::plan_branch_panels(n, plan);
+  REQUIRE(plan.branches.size() == packed::max_branches);
+  // A different slot in the neighbor's self block makes even the first
+  // group's register writes unsafe.
+  ++plan.pairs[plan.branches[0].neighbor_first + 1];
+  packed::plan_branch_panels(n, plan);
+  REQUIRE(plan.branches.empty());
+}
+
 TEST_CASE("Sparse response panels require the same five pivots per branch") {
   // A three-hinge chain with the middle hinge numbered first. The
   // first panel has external rows before its triangle, the next after.

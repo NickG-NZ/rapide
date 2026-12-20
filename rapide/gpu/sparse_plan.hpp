@@ -2,6 +2,7 @@
 #include "rapide/gpu/joints.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <vector>
 
@@ -34,6 +35,17 @@ struct alignas(8) SparseWave {
 struct alignas(8) SparseUpdate {
   SparseIndex left, right, inverse, target;
 };
+
+// One five-row elimination with exactly one five-row neighbor. The
+// neighbor's self block receives the Schur update. It may be embedded
+// in a wider column with other neighbors before or after its triangle.
+struct alignas(8) BranchPanel {
+  SparseIndex first;
+  std::uint8_t row, neighbor; // Equal for an unused branch.
+  SparseIndex neighbor_first;
+  std::uint8_t width, prefix;
+};
+static_assert(sizeof(BranchPanel) == 8);
 // Residual rows are interleaved in groups of 32. A lane advances one
 // stride per term, preserving the order of the original physical entries.
 inline constexpr int residual_stride = 32;
@@ -90,6 +102,7 @@ struct SparsePlan {
   std::vector<SparseColumn> forward_paths;
   SparseIndex serial_rows = 0; // Final pivots handled outside the forward paths.
   std::vector<SparseUpdate> updates;
+  std::vector<BranchPanel> branches;
   std::vector<ResidualRow> residual_rows;
   std::vector<SparseTerm> terms;
   // Group incident rows (or the first row per hinge) by body for application.
@@ -101,6 +114,78 @@ struct SparsePlan {
 // already have disjoint supports, so no inter-branch barrier is needed
 // within such a panel. A failed check leaves the scalar schedule usable.
 inline constexpr int panel_rows = 5;
+
+// Recognize a prefix of the original pivot order. A valid panel touches
+// all ten rows in its first wave, so the wave scheduler already guarantees
+// that separate branches cannot race on a shared neighbor.
+inline void plan_branch_panels(int n, SparsePlan &plan) {
+  plan.branches.clear();
+  std::vector<SparseColumn> by_row(n);
+  for (auto col : plan.columns) {
+    if (col.end) {
+      by_row[col.row] = col;
+    }
+  }
+  for (std::size_t w = 0; w + panel_rows <= plan.waves.size(); w += panel_rows) {
+    BranchPanel group[max_branches]{};
+    for (int lane = 0; lane < max_branches; ++lane) {
+      const auto *cols = plan.columns.data() + w * max_branches + lane;
+      const auto head = *cols;
+      if (!head.end) {
+        for (int j = 1; j < panel_rows; ++j) {
+          if (cols[j * max_branches].end) {
+            return;
+          }
+        }
+        continue;
+      }
+      if (head.end - head.first != 2 * panel_rows) {
+        return;
+      }
+      const int a = head.row;
+      const bool before = plan.pairs[head.first + 1] % n < a;
+      const int b = plan.pairs[head.first + (before ? 1 : panel_rows)] % n;
+      if (std::abs(a - b) < panel_rows || std::max(a, b) + panel_rows > n) {
+        return;
+      }
+      const auto parent = by_row[b];
+      const int width = parent.end - parent.first;
+      int prefix = 0;
+      while (prefix + 1 < width && plan.pairs[parent.first + prefix + 1] % n < b) {
+        ++prefix;
+      }
+      if (width < prefix + panel_rows) {
+        return;
+      }
+      // Check the exact packed offsets used by the register operations,
+      // including the remaining four columns of the neighbor's triangle.
+      int first = head.first, next = parent.first;
+      for (int j = 0; j < panel_rows; ++j) {
+        const auto col = cols[j * max_branches];
+        const auto out = by_row[b + j];
+        if (col.row != a + j || col.first != first ||
+            col.end != first + 2 * panel_rows - j || out.first != next ||
+            out.end != next + width - j) {
+          return;
+        }
+        for (int k = 0; k < panel_rows; ++k) {
+          const int external = first + (before ? 1 : panel_rows - j) + k;
+          const int internal = first + (before ? panel_rows : 0) + k - j;
+          if (plan.pairs[external] % n != b + k ||
+              (k > j && (plan.pairs[internal] % n != a + k ||
+                         plan.pairs[next + prefix + k - j] % n != b + k))) {
+            return;
+          }
+        }
+        first = col.end;
+        next = out.end;
+      }
+      group[lane] = {head.first, std::uint8_t(a), std::uint8_t(b), parent.first,
+                     std::uint8_t(width), std::uint8_t(prefix)};
+    }
+    plan.branches.insert(plan.branches.end(), group, group + max_branches);
+  }
+}
 
 inline bool mark_response_panels(int n, SparsePlan &plan) {
   if (plan.waves.empty() || plan.waves.size() % panel_rows) {
