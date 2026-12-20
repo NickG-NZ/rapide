@@ -1,4 +1,6 @@
-# Rapide | Parallel rigid-body simulation in maximal coordinates
+# Rapide: Scaling GPU Physics Without Softening Joints
+
+*A block-sparse solver for rigid-body dynamics in maximal coordinates*
 
 *Technical report draft · 20 December 2026*
 
