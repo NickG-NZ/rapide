@@ -368,8 +368,10 @@ in higher precision and records the maximum physical residual over all
 50 steps. The other robot presets report the final step's residual. The
 Steel runs vary loop settings and contact iteration counts.
 
-To run only the seven sparse joint-only cases, use `--study sparse` and
-point the comparison commands at `build/homogeneous/sparse`.
+To run all seven joint-only cases at up to 32,768 worlds, use
+`--study sparse --worlds 4096,16384,32768` and point the comparison
+commands at `build/homogeneous/sparse`. The robot benchmark with an
+explicit world count runs G1 alone above 32,768 worlds.
 
 `--all-pairs` compares the measured presets for each task. `--best`
 excludes Rapide's relaxed tolerances, then picks the fastest Steel preset

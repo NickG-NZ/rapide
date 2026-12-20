@@ -171,7 +171,7 @@ int main(int argc, char **argv) try {
     const examples::BenchmarkSweep sweep(argv[2], mixed ? "tuned" : argv[3]);
     int failures = 0;
     for (const auto &robot : examples::robot_cases) {
-      if (sweep.worlds > 16384 && std::string_view(robot.name) != "g1") {
+      if (sweep.worlds > 32768 && std::string_view(robot.name) != "g1") {
         continue;
       }
       try {

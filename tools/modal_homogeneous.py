@@ -47,9 +47,9 @@ def benchmark(sizes: list[int], study: str):
                 loops = {"four_bar", "payload", "inline_four"}
                 names = [name + "_study" if group == "foot" or name in loops else name
                          for name in names]
-            if worlds > 16384:
-                if group != "robot":
-                    continue
+            if worlds > 16384 and group != "robot":
+                continue
+            if worlds > 32768:
                 names = ["g1"]
             prefix = f"{worlds}/{group}/"
             with tempfile.TemporaryDirectory() as tmp:
@@ -94,8 +94,11 @@ def main(gpu: str = "L4", worlds: str = "4096,1024,16384,65536",
     if study:
         folders = {"joints": "repeat", "contacts": "repeat-contact",
                    "best": "best", "sparse": "sparse"}
-        if study not in folders or max(sizes) > 16384:
-            raise ValueError("Use --study joints, contacts, best or sparse up to 16384 worlds")
+        if study not in folders:
+            raise ValueError("Use --study joints, contacts, best or sparse")
+        limit = 32768 if study == "sparse" else 16384
+        if max(sizes) > limit:
+            raise ValueError(f"Use --study {study} up to {limit} worlds")
         output = output.parent / folders[study] / output.name
     failures = []
     for name, content in benchmark.with_options(gpu=gpu).remote_gen(sizes, study):

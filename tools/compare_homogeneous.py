@@ -147,8 +147,13 @@ def compare(directory, *, all_pairs=False):
         cases = [(name, case) for name in FOOT for case in ("support", "landing")]
     else:
         names = ("four_bar",) if group == "joint" else TREES + LOOPS
-        if worlds > 16384:
-            names = ("g1",)
+        if group == "robot" and worlds > 16384:
+            # Older large batches and the 65,536 sweep only ran G1.
+            # A partial Steel run must not hide the other Rapide cases.
+            measured = {row["model"] for row in steel}
+            measured.update(key[1] for key in poses)
+            if measured == {"g1"}:
+                names = ("g1",)
         cases = [(name, "loop" if group == "joint" else "joints") for name in names]
         pairs = [("default", "default"), ("tuned", "tuned")]
     for name, case in cases:
