@@ -58,7 +58,7 @@ image = image.run_commands(
     f"{UV} cmake -S . -B build/Release -G Ninja "
     "-DCMAKE_TOOLCHAIN_FILE=build/Release/generators/conan_toolchain.cmake "
     "-DCMAKE_BUILD_TYPE=Release -DRAPIDE_WITH_CUDA=ON "
-    "'-DCMAKE_CUDA_ARCHITECTURES=80;89;120'",
+    "'-DCMAKE_CUDA_ARCHITECTURES=80;89;90;120'",
     f"{UV} cmake --build build/Release --parallel 2 "
     "--target test_gpu_packing test_cuda test_robot_models gpu_batch_rollout gpu_joint_benchmark gpu_robot_benchmark gpu_foot_benchmark",
 )
@@ -167,18 +167,20 @@ def main(output_dir: str = "build/modal", gpu: str = "L4", benchmark: bool = Fal
          large: bool = False, feet: bool = False, extended_feet: bool = False,
          distinct_heights: bool = False):
     """Run validation on a selected GPU and download its artifacts."""
-    if gpu not in ("L4", "A100", "RTX-PRO-6000"):
-        raise ValueError("Supported GPU choices are L4, A100 and RTX-PRO-6000")
+    if gpu not in ("L4", "A100", "H100", "RTX-PRO-6000"):
+        raise ValueError("Supported GPU choices are L4, A100, H100 and RTX-PRO-6000")
+    # Modal otherwise permits an H200 substitution, which changes the benchmark.
+    request = "H100!" if gpu == "H100" else gpu
     if newton and (robots or large or feet or extended_feet or distinct_heights):
         raise ValueError("Run robot, scaling and foot benchmarks separately from --newton")
     if warm_start and not (newton and benchmark):
         raise ValueError("--warm-start requires --newton --benchmark")
     if newton:
-        artifacts = validate_newton.with_options(gpu=gpu).remote(
+        artifacts = validate_newton.with_options(gpu=request).remote(
             benchmark=benchmark, warm_start=warm_start
         )
     else:
-        artifacts = validate.with_options(gpu=gpu).remote(
+        artifacts = validate.with_options(gpu=request).remote(
             benchmark=benchmark, robots=robots, large=large, feet=feet,
             extended_feet=extended_feet, distinct_heights=distinct_heights,
         )

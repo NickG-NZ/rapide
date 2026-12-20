@@ -22,10 +22,18 @@ image = image.run_commands(
 
 @app.function(image=image, gpu="L4", cpu=4, memory=49152, timeout=3600)
 def benchmark(sizes: list[int], study: str):
+    yield from run_benchmarks(sizes, study, Path(REMOTE), Path("/opt/steel/bin/python"))
+
+
+def run_benchmarks(sizes: list[int], study: str, root: Path, steel_python: Path):
     """Return completed measurements incrementally, even if a later case runs out of memory."""
     import tempfile
 
     yield "gpu.txt", subprocess.check_output(["nvidia-smi"], text=True)
+    yield "device.txt", subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=name,compute_cap,driver_version,memory.total,power.limit",
+         "--format=csv"], text=True,
+    )
     yield "newton.txt", revision + "\n"
     for worlds in sizes:
         for group, names in (
@@ -60,7 +68,7 @@ def benchmark(sizes: list[int], study: str):
                     presets.append("mixed")
                 for preset in presets:
                     print(prefix, "Rapide", preset, flush=True)
-                    args = [f"{REMOTE}/build/Release/gpu_{group}_benchmark"]
+                    args = [str(root / "build/Release" / f"gpu_{group}_benchmark")]
                     if group != "joint":
                         args.append(f"rapide-{preset}-poses.csv")
                     proc = subprocess.run(args + [str(worlds), preset], cwd=tmp,
@@ -70,7 +78,7 @@ def benchmark(sizes: list[int], study: str):
                         print(proc.stderr[-400:], flush=True)
                         yield prefix + f"rapide-{preset}.log", f"exit={proc.returncode}\n" + proc.stderr
                 print(prefix, "Steel", flush=True)
-                args = ["/opt/steel/bin/python", f"{REMOTE}/examples/newton_contacts/steel_homogeneous.py",
+                args = [str(steel_python), str(root / "examples/newton_contacts/steel_homogeneous.py"),
                         str(worlds), *names]
                 with subprocess.Popen(args, cwd=tmp, text=True, stdout=subprocess.PIPE,
                                       stderr=subprocess.STDOUT) as proc:
@@ -100,8 +108,14 @@ def main(gpu: str = "L4", worlds: str = "4096,1024,16384,65536",
         if max(sizes) > limit:
             raise ValueError(f"Use --study {study} up to {limit} worlds")
         output = output.parent / folders[study] / output.name
+    # Pin the exact GPU. Modal can otherwise upgrade H100 requests to H200.
+    request = "H100!" if gpu.upper() == "H100" else gpu
+    save_results(output, benchmark.with_options(gpu=request).remote_gen(sizes, study))
+
+
+def save_results(output: Path, results):
     failures = []
-    for name, content in benchmark.with_options(gpu=gpu).remote_gen(sizes, study):
+    for name, content in results:
         path = output / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)

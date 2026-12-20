@@ -121,9 +121,9 @@ auto final_states = batch.states(); // Explicit device-to-host transfer.
 All worlds share one immutable model; poses, velocities and applied loads are
 independent. Forces persist until `set_forces` replaces them. `set_states`
 replaces the whole batch (validated, not projected) without resetting time or
-forces. State, joint assembly and integration use double precision. The
-semi-implicit integration and angular-velocity transport match the maximal
-CPU backend.
+forces. State, joint geometry, constraint checks and integration use double
+precision. The semi-implicit integration and angular-velocity transport
+match the maximal CPU backend.
 
 Body properties and field-major state/force arrays stay on the device, with
 worlds contiguous within each field so adjacent threads read adjacent values.
@@ -174,6 +174,13 @@ Set `direct_fallback = false` for Direct (including Auto) or MixedDirect, or
 `pcg_fallback = false` for PCG, to abort the step on the first failure.
 Large sparse MixedDirect batches can run independent groups of worlds on
 concurrent CUDA streams. The batch commits only after every group succeeds.
+For grouped, hinge-only systems with branch elimination, up to 32 bodies
+including the fixed world, and more than 256 packed matrix entries,
+the first solve assembles the scaled matrix using FP32 Jacobian coefficients.
+Each refinement and acceptance check evaluates the original constraints
+using the FP64 Jacobian. Rejected worlds reconstruct their matrix and scale
+in FP64 before retrying. This path stores two additional three-component
+FP64 vectors per joint row per active world in each stream.
 An integration failure aborts the step without retrying the solver. In either
 failure case the previous state, time, reports and timings remain available.
 
@@ -259,8 +266,9 @@ The default GPU is an L4. The script uses an NVIDIA CUDA 12.8.1 development
 image, installs the locked build dependencies, and compiles the selected C++
 targets during image construction, before allocating the execution GPU. Modal
 caches those image layers and rebuilds the C++ layer when the source changes.
-The binaries include native code for A100 (SM80), L4 (SM89) and RTX PRO 6000
-Blackwell (SM120).
+The binaries include native code for A100 (SM80), L4 (SM89), H100 (SM90)
+and RTX PRO 6000 Blackwell (SM120). Both Modal launchers pin H100 requests
+to that model so an automatic H200 upgrade cannot affect the measurements.
 
 Successful runs download device information, test logs, and `rollout.csv` into
 `build/modal/`; `result.json` records success. Use `--output-dir PATH` to change
@@ -355,7 +363,7 @@ every final world against a CPU maximal-coordinate reference.
 ### Comparing passing presets on one GPU
 
 Run the full preset sweep on the same GPU for both engines. Select
-`--gpu RTX-PRO-6000` or `--gpu A100` to repeat on another device.
+`--gpu RTX-PRO-6000`, `--gpu H100` or `--gpu A100` to repeat on another device.
 The final two commands use NumPy.
 
 ```bash
@@ -375,6 +383,21 @@ To run all seven joint-only cases at up to 32,768 worlds, use
 `--study sparse --worlds 4096,16384,32768` and point the comparison
 commands at `build/homogeneous/sparse`. The robot benchmark with an
 explicit world count runs G1 alone above 32,768 worlds.
+
+For a single local NVIDIA GPU such as a GeForce RTX 5090, build the CUDA
+Release target `gpu_robot_benchmark` for the installed GPU (SM120 for the
+5090). Use a separate Python environment for Steel. The following launcher
+uses the same sparse benchmark as the Modal job and runs entirely locally.
+It requires one GPU visible to `nvidia-smi` and a fresh result directory.
+
+```bash
+uv venv --python 3.12 build/steel-env
+uv pip install --python build/steel-env/bin/python \
+  'newton @ git+https://github.com/skild-ai/newton.git@4616e85f4b6e24d8fd5205cd7a706e3e2fe0ad8b' \
+  warp-lang==1.20.0 numpy==2.5.5
+uv run --locked --group modal python -m tools.local_homogeneous --steel-python build/steel-env/bin/python
+uv run --locked --group viewer python tools/compare_homogeneous.py build/homogeneous/sparse --best
+```
 
 `--all-pairs` compares the measured presets for each task. `--best`
 excludes Rapide's relaxed tolerances, then picks the fastest Steel preset
