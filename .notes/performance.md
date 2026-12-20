@@ -1,5 +1,51 @@
 # Maximal-coordinate GPU performance
 
+## RTX PRO 6000 contact and friction update, 20 December 2026
+
+[Protocol and raw results](validation/rtx-contacts/protocol.md) ·
+[Paired gains](validation/rtx-contacts/speedup.csv) ·
+[Per-case comparisons](validation/rtx-contacts/best.csv) ·
+[All presets](validation/rtx-contacts/pairs.csv) ·
+[Profile](validation/rtx-contacts/phases.csv)
+
+**Rapide gained 6.8% at 4,096 worlds and 9.7% at 32,768** against the
+previous solver on the same RTX PRO 6000 Blackwell Server Edition.
+Steel v0.4.0 was still faster in each of the six cases at both sizes.
+The largest gains came on ANYmal C, about 9% and 14% respectively.
+
+Rates are millions of world-steps/s, geometric means across G1,
+ANYmal C and H1 in support and oblique landing. The gain compares
+Rapide builds at the same penalty of 0.03. The engine comparison
+selects the fastest passing Steel preset and then the fastest
+compatible Rapide preset for each case. Three 50-step trials include
+foot detection, Coulomb friction, integration and synchronization.
+Rapide uses a dedicated sphere–plane detector. Steel uses Newton's
+collision pipeline. The runs exclude rendering and control.
+
+| Worlds | Rapide gain | Rapide | Steel | Rapide / Steel | Both at defaults |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | +6.8% | 4.49 | 6.49 | 69.1% | 66.1% |
+| 32,768 | +9.7% | 5.05 | 10.52 | 48.0% | 46.6% |
+
+All six selected pairs passed the motion checks at each size. With
+both engines at defaults, five passed. The largest H1 landing position
+difference was 0.528 mm against a 0.5 mm threshold. The default ratios
+include this case. At fixed penalty the Rapide builds produced identical
+sampled poses and recorded diagnostics, including iteration counts.
+
+`57e4c04` sizes CUDA blocks to the joint and contact workspace, skips
+contact scans for bodies known to be untouched, specializes small
+factorizations and overlaps more groups on SM120. It keeps FP64, both
+1e-8 tolerances, the full row budget and the existing fallback.
+
+**The largest gap is ANYmal C landing at 32,768 worlds.** Rapide ran
+7.31 million world-steps/s against Steel's 21.94 million. In a separate
+single-stream profile of the old build, prediction, assembly and joint
+elimination took 60% of the solver time for that case. The contact
+solve took 20%. The next experiment should reduce the work of forming
+the joint response for each contact direction and measure the cost
+of recovering the impulses afterwards.
+
 ## Contact and friction throughput, 20 December 2026
 
 [Protocol and raw runs](validation/contact-throughput/protocol.md) ·
