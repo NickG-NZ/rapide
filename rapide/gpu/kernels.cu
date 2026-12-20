@@ -101,8 +101,8 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
   for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
        i < (grouped ? ws.jacobian.worlds : worlds * ws.joint_count);
        i += stride) {
-    // Compact rows are contiguous across worlds. The general hinge
-    // layout instead groups adjacent rows of the same world.
+    // Assign adjacent threads to worlds for coalesced state loads on
+    // the compact path, even when the solver needs world-major rows.
     constexpr bool by_world = revolute && !compact;
     const auto world = grouped ? i : (by_world ? i / ws.joint_count : i % worlds);
     const auto joint = grouped ? blockIdx.y
@@ -126,8 +126,14 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
       }
       const auto row = assemble_row<sparse_hinges>(descriptor, g);
       if constexpr (compact) {
-        ws.jacobian.store(world, first + j, 0, row.angular_a);
-        ws.jacobian.store(world, first + j, 1, row.angular_b);
+        if (grouped && sparse_hinges && ws.refinement.angular) {
+          auto *jac = ws.refinement.angular + 2 * world * rows;
+          jac[first + j] = row.angular_a;
+          jac[rows + first + j] = row.angular_b;
+        } else {
+          ws.jacobian.store(world, first + j, 0, row.angular_a);
+          ws.jacobian.store(world, first + j, 1, row.angular_b);
+        }
         if constexpr (!revolute) {
           ws.jacobian.store_direction(world, first + j, rows, row.linear_b);
         }
@@ -177,7 +183,7 @@ __device__ inline float3 float_response(const Matrix &m, float3 v) {
                      float(a[6]) * v.x + float(a[7]) * v.y + float(a[8]) * v.z);
 }
 
-// Adjacent lanes read the same Jacobian component in neighboring worlds.
+// Paired lanes process the same row in neighboring worlds.
 // Share only the model's inverse masses between worlds. All pose-dependent
 // values have separate, interleaved slots, including the angular responses.
 template <bool sparse, bool explicit_axes, int group, bool float_matrix>
@@ -210,11 +216,12 @@ assemble_entries(const BodyProperties *bodies, const JointRow *joints, int rows,
     for (int side = 0; side < 2; ++side) {
       const int k = i + side * capacity;
       const int id = side == 0 ? joints[i].a : joints[i].b;
-      const auto exact = ws.jacobian.load(world, i, side);
+      const auto exact = float_matrix
+                             ? ws.refinement.angular[2 * o + side * rows + i]
+                             : ws.jacobian.load(world, i, side);
       const Triple v{Real(exact.x), Real(exact.y), Real(exact.z)};
       Triple u;
       if constexpr (float_matrix) {
-        ws.refinement.angular[2 * o + side * rows + i] = exact;
         u = float_response(bodies[id].inverse_inertia, v);
       } else {
         const auto b = bodies[id].inverse_inertia * exact;
@@ -667,7 +674,8 @@ __global__ void solve_joint_warp(int rows, std::size_t worlds,
   }
 }
 
-template <bool compact, bool sparse = false, bool grouped = false>
+template <bool compact, bool sparse = false, bool grouped = false,
+          bool reuse_response = false>
 __global__ void apply_joint_impulses(const BodyProperties *bodies,
                                      const JointRow *joints, int rows,
                                      double *next, std::size_t count,
@@ -688,7 +696,12 @@ __global__ void apply_joint_impulses(const BodyProperties *bodies,
     auto result = load_state(next, count, i);
     if (bodies[body].inverse_mass > 0) {
       Vector angular{}, linear{};
-      if constexpr (sparse) {
+      if constexpr (reuse_response) {
+        static_assert(compact && sparse && grouped);
+        const auto *delta = hinge_deltas(ws, world);
+        angular = delta[body];
+        linear = delta[body + ws.refinement.body_count];
+      } else if constexpr (sparse) {
         accumulate_joint_impulses<compact>(ws, world, body, rows,
                                            ws.impulses + world * rows,
                                            angular, linear);
@@ -720,8 +733,12 @@ __global__ void apply_joint_impulses(const BodyProperties *bodies,
           }
         }
       }
-      result.omega = result.omega + bodies[body].inverse_inertia * angular;
-      result.velocity = result.velocity + linear * bodies[body].inverse_mass;
+      if constexpr (!reuse_response) {
+        angular = bodies[body].inverse_inertia * angular;
+        linear = linear * bodies[body].inverse_mass;
+      }
+      result.omega = result.omega + angular;
+      result.velocity = result.velocity + linear;
       result = retract(result, dt);
     }
     if (!finite(result)) {
@@ -798,7 +815,10 @@ void launch_joint_apply(const BodyProperties *bodies, const JointRow *joints,
                         StepStatus *failure, cudaStream_t stream) {
   if (ws.sparse.columns && ws.jacobian.worlds < worlds) {
     const dim3 grid(blocks_for(ws.jacobian.worlds), count / worlds);
-    if (ws.revolute_only) {
+    if (ws.refinement.angular) {
+      apply_joint_impulses<true, true, true, true><<<grid, 128, 0, stream>>>(
+          bodies, joints, rows, next, count, worlds, dt, ws, failure);
+    } else if (ws.revolute_only) {
       apply_joint_impulses<true, true, true><<<grid, 128, 0, stream>>>(
           bodies, joints, rows, next, count, worlds, dt, ws, failure);
     } else {

@@ -98,8 +98,15 @@ __device__ inline void rebuild_hinge_matrix(const JointWorkspace &ws,
   __syncwarp();
 }
 
-// Evaluate M^-1 J^T p in double using the same signs and endpoint lists
-// as integration. The result is shared by every row incident on each body.
+// After the last physical check this world's matrix is dead. Store
+// the velocity changes there until integration. The grouped path has
+// over 256 doubles per world and uses at most 32 bodies times 6 doubles.
+__device__ inline Vector *hinge_deltas(const JointWorkspace &ws,
+                                       std::size_t world) {
+  return reinterpret_cast<Vector *>(ws.matrix + world * ws.pair_count);
+}
+
+// Evaluate M^-1 J^T p once per body for all incident rows and integration.
 __device__ inline void hinge_response(const JointWorkspace &ws, int rows,
                                       const Vector *jac, const double *impulse,
                                       Vector *velocity) {
@@ -239,8 +246,23 @@ solve_sparse_world(int rows, std::size_t world, JointSolverOptions options,
     __syncwarp();
   }
   for (int r = lane; r < rows; r += 32) {
-    ws.impulses[offset + r] = impulse[r];
+    if constexpr (!float_matrix) {
+      ws.impulses[offset + r] = impulse[r];
+    }
     report.impulses[r] = impulse[r];
+  }
+  if constexpr (float_matrix) {
+    // Reuse the FP64 response of the corrected impulse. A rejected
+    // world rebuilds its matrix and replaces both deltas on retry.
+    if (lane < ref.body_count) {
+      auto *delta = hinge_deltas(ws, world);
+      delta[lane] = velocity[lane];
+      delta[lane + ref.body_count] = velocity[lane + ref.body_count];
+    }
+  } else if constexpr (!mixed) {
+    if (jac) {
+      hinge_response(ws, rows, jac, impulse, hinge_deltas(ws, world));
+    }
   }
   const bool accepted = __all_sync(0xffffffffu, valid);
   error = warp_max(error);

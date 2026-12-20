@@ -14,7 +14,8 @@ enum class ImpulseReconstruction { ThreadPerWorld, WarpPerWorld };
 // different individual impulses from Eigen, with the same net body response.
 // MixedDirect factors in float, then refines once using the double residual.
 // Above 32 rows it uses the sparse schedule and retries with SparseDirect.
-// Body states, assembly, the physical acceptance test and integration stay FP64.
+// Grouped hinge solves can assemble the scaled matrix in FP32. Body state,
+// joint geometry, the physical acceptance test and integration stay FP64.
 // Auto uses FP64 Direct through 32 rows, with per-world Eigen retry by
 // default, and SparseDirect for larger systems. Select Eigen explicitly
 // for minimum-norm impulses in the diagonally scaled system.

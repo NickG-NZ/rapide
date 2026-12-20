@@ -94,7 +94,6 @@ struct BatchSimulator::Impl {
   JointSolverOptions options;
   detail::JointRow *joints = nullptr;
   detail::JointWorkspace ws;
-  detail::Vector *angular_rows = nullptr;
   JointSolveReport *committed_reports = nullptr;
   double *solver_work = nullptr;
   cusolverDnHandle_t solver = nullptr;
@@ -265,13 +264,6 @@ struct BatchSimulator::Impl {
           };
           ws.sparse.wave_count = static_cast<int>(plan.waves.size());
           ws.sparse.branch_groups = int(plan.branches.size() / detail::max_branches);
-          // One lane per body for the physical check. Small matrices do
-          // not amortize a second layout of the unrounded Jacobian.
-          if (group_size && ws.revolute_only && ws.sparse.branch_groups &&
-              model.bodies.size() <= 32 && ws.pair_count > 256) {
-            allocate(angular_rows, detail::checked_product(
-                                      group_size * stream_count, 2 * rows));
-          }
           upload(ws.sparse.branches, plan.branches);
           ws.sparse.serial_rows = plan.serial_rows;
           upload(ws.sparse.waves, plan.waves);
@@ -434,9 +426,12 @@ struct BatchSimulator::Impl {
     local.scale += offset * rows;
     local.impulses += offset * rows;
     local.matrix += offset * ws.pair_count;
-    if (angular_rows) {
-      local.refinement = {angular_rows + 2 * offset * rows, properties, joints,
-                          static_cast<int>(model.bodies.size())};
+    // One lane per body for the physical check. Only this group uses a
+    // world-major view of the Jacobian. Contact steps keep the usual layout.
+    if (ws.revolute_only && ws.sparse.branch_groups &&
+        model.bodies.size() <= 32 && ws.pair_count > 256) {
+      local.refinement = {reinterpret_cast<detail::Vector *>(local.jacobian.data),
+                          properties, joints, static_cast<int>(model.bodies.size())};
     }
     local.reports += start;
     if (ws.sparse.scratch) {
@@ -613,7 +608,6 @@ struct BatchSimulator::Impl {
     cudaFree(committed_contact_reports);
     cudaFree(committed_reports);
     cudaFree(ws.reports);
-    cudaFree(angular_rows);
     cudaFree(ws.sparse.waves);
     cudaFree(ws.sparse.columns);
     cudaFree(ws.sparse.branches);

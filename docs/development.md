@@ -178,9 +178,11 @@ For grouped, hinge-only systems with branch elimination, up to 32 bodies
 including the fixed world, and more than 256 packed matrix entries,
 the first solve assembles the scaled matrix using FP32 Jacobian coefficients.
 Each refinement and acceptance check evaluates the original constraints
-using the FP64 Jacobian. Rejected worlds reconstruct their matrix and scale
-in FP64 before retrying. This path stores two additional three-component
-FP64 vectors per joint row per active world in each stream.
+using the FP64 Jacobian. Each world stores its angular rows once, in the
+same buffer that contact steps use with a different layout. Integration
+reuses the FP64 velocity changes from the final check. Rejected worlds
+reconstruct their matrix and scale in FP64 before retrying, then compute
+fresh velocity changes from the accepted impulses.
 An integration failure aborts the step without retrying the solver. In either
 failure case the previous state, time, reports and timings remain available.
 

@@ -585,11 +585,18 @@ TEST_CASE("GPU joint elimination handles a dense wave and its empty tail") {
 }
 
 TEST_CASE("GPU grouped joint steps alternate with full-batch contacts") {
+  const bool chain = GENERATE(false, true);
   ModelBuilder builder;
   const auto hub = builder.add_body("hub", 2, Mat3::Identity());
-  for (int i = 0; i < 7; ++i) {
+  // Eight hinges in a chain exceed the 256-entry threshold. Exercise
+  // switching the same Jacobian buffer between both layouts.
+  auto parent = hub;
+  for (int i = 0; i < (chain ? 8 : 7); ++i) {
     const auto link = builder.add_body(std::to_string(i), 1, Mat3::Identity());
-    builder.add_joint(JointType::Revolute, hub, link);
+    builder.add_joint(JointType::Revolute, parent, link);
+    if (chain) {
+      parent = link;
+    }
   }
   const auto model = builder.build();
   constexpr int worlds = 4099;
@@ -603,6 +610,9 @@ TEST_CASE("GPU grouped joint steps alternate with full-batch contacts") {
   auto states = std::vector<State>(worlds, model.initial_state);
   for (int w = 0; w < worlds; ++w) {
     states[w].bodies[hub].velocity = {.001 * w, 0., -.15};
+    if (chain) {
+      states[w].bodies[parent].omega = {.2, -.3, .001 * w};
+    }
   }
   batch.set_states(states);
   const auto forces = zero_forces(model);

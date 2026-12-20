@@ -15,8 +15,8 @@ struct StepStatus {
   int mixed; // Queue length for the FP64 Direct or SparseDirect retry.
 };
 
-// Only grouped, hinge-only mixed steps use a float matrix. Each solve
-// warp reads a contiguous copy of its world's unrounded angular rows.
+// Only grouped, hinge-only mixed steps use a float matrix. Angular rows
+// alias the group's Jacobian storage, indexed by world, side and row.
 struct HingeRefinement {
   Vector *angular = nullptr;
   const BodyProperties *bodies = nullptr;

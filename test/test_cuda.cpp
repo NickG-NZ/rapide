@@ -1170,6 +1170,9 @@ TEST_CASE("CUDA branch elimination retries a skipped pivot inside a chain") {
   std::vector<Forces> loads(worlds, zero_forces(model));
   const auto hard = [](int w) { return w % 3 == 1; };
   for (int w = 0; w < worlds; ++w) {
+    // Both accepted and retried worlds must apply their own angular
+    // response as well as canceling the hard worlds' linear velocity.
+    loads[w].back().torque.x() = .001 * (w + 1);
     if (hard(w)) {
       loads[w][2].force = {1e5, 0., 0.};
     }
