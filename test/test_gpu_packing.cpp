@@ -195,6 +195,17 @@ TEST_CASE(
         const auto row =
             packed::assemble_row(j, packed::pack_body(state.bodies[j.a]),
                                  packed::pack_body(state.bodies[j.b]));
+        if (type == JointType::Revolute) {
+          const auto g = packed::joint_geometry(
+              j, packed::pack_body(state.bodies[j.a]),
+              packed::pack_body(state.bodies[j.b]), true);
+          const auto hinge = packed::assemble_row<true>(j, g);
+          REQUIRE(hinge.residual == row.residual);
+          REQUIRE((hinge.angular_a - row.angular_a).squared_norm() < 1e-24);
+          REQUIRE((hinge.angular_b - row.angular_b).squared_norm() < 1e-24);
+          REQUIRE((hinge.linear_a - row.linear_a).squared_norm() == 0);
+          REQUIRE((hinge.linear_b - row.linear_b).squared_norm() == 0);
+        }
         values.push_back(row);
         REQUIRE(std::abs(row.residual - expected.residual(i)) < 1e-12);
         actual.block<1, 3>(i, model.bodies[j.a].velocity_offset) =

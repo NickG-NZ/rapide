@@ -1,6 +1,7 @@
 #pragma once
 #include "rapide/gpu/kernels.hpp"
 #include <cuda_runtime.h>
+#include <type_traits>
 
 namespace rapide::gpu::detail {
 template <class Scalar>
@@ -17,9 +18,13 @@ __device__ inline int factor_sparse(SparseWorkspace plan, Scalar *factor,
   for (int k = 0; k < plan.wave_count; ++k) {
     const auto wave = plan.waves[k];
     // Fetch independent update indices while the pivot lanes compute the
-    // reciprocals. Seven per lane covers up to 224 updates, including four
-    // simultaneous pivots with nine neighbors each (4 * (45 + 9)).
+    // reciprocals. Use a shorter prefetch in the SM120 float kernel.
+    // Waves wider than the prefetched group use the same tail loop.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+    constexpr int batch = std::is_same_v<Scalar, float> ? 4 : 7;
+#else
     constexpr int batch = 7;
+#endif
     const int first = wave.begin + lane;
     SparseUpdate updates[batch];
     if (wave.begin != wave.end) {

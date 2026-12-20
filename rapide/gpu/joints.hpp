@@ -203,18 +203,44 @@ joint_geometry(const JointRow &joint, const PackedBodyState &a,
   return g;
 }
 
+RAPIDE_JOINT_HD inline double component(Vector v, int axis) {
+  return axis == 0 ? v.x : axis == 1 ? v.y : v.z;
+}
+
+// For a world basis vector e, R^T(e x arm) needs only two rows of R.
+// The hinge kernel unrolls the five rows, so the axis is known at compile time.
+RAPIDE_JOINT_HD inline Vector hinge_moment(const BodyRotation &r, Vector arm,
+                                        int axis) {
+  if (axis == 0) {
+    return r.z * arm.y - r.y * arm.z;
+  }
+  if (axis == 1) {
+    return r.x * arm.z - r.z * arm.x;
+  }
+  return r.y * arm.x - r.x * arm.y;
+}
+
+template <bool hinge = false>
 RAPIDE_JOINT_HD inline RowValues
 assemble_row(const JointRow &row, const JointGeometry &g) {
   const auto axis = basis(row.axis);
   RowValues out{};
   if (row.angular) {
-    out.residual = dot(axis, g.error);
+    out.residual = hinge ? component(g.error, row.axis) : dot(axis, g.error);
     // Apply the transpose inverse left Jacobian once to this row's axis.
-    const auto cross = g.error.cross(axis);
+    const auto cross = hinge ? (row.axis == 0 ? Vector{0, g.error.z, -g.error.y}
+                                              : Vector{-g.error.z, 0, g.error.x})
+                             : g.error.cross(axis);
     const auto t = g.qa.rotate(axis + cross * .5 +
                                g.error.cross(cross) * g.coefficient);
     out.angular_a = g.a.to_body(t) * -1;
     out.angular_b = g.b.to_body(t);
+  } else if constexpr (hinge) {
+    out.residual = component(g.gap, row.axis);
+    out.linear_a = axis * -1;
+    out.linear_b = axis;
+    out.angular_a = hinge_moment(g.a, g.arm_a, row.axis);
+    out.angular_b = hinge_moment(g.b, g.arm_b, row.axis) * -1;
   } else {
     const auto t = row.prismatic ? g.qa.rotate(axis) : axis;
     out.residual = dot(t, g.gap);

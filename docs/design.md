@@ -274,16 +274,25 @@ skip blocks outside a block tridiagonal pattern of four 5×5 blocks.
 
 For four revolute joints with the full block tridiagonal pattern, Direct and
 MixedDirect store just the 135 distinct coefficients of each of `W` and `A`.
-These modes and SparseDirect share the following assembly procedure. One
-CUDA thread per row applies each body's inverse inertia to its angular
-Jacobian vector. The thread computes the diagonal scale from these products
-and shares both the products and the scale with the block assembling the
-matrix. The sparse plan records the contributing endpoints for each entry,
-including a sign for the translation term. Fill entries start at zero.
+These modes and SparseDirect use one CUDA thread per row to apply each
+body's inverse inertia to its angular Jacobian vector. Each thread computes
+the diagonal scale from these products and shares the products with the
+block assembling the matrix. The sparse plan records the contributing
+endpoints for each entry, including a sign for the translation term.
+Fill entries start at zero.
+
+For sparse joint-only solves, one block assembles two independent worlds.
+Adjacent threads read the same Jacobian component in neighboring worlds
+and share the model's inverse masses. Each world has its own angular
+products, directions, scales and physical matrix. An unpaired last world
+uses the same kernel with its unused lanes masked. The coupled contact
+path assembles one world per block and applies its scales during assembly.
 
 Each row stores the two angular triples with adjacent worlds contiguous
 for each component. For hinge-only models the translation axes follow
-from row order and their dot products are known at setup. For other sparse
+from row order and their dot products are known at setup. In the sparse
+joint-only path each hinge moment uses just two rotation rows because
+the cross product with a basis axis has one zero component. For other sparse
 models the endpoints have opposite linear directions, so one additional
 triple suffices. The solver computes dot products with the current directions
 to handle prismatic joints whose frames rotate. The sparse impulse update

@@ -834,6 +834,24 @@ TEST_CASE("CUDA sparse joints match CPU across the warp boundary") {
   config.solver = GENERATE(gpu::JointSolver::Auto, gpu::JointSolver::MixedDirect);
   config.direct_fallback = false;
   gpu::BatchSimulator batch(model, 33, 0, config);
+  // Give paired worlds different Jacobians on the very first step. All
+  // links on the free hub rotate together, so the joints remain closed.
+  std::vector<State> initial(33, model.initial_state);
+  if (hub) {
+    for (int w = 0; w < 33; ++w) {
+      const auto q = rotation_increment(Vec3{.02 * w, -.01 * w, 0});
+      for (std::size_t b = 1; b < initial[w].bodies.size(); ++b) {
+        auto &pose = initial[w].bodies[b].pose;
+        pose.position = q * pose.position;
+        pose.orientation = q * pose.orientation;
+      }
+      // The CPU projects supplied states onto the joints, while the GPU
+      // accepts the raw COM poses. Start both from the same closed assembly.
+      const auto joints = maximal::assemble_constraints(model, initial[w]);
+      REQUIRE(joints.residual.norm() < 1e-12);
+    }
+    batch.set_states(initial);
+  }
   std::vector<Forces> forces(33, zero_forces(model));
   for (int i = 0; i < 33; ++i) {
     forces[i].back().force = {.1 * i, -.6, .3};
@@ -845,12 +863,14 @@ TEST_CASE("CUDA sparse joints match CPU across the warp boundary") {
   }
   const auto states = batch.states();
   const auto reports = batch.joint_reports();
-  for (int w : {0, 17, 32}) {
+  for (int w : {0, 1, 16, 17, 31, 32}) {
+    CAPTURE(count, sliders, w);
     SolverOptions opts;
     opts.stabilization = ConstraintStabilization::Baumgarte;
     opts.baumgarte_joint_factor = .01;
     maximal::MaximalBackend cpu;
     cpu.setup(model, opts);
+    cpu.set_state(initial[w]);
     for (int k = 0; k < 10; ++k) {
       cpu.advance(.001, forces[w], {0, 0, -9.81});
     }
