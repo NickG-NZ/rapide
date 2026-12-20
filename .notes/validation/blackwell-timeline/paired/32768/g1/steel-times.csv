@@ -1,0 +1,4 @@
+model,case,worlds,preset,trial,steps,wall_ms,world_steps_per_second,joint_gap_m,angle_error_rad,final_contacts,min_gap_m,root_dz_m,root_x_m
+g1,joints,32768,tuned,0,50,75.47566799999572,21707658.155474596,2.495512707527228e-07,,,,,
+g1,joints,32768,tuned,1,50,75.2248929999979,21780024.33316915,2.495512707527228e-07,,,,,
+g1,joints,32768,tuned,2,50,75.26854699999319,21767392.427545443,2.495512707527228e-07,,,,,

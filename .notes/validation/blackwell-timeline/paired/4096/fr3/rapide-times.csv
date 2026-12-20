@@ -1,0 +1,2 @@
+model,worlds,bodies,rows,rank,steps,trials,wall_ms,min_ms,max_ms,world_steps_per_second,rows_ms,matrix_ms,solve_ms,integration_ms,max_state_error,max_residual,max_gap,max_angle,fallback_world_steps
+fr3,4096,7,35,35,50,3,6.635811,6.629903,6.636112,30862844.04,,,,,1.515145826e-12,3.253431851e-13,1.510922851e-06,3.168223748e-06,

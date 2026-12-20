@@ -1,0 +1,14 @@
+==PROF== Connected to process 38 (/workspace/rapide/build/Release/gpu_robot_benchmark)
+model,worlds,bodies,rows,rank,steps,trials,wall_ms,min_ms,max_ms,world_steps_per_second,rows_ms,matrix_ms,solve_ms,integration_ms,max_state_error,max_residual,max_gap,max_angle,fallback_world_steps
+
+==ERROR== An error was reported by the counter measurement library:
+==ERROR== For more information, see /tmp/nsight-compute-7b4a-5a96.log
+==ERROR== Failed to initialize the profiler: LibraryNotLoaded. Check that a compatible driver library is loaded.
+==ERROR== For more information, see /tmp/nsight-compute-7b4a-5a96.log
+==PROF== Trying to shutdown target application
+==ERROR== The application returned an error code (9).
+07:22:10.415|err:50| gpu_robot_bench:   38|   38|     profiler_target>> Failed to initialize LOP (error = 1)
+07:22:10.416|err:50| gpu_robot_bench:   38|   38|     profiler_target>> Failed to initialize LOP target
+07:22:10.416|err:50| gpu_robot_bench:   38|   38|     profiler_target>> Failed to initialize LOP target
+07:22:10.416|err: 0| gpu_robot_bench:   38|   38|                cuda>> Profiler failed to initialize (error 15)
+07:22:10.416|err:50| gpu_robot_bench:   38|   41|     profiler_target>> Sending profiler error message: Failed to initialize the profiler: LibraryNotLoaded. Check that a compatible driver library is loaded.

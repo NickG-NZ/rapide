@@ -1,0 +1,4 @@
+model,case,worlds,preset,trial,steps,wall_ms,world_steps_per_second,joint_gap_m,angle_error_rad,final_contacts,min_gap_m,root_dz_m,root_x_m
+payload,joints,32768,reuse1,0,50,72.04580700000918,22741087.486184884,3.0242519192689323e-06,,,,,
+payload,joints,32768,reuse1,1,50,71.92146500000263,22780403.597172834,3.0242519192689323e-06,,,,,
+payload,joints,32768,reuse1,2,50,71.98929499999451,22758939.367306277,3.0242519192689323e-06,,,,,

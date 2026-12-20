@@ -1,0 +1,59 @@
+--- a/examples/gpu_robot_benchmark.cpp
++++ b/examples/gpu_robot_benchmark.cpp
+@@ -10,0 +11,2 @@
++#include <dlfcn.h>
++#include <cstdlib>
+@@ -70,0 +73,15 @@
++    }
++    if(std::getenv("TRACE_RUN")){
++      auto *handle = dlopen("/tmp/trace.so", RTLD_NOW);
++      if(!handle) throw std::runtime_error(dlerror());
++      auto begin = reinterpret_cast<void(*)(const char *)>(dlsym(handle,"trace_begin"));
++      auto tick = reinterpret_cast<void(*)()>(dlsym(handle,"trace_tick"));
++      auto end = reinterpret_cast<void(*)()>(dlsym(handle,"trace_end"));
++      batch.set_states(initial);
++      begin("timeline.csv");
++      tick();
++      for (int k=0; k<steps; ++k){
++        batch.step(dt);
++        tick();
++      }
++      end();
+@@ -108,0 +126,8 @@
++    if(std::getenv("TRACE_RUN")) {
++      std::sort(wall.begin(), wall.end());
++      std::cout << name << ',' << worlds << ',' << robot.bodies << ',' << robot.rows
++        << ',' << robot.rank << ',' << steps << ',' << trials << ',' << wall[1] << ','
++        << wall[0] << ',' << wall[2] << ',' << worlds * steps * 1000. / wall[1]
++        << ",,,,," << error << ',' << residual << ',' << gap << ',' << angle << ",\n";
++      return;
++    }
+@@ -173,0 +199 @@
++      if (std::getenv("CASE_NAME") && std::string_view(robot.name) != std::getenv("CASE_NAME")) continue;
+--- a/examples/newton_contacts/steel_benchmark.py
++++ b/examples/newton_contacts/steel_benchmark.py
+@@ -140 +140,4 @@
+-    for trial in range(3):
++    import ctypes
++    from pathlib import Path
++    trace = ctypes.CDLL('/tmp/trace.so')
++    for trial in range(4):
+@@ -147,0 +151,3 @@
++        if trial == 3:
++            trace.trace_begin(b'timeline.csv')
++            trace.trace_tick()
+@@ -151,0 +158 @@
++            if trial == 3: trace.trace_tick()
+@@ -152,0 +160,6 @@
++        if trial == 3:
++            trace.trace_end()
++            if not np.array_equal(a.body_q.numpy(),last):
++                raise RuntimeError("Changed Steel trace endpoint")
++            continue
++        if trial == 2: last = a.body_q.numpy().copy()
+--- a/examples/newton_contacts/steel_homogeneous.py
++++ b/examples/newton_contacts/steel_homogeneous.py
+@@ -103,0 +104 @@
++    selected = {"inline_four":"eps0.001","payload":"reuse1"}.get(name, "tuned")
+@@ -104,0 +106 @@
++        if preset != selected: continue

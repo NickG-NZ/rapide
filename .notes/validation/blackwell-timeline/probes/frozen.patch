@@ -1,0 +1,43 @@
+--- a/rapide/gpu/batch.cpp
++++ b/rapide/gpu/batch.cpp
+@@ -13,0 +14 @@
++int experiment = 0;
+@@ -458 +459 @@
+-    detail::launch_joint_warp(rows, size, options, local, status, queue);
++    if (!(experiment & 4)) detail::launch_joint_warp(rows, size, options, local, status, queue);
+@@ -461 +462 @@
+-    detail::launch_joint_apply(properties, joints, rows, candidate + start,
++    if (!(experiment & 8)) detail::launch_joint_apply(properties, joints, rows, candidate + start,
+@@ -510,4 +511 @@
+-    std::swap(current, candidate);
+-    if (rows) {
+-      std::swap(committed_reports, ws.reports);
+-    }
++    // Freeze the input, keep the outputs in the scratch locations.
+@@ -687 +685 @@
+-  check(cudaMemcpyAsync(packed.data(), p.current,
++  check(cudaMemcpyAsync(packed.data(), p.candidate,
+@@ -727 +725 @@
+-    check(cudaMemcpyAsync(reports.data(), p.committed_reports,
++    check(cudaMemcpyAsync(reports.data(), p.ws.reports,
+@@ -864,0 +863 @@
++  p.options.direct_fallback = !(experiment & 32);
+@@ -923 +922 @@
+-      detail::launch_joint_warp(p.rows, p.worlds, p.options, p.ws, p.failure,
++      if (!(experiment & 4)) detail::launch_joint_warp(p.rows, p.worlds, p.options, p.ws, p.failure,
+@@ -930 +929 @@
+-      detail::launch_joint_apply(p.properties, p.joints, p.rows, p.candidate,
++      if (!(experiment & 8)) detail::launch_joint_apply(p.properties, p.joints, p.rows, p.candidate,
+--- a/rapide/gpu/kernels.cu
++++ b/rapide/gpu/kernels.cu
+@@ -9,0 +10 @@
++namespace rapide::gpu {extern int experiment;}
+@@ -791,0 +793 @@
++  if (!(experiment & 16)) {
+@@ -800,0 +803 @@
++  }
+@@ -803,0 +807 @@
++  if (!(experiment & 1)) {
+@@ -828,0 +833,2 @@
++  }
++  if (experiment & 2) return cudaSuccess;

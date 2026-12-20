@@ -1,5 +1,114 @@
 # Maximal-coordinate GPU performance
 
+## Why Steel scales faster on Blackwell, 19 December 2026
+
+**Rapide already has overlapping work on the GPU. Matrix assembly and the
+joint solve are the main opportunities at 32,768 worlds.** On G1, gaps
+with no running kernel totaled 17.5 µs per traced step. The untraced
+step took 2,472 µs against Steel's 1,505 µs. Removing every visible
+gap would cover less than 2% of that difference.
+
+[Protocol and raw data](validation/blackwell-timeline/protocol.md) ·
+[G1 stream timeline](validation/blackwell-timeline/g1.png) ·
+[Full-step results](validation/blackwell-timeline/summary.csv) ·
+[Scaling](validation/blackwell-timeline/scaling.csv) ·
+[Stage tests](validation/blackwell-timeline/stages.csv)
+
+### How much each engine gains
+
+We held each engine's preset fixed across sizes on one RTX PRO 6000
+Blackwell Server Edition. From 4,096 to 32,768 worlds, throughput rose
+**26.9% for Rapide and 83.8% for Steel** across these four mechanisms.
+Recomputing the previous seven-model suite with the same fixed presets
+also reproduces its original gains of 26.6% and 78.9% to one decimal.
+The difference persists when we hold solver settings constant.
+
+Ratios below are Rapide throughput divided by Steel 0.4.0 throughput.
+Savings are microseconds per 4,096 worlds, calculated by subtracting
+one eighth of the large step time from the small step time. Each
+unprofiled measurement uses the median of three 50-step rollouts.
+
+| Mechanism | Ratio at 4,096 | Ratio at 32,768 | Rapide saved | Steel saved | Rapide / Steel at 32,768 (million world-steps/s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Franka FR3 | 91.2% | 53.7% | 40.1 µs | 71.2 µs | 44.20 / 82.31 |
+| G1 | 70.7% | 60.9% | 67.9 µs | 78.3 µs | 13.26 / 21.77 |
+| Bimanual payload | 126.4% | 88.5% | 43.3 µs | 131.8 µs | 20.15 / 22.76 |
+| Inline-four | 77.1% | 49.3% | 48.2 µs | 96.6 µs | 19.11 / 38.75 |
+| Geometric mean of ratios | 89.0% | 61.5% | | | |
+
+These homogeneous batches have rigid joints and no contacts. Rapide
+used mixed precision with the 1e-8 physical check and FP64 fallback.
+Steel used FP32 with one iteration and reuse. All eight pairs passed
+the [tight endpoint checks](validation/blackwell-timeline/endpoints.csv)
+at 50 ms. The solvers retain their own convergence settings.
+
+### What overlaps
+
+At 32,768 worlds Rapide runs 16 groups of 2,048 worlds on eight streams.
+Across the four models, kernels cover 97.7–99.3% of the traced step.
+At least two streams overlap for 92.2–94.5% of that covered time. On G1
+we measured 2.65 active streams on average during kernel execution.
+[Assembly and the solve](validation/blackwell-timeline/rapide-overlap.csv)
+run simultaneously for 837 µs per step, including 285 µs with other
+work. Summing kernel durations would count those intervals repeatedly.
+The timeline measures overlap and leaves open how fully the kernels
+use each GPU resource.
+
+Steel uses one kernel stream and the same number of launches at both
+sizes, between 35 and 47 per model. Many of its kernels handle eight
+times the worlds in much less than eight times the time. Kernels averaging
+at most 5 µs per launch at 4,096 account for 27–52% of its decrease
+in traced kernel time per world. The [larger contributors](validation/blackwell-timeline/steel-kernels.csv)
+depend on the mechanism.
+
+* **Payload** — Steel's `rebasis_connect_rows_for_size` grew from 53.8
+  to 57.0 µs. It accounts for 46.6 of the 126.0 µs saved in traced
+  kernel time per 4,096 worlds. This helps explain why Rapide loses
+  its lead as the batch grows.
+* **G1** — Sparse factorization and drive evaluation together account
+  for 34.8 of 75.1 µs saved. Rapide already trailed by 110.4 µs at
+  4,096 worlds. That gap grows to 120.8 µs per 4,096 at the larger
+  size. Most of G1's deficit was present at the smaller size.
+* **Inline-four** — The direct loop solve and drive evaluation account
+  for 22.2 of 90.8 µs saved. **FR3** gains 34.2 of 65.8 µs from the
+  short kernels alone.
+
+### Where to optimize Rapide
+
+We repeated the same valid inputs on another RTX PRO 6000 and omitted
+stages one at a time, reusing precomputed results. The table gives the
+reduction in wall time at 32,768 worlds. Omitted stages change how the
+others overlap, so the columns do not add. The last column uses the
+unprofiled rolling simulation to show how much time Rapide must save
+to reach parity. The diagnostic runs cannot advance the simulation.
+
+| Mechanism | Skip Jacobian and RHS | Skip matrix assembly | Skip solve | Skip matrix and solve | Cut needed for parity |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Franka FR3 | 12.4% | 25.9% | 41.9% | 68.7% | 46.3% |
+| G1 | 11.1% | 28.5% | 39.6% | 72.0% | 39.1% |
+| Bimanual payload | 14.3% | 30.4% | 29.8% | 65.0% | 11.5% |
+| Inline-four | 14.1% | 30.4% | 39.8% | 71.4% | 50.7% |
+
+The solve includes factorization, substitution, correction, both FP64
+residuals and the retry kernel. Even eliminating the solve entirely in
+this test saves about the whole G1 deficit and falls short on FR3 and
+the inline-four. On G1, skipping the solve saves 175.9 µs per 4,096
+worlds in the smaller batch and 123.8 µs in the larger one. Skipping
+matrix assembly saves 73.1 and 88.9 µs respectively.
+
+**Next experiment** — measure matrix assembly with the same output
+layout and a precomputed schedule of five-row joint blocks. Reuse the
+body and coupling metadata across a block, retaining the general path
+for irregular rows. Compare complete steps at both sizes with the same
+residual, rank, impulse and trajectory checks. Earlier full fusion and
+matrix-free residual experiments lost throughput.
+
+G1 writes 247.7 MB of FP64 matrix entries per 32,768-world step. The two
+residual passes reference another 930.6 MB of matrix operands. These
+are [logical array volumes](validation/blackwell-timeline/traffic.csv).
+Both Nsight Compute versions failed to initialize counters on Modal.
+Actual DRAM traffic, cache hit rates and SM utilization remain unknown.
+
 ## Concurrent world groups on 2026-12-19
 
 **At 32,768 worlds, Rapide reached 95.9% of Steel throughput on L4

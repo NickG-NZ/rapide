@@ -1,0 +1,4 @@
+model,case,worlds,preset,trial,steps,wall_ms,world_steps_per_second,joint_gap_m,angle_error_rad,final_contacts,min_gap_m,root_dz_m,root_x_m
+inline_four,joints,4096,eps0.001,0,50,10.11400199999457,20249155.576606564,1.7707873235671268e-05,,,,,
+inline_four,joints,4096,eps0.001,1,50,10.11845900000452,20240236.186153296,1.7707873235671268e-05,,,,,
+inline_four,joints,4096,eps0.001,2,50,10.096889000003273,20283475.43485262,1.7707873235671268e-05,,,,,

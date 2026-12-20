@@ -1,0 +1,7 @@
+==PROF== Connected to process 74 (/workspace/rapide/build/Release/gpu_robot_benchmark)
+model,worlds,bodies,rows,rank,steps,trials,wall_ms,min_ms,max_ms,world_steps_per_second,rows_ms,matrix_ms,solve_ms,integration_ms,max_state_error,max_residual,max_gap,max_angle,fallback_world_steps
+
+==ERROR== An error was reported by the counter measurement library:
+==ERROR== Failed to initialize the profiler: LibraryNotLoaded. Check that a compatible driver library is loaded.
+==PROF== Trying to shutdown target application
+==ERROR== The application returned an error code (9).

@@ -1,0 +1,2 @@
+model,worlds,bodies,rows,rank,steps,trials,wall_ms,min_ms,max_ms,world_steps_per_second,rows_ms,matrix_ms,solve_ms,integration_ms,max_state_error,max_residual,max_gap,max_angle,fallback_world_steps
+inline_four,4096,9,65,53,50,3,13.12453,13.108077,13.173197,15604368.31,,,,,9.046160696e-14,9.789272274e-14,1.579872008e-05,1.925506392e-16,
