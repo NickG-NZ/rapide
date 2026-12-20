@@ -1,5 +1,82 @@
 # Maximal-coordinate GPU performance
 
+## Closed loops and fastest passing presets on 2026-12-19
+
+**Across the three closed loops at 4,096 worlds, Rapide reached 0.52×
+Steel on L4 and 1.46× on A100.** The inline-four is close to parity on
+A100. On L4 it is still 2.67 times slower. The changes in `82a038c`
+speed up the assembly and application of joint impulses for mechanisms
+that combine hinges, sliders, ball joints or fixed joints. They retain
+FP64 maximal coordinates and the same rigid joint equations.
+
+[Selected results](validation/closed-loops/best.csv) ·
+[All 672 preset comparisons](validation/closed-loops/pairs.csv) ·
+[Validation and reproduction](validation/closed-loops/protocol.md) ·
+[Sustained A100 comparison](validation/closed-loops/sustained.csv)
+
+| Workload | Rapide L4 | Steel L4 | Ratio | Rapide A100 | Steel A100 | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Four-bar | 16.04 | 24.40 | 0.658× | 33.11 | 15.91 | 2.081× |
+| Bimanual payload | 3.07 | 5.44 | 0.564× | 10.13 | 6.62 | 1.529× |
+| Inline-four | 3.28 | 8.74 | 0.375× | 10.24 | 10.38 | 0.986× |
+
+Rates are millions of world-steps/s. Each ratio is Rapide divided by
+Steel 0.4.0 on the same GPU. We chose the fastest measured settings per
+task and GPU passing the shared endpoint checks, retaining Rapide's 1e-8
+tolerances. The wider search changes both sides of the comparison.
+For example, the Steel payload uses iterative closure with reuse and
+one iteration, which was faster than its previous default comparison.
+The inline-four models the cranktrain under a piston load without combustion.
+
+| Geometric means by family | Cases | L4 | A100 |
+| --- | ---: | ---: | ---: |
+| Joint-only trees | 5 | 0.366× | 1.189× |
+| Closed loops | 3 | 0.518× | 1.464× |
+| Foot support and landing | 6 | 0.486× | 1.085× |
+| All cases | 14 | 0.445× | 1.195× |
+
+All selected pairs passed. Rapide led on 10 A100 tasks and zero L4
+tasks. The foot runs check sole spheres against a plane. Their timing
+includes detection but cannot establish performance for arbitrary mesh
+collision, whole-body falls or self-contact.
+
+### Mixed precision
+
+The prior default and tuned sweeps used FP64. The new sweep also tries
+MixedDirect on the four-bar. It factors and substitutes in FP32, refines
+once against the FP64 residual and checks every physical row. The L4 rate
+rose from 10.03M to 16.04M. On A100, Direct reached 33.11M versus 31.03M
+mixed. Neither GPU needed any retry in 204,800 replayed world-steps.
+The peak mixed residual was 3.52e-10. Only the four-bar fits the 32-row
+MixedDirect limit in this suite. There is no all-FP32 Rapide timing here.
+
+### Why the larger loops improved
+
+The engine has 65 rows of rank 53. The payload has 76 independent rows.
+Previously both fell outside the hinge-only optimization. We now store
+one linear direction per row and use the opposite sign for the other
+endpoint. Adjacent worlds read and write adjacent components. One block
+per world computes each angular response to inverse inertia once, then
+reuses it across the matrix. The topology determines shared endpoints.
+The current pose still determines each slider's axis. No model names or
+special crank geometry enter the solver.
+
+In paired repeats at fixed settings, L4 engine throughput rose 46% and
+the payload rose 52%. On A100 the gains were 44% and 48%. For the L4
+engine, row and matrix assembly fell from 0.903 to 0.455 ms per step.
+Applying impulses and integrating fell from 0.242 to 0.100 ms. Solve
+and reconstruction stayed near 0.69 ms, now 55% of stage time. Sparse
+factorization and substitution are the next place to profile.
+
+### Sustained cross-check
+
+In a separate paired A100 run with 60 timed windows of 50 steps after
+500 warmup steps, G1 reached 7.21M against Steel's 7.35M. The engine
+reached 10.21M against 10.42M and the payload 10.09M against 6.62M.
+These use the selected short-run presets. The short G1 comparison was
+6.33M against 7.31M. Its gap narrowed to 1.8% with sustained work.
+The table above retains the same short protocol for all 14 cases.
+
 ## Faster GPU defaults and wider contact solves on 2026-12-19
 
 **Across 14 homogeneous tasks at 4,096 worlds, the new defaults were

@@ -1,0 +1,74 @@
+--- a/examples/gpu_robot_benchmark.cpp
++++ b/examples/gpu_robot_benchmark.cpp
+@@ -55,12 +55,21 @@
+     batch.set_forces(loads);
++    // Restore state outside each 50-step window. Keep the device
++    // busy through ten warmup windows and 60 consecutive timed windows.
++    auto window = [&]() {
++      batch.set_states(initial);
++      const auto start = Clock::now();
++      for (int step = 0; step < steps; ++step) {
++        batch.step(dt);
++      }
++      return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
++    };
+     for (int k = 0; k < 10; ++k) {
+-      batch.step(dt);
++      window();
+     }
+     for (double &ms : wall) {
+-      batch.set_states(initial);
+-      const auto start = Clock::now();
+-      for (int k = 0; k < steps; ++k) {
+-        batch.step(dt);
++      for (int k = 0; k < 20; ++k) {
++        const double t = window();
++        std::cerr << name << ',' << t << '\n';
++        ms += t / 20;
+       }
+-      ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+     }
+@@ -146,3 +155,5 @@
+     for (const auto &robot : examples::robot_cases) {
+-      if (sweep.worlds > 16384 && std::string_view(robot.name) != "g1") {
++      if (std::string_view(robot.name) != "g1" &&
++          std::string_view(robot.name) != "payload" &&
++          std::string_view(robot.name) != "inline_four") {
+         continue;
+--- a/examples/newton_contacts/steel_benchmark.py
++++ b/examples/newton_contacts/steel_benchmark.py
+@@ -139,10 +139,5 @@
+
+-    for trial in range(3):
++    def window():
+         reset()
+-        for i in range(warmup):
+-            wp.capture_launch(graphs[i % 2])
+         wp.synchronize()
+-        if pipeline is None or reset_after_warmup:
+-            reset()  # Rapide resets after four-bar warmup.
+-            wp.synchronize()
+         start = time.perf_counter()
+@@ -151,4 +146,12 @@
+             wp.synchronize()
+-        wall = time.perf_counter() - start
+-        yield trial, wall, a, contacts
++        return time.perf_counter() - start
++
++    for _ in range(10):
++        window()
++    for trial in range(3):
++        times = [window() for _ in range(20)]
++        with open("windows-steel.csv", "a") as output:
++            for t in times:
++                print(model.body_count // 4096, t * 1000, sep=",", file=output)
++        yield trial, sum(times) / len(times), a, contacts
+
+--- a/examples/newton_contacts/steel_homogeneous.py
++++ b/examples/newton_contacts/steel_homogeneous.py
+@@ -103,3 +103,4 @@
+
+-    for preset, kwargs in presets.items():
++    selected = {"inline_four": "eps0.001", "payload": "reuse1", "g1": "tuned"}[name]
++    for preset, kwargs in [(selected, presets[selected])] :
+         print(name, case, worlds, preset, flush=True)

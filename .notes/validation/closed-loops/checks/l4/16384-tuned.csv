@@ -1,0 +1,2 @@
+worlds,mode,steps,trials,wall_ms,min_wall_ms,max_wall_ms,transfer_ms,roundtrip_ms,world_steps_per_second,rows_ms,matrix_ms,decomposition_ms,reconstruction_ms,integration_ms,max_state_error,stepping_world_steps_per_second,max_gap,max_angle
+16384,gpu_direct,50,3,76.937297,76.926794,77.030324,22.702253,99.629047,8222501.616,0.1863481596,0.3087558448,0.8956313682,0.002949120046,0.1423161593,2.481041553e-13,10647631.67,4.88920593e-08,3.861784781e-10
