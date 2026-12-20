@@ -1,0 +1,96 @@
+--- a/rapide/gpu/sparse.cuh
++++ b/rapide/gpu/sparse.cuh
+@@ -1,4 +1,7 @@
+ // Included inside rapide::gpu::detail in kernels.cu.
++
++// Record lane zero elapsed SM cycles. Only for 4096-world benchmark replays.
++__device__ unsigned sparse_ticks[4096][8];
+
+ // Each eight-lane group handles one independent column. Forward correction
+ // scatters into disjoint targets, and back substitution reduces each column.
+@@ -44,6 +47,9 @@
+                    const JointWorkspace &ws, StepStatus *failure,
+                    double *storage) {
+   constexpr bool mixed = std::is_same_v<Scalar, float>;
++  unsigned t[9];
++  __syncwarp();
++  t[0] = clock();
+   const auto offset = world * rows;
+   const auto base = world * ws.pair_count;
+   const int lane = threadIdx.x;
+@@ -68,9 +74,12 @@
+   }
+   __syncwarp();
+
++  t[1] = clock();
+   const Scalar cutoff = mixed ? fmax(options.rank_threshold, 1e-4)
+                               : options.rank_threshold;
+   const int rank = factor_sparse(plan, factor, cutoff, valid);
++  __syncwarp();
++  t[2] = clock();
+   auto &report = ws.reports[world];
+   double *impulse;
+   if constexpr (mixed) {
+@@ -82,9 +91,11 @@
+   }
+
+   double error = 0;
++#pragma unroll
+   for (int pass = 0; pass < (mixed ? 2 : 1); ++pass) {
+     if (pass) {
+       sparse_substitute<true>(plan, ws.pairs, factor, rhs);
++      t[5] = clock();
+     }
+     sparse_substitute<false>(plan, ws.pairs, factor, rhs);
+     for (int r = lane; r < rows; r += 32) {
+@@ -94,6 +105,7 @@
+       valid &= finite(impulse[r]);
+     }
+     __syncwarp();
++    t[3+3*pass] = clock();
+     // Verify every original unscaled row, including skipped pivots.
+     error = 0;
+     for (int r = lane; r < rows; r += 32) {
+@@ -110,6 +122,7 @@
+       }
+     }
+     __syncwarp();
++    t[4+3*pass] = clock();
+   }
+   for (int r = lane; r < rows; r += 32) {
+     ws.impulses[offset + r] = impulse[r];
+@@ -130,6 +143,14 @@
+       }
+     }
+   }
++  if constexpr (mixed) {
++    __syncwarp();
++    t[8] = clock();
++    if (!lane && options.profile && gridDim.x == 4096) {
++#pragma unroll
++      for(int j=0;j<8;j++) sparse_ticks[world][j]=t[j+1]-t[j];
++    }
++  }
+ }
+
+ template <class Scalar, bool use_scratch = false>
+@@ -155,6 +176,19 @@
+     const int bytes = rows * sizeof(double) +
+                       (ws.pair_count + rows) * sizeof(float);
+     solve_sparse<float><<<worlds, 32, bytes, stream>>>(rows, options, ws, failure);
++    if (options.profile && worlds == 4096) {
++      unsigned elapsed[4096][8];
++      if (cudaMemcpyFromSymbolAsync(elapsed, sparse_ticks, sizeof(elapsed), 0,
++            cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
++          cudaStreamSynchronize(stream) != cudaSuccess) std::abort();
++      fprintf(stderr,"%d,%d,%d",rows,ws.pair_count,ws.sparse.wave_count);
++      for (int j=0;j<8;j++) {
++        long long total=0;
++        for (int w=0;w<4096;w++) total+=elapsed[w][j];
++        fprintf(stderr,",%.4f",total/4096.);
++      }
++      fprintf(stderr,"\n");
++    }
+     if (!options.direct_fallback) {
+       return;
+     }

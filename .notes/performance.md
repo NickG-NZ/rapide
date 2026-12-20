@@ -1,5 +1,95 @@
 # Maximal-coordinate GPU performance
 
+## Sparse substitution on RTX PRO 6000 Blackwell and L4 on 2026-12-19
+
+**Rapide reached 69.0% of Steel's throughput at 4,096 worlds and
+47.3% at 16,384 on RTX PRO 6000 Blackwell Server Edition.** These are
+geometric means over seven homogeneous, joint-only models. Each engine
+ran on the same GPU at the same world count. The bimanual payload at
+4,096 was close to parity. Steel scaled better on all seven models on
+this GPU. These are fixed-size measurements at 1 ms per step. Skild's
+[published results](https://skild.ai/blogs/loops-of-steel) use peak
+world-frames/s with mechanism-specific accuracy checks.
+
+[Protocol and reproduction](validation/sparse-substitution/protocol.md) ·
+[Aggregate results](validation/sparse-substitution/summary.csv) ·
+[Selected pairs](validation/sparse-substitution/best.csv) ·
+[Tighter endpoints](validation/sparse-substitution/tight.csv) ·
+[All 360 comparisons](validation/sparse-substitution/pairs.csv)
+
+### Change in Rapide throughput and comparison with Steel 0.4.0
+
+The first three metrics compare the same Rapide settings before and
+after `3338d99`. Positive solve savings mean less time in the mixed solver.
+The last two columns show Rapide throughput divided by Steel throughput.
+All 28 default pairs passed. We selected the fastest passing Steel
+preset first, then the fastest compatible Rapide preset. MixedDirect
+is opt-in. Auto stays in FP64.
+
+| GPU | Worlds | [Mixed gain](validation/sparse-substitution/speedup.csv) | Mixed solve time saved | [Tuned FP64 gain](validation/sparse-substitution/fp64.csv) | Defaults / Steel | Best / Steel |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| RTX PRO 6000 | 4,096 | 14.8% | 25.0% | 3.2% | 61.2% | 69.0% |
+| RTX PRO 6000 | 16,384 | 16.9% | 27.5% | 2.6% | 42.8% | 47.3% |
+| L4 | 4,096 | 6.8% | 16.8% | 1.1% | 45.5% | 48.9% |
+| L4 | 16,384 | 5.5% | 15.9% | -0.5% | 53.2% | 55.7% |
+
+All 28 selected pairs also passed the tighter endpoint limits. The
+largest cross-engine position difference was 0.026 mm and the largest
+orientation difference was 0.44 mrad. Across 14,336,000 mixed diagnostic
+world-steps there were no FP64 retries. On the L4 at 16,384 worlds,
+tuned FP64 was 0.5% slower on average, with FR3 and the payload down
+2.3%. Treat changes of a few percent cautiously.
+
+### Millions of world-steps/s, Rapide / Steel
+
+Each entry uses the best passing presets. Small differences can change
+sign between runs. H1 on RTX PRO 6000 at 4,096 used tuned FP64 and
+finished within 1% of mixed.
+
+| Mechanism | RTX 4,096 | RTX 16,384 | L4 4,096 | L4 16,384 |
+| --- | ---: | ---: | ---: | ---: |
+| Franka FR3 | 23.06 / 33.80 | 29.82 / 74.78 | 7.94 / 19.91 | 7.05 / 16.44 |
+| ANYmal C | 17.08 / 23.24 | 20.02 / 41.68 | 5.27 / 11.08 | 4.56 / 7.80 |
+| G1 dual arm | 16.38 / 24.70 | 18.60 / 43.81 | 5.01 / 11.57 | 4.23 / 7.83 |
+| H1 | 10.27 / 17.77 | 12.97 / 26.69 | 3.31 / 6.53 | 2.86 / 4.81 |
+| G1 | 8.77 / 15.10 | 10.09 / 22.02 | 2.53 / 5.14 | 2.31 / 3.82 |
+| Bimanual payload | 13.40 / 13.00 | 14.72 / 22.11 | 3.74 / 5.18 | 3.21 / 4.22 |
+| Inline-four | 13.13 / 20.19 | 15.53 / 35.24 | 3.90 / 8.64 | 3.53 / 7.83 |
+
+### Where G1 spends time
+
+Rapide now reads the next several sets of row indices together. The
+warp still processes the pivots in order. The same code handles all
+models, with shorter groups on SM89 and for FP64. The model plan uses
+12.5 KiB extra for G1 across all worlds. The equations, tolerances,
+FP64 residual checks and individual FP64 retries are unchanged.
+
+The [internal profile](validation/sparse-substitution/phases.csv) measures
+the fraction of elapsed warp cycles in the mixed solve at 4,096 worlds.
+Factorization includes the first forward elimination. The substitution
+column includes both back passes and the forward correction. Setup
+includes the final report in this table.
+
+| Device | Version | Setup and reporting | Factorization | Substitution | FP64 residuals |
+| --- | --- | ---: | ---: | ---: | ---: |
+| RTX PRO 6000 | Before | 9.5% | 20.0% | 45.9% | 24.6% |
+| RTX PRO 6000 | After | 13.5% | 28.5% | 31.6% | 26.4% |
+| L4 | Before | 13.9% | 23.5% | 38.8% | 23.8% |
+| L4 | After | 16.9% | 29.0% | 28.7% | 25.4% |
+
+At 16,384 worlds on RTX PRO 6000, [G1 stage timings](validation/sparse-substitution/stages.csv)
+were 0.282 ms for joint rows, 0.401 ms for matrix assembly, 0.789 ms
+for the solve and 0.150 ms for integration. Even excluding the whole
+solve, the remaining 0.833 ms exceeded Steel's 0.744 ms wall time.
+This held for six of seven mechanisms. The payload was the exception.
+The stage timings come from separate CUDA event replays, so this is
+a diagnostic estimate.
+
+**Next target** — reduce data movement between the joint row and matrix kernels.
+Measure how much traffic comes from writing each world's Jacobian
+and reading it back. Test computing and reusing angular terms in one block
+while keeping the FP64 physical matrix available for refinement.
+
 ## Mixed precision for 33–128 joint rows on 2026-12-19
 
 **MixedDirect improved L4 throughput by 18.6% at 4,096 worlds and
