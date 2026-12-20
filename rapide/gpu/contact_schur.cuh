@@ -35,43 +35,72 @@ __device__ void expand_joints(int nb, JointWorkspace jw, ContactWorkspace ws,
 // Factor without reserving shared storage for the response columns.
 // Each resident warp works on a different world. The second kernel
 // reuses the same scratch range once it has loaded the factor.
+template <class Scalar>
 __global__ void factor_contact_joints(int nb, JointWorkspace jw,
                                       ContactWorkspace ws, int *failure) {
-  extern __shared__ double factor[];
+  extern __shared__ double storage[];
+  auto *factor = reinterpret_cast<Scalar *>(storage);
   const auto world = std::size_t(blockIdx.x), base = world * ws.stride;
   auto &report = ws.reports[world];
   const int lane = threadIdx.x;
-  if (report.status) {
+  constexpr bool mixed = std::is_same_v<Scalar, float>;
+  if (report.used_mixed_precision || (report.status && !report.used_fallback)) {
     return;
   }
-  if (report.rows - nb > reduced_rows) {
-    expand_joints(nb, jw, ws, failure);
-    return;
+  if constexpr (mixed) {
+    if (!matching_history(ws, world, report)) {
+      return;
+    }
+  } else if (report.status) {
+    // A numerical rejection has not touched the physical matrix or RHS.
+    // An invalid input (status 1) must never be retried.
+    __syncwarp();
+    if (!lane) {
+      report.status = 0;
+      report.eliminated_joints = false;
+    }
+  }
+  if constexpr (!mixed) {
+    if (report.rows - nb > reduced_rows) {
+      expand_joints(nb, jw, ws, failure);
+      return;
+    }
   }
   // Validate packed entries during the existing load. The full solver
   // checks them during expansion, including when a pivot is rejected.
   bool valid = true;
   for (int i = lane; i < jw.pair_count; i += warp_rows) {
     const double v = jw.matrix[world * jw.pair_count + i];
-    factor[i] = v;
-    valid &= finite(v);
+    factor[i] = Scalar(v);
+    valid &= finite(factor[i]);
   }
+  const auto *rhs = mixed ? ws.impulses : ws.rhs;
   for (int i = lane; i < nb; i += warp_rows) {
-    factor[jw.pair_count + i] = ws.rhs[base + i];
+    factor[jw.pair_count + i] = Scalar(rhs[base + i]);
+    valid &= finite(factor[jw.pair_count + i]);
   }
   __syncwarp();
+  // As in the mixed joint-only solver, leave small pivots to FP64.
+  constexpr Scalar cutoff = mixed ? Scalar(1e-4) : Scalar(1e-10);
   auto tail = jw.sparse;
   int rank = 0;
   if (tail.branch_groups) {
-    rank = factor_branches(tail, factor, factor + jw.pair_count, 1e-10, valid);
+    rank = factor_branches(tail, factor, factor + jw.pair_count, cutoff, valid);
     const int skip = tail.branch_groups * panel_rows;
     tail.wave_count -= skip;
     tail.waves += skip;
     tail.columns += skip * max_branches;
   }
-  rank += factor_sparse(tail, factor, 1e-10, valid);
+  rank += factor_sparse(tail, factor, cutoff, valid);
   if (!__all_sync(full_warp, valid && rank == nb)) {
-    expand_joints(nb, jw, ws, failure);
+    if constexpr (mixed) {
+      if (!lane) {
+        report.status = 2;
+        report.used_fallback = true;
+      }
+    } else {
+      expand_joints(nb, jw, ws, failure);
+    }
     return;
   }
   for (int i = lane; i < jw.pair_count + nb; i += warp_rows) {
@@ -135,13 +164,13 @@ __device__ __forceinline__ int panel_start(SparseColumn head, int k) {
 // One lane owns a right hand side. Keep the five values in registers
 // across the triangular solve. The scalar ordering within each sum is
 // important for redundant contact systems.
-template <bool backward>
+template <bool backward, class Scalar>
 __device__ __forceinline__ void
-substitute_panel(SparseColumn head, const double *factor, const int *pairs,
-                 double *column, int pitch) {
+substitute_panel(SparseColumn head, const Scalar *factor, const int *pairs,
+                 Scalar *column, int pitch) {
   const int count = head.end - head.first - panel_rows;
   const int prefix = head.prefix;
-  double y[panel_rows];
+  Scalar y[panel_rows];
   bool loaded = false;
 #pragma unroll
   for (int k = 0; k < panel_rows; ++k) {
@@ -155,7 +184,7 @@ substitute_panel(SparseColumn head, const double *factor, const int *pairs,
   if constexpr (backward) {
     for (int i = 0; i < prefix; ++i) {
       const int r = pairs[head.first + 1 + i] % max_joint_rows;
-      const double v = column[r * pitch];
+      const Scalar v = column[r * pitch];
 #pragma unroll
       for (int k = 0; k < panel_rows; ++k) {
         y[k] -= factor[panel_start(head, k) + 1 + i] * v;
@@ -173,7 +202,7 @@ substitute_panel(SparseColumn head, const double *factor, const int *pairs,
     }
 #pragma unroll
     for (int j = k + 1; j < panel_rows; ++j) {
-      const double a = factor[first + prefix + j - k];
+      const Scalar a = factor[first + prefix + j - k];
       if constexpr (backward) {
         y[k] -= a * y[j];
       } else {
@@ -196,7 +225,7 @@ substitute_panel(SparseColumn head, const double *factor, const int *pairs,
     for (int i = 0; i < count; ++i) {
       const int offset = i < prefix ? 1 : panel_rows;
       const int r = pairs[head.first + offset + i] % max_joint_rows;
-      double v = column[r * pitch];
+      Scalar v = column[r * pitch];
 #pragma unroll
       for (int k = 0; k < panel_rows; ++k) {
         const int slot =
@@ -211,13 +240,13 @@ substitute_panel(SparseColumn head, const double *factor, const int *pairs,
 // Advance the first pivots of a packed lower triangle. Keep the unscaled
 // values for reverse substitution. Each target sees the same sequence
 // of multiply-subtracts as in the individual panels.
-template <int pivots, int rows>
-__device__ __forceinline__ void forward_triangle(const double *factor,
-                                                 double *y) {
+template <int pivots, int rows, class Scalar>
+__device__ __forceinline__ void forward_triangle(const Scalar *factor,
+                                                 Scalar *y) {
 #pragma unroll
   for (int i = 0; i < pivots; ++i) {
     const int first = i * rows - i * (i - 1) / 2;
-    const double v = y[i] * factor[first];
+    const Scalar v = y[i] * factor[first];
 #pragma unroll
     for (int j = i + 1; j < rows; ++j) {
       y[j] -= factor[first + j - i] * v;
@@ -227,11 +256,11 @@ __device__ __forceinline__ void forward_triangle(const double *factor,
 
 // One lane owns a response through the entire serial part. The planner
 // verified the order of the packed factor, including any fill entries.
-template <int rows>
+template <int rows, class Scalar>
 __device__ __forceinline__ void forward_serial(const SparseColumn *tail,
-                                              const double *factor,
-                                              double *column, int pitch) {
-  double y[rows];
+                                              const Scalar *factor,
+                                              Scalar *column, int pitch) {
+  Scalar y[rows];
 #pragma unroll
   for (int i = 0; i < rows; i += panel_rows) {
     const int row = tail[i * max_branches].row;
@@ -273,14 +302,14 @@ bool defer_substitution(int nb, const JointWorkspace &jw,
 
 // Each tile has up to one warp of right-hand sides. When paths is set,
 // stop after forward substitution and record each column's support.
-template <bool cache_rows, bool compact, bool panels, int serial>
+template <bool cache_rows, bool compact, bool panels, int serial, class Scalar>
 __device__ __forceinline__ void solve_columns(
     int nb, const JointWorkspace &jw, const ContactWorkspace &ws,
-    std::size_t base, const double *h, double *factor, int start, int columns,
+    std::size_t base, const double *h, Scalar *factor, int start, int columns,
     HingeBasis basis, unsigned *paths = nullptr) {
   const int stride = ws.stride, lane = threadIdx.x;
-  double *b = factor + jw.pair_count;
-  double *x = b + nb;
+  Scalar *b = factor + jw.pair_count;
+  Scalar *x = b + nb;
   // Small response sets use half a warp per branch. Synchronization
   // between waves always covers the entire block.
   const int width = panels ? blockDim.x / max_branches : warp_rows;
@@ -348,10 +377,10 @@ __device__ __forceinline__ void solve_columns(
         if constexpr (panels) {
           substitute_panel<false>(col, factor, jw.pairs, x + j, columns);
         } else {
-          const double v = x[col.row * columns + j];
+          const Scalar v = x[col.row * columns + j];
           // Limbs outside the contact path can have an entirely zero column.
           if (v != 0.) {
-            const double value = v * factor[col.first];
+            const Scalar value = v * factor[col.first];
 #pragma unroll 4
             for (int i = col.first + 1; i < col.end; ++i) {
               const int r = cache_rows ? target[i] : jw.pairs[i] % max_joint_rows;
@@ -378,12 +407,12 @@ __device__ __forceinline__ void solve_columns(
     const auto col = plan.columns[k * max_branches + branch];
     if (col.end) {
       for (int c = j; c < columns + (start == 0); c += width) {
-        double *column = c == columns ? b : x + c;
+        Scalar *column = c == columns ? b : x + c;
         const int pitch = c == columns ? 1 : columns;
         if constexpr (panels) {
           substitute_panel<true>(col, factor, jw.pairs, column, pitch);
         } else {
-          double v = column[col.row * pitch];
+          Scalar v = column[col.row * pitch];
 #pragma unroll 4
           for (int i = col.first + 1; i < col.end; ++i) {
             const int r = cache_rows ? target[i] : jw.pairs[i] % max_joint_rows;
@@ -444,24 +473,29 @@ __device__ void eliminate_wide_contacts(int nb, int m, const JointWorkspace &jw,
 // In scaled coordinates write the system as [ A B ; B' C ]. Form
 // C - B' A^-1 B and c - B' A^-1 b across independent branches.
 template <bool cache_rows, bool compact, bool panels = false, int serial = 0,
-          bool deferred = false>
+          bool deferred = false, class Scalar = double>
 __global__ void eliminate_contacts(int nb, JointWorkspace jw,
                                    ContactWorkspace ws) {
-  extern __shared__ double factor[];
+  extern __shared__ double storage[];
+  auto *factor = reinterpret_cast<Scalar *>(storage);
   // Reverse the factor kernel's block mapping to favor recently written
   // factors in L2. Worlds are independent of the order blocks execute.
   const std::size_t world = gridDim.x - 1 - blockIdx.x;
   const auto base = world * ws.stride;
   const auto &report = ws.reports[world];
-  if (!report.eliminated_joints) {
+  if (!report.eliminated_joints || report.used_mixed_precision) {
     return;
   }
   const int stride = ws.stride, m = report.rows - nb, lane = threadIdx.x;
   const double *h = ws.matrix + base * stride;
-  const double *rhs = ws.rhs + base;
-  double *b = factor + jw.pair_count;
-  double *x = b + nb;
-  const auto basis = contact_basis(jw, ws.ids + base + nb, m);
+  constexpr bool mixed = std::is_same_v<Scalar, float>;
+  static_assert(!mixed || (deferred && !compact));
+  const double *rhs = (mixed ? ws.impulses : ws.rhs) + base;
+  Scalar *b = factor + jw.pair_count;
+  Scalar *x = b + nb;
+  // A small predictor uses one column per contact direction.
+  const auto basis =
+      mixed ? HingeBasis{} : contact_basis(jw, ws.ids + base + nb, m);
   if (compact != basis.active) {
     return;
   }
@@ -481,7 +515,7 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
   double *gram = nullptr;
   if constexpr (deferred) {
     static_assert(panels && (serial == 20 || serial == 25));
-    __shared__ double diagonal[max_joint_rows];
+    __shared__ Scalar diagonal[max_joint_rows];
     __shared__ unsigned paths[warp_rows + 1];
     if constexpr (compact) {
       constexpr int width = HingeBasis::columns;
@@ -517,9 +551,9 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
       const int c = int((sqrtf(float(8 * t + 1)) - 1.f) * .5f);
       const int r = t - c * (c + 1) / 2;
       const int i = r + c * columns;
-      const double *v = c == columns ? b : x + c;
+      const Scalar *v = c == columns ? b : x + c;
       const int pitch = c == columns ? 1 : columns;
-      double sum = 0.;
+      Scalar sum = 0;
       unsigned used = paths[r] & paths[c];
       while (used) {
         const int row = (__ffs(used) - 1) * panel_rows;
@@ -644,14 +678,14 @@ __device__ void reverse_contact_load(const JointWorkspace &jw,
 
 // Recover joint impulses, then verify the uncondensed physical equations,
 // including cone feasibility, complementarity and Coulomb stationarity.
-template <int threads, bool deferred>
+template <int threads, bool deferred, bool predict_delta = false>
 __global__ void recover_contacts(int nb, DeviceContactBatch input,
                                  ContactSolverOptions options,
                                  JointWorkspace jw, ContactWorkspace ws,
                                  int *failure) {
   const auto world = std::size_t(blockIdx.x), base = world * ws.stride;
   auto &report = ws.reports[world];
-  if (report.status || !report.eliminated_joints) {
+  if (report.status || !report.eliminated_joints || report.used_mixed_precision) {
     return;
   }
   const int n = report.rows, m = n - nb, lane = threadIdx.x;
@@ -670,12 +704,15 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
     }
   }
   const double scale = lane < n ? ws.scale[base + lane] : 1.;
+  static_assert(!predict_delta || deferred);
+  const double prior =
+      predict_delta && lane < n ? ws.previous[world].impulses[lane] : 0.;
   if (lane >= nb && lane < n) {
     spans[lane - nb] = ws.ids[base + lane];
-    z[lane] = report.impulses[lane] / scale;
+    z[lane] = (report.impulses[lane] - prior) / scale;
   }
   __syncthreads();
-  const auto basis = contact_basis(jw, spans, m);
+  const auto basis = predict_delta ? HingeBasis{} : contact_basis(jw, spans, m);
   if (basis.active) {
     // Form W z once per world, then contract A^-1 E with that load.
     if (lane < HingeBasis::columns) {
@@ -721,37 +758,19 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
     }
   }
   if (lane < nb) {
-    report.impulses[lane] = ws.impulses[base + lane] = z[lane] * scale;
+    const double impulse = z[lane] * scale;
+    report.impulses[lane] = ws.impulses[base + lane] =
+        predict_delta ? prior + impulse : impulse;
+  }
+  // Only the deferred predictor uses contact differences. Its barrier
+  // above ensures the joint lanes have finished reading those values.
+  if (lane < nb || (predict_delta && lane < n)) {
     z[lane] = report.impulses[lane] / scale;
   }
   __syncthreads();
   if (lane < n) {
-    const double *h = ws.matrix + base * ws.stride + lane;
-    double v = -ws.rhs[base + lane];
-    // Verify against the original coefficients. Sparse terms contain
-    // both endpoints of every physical pair and exclude all factor fill.
-    if (lane < nb) {
-      const auto plan = jw.sparse;
-      const auto row = plan.residual_rows[lane];
-      for (int i = row.first; i < row.end; i += residual_stride) {
-        const auto t = plan.terms[i];
-        const double a = cached ? coefficients[t.slot] : matrix[t.slot];
-        v += a * z[t.other];
-      }
-      for (int j = 0; j < m; ++j) {
-        if (lane >= spans[j].first && lane < spans[j].end) {
-          v += h[(nb + j) * ws.stride] * z[nb + j];
-        }
-      }
-    } else {
-      const auto span = spans[lane - nb];
-      for (int j = span.first; j < span.end; ++j) {
-        v += ws.matrix[(base + lane) * ws.stride + j] * z[j];
-      }
-      for (int j = nb; j < n; ++j) {
-        v += h[j * ws.stride] * z[j];
-      }
-    }
+    const double v = contact_residual(lane, nb, n, base, z, spans,
+                                      cached ? coefficients : matrix, jw, ws);
     residual[lane] = v / scale;
   }
   __syncthreads();
@@ -792,14 +811,16 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
     joint.rank = -1;
     joint.iterations = report.iterations;
     joint.stabilization_error = f;
-    joint.used_fallback = false;
+    joint.used_fallback = report.used_fallback;
     report.feasibility_error = f;
     report.complementarity_error = c;
     report.friction_error = fr;
     if (bad || f > options.tolerance || c > options.tolerance ||
         fr > options.tolerance) {
       report.status = 3;
-      atomicExch(failure, 1);
+      reject_contact(report, failure);
+    } else {
+      report.used_mixed_precision = predict_delta;
     }
   }
 }

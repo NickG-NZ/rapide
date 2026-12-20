@@ -101,7 +101,7 @@ struct BatchSimulator::Impl {
   double *solver_work = nullptr;
   cusolverDnHandle_t solver = nullptr;
   syevjInfo_t solver_params = nullptr;
-  cudaEvent_t events[6] = {};
+  cudaEvent_t events[detail::max_contact_events] = {};
   static constexpr int max_streams = 8;
   int stream_count = 1;
   std::size_t group_size = 0;
@@ -110,7 +110,7 @@ struct BatchSimulator::Impl {
   bool prefer_deferred = false;
   cudaStream_t queues[max_streams] = {};
   cudaEvent_t ready[max_streams] = {};
-  std::vector<std::array<cudaEvent_t, 6>> group_events;
+  std::vector<std::array<cudaEvent_t, detail::max_contact_events>> group_events;
   StepTimings timings;
   detail::ContactWorkspace contact_ws;
   ContactSolveReport *committed_contact_reports = nullptr;
@@ -510,7 +510,8 @@ struct BatchSimulator::Impl {
   }
 
   void submit_contacts(std::size_t start, detail::Vector gravity, double dt,
-                       DeviceContactBatch input, ContactSolverOptions config) {
+                       DeviceContactBatch input, ContactSolverOptions config,
+                       int &event_count) {
     const auto group = contact_group_size ? start / contact_group_size : 0;
     const auto slot = group % contact_streams;
     const auto queue = queues[slot];
@@ -553,7 +554,7 @@ struct BatchSimulator::Impl {
               properties, static_cast<int>(model.bodies.size()), joints, rows,
               current + start, forces + start, candidate + start, worlds,
               gravity, dt, input, config, contacts, joint, &status->solve,
-              queue, options.profile ? markers : nullptr),
+              queue, options.profile ? markers : nullptr, event_count),
           "Record contact step events");
     check(cudaGetLastError(), "Launch GPU contact ADMM");
   }
@@ -901,8 +902,12 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
   p.reserve_contacts(
       std::clamp(p.rows + 3 * slots, 1, max_contact_solver_rows));
   const auto size = p.contact_group_size ? p.contact_group_size : p.worlds;
+  // All groups launch the same stages, even when only a subset of
+  // their worlds need the FP64 pass.
+  int event_count = 0;
   const bool success = p.run_groups(size, p.contact_streams, [&](std::size_t start) {
-    p.submit_contacts(start, detail::pack_vector(gravity), dt, contacts, options);
+    p.submit_contacts(start, detail::pack_vector(gravity), dt, contacts, options,
+                      event_count);
   });
   if (!success) {
     std::vector<ContactSolveReport> reports(p.worlds);
@@ -928,18 +933,25 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
   }
   StepTimings timings;
   if (p.options.profile) {
-    float *stages[] = {&timings.rows_ms, &timings.matrix_ms,
-                       &timings.decomposition_ms, &timings.reconstruction_ms,
-                       &timings.integration_ms};
+    // Assembly, one or two passes of elimination / ADMM / recovery,
+    // then integration. Accumulate both passes into the same counters.
+    float *pass[] = {&timings.matrix_ms, &timings.decomposition_ms,
+                     &timings.reconstruction_ms};
     for (std::size_t start = 0; start < p.worlds; start += size) {
       const auto *events = p.contact_group_size
                                ? p.group_events[start / size].data()
                                : p.events;
-      for (int i = 0; i < 5; ++i) {
+      for (int i = 0; i + 1 < event_count; ++i) {
         float ms;
         check(cudaEventElapsedTime(&ms, events[i], events[i + 1]),
               "Read contact step timing");
-        *stages[i] += ms;
+        if (i == 0) {
+          timings.rows_ms += ms;
+        } else if (i + 2 == event_count) {
+          timings.integration_ms += ms;
+        } else {
+          *pass[(i - 1) % 3] += ms;
+        }
       }
     }
   }

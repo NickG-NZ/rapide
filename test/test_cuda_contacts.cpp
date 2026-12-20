@@ -850,6 +850,77 @@ TEST_CASE("GPU small and wide workspaces agree on branched contact loads") {
   }
 }
 
+TEST_CASE("GPU mixed elimination retries an impact within a warm contact batch") {
+  constexpr int worlds = 4097;
+  const auto model = examples::robot_model("anymal_c");
+  const auto feet = examples::robot_feet("anymal_c");
+  const auto state = examples::foot_start(model, feet, false, 0);
+  const std::vector<State> initial(worlds, state);
+  gpu::BatchSimulator batch(model, worlds);
+  const int points = int(feet.spheres.size());
+  Contacts contacts(worlds, points);
+  for (int w = 0; w < worlds; ++w) {
+    for (const auto &sphere : feet.spheres) {
+      Vec3 p = world_point(model, state, sphere.body, sphere.center);
+      p.z() -= sphere.radius;
+      contacts.set(w, contacts.counts[w]++,
+                   {0, sphere.body, p, Vec3::UnitZ(), p.z(), .6});
+    }
+  }
+  int device, major, minor;
+  checked(cudaGetDevice(&device));
+  checked(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                                 device));
+  checked(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
+                                 device));
+  const double gap = contacts.host[points].gap;
+  const auto run = [&](bool mixed) {
+    batch.set_states(initial);
+    gpu::ContactSolverOptions options;
+    options.penalty = .03;
+    options.mixed_elimination = mixed;
+    contacts.counts.back() = points;
+    contacts.host[points].gap = gap;
+    batch.step_with_contacts(.001, contacts.upload(), options);
+    const auto cold = batch.contact_reports()[0];
+    REQUIRE_FALSE(cold.used_mixed_precision);
+    REQUIRE_FALSE(cold.used_fallback);
+
+    // Only world 1 gets a sudden impact. The last, partial group changes
+    // its contact count and must go straight to the regular solver.
+    contacts.host[points].gap = -.01;
+    --contacts.counts.back();
+    batch.step_with_contacts(.001, contacts.upload(), options);
+    const auto reports = batch.contact_reports();
+    for (int w : {0, 1, worlds - 1}) {
+      REQUIRE(reports[w].status == 0);
+      valid(reports[w], options);
+    }
+    const bool eligible = mixed && major == 12 && minor == 0;
+    REQUIRE(reports[0].used_mixed_precision == eligible);
+    REQUIRE_FALSE(reports[0].used_fallback);
+    REQUIRE_FALSE(reports[1].used_mixed_precision);
+    REQUIRE(reports[1].used_fallback == eligible);
+    REQUIRE_FALSE(reports.back().used_mixed_precision);
+    REQUIRE_FALSE(reports.back().used_fallback);
+    // Bad input still vetoes the whole step, preserving the last valid
+    // report even for a different world with a successful prediction.
+    const double time = batch.time();
+    contacts.status.back() = 1;
+    REQUIRE_THROWS_AS(batch.step_with_contacts(.001, contacts.upload(), options),
+                      std::runtime_error);
+    contacts.status.back() = 0;
+    REQUIRE(batch.time() == time);
+    REQUIRE(batch.contact_reports()[0].used_mixed_precision == eligible);
+    return batch.states();
+  };
+  const auto reference = run(false);
+  const auto mixed = run(true);
+  for (int w : {0, 1, worlds - 1}) {
+    compare(mixed[w], reference[w]);
+  }
+}
+
 TEST_CASE("GPU joint elimination preserves every G1 foot impulse") {
   const int points = GENERATE(8, 11, 16, 22, 32);
   const auto model = examples::robot_model("g1");

@@ -23,10 +23,14 @@ struct ContactWorkspace {
   const ContactSolveReport *previous = nullptr; // non-owning, per step
 };
 
+// Six timestamps for a normal step. The optional predictor records
+// another elimination, ADMM and recovery before the regular pass.
+inline constexpr int max_contact_events = 9;
+
 cudaError_t launch_contact_step(
     const BodyProperties *bodies, int body_count, const JointRow *joints,
     int joint_rows, const double *state, const double *forces, double *next,
     std::size_t worlds, Vector gravity, double dt, DeviceContactBatch contacts,
     ContactSolverOptions options, ContactWorkspace ws, JointWorkspace jw,
-    int *failure, cudaStream_t stream, cudaEvent_t *events);
+    int *failure, cudaStream_t stream, cudaEvent_t *events, int &event_count);
 } // namespace rapide::gpu::detail

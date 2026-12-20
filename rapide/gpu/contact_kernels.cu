@@ -5,6 +5,7 @@
 #include "rapide/gpu/warp_cg.cuh"
 #include <algorithm>
 #include <cuda_runtime.h>
+#include <type_traits>
 
 namespace rapide::gpu::detail {
 namespace {
@@ -239,10 +240,62 @@ struct ContactResponse {
   int body;
 };
 
+// A speculative failure stays local to this world. Only the definitive
+// solve can invalidate the step for the entire group.
+__device__ void reject_contact(ContactSolveReport &report, int *failure) {
+  if (failure) {
+    atomicExch(failure, 1);
+  } else {
+    report.used_fallback = true;
+  }
+}
+
+__device__ bool matching_history(const ContactWorkspace &ws, std::size_t world,
+                                 const ContactSolveReport &report) {
+  return ws.previous && ws.previous[world].rows == report.rows &&
+         ws.previous[world].cones == report.cones;
+}
+
+// Evaluate H z - b in FP64, both for the predictor's starting point and
+// for verification of the final, unshifted physical impulses.
+__device__ __forceinline__ double contact_residual(
+    int lane, int nb, int n, std::size_t base, const double *z,
+    const ContactEndpoints *spans, const double *matrix,
+    const JointWorkspace &jw, const ContactWorkspace &ws) {
+  const int m = n - nb;
+  const double *h = ws.matrix + base * ws.stride + lane;
+  double v = -ws.rhs[base + lane];
+  // Verify against the original coefficients. Sparse terms contain
+  // both endpoints of every physical pair and exclude all factor fill.
+  if (lane < nb) {
+    const auto plan = jw.sparse;
+    const auto row = plan.residual_rows[lane];
+    for (int i = row.first; i < row.end; i += residual_stride) {
+      const auto t = plan.terms[i];
+      const double a = matrix[t.slot];
+      v += a * z[t.other];
+    }
+    for (int j = 0; j < m; ++j) {
+      if (lane >= spans[j].first && lane < spans[j].end) {
+        v += h[(nb + j) * ws.stride] * z[nb + j];
+      }
+    }
+  } else {
+    const auto span = spans[lane - nb];
+    for (int j = span.first; j < span.end; ++j) {
+      v += ws.matrix[(base + lane) * ws.stride + j] * z[j];
+    }
+    for (int j = nb; j < n; ++j) {
+      v += h[j * ws.stride] * z[j];
+    }
+  }
+  return v;
+}
+
 // Prepared batches reuse the same body predictions, joint Jacobians and
 // sparse matrix as a joint-only step. Each contact adds only its incident
 // joint coefficients and the contact-contact triangle.
-template <bool prepared, int threads = lanes>
+template <bool prepared, int threads = lanes, bool predict_delta = false>
 __global__ void
 assemble_contacts(const BodyProperties *bodies, int body_count,
                   const JointRow *joints, int nb, const double *state,
@@ -272,6 +325,7 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     report.status = 1;
     report.rows = report.contacts = report.iterations = 0;
     report.cones = report.eliminated_joints = false;
+    report.used_mixed_precision = report.used_fallback = false;
     report.primal_error = report.dual_error = report.feasibility_error = 0;
     report.complementarity_error = report.friction_error = report.penalty = 0;
   }
@@ -524,6 +578,20 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     }
   }
   __syncthreads();
+  if (prepared && predict_delta && !invalid &&
+      matching_history(ws, world, report)) {
+    // Solve H dz = b - H z0. Form z0 with today's scales, reusing shared
+    // storage after the last matrix write. Keep the original RHS intact.
+    if (thread < n) {
+      scale[thread] = ws.previous[world].impulses[thread] / scale[thread];
+    }
+    __syncthreads();
+    if (thread < n) {
+      ws.impulses[base + thread] = -contact_residual(
+          thread, nb, n, base, scale, ws.ids + base + nb,
+          jw.matrix + world * jw.pair_count, jw, ws);
+    }
+  }
   if (thread == 0) {
     report.status = invalid ? 2 : 0;
     if (invalid) {
@@ -689,7 +757,7 @@ struct ContactHistory {
 
 // Route by active rows on the device. A world reserving 96 rows may only
 // need a handful this step. Each specialization owns disjoint worlds.
-template <int width>
+template <int width, bool predict_delta = false>
 __global__ void solve_contacts(int nb, DeviceContactBatch input,
                                ContactSolverOptions options,
                                ContactWorkspace ws, int *failure) {
@@ -704,7 +772,7 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
   constexpr bool wide = width == reduced_rows;
   const int active_width =
       n <= warp_rows ? warp_rows : (offset ? reduced_rows : lanes);
-  if (active_width != width || report.status != 0) {
+  if (active_width != width || report.status || report.used_mixed_precision) {
     return;
   }
   const bool cones = report.cones;
@@ -725,7 +793,7 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
   __shared__ double z[width], dual[width], residual[width], scratch[width];
   const double scale = lane < n ? ws.scale[base + lane] : 1.;
   const int rhs_index = small ? n * n + lane : lane * stride + n;
-  const double rhs =
+  double rhs =
       lane < n ? (offset ? h[rhs_index] : ws.rhs[base + lane]) : 0.;
   const bool normal = cones && lane >= nb && lane < n && (lane - nb) % 3 == 0;
   const double mu =
@@ -734,10 +802,19 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
   double x = 0, rho = options.penalty, u = 0;
   bool seeded = false;
   if constexpr (small) {
-    if (ws.previous && n > nb && ws.previous[world].rows == report.rows &&
-        ws.previous[world].cones == cones) {
+    if (n > nb && matching_history(ws, world, report)) {
       const auto &last = ws.previous[world];
       double guess = lane < n ? last.impulses[offset + lane] / scale : 0.;
+      if constexpr (predict_delta) {
+        // Project absolute contact impulses, never their differences.
+        // The reduced RHS for dz needs S z0 added back for ADMM.
+        for (int j = 0; j < n; ++j) {
+          const double prior = __shfl_sync(full_warp, guess, j);
+          if (lane < n) {
+            rhs += h[j * stride + lane] * prior;
+          }
+        }
+      }
       if (offset && cones && last.eliminated_joints) {
         // Carry useful penalty reductions across steps. Avoid inheriting
         // the very small shifts used late in a redundant contact solve.
@@ -864,7 +941,7 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
       if (!factor_system<width>(h, l, n, stride, pitch, rho + proximal)) {
         if (lane == 0) {
           report.status = 2;
-          atomicExch(failure, 1);
+          reject_contact(report, failure);
         }
         return;
       }
@@ -962,7 +1039,7 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
       }
       if (failed) {
         if (lane == 0) {
-          atomicExch(failure, 1);
+          reject_contact(report, failure);
         }
         return;
       }
@@ -1054,7 +1131,7 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
     }
   }
   if (lane == 0) {
-    atomicExch(failure, 1);
+    reject_contact(report, failure);
   }
 }
 
@@ -1120,6 +1197,7 @@ __global__ void apply_contacts(const BodyProperties *bodies, int body_count,
       JointSolveReport out{};
       out.rank = -1;
       out.iterations = report.iterations;
+      out.used_fallback = report.used_fallback;
       for (int j = 0; j < nb; ++j) {
         out.impulses[j] = report.impulses[j];
       }
@@ -1191,12 +1269,13 @@ cudaError_t launch_contact_step(
     int joint_rows, const double *state, const double *forces, double *next,
     std::size_t worlds, Vector gravity, double dt, DeviceContactBatch contacts,
     ContactSolverOptions options, ContactWorkspace ws, JointWorkspace jw,
-    int *failure, cudaStream_t stream, cudaEvent_t *events) {
-  const auto mark = [&](int i) {
-    return events ? cudaEventRecord(events[i], stream) : cudaSuccess;
+    int *failure, cudaStream_t stream, cudaEvent_t *events, int &event_count) {
+  event_count = 0;
+  const auto mark = [&]() {
+    return events ? cudaEventRecord(events[event_count++], stream) : cudaSuccess;
   };
   cudaError_t status;
-  if ((status = mark(0)) != cudaSuccess) {
+  if ((status = mark()) != cudaSuccess) {
     return status;
   }
   // State and force fields retain the original pitch. Scratch and inputs
@@ -1204,10 +1283,16 @@ cudaError_t launch_contact_step(
   const auto count = static_cast<unsigned>(
       jw.sparse.columns ? jw.jacobian.worlds : worlds);
   const int columns = std::min(ws.stride - joint_rows, warp_rows);
-  const auto bytes =
-      (jw.pair_count + joint_rows * (columns + 1)) * sizeof(double);
+  const auto entries = jw.pair_count + joint_rows * (columns + 1);
+  const auto bytes = entries * sizeof(double);
   const bool eliminate = options.eliminate_joints && joint_rows > warp_rows &&
                          jw.sparse.wave_count && bytes <= shared_limit;
+  // Only the short serial tail with at most four frictional points
+  // amortized the extra FP64 check in the SM120 contact sweeps.
+  const bool predict_delta =
+      eliminate && options.mixed_elimination && ws.previous &&
+      defer_substitution(joint_rows, jw, ws) && jw.sparse.serial_rows == 20 &&
+      columns <= 12;
   if (eliminate) {
     jw.sparse.scale_matrix = true;
     JointSolverOptions config;
@@ -1221,21 +1306,54 @@ cudaError_t launch_contact_step(
     const auto shared = std::min(ws.stride - joint_rows, reduced_rows) *
                         sizeof(ContactResponse);
     launch_contact_rows(joint_rows, ws.stride, [&]<int threads>() {
-      assemble_contacts<true, threads><<<count, threads, shared, stream>>>(
-          bodies, body_count, joints, joint_rows, next, forces, worlds, gravity,
-          dt, contacts, options, ws, jw, failure);
+      if (predict_delta) {
+        assemble_contacts<true, threads, true><<<count, threads, shared, stream>>>(
+            bodies, body_count, joints, joint_rows, next, forces, worlds, gravity,
+            dt, contacts, options, ws, jw, failure);
+      } else {
+        assemble_contacts<true, threads><<<count, threads, shared, stream>>>(
+            bodies, body_count, joints, joint_rows, next, forces, worlds, gravity,
+            dt, contacts, options, ws, jw, failure);
+      }
     });
   } else {
     assemble_contacts<false><<<count, lanes, 0, stream>>>(
         bodies, body_count, joints, joint_rows, state, forces, worlds, gravity,
         dt, contacts, options, ws, jw, failure);
   }
-  if ((status = mark(1)) != cudaSuccess) {
+  if ((status = mark()) != cudaSuccess) {
     return status;
   }
   if (eliminate) {
     const auto factor_bytes = (jw.pair_count + joint_rows) * sizeof(double);
-    factor_contact_joints<<<count, warp_rows, factor_bytes, stream>>>(
+    if (predict_delta) {
+      // Bound wasted work on impact. The normal pass below skips only
+      // worlds that have passed recovery and the original FP64 checks.
+      auto trial = options;
+      trial.max_iterations = std::min(4, trial.max_iterations);
+      const auto float_bytes = (jw.pair_count + joint_rows) * sizeof(float);
+      factor_contact_joints<float><<<count, warp_rows, float_bytes, stream>>>(
+          joint_rows, jw, ws, nullptr);
+      eliminate_contacts<false, false, true, 20, true, float>
+          <<<count, warp_rows * max_branches, entries * sizeof(float), stream>>>(
+              joint_rows, jw, ws);
+      if ((status = mark()) != cudaSuccess) {
+        return status;
+      }
+      solve_contacts<warp_rows, true><<<count, warp_rows, 0, stream>>>(
+          joint_rows, contacts, trial, ws, nullptr);
+      if ((status = mark()) != cudaSuccess) {
+        return status;
+      }
+      launch_contact_rows(joint_rows, ws.stride, [&]<int threads>() {
+        recover_contacts<threads, true, true><<<count, threads, 0, stream>>>(
+            joint_rows, contacts, trial, jw, ws, nullptr);
+      });
+      if ((status = mark()) != cudaSuccess) {
+        return status;
+      }
+    }
+    factor_contact_joints<double><<<count, warp_rows, factor_bytes, stream>>>(
         joint_rows, jw, ws, failure);
     // Choose per world on device. A separate launch lets the compact
     // path reserve shared memory for only the ten basis columns.
@@ -1246,7 +1364,7 @@ cudaError_t launch_contact_step(
     }
     launch_responses<false>(count, joint_rows, jw, ws, bytes, stream);
   }
-  if ((status = mark(2)) != cudaSuccess) {
+  if ((status = mark()) != cudaSuccess) {
     return status;
   }
   solve_contacts<warp_rows><<<count, warp_rows, 0, stream>>>(
@@ -1259,7 +1377,7 @@ cudaError_t launch_contact_step(
     solve_contacts<lanes><<<count, lanes, 0, stream>>>(joint_rows, contacts,
                                                        options, ws, failure);
   }
-  if ((status = mark(3)) != cudaSuccess) {
+  if ((status = mark()) != cudaSuccess) {
     return status;
   }
   if (eliminate) {
@@ -1273,7 +1391,7 @@ cudaError_t launch_contact_step(
       }
     });
   }
-  if ((status = mark(4)) != cudaSuccess) {
+  if ((status = mark()) != cudaSuccess) {
     return status;
   }
   const auto blocks = static_cast<unsigned>(
@@ -1283,11 +1401,11 @@ cudaError_t launch_contact_step(
     apply_contacts<true><<<grid, 128, 0, stream>>>(
         bodies, body_count, joint_rows, state, forces, next, worlds, gravity, dt,
         ws, jw, eliminate, failure);
-    return mark(5);
+    return mark();
   }
   apply_contacts<false><<<blocks, 128, 0, stream>>>(
       bodies, body_count, joint_rows, state, forces, next, worlds, gravity, dt,
       ws, jw, eliminate, failure);
-  return mark(5);
+  return mark();
 }
 } // namespace rapide::gpu::detail

@@ -159,6 +159,7 @@ void run(const std::string &name, bool landing, Run mode,
   gpu::BatchSimulator profile(model, worlds, 0, config);
   profile.set_states(initial);
   std::array<double, 6> stages{};
+  double mixed = 0, retries = 0;
   double iterations = 0, peak = 0, residual = 0, contacts = 0, normal = 0;
   for (int k = 0; k < steps; ++k) {
     const auto start = Clock::now();
@@ -181,6 +182,8 @@ void run(const std::string &name, bool landing, Run mode,
           r.rows != model.joints.size() * 5 + 3 * r.contacts) {
         throw std::runtime_error("Unexpected solver or contact row count");
       }
+      mixed += r.used_mixed_precision;
+      retries += r.used_fallback;
       iterations += r.iterations;
       peak = std::max(peak, double(r.iterations));
       residual = std::max({residual, r.feasibility_error, r.friction_error,
@@ -237,7 +240,8 @@ void run(const std::string &name, bool landing, Run mode,
     for (double t : stages) {
       std::cout << ',' << t / steps;
     }
-    std::cout << std::endl;
+    std::cout << ',' << mixed / worlds / steps << ',' << retries / worlds / steps
+              << std::endl;
   }
 }
 } // namespace
@@ -282,7 +286,7 @@ int main(int argc, char **argv) try {
       << "model,case,worlds,penalty,trial,steps,wall_ms,world_steps_per_second,"
          "final_contacts,min_gap_m,root_dz_m,root_x_m,normal_Ns,joint_gap_m,"
          "max_residual,mean_iterations,max_iterations,detection_ms,assembly_ms,"
-         "eliminate_ms,admm_ms,recover_ms,integrate_ms\n";
+         "eliminate_ms,admm_ms,recover_ms,integrate_ms,mixed_fraction,retry_fraction\n";
   int failures = 0;
   for (auto name : {"g1", "anymal_c", "h1"}) {
     if (manifold && std::string_view(name) != "g1") {

@@ -43,6 +43,10 @@ struct ContactSolverOptions {
   // For >32 joint rows, eliminate full-rank joints before contact ADMM
   // when at most 96 rows remain and the factor and tile fit shared memory.
   bool eliminate_joints = true;
+  // Allow a warm-started FP32 joint elimination on eligible batches.
+  // ADMM and the original physical checks stay in FP64. Rejected worlds
+  // retry with FP64 elimination and the full iteration budget.
+  bool mixed_elimination = true;
 };
 
 struct ContactSolveReport {
@@ -51,6 +55,9 @@ struct ContactSolveReport {
   int status = 0;
   int rows = 0, contacts = 0, iterations = 0;
   bool cones = false, eliminated_joints = false;
+  // The accepted elimination used FP32, or a rejected FP32 attempt was
+  // retried in FP64. Iterations describe the accepted ADMM solve only.
+  bool used_mixed_precision = false, used_fallback = false;
   double primal_error = 0, dual_error = 0, feasibility_error = 0;
   double complementarity_error = 0, friction_error = 0, penalty = 0;
   // Joint rows first, then normal-only rows if all mu=0, otherwise n,t1,t2.
