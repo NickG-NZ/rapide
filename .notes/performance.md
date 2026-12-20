@@ -1,5 +1,18 @@
 # Maximal-coordinate GPU performance
 
+## FR3 accuracy against Steel 0.4.0, 20 December 2026
+
+[Matched one-second replay and reference checks](validation/fr3-accuracy/protocol.md)
+
+On 4,096 passive FR3 arms at 1 ms, Steel tuned held the hinges closer
+together. Peak anchor separation was 0.518 µm versus 24.14 µm with
+Rapide mixed. Rapide followed the fine-step joint-coordinate reference
+more closely. RMS link position error was 0.889 versus 1.378 mm over
+500 ms and 42.68 versus 155.61 mm over the full second. Both trajectories
+diverged substantially late in the rollout. Rapide FP64 with projection
+held the hinges to roundoff and reached 19.76 mm RMS over the second.
+This run measured accuracy only.
+
 ## Correcting finite-step drift in grounded hinges, 20 December 2026
 
 **G1 arms passes a full second at the original 1 ms timestep.** The old
