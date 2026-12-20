@@ -12,6 +12,8 @@ struct ContactEndpoints {
 
 struct ContactWorkspace {
   int stride = 0;
+  // One conservative 32-bit set of contact endpoints per scratch world.
+  unsigned *body_mask = nullptr;
   ContactEndpoints *ids = nullptr;
   RowValues *rows = nullptr;
   double *matrix = nullptr, *factor = nullptr, *rhs = nullptr;

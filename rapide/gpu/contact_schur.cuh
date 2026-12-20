@@ -505,6 +505,7 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
 
 // Recover joint impulses, then verify the uncondensed physical equations,
 // including cone feasibility, complementarity and Coulomb stationarity.
+template <int threads>
 __global__ void recover_contacts(int nb, DeviceContactBatch input,
                                  ContactSolverOptions options,
                                  JointWorkspace jw, ContactWorkspace ws,
@@ -515,7 +516,7 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
     return;
   }
   const int n = report.rows, m = n - nb, lane = threadIdx.x;
-  __shared__ double z[lanes], residual[lanes], load[HingeBasis::columns];
+  __shared__ double z[threads], residual[threads], load[HingeBasis::columns];
   __shared__ ContactEndpoints spans[reduced_rows];
   // Both endpoints of each off-diagonal term need the same coefficient.
   // Load the packed matrix in order before the first barrier. Bound the
@@ -525,7 +526,7 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
   const double *matrix = jw.matrix + world * jw.pair_count;
   const bool cached = jw.pair_count <= cache_limit;
   if (cached) {
-    for (int i = lane; i < jw.pair_count; i += lanes) {
+    for (int i = lane; i < jw.pair_count; i += threads) {
       coefficients[i] = matrix[i];
     }
   }
@@ -610,8 +611,8 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
                       report.impulses, 1.);
   // Only lane zero needs the block maxima. Publish all three warp peaks
   // together using the barrier already required for the finiteness check.
-  constexpr int warps = lanes / warp_rows;
-  static_assert(lanes % warp_rows == 0);
+  constexpr int warps = threads / warp_rows;
+  static_assert(threads % warp_rows == 0);
   __shared__ PhysicalErrors peaks[warps];
   const PhysicalErrors peak{warp_max(fe), warp_max(ce), warp_max(fre)};
   if (lane % warp_rows == 0) {
@@ -622,8 +623,8 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
       !finite(fe) || !finite(ce) || !finite(fre));
   // Publish the joint report in parallel while the impulses are resident.
   // Full ADMM still publishes its report in apply_contacts.
-  if (lane < max_joint_rows) {
-    jw.reports[world].impulses[lane] = lane < nb ? report.impulses[lane] : 0.;
+  for (int r = lane; r < max_joint_rows; r += threads) {
+    jw.reports[world].impulses[r] = r < nb ? report.impulses[r] : 0.;
   }
   if (lane == 0) {
     double f = 0., c = 0., fr = 0.;

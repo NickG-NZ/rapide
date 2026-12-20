@@ -896,6 +896,49 @@ TEST_CASE("GPU joint elimination routes contact counts per world") {
   }
 }
 
+TEST_CASE("GPU contact endpoint masks handle aliases and a second warp") {
+  ModelBuilder builder;
+  for (int i = 1; i <= 39; ++i) {
+    const auto body = builder.add_body(std::to_string(i), 1, Mat3::Identity());
+    if (i <= 6) {
+      builder.add_joint(JointType::Fixed, 0, body);
+    }
+  }
+  const auto model = builder.build();
+  gpu::BatchSimulator batch(model, 1);
+  // Body 7 shares bit 7 with body 39. Test both endpoints, including
+  // the sign bit and body 32, which shares a bit with the ground.
+  Contacts few(1, 4);
+  for (int id : {39, 31, 32, 17}) {
+    few.set(0, few.counts[0]++, {0, id, Vec3::Zero(), Vec3::UnitZ(), 0, .6});
+  }
+  batch.step_with_contacts(.001, few.upload());
+  const auto first = batch.states().front();
+  for (int id : {39, 31, 32, 17}) {
+    REQUIRE(first.bodies[id].velocity.norm() < 1e-8);
+  }
+  REQUIRE(std::abs(first.bodies[7].velocity.z() + .00981) < 1e-12);
+
+  // Grow the workspace. Only the 33rd point touches bit 6 (body 38).
+  batch.set_states(std::vector<State>{model.initial_state});
+  Contacts many(1, 33);
+  for (int i = 0; i < 33; ++i) {
+    const int id = i < 31 ? 7 + i : (i == 31 ? 39 : 38);
+    many.set(0, i, {0, id, Vec3::Zero(), Vec3::UnitZ(), 0, 0});
+  }
+  many.counts[0] = 33;
+  batch.step_with_contacts(.001, many.upload());
+  const auto report = batch.contact_reports().front();
+  valid(report, {});
+  REQUIRE(report.eliminated_joints);
+  REQUIRE(report.contacts == 33);
+  const auto second = batch.states().front();
+  for (int id = 7; id <= 39; ++id) {
+    CAPTURE(id);
+    REQUIRE(second.bodies[id].velocity.norm() < 1e-8);
+  }
+}
+
 TEST_CASE("GPU joint elimination tracks changing contacts on both endpoints") {
   ModelBuilder builder;
   // The first link has two hinges separated by six unrelated hinges in

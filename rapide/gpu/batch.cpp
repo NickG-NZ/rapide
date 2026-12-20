@@ -52,6 +52,7 @@ template <typename T> void allocate(T *&out, std::size_t count) {
 }
 
 void release_contacts(detail::ContactWorkspace &ws) {
+  cudaFree(ws.body_mask);
   cudaFree(ws.ids);
   cudaFree(ws.rows);
   cudaFree(ws.matrix);
@@ -408,8 +409,10 @@ struct BatchSimulator::Impl {
         stream_count = 2;
       }
     } else if (major == 12 && minor == 0) {
-      contact_group_size = worlds >= 8192 ? 1024 : 2048;
-      contact_streams = worlds >= 8192 ? 4 : 2;
+      // Keep the same 4,096 scratch slots but overlap more independent
+      // groups for the reduced contact kernels.
+      contact_group_size = worlds >= 8192 ? 512 : 1024;
+      contact_streams = worlds >= 8192 ? 8 : 4;
       if (mixed_sparse && (worlds >= 16384 || ws.pair_count > 256)) {
         group_size = 2048;
         stream_count = std::min<std::size_t>(max_streams, worlds / group_size);
@@ -517,6 +520,7 @@ struct BatchSimulator::Impl {
       joint = joint_slice(start, offset,
                           std::min(contact_group_size, worlds - start));
       const auto row = offset * contacts.stride;
+      contacts.body_mask += offset;
       contacts.ids += row;
       contacts.rows += row;
       contacts.rhs += row;
@@ -630,6 +634,9 @@ struct BatchSimulator::Impl {
           contact_group_size ? contact_group_size * contact_streams : worlds;
       const auto entries = detail::checked_product(slots, stride);
       const auto matrix_entries = detail::checked_product(entries, stride);
+      if (ws.sparse.wave_count && rows > warp_joint_rows) {
+        allocate(next.body_mask, slots);
+      }
       allocate(next.ids, entries);
       allocate(next.rows, entries);
       allocate(next.matrix, matrix_entries);

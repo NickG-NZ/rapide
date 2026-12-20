@@ -168,6 +168,9 @@ __device__ bool factor_system(const double *h, double *l, int n, int stride,
     if (n <= 8) {
       return warp_ldlt<8>(h, l, n, stride, pitch, shift, active);
     }
+    if (n <= 12) {
+      return warp_ldlt<12>(h, l, n, stride, pitch, shift, active);
+    }
     if (n <= 16) {
       return warp_ldlt<16>(h, l, n, stride, pitch, shift, active);
     }
@@ -183,6 +186,7 @@ __device__ bool factor_system(const double *h, double *l, int n, int stride,
 // Solve L D L^T x = v with a scalar per lane.
 __device__ double warp_solve(double v, const double *l, int n, int pitch) {
   const int lane = threadIdx.x;
+#pragma unroll 4
   for (int k = 0; k < n; ++k) {
     const double pivot = __shfl_sync(full_warp, v, k);
     if (lane > k && lane < n) {
@@ -192,6 +196,7 @@ __device__ double warp_solve(double v, const double *l, int n, int pitch) {
   if (lane < n) {
     v *= l[lane * pitch + lane];
   }
+#pragma unroll 4
   for (int k = n - 1; k >= 0; --k) {
     const double pivot = __shfl_sync(full_warp, v, k);
     if (lane < k) {
@@ -237,7 +242,7 @@ struct ContactResponse {
 // Prepared batches reuse the same body predictions, joint Jacobians and
 // sparse matrix as a joint-only step. Each contact adds only its incident
 // joint coefficients and the contact-contact triangle.
-template <bool prepared>
+template <bool prepared, int threads = lanes>
 __global__ void
 assemble_contacts(const BodyProperties *bodies, int body_count,
                   const JointRow *joints, int nb, const double *state,
@@ -252,7 +257,7 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
   const int thread = threadIdx.x;
   const std::size_t state_count = worlds * body_count;
   __shared__ int invalid, nc, n, cones, longest;
-  __shared__ double scale[lanes];
+  __shared__ double scale[threads];
   extern __shared__ ContactResponse moving[];
 
   auto &report = ws.reports[world];
@@ -270,8 +275,10 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     report.primal_error = report.dual_error = report.feasibility_error = 0;
     report.complementarity_error = report.friction_error = report.penalty = 0;
   }
-  // One lane per impulse, including slots left over from a larger manifold.
-  report.impulses[thread] = 0;
+  // Clear the entire report, including slots from a larger manifold.
+  for (int r = thread; r < lanes; r += threads) {
+    report.impulses[r] = 0;
+  }
   __syncthreads();
   if (invalid) {
     if (thread == 0) {
@@ -280,7 +287,8 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     return;
   }
   bool moving_pair = false;
-  for (int i = thread; i < nc; i += lanes) {
+  unsigned touched = 0;
+  for (int i = thread; i < nc; i += threads) {
     const auto &c = input.contacts[world * input.capacity + i];
     if (c.a < 0 || c.b < 0 || c.a >= body_count || c.b >= body_count ||
         c.a == c.b || !finite(c.point) || !finite(c.normal) || !finite(c.gap) ||
@@ -293,8 +301,23 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
                bodies[c.b].inverse_mass > 0) {
       moving_pair = true;
     }
+    if constexpr (prepared) {
+      touched |= (1u << (c.a & 31)) | (1u << (c.b & 31));
+    }
     if (c.friction > 0) {
       atomicExch(&cones, 1);
+    }
+  }
+  // Only skip a body's scan when absence is certain. IDs sharing a bit
+  // still get exact endpoint checks. Larger lists span multiple warps.
+  if (prepared && thread < warp_rows) {
+#if __CUDA_ARCH__ >= 800
+    touched = __reduce_or_sync(full_warp, touched);
+#else
+    touched = ~0u;
+#endif
+    if (thread == 0) {
+      ws.body_mask[world] = nc <= warp_rows ? touched : ~0u;
     }
   }
   const bool two_sided = __syncthreads_or(moving_pair);
@@ -316,8 +339,7 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
   }
   // Keep a small contact set in the final warp. Otherwise the hinge
   // count can split the contact work across two partially active warps.
-  constexpr int joint_lanes = lanes - warp_rows;
-  static_assert(joint_lanes >= max_joint_rows);
+  constexpr int joint_lanes = threads - warp_rows;
   const bool compact = prepared && n - nb <= warp_rows;
   const bool one_body = prepared && n - nb <= reduced_rows && !two_sided;
   const int lane = !compact || thread < nb
@@ -450,7 +472,7 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
   const int pitch = prepared ? longest : skip;
   const int border = tail * pitch;
   const int entries = pair_count + border + tail * (tail + 1) / 2;
-  for (int entry = thread; entry < entries; entry += lanes) {
+  for (int entry = thread; entry < entries; entry += threads) {
     int r, c;
     if (entry < pair_count) {
       const int pair = jw.pairs[entry];
@@ -1069,7 +1091,10 @@ __global__ void apply_contacts(const BodyProperties *bodies, int body_count,
                                            linear);
         }
       }
-      for (int j = prepared ? nb : 0; j < report.rows; ++j) {
+      const bool touched =
+          !prepared || (ws.body_mask[world] & (1u << (body & 31)));
+      const int end = touched ? report.rows : 0;
+      for (int j = prepared ? nb : 0; j < end; ++j) {
         const auto &id = ws.ids[base + j];
         const auto &row = ws.rows[base + j];
         const double impulse = ws.impulses[base + j];
@@ -1101,6 +1126,21 @@ __global__ void apply_contacts(const BodyProperties *bodies, int body_count,
       out.stabilization_error = report.feasibility_error;
       jw.reports[world] = out;
     }
+  }
+}
+
+// Use one lane per active row. For a small contact set, assembly also
+// needs a whole final warp disjoint from the joint rows. The allocation
+// stride accounts for full manifolds, even when the active count changes.
+template <class Launch>
+void launch_contact_rows(int joints, int stride, Launch launch) {
+  static_assert(max_joint_rows + warp_rows <= 160);
+  if (joints + warp_rows <= 96 && stride <= 96) {
+    launch.template operator()<96>();
+  } else if (stride <= 160) {
+    launch.template operator()<160>();
+  } else {
+    launch.template operator()<lanes>();
   }
 }
 
@@ -1172,9 +1212,11 @@ cudaError_t launch_contact_step(
     }
     const auto shared = std::min(ws.stride - joint_rows, reduced_rows) *
                         sizeof(ContactResponse);
-    assemble_contacts<true><<<count, lanes, shared, stream>>>(
-        bodies, body_count, joints, joint_rows, next, forces, worlds, gravity,
-        dt, contacts, options, ws, jw, failure);
+    launch_contact_rows(joint_rows, ws.stride, [&]<int threads>() {
+      assemble_contacts<true, threads><<<count, threads, shared, stream>>>(
+          bodies, body_count, joints, joint_rows, next, forces, worlds, gravity,
+          dt, contacts, options, ws, jw, failure);
+    });
   } else {
     assemble_contacts<false><<<count, lanes, 0, stream>>>(
         bodies, body_count, joints, joint_rows, state, forces, worlds, gravity,
@@ -1213,8 +1255,10 @@ cudaError_t launch_contact_step(
     return status;
   }
   if (eliminate) {
-    recover_contacts<<<count, lanes, 0, stream>>>(joint_rows, contacts, options,
-                                                  jw, ws, failure);
+    launch_contact_rows(joint_rows, ws.stride, [&]<int threads>() {
+      recover_contacts<threads><<<count, threads, 0, stream>>>(
+          joint_rows, contacts, options, jw, ws, failure);
+    });
   }
   if ((status = mark(4)) != cudaSuccess) {
     return status;
