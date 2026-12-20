@@ -88,6 +88,17 @@ void launch_joint_solution(const BodyProperties *bodies, const JointRow *joints,
 void launch_joint_warp(int rows, std::size_t worlds, JointSolverOptions options,
                        JointWorkspace workspace, StepStatus *failure,
                        cudaStream_t stream);
+struct HingeTree {
+  int count = 0;
+  int parent[max_joint_rows / 5] = {};
+  bool reversed[max_joint_rows / 5] = {};
+};
+
+void launch_hinge_projection(const JointRow *joints, HingeTree tree,
+                             double *next, std::size_t count,
+                             std::size_t worlds, std::size_t active,
+                             StepStatus *failure, cudaStream_t stream);
+
 void launch_joint_apply(const BodyProperties *bodies, const JointRow *joints,
                         int rows, double *next, std::size_t count,
                         std::size_t worlds, double dt, JointWorkspace workspace,

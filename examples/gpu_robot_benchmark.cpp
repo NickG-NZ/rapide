@@ -30,8 +30,13 @@ static void run(const examples::RobotCase &robot, int worlds, std::ostream &pose
   }
   if (!sweep || !sweep->defaults) {
     config.baumgarte_factor = .2;
+    if (!maximal::grounded_hinges(model).empty()) {
+      config.hinge_integration = HingeIntegration::Curvature;
+      config.baumgarte_factor = 1.;
+    }
   }
   options.baumgarte_joint_factor = config.baumgarte_factor;
+  options.hinge_integration = config.hinge_integration;
   for (int w = 0; w < variants; ++w) {
     initial.push_back(examples::robot_start(model, name, w));
     loads.push_back(examples::robot_forces(model, name, w));

@@ -1,4 +1,5 @@
 #pragma once
+#include "rapide/integration/hinge.hpp"
 #include "rapide/gpu/math.hpp"
 
 #ifdef __CUDACC__
@@ -39,6 +40,7 @@ struct JointSolverOptions {
   // the final retry for Direct and MixedDirect through 32 rows only.
   // Disabling this rejects the entire step on the first failure.
   bool direct_fallback = true;
+  HingeIntegration hinge_integration = HingeIntegration::Standard;
 };
 
 struct JointSolveReport {

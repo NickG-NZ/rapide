@@ -129,3 +129,105 @@ TEST_CASE("Foot fixtures start level in support and clear of the floor in flight
     }
   }
 }
+
+TEST_CASE("Grounded hinges use chord velocity without a second impulse solve") {
+  ModelBuilder builder;
+  const auto link = builder.add_body("link", 2, Mat3::Identity(), {{1, 0, 0}});
+  builder.add_joint(JointType::Revolute, link, 0, {{-1, 0, 0}});
+  auto model = builder.build();
+  model.initial_state.bodies[link].velocity = {0, 4, 0};
+  model.initial_state.bodies[link].omega = {0, 0, 4};
+  SolverOptions options;
+  options.stabilization = ConstraintStabilization::Baumgarte;
+  options.baumgarte_joint_factor = 0;
+  constexpr double dt = .01;
+  for (auto mode : {HingeIntegration::Standard, HingeIntegration::Curvature,
+                    HingeIntegration::Projected}) {
+    options.hinge_integration = mode;
+    maximal::MaximalBackend cpu;
+    cpu.setup(model, options);
+    const auto r = cpu.advance(dt, zero_forces(model), Vec3::Zero());
+    const auto &s = cpu.state().bodies[link];
+    const double radial = mode == HingeIntegration::Standard ? 0. : -8 * dt;
+    REQUIRE((s.velocity - Vec3(radial, 4, 0)).norm() < 1e-12);
+    REQUIRE((s.pose.orientation * s.omega - Vec3(0, 0, 4)).norm() < 1e-12);
+    REQUIRE(std::abs(r.constraint_impulses[0] + 2 * radial) < 1e-12);
+    REQUIRE(r.projection_impulses.size() == 0);
+    REQUIRE(r.stabilization_error < 1e-12);
+    if (mode == HingeIntegration::Projected) {
+      REQUIRE(r.position_error < 1e-14);
+    } else {
+      REQUIRE(r.position_error > 1e-6);
+    }
+  }
+}
+
+TEST_CASE("Grounded hinge integration checks topology and long rollout closure") {
+  for (const auto &name : {"anymal_c", "g1", "payload", "inline_four"}) {
+    REQUIRE(maximal::grounded_hinges(examples::robot_model(name)).empty());
+  }
+  auto model = examples::robot_model("g1_arms");
+  const auto start = examples::robot_start(model, "g1_arms", 3);
+  std::reverse(model.joints.begin(), model.joints.end());
+  auto &edge = model.joints[2];
+  std::swap(edge.a, edge.b);
+  std::swap(edge.frame_a, edge.frame_b);
+  REQUIRE(maximal::grounded_hinges(model).size() == model.joints.size());
+  SolverOptions options;
+  options.stabilization = ConstraintStabilization::Baumgarte;
+  for (auto mode : {HingeIntegration::Curvature, HingeIntegration::Projected}) {
+    options.hinge_integration = mode;
+    options.baumgarte_joint_factor = mode == HingeIntegration::Curvature ? 1. : .2;
+    maximal::MaximalBackend cpu;
+    cpu.setup(model, options);
+    cpu.set_state(start);
+    const auto load = zero_forces(model);
+    const double tolerance = mode == HingeIntegration::Projected ? 1e-12 : 1e-4;
+    for (int i = 0; i < 1000; ++i) {
+      const auto report = cpu.advance(.001, load, {0, 0, -9.81});
+      REQUIRE(report.rank == 70);
+      REQUIRE(report.position_error < tolerance);
+      REQUIRE(report.orientation_error < tolerance);
+      REQUIRE(report.stabilization_error <= options.velocity_tolerance);
+    }
+  }
+  model.joints.push_back(model.joints.front());
+  REQUIRE(maximal::grounded_hinges(model).empty());
+  options.hinge_integration = static_cast<HingeIntegration>(-1);
+  REQUIRE_THROWS_AS(options.validate(), std::invalid_argument);
+}
+
+TEST_CASE("Hinge pose correction preserves the incoming twist and solved velocities") {
+  const auto model = examples::robot_model("fr3");
+  const auto initial = examples::robot_start(model, "fr3", 4);
+  SolverOptions opts;
+  opts.stabilization = ConstraintStabilization::Baumgarte;
+  opts.hinge_integration = HingeIntegration::Curvature;
+  maximal::MaximalBackend curved, projected;
+  curved.setup(model, opts);
+  opts.hinge_integration = HingeIntegration::Projected;
+  projected.setup(model, opts);
+  for (auto *backend : {&curved, &projected}) {
+    backend->set_state(initial);
+    backend->advance(.005, zero_forces(model), {0, 0, -9.81});
+  }
+  REQUIRE(curved.report().position_error > 1e-9);
+  REQUIRE(projected.report().position_error < 1e-12);
+  REQUIRE(projected.report().orientation_error < 1e-12);
+  REQUIRE((projected.report().constraint_impulses -
+           curved.report().constraint_impulses).norm() < 1e-12);
+  for (const auto &joint : model.joints) {
+    const auto &a = curved.state().bodies[joint.b];
+    const auto &b = projected.state().bodies[joint.b];
+    REQUIRE((a.velocity - b.velocity).norm() < 1e-12);
+    REQUIRE((a.pose.orientation * a.omega -
+             b.pose.orientation * b.omega).norm() < 1e-12);
+    const auto twist = [&](const State &s) {
+      const auto qa = s.bodies[joint.a].pose.orientation * joint.frame_a.orientation;
+      const auto qb = s.bodies[joint.b].pose.orientation * joint.frame_b.orientation;
+      const auto q = qa.conjugate() * qb;
+      return Eigen::Quaterniond(q.w(), 0, 0, q.z()).normalized();
+    };
+    REQUIRE(twist(curved.state()).angularDistance(twist(projected.state())) < 1e-12);
+  }
+}

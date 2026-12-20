@@ -8,10 +8,10 @@ void CudaBackend::setup(const Model &model, const SolverOptions &options) {
       options.stabilization != ConstraintStabilization::Baumgarte) {
     throw std::invalid_argument("CUDA joints require Baumgarte stabilization");
   }
-  auto batch = std::make_unique<BatchSimulator>(
-      model, 1, device_,
-      JointSolverOptions{options.baumgarte_joint_factor, options.rank_threshold,
-                         options.velocity_tolerance});
+  JointSolverOptions joints{options.baumgarte_joint_factor, options.rank_threshold,
+                            options.velocity_tolerance};
+  joints.hinge_integration = options.hinge_integration;
+  auto batch = std::make_unique<BatchSimulator>(model, 1, device_, joints);
   State state = model.initial_state;
   StepReport report;
   if (!model.joints.empty()) {

@@ -2,6 +2,7 @@
 #include "rapide/gpu/contact_kernels.hpp"
 #include "rapide/gpu/kernels.hpp"
 #include "rapide/gpu/packing.hpp"
+#include "rapide/maximal/hinge_tree.hpp"
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -94,6 +95,7 @@ struct BatchSimulator::Impl {
   JointSolverOptions options;
   detail::JointRow *joints = nullptr;
   detail::JointWorkspace ws;
+  detail::HingeTree tree;
   JointSolveReport *committed_reports = nullptr;
   double *solver_work = nullptr;
   cusolverDnHandle_t solver = nullptr;
@@ -163,6 +165,20 @@ struct BatchSimulator::Impl {
       const int end = ws.offsets[ws.joint_count] +
                       maximal::JointConstraints(joint.type).rows();
       ws.offsets[++ws.joint_count] = end;
+    }
+    validate_hinge_integration(options.hinge_integration);
+    if (options.hinge_integration != HingeIntegration::Standard) {
+      const auto edges = maximal::grounded_hinges(model);
+      if (edges.empty()) {
+        options.hinge_integration = HingeIntegration::Standard;
+      } else if (options.hinge_integration == HingeIntegration::Projected) {
+        tree.count = static_cast<int>(edges.size());
+      }
+      for (const auto &e : edges) {
+        tree.parent[e.joint] =
+            e.parent_edge < 0 ? -1 : edges[e.parent_edge].joint;
+        tree.reversed[e.joint] = e.reversed;
+      }
     }
     // The 20-row specialization groups consecutive rows into four blocks
     // of five. Verify the sparsity of the actual model, including any hub
@@ -467,6 +483,10 @@ struct BatchSimulator::Impl {
     record(3);
     detail::launch_joint_apply(properties, joints, rows, candidate + start,
                                count, worlds, dt, local, status, queue);
+    if (tree.count) {
+      detail::launch_hinge_projection(joints, tree, candidate + start, count,
+                                      worlds, size, status, queue);
+    }
     check(cudaGetLastError(), "Integrate group");
     record(4);
   }
@@ -937,6 +957,10 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
       detail::launch_joint_apply(p.properties, p.joints, p.rows, p.candidate,
                                  p.count, p.worlds, dt, p.ws, p.failure,
                                  p.stream);
+      if (p.tree.count) {
+        detail::launch_hinge_projection(p.joints, p.tree, p.candidate, p.count,
+                                        p.worlds, p.worlds, p.failure, p.stream);
+      }
     }
     p.mark(5);
     check(cudaGetLastError(), "Launch batched integration");

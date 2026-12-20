@@ -3,6 +3,7 @@
 #include "rapide/maximal/admm.hpp"
 #include "rapide/maximal/constraints.hpp"
 #include "rapide/maximal/contact.hpp"
+#include "rapide/maximal/hinge_tree.hpp"
 #include <Eigen/QR>
 #include <functional>
 #include <utility>
@@ -23,6 +24,11 @@ public:
     options_.validate();
     model_.validate_state(state_);
     report_ = assemble(state_);
+    hinges_.clear();
+    if (options_.hinge_integration != HingeIntegration::Standard &&
+        options_.stabilization == ConstraintStabilization::Baumgarte) {
+      hinges_ = grounded_hinges(model_);
+    }
   }
 
   const State &state() const override { return state_; }
@@ -88,6 +94,10 @@ public:
     auto constraints = system(next, contact_callback_);
     const bool baumgarte =
         options_.stabilization == ConstraintStabilization::Baumgarte;
+    const bool close_hinges = !hinges_.empty() && !contact_callback_;
+    if (close_hinges) {
+      constraints.hinge_bias = hinge_curvature_bias(model_, state_, dt);
+    }
     const auto impulse = velocity_solve(constraints, v, dt, baumgarte);
     v += impulse.delta;
     double stabilization_error = 0;
@@ -109,6 +119,9 @@ public:
     }
     set_velocities(model_, next, v);
     retract(model_, next, dt * v);
+    if (close_hinges && options_.hinge_integration == HingeIntegration::Projected) {
+      project_hinges(model_, next, hinges_);
+    }
     StepReport report;
     if (baumgarte) {
       const auto final = system(next, contact_callback_);
@@ -152,7 +165,7 @@ private:
     Constraints joints;
     ContactConstraints contacts;
     Eigen::MatrixXd jacobian;
-    Eigen::VectorXd residual;
+    Eigen::VectorXd residual, hinge_bias;
 
     int joint_rows() const { return static_cast<int>(joints.residual.size()); }
   };
@@ -186,6 +199,9 @@ private:
         rhs.head(constraints.joint_rows()) -=
             (options_.baumgarte_joint_factor / dt) *
             constraints.joints.residual;
+        if (constraints.hinge_bias.size()) {
+          rhs.head(constraints.joint_rows()) -= constraints.hinge_bias;
+        }
         // Kamino's hard-row law: recover negative gaps gradually, retain the
         // full speculative closing allowance for positive gaps. A symmetric
         // dead zone avoids correcting contact noise inside position_tolerance.
@@ -416,6 +432,7 @@ private:
     return report;
   }
 
+  std::vector<HingeEdge> hinges_;
   ContactCallback contact_callback_;
   Model model_;
   State state_;

@@ -1346,3 +1346,46 @@ TEST_CASE("CUDA mixed sparse retries only rejected worlds across the grid") {
     REQUIRE_FALSE(report.used_fallback);
   }
 }
+
+TEST_CASE("CUDA grounded hinges close reversed chains and partial tiles") {
+  const auto mode = GENERATE(HingeIntegration::Curvature, HingeIntegration::Projected);
+  const auto grouped = GENERATE(false, true);
+  auto model = examples::robot_model("g1_arms");
+  const int worlds = grouped ? 4099 : 19;
+  std::vector<State> initial;
+  for (int w = 0; w < worlds; ++w) {
+    initial.push_back(examples::robot_start(model, "g1_arms", w));
+  }
+  auto &edge = model.joints[4];
+  std::swap(edge.a, edge.b);
+  std::swap(edge.frame_a, edge.frame_b);
+  gpu::JointSolverOptions config;
+  config.solver = grouped ? gpu::JointSolver::MixedDirect : gpu::JointSolver::Auto;
+  config.hinge_integration = mode;
+  config.baumgarte_factor = .2;
+  gpu::BatchSimulator batch(model, worlds, 0, config);
+  batch.set_states(initial);
+  for (int k = 0; k < 4; ++k) {
+    batch.step(.001);
+  }
+  const auto states = batch.states();
+  const auto reports = batch.joint_reports();
+  SolverOptions opts;
+  opts.stabilization = ConstraintStabilization::Baumgarte;
+  opts.baumgarte_joint_factor = config.baumgarte_factor;
+  opts.hinge_integration = mode;
+  for (int w : {0, 15, 16, worlds - 1}) {
+    maximal::MaximalBackend cpu;
+    cpu.setup(model, opts);
+    cpu.set_state(initial[w]);
+    for (int k = 0; k < 4; ++k) {
+      cpu.advance(.001, zero_forces(model), {0, 0, -9.81});
+    }
+    check_joint_state(states[w], cpu.state());
+    REQUIRE(reports[w].stabilization_error <= config.velocity_tolerance);
+    for (int r = 0; r < cpu.report().constraint_rows; ++r) {
+      REQUIRE(std::abs(reports[w].impulses[r] -
+                       cpu.report().constraint_impulses[r]) < 1e-8);
+    }
+  }
+}

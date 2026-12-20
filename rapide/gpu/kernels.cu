@@ -96,7 +96,8 @@ template <bool revolute, bool compact = false, bool sparse_hinges = false,
 __global__ void
 assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
                     int rows, const double *predicted, std::size_t count,
-                    std::size_t worlds, double bias, JointWorkspace ws) {
+                    std::size_t worlds, double bias, JointWorkspace ws,
+                    const double *incoming = nullptr, double half_dt = 0) {
   const std::size_t stride = std::size_t(blockDim.x) * gridDim.x;
   for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
        i < (grouped ? ws.jacobian.worlds : worlds * ws.joint_count);
@@ -114,6 +115,15 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
     const auto b = load_state(predicted, count, id.b * worlds + world);
     const bool angular = revolute || joints[first + n - 1].angular;
     const auto g = joint_geometry(id, a, b, angular);
+    // Match hinge_curvature_bias using the original world angular velocities.
+    // Project the angular commutator with the existing log Jacobian below.
+    Vector chord{}, bend{};
+    if (revolute && incoming) {
+      const auto wa = g.a.to_world(load_state(incoming, count, id.a * worlds + world).omega);
+      const auto wb = g.b.to_world(load_state(incoming, count, id.b * worlds + world).omega);
+      chord = (wb.cross(wb.cross(g.arm_b)) - wa.cross(wa.cross(g.arm_a))) * half_dt;
+      bend = g.b.to_body(wb.cross(wa)) * half_dt;
+    }
 #pragma unroll
     for (int j = 0; j < n; ++j) {
       const auto k = world * rows + first + j;
@@ -155,6 +165,9 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
         ws.rhs[k] = -dot(row.angular_a, a.omega) - dot(row.linear_a, a.velocity) -
                     dot(row.angular_b, b.omega) - dot(row.linear_b, b.velocity) -
                     bias * row.residual;
+      }
+      if (revolute && incoming) {
+        ws.rhs[k] -= j < 3 ? component(chord, j) : dot(row.angular_b, bend);
       }
       // The compact matrix block can reuse the same angular response for
       // scaling and the physical matrix.
@@ -748,6 +761,73 @@ __global__ void apply_joint_impulses(const BodyProperties *bodies,
   }
 }
 
+// Each block reads a complete forest for a tile of adjacent worlds. Build
+// child-to-parent transforms from the original integrated orientations before
+// any thread replaces its pose. Roots include the static parent's world pose.
+struct HingeTransform {
+  Quaternion q;
+  Vector p;
+};
+
+__global__ void project_hinge_trees(const JointRow *joints, HingeTree tree,
+                                    double *next, std::size_t count,
+                                    std::size_t worlds, std::size_t active,
+                                    StepStatus *failure) {
+  extern __shared__ double storage[];
+  auto *local = reinterpret_cast<HingeTransform *>(storage);
+  const int edge = threadIdx.y;
+  const std::size_t w = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (w >= active || failure->solve) {
+    return;
+  }
+  const auto &j = joints[5 * edge];
+  const bool reverse = tree.reversed[edge];
+  const auto a = (reverse ? j.b : j.a) * worlds + w;
+  const auto b = (reverse ? j.a : j.b) * worlds + w;
+  const auto parent = load_state(next, count, a);
+  auto body = load_state(next, count, b);
+  const auto fa = reverse ? j.frame_b : j.frame_a;
+  const auto fb = reverse ? j.frame_a : j.frame_b;
+  const auto relative = (parent.orientation * fa).conjugate() *
+                        (body.orientation * fb);
+  if (!(relative.w * relative.w + relative.z * relative.z > 1e-24)) {
+    atomicExch(&failure->integration, 1);
+  }
+  const auto twist = Quaternion{relative.w, 0, 0, relative.z}.normalized();
+  auto q = fa * twist * fb.conjugate();
+  auto p = (reverse ? j.arm_b : j.arm_a) - q.rotate(reverse ? j.arm_a : j.arm_b);
+  if (tree.parent[edge] < 0) {
+    p = parent.position + parent.orientation.rotate(p);
+    q = parent.orientation * q;
+  }
+  local[edge * blockDim.x + threadIdx.x] = {q, p};
+  __syncthreads();
+  for (int i = tree.parent[edge]; i >= 0; i = tree.parent[i]) {
+    const auto t = local[i * blockDim.x + threadIdx.x];
+    p = t.p + t.q.rotate(p);
+    q = t.q * q;
+  }
+  q = q.normalized();
+  body.omega = q.conjugate().rotate(body.orientation.rotate(body.omega));
+  body.orientation = q;
+  body.position = p;
+  if (!finite(body)) {
+    atomicExch(&failure->integration, 1);
+  }
+  store_state(next, count, b, body);
+}
+
+void launch_hinge_projection(const JointRow *joints, HingeTree tree,
+                             double *next, std::size_t count,
+                             std::size_t worlds, std::size_t active,
+                             StepStatus *failure, cudaStream_t stream) {
+  constexpr int tile = 16;
+  const auto bytes = sizeof(HingeTransform) * tile * tree.count;
+  project_hinge_trees<<<(active + tile - 1) / tile, dim3(tile, tree.count),
+                        bytes, stream>>>(joints, tree, next, count, worlds,
+                                         active, failure);
+}
+
 static unsigned blocks_for(std::size_t count) {
   return static_cast<unsigned>(
       std::min<std::size_t>((count + 127) / 128, 65535));
@@ -862,28 +942,31 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
   }
   const auto blocks = blocks_for(worlds * ws.joint_count);
   const double bias = options.baumgarte_factor / dt;
+  const auto *incoming = options.hinge_integration == HingeIntegration::Standard
+                             ? nullptr
+                             : state;
   const bool paired = ws.sparse.columns && !ws.sparse.scale_matrix;
   if (grouped) {
     const dim3 grid(blocks_for(ws.jacobian.worlds), ws.joint_count);
     if (ws.revolute_only) {
       assemble_joint_rows<true, true, true, true><<<grid, 128, 0, stream>>>(
-          bodies, joints, rows, predicted, count, worlds, bias, ws);
+          bodies, joints, rows, predicted, count, worlds, bias, ws, incoming, .5 * dt);
     } else {
       assemble_joint_rows<false, true, false, true><<<grid, 128, 0, stream>>>(
           bodies, joints, rows, predicted, count, worlds, bias, ws);
     }
   } else if (paired && ws.revolute_only) {
     assemble_joint_rows<true, true, true><<<blocks, 128, 0, stream>>>(
-        bodies, joints, rows, predicted, count, worlds, bias, ws);
+        bodies, joints, rows, predicted, count, worlds, bias, ws, incoming, .5 * dt);
   } else if (ws.jacobian.data && !ws.revolute_only) {
     assemble_joint_rows<false, true><<<blocks, 128, 0, stream>>>(
         bodies, joints, rows, predicted, count, worlds, bias, ws);
   } else if (ws.jacobian.data) {
     assemble_joint_rows<true, true><<<blocks, 128, 0, stream>>>(
-        bodies, joints, rows, predicted, count, worlds, bias, ws);
+        bodies, joints, rows, predicted, count, worlds, bias, ws, incoming, .5 * dt);
   } else if (ws.revolute_only) {
     assemble_joint_rows<true><<<blocks, 128, 0, stream>>>(
-        bodies, joints, rows, predicted, count, worlds, bias, ws);
+        bodies, joints, rows, predicted, count, worlds, bias, ws, incoming, .5 * dt);
   } else {
     assemble_joint_rows<false><<<blocks, 128, 0, stream>>>(
         bodies, joints, rows, predicted, count, worlds, bias, ws);

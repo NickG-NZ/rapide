@@ -170,6 +170,25 @@ world goes to Eigen. Both retried worlds report `used_fallback = true`.
 Every report retains the impulses, rank, iteration count and maximum
 biased velocity residual from the solver that accepted that world.
 
+For joint-only Baumgarte steps, set `hinge_integration` on
+`rapide::SolverOptions` or `rapide::gpu::JointSolverOptions`. The two
+additional modes apply when every joint is revolute and every joint
+tree has one static root. Loops, floating trees, mixed joint types and
+contact steps retain the standard update.
+
+| `rapide::HingeIntegration` | Update |
+| --- | --- |
+| `Standard` (default) | Use the current pose error as the Baumgarte bias. |
+| `Curvature` | Also predict how the anchors and axes curve during the step using the incoming angular velocities. |
+| `Projected` | Apply the curvature bias, then rebuild the poses from the hinge twists after integration. |
+
+Both additional modes change the velocity target, so impulses can differ
+from `Standard`. The reported `stabilization_error` includes the full
+bias. It measures the pre-integration solve. Check the updated poses
+separately for geometric drift. `Projected` preserves the solved world
+velocities and applies no further impulse. It requires a well-defined
+twist and rejects the step if the two axes become antiparallel.
+
 Set `direct_fallback = false` for Direct (including Auto) or MixedDirect, or
 `pcg_fallback = false` for PCG, to abort the step on the first failure.
 Large sparse MixedDirect batches can run independent groups of worlds on
@@ -346,6 +365,9 @@ externally loaded joint dynamics without collision detection. Each run
 warms up for 10 steps and measures three 50-step trials at 1 ms, resetting
 the initial conditions before timing. Robot throughput excludes state
 transfers and includes synchronization at each step.
+The tuned and mixed robot presets use `Curvature` with a Baumgarte
+factor of 1 for grounded hinge trees. Other models use `Standard` with
+a factor of 0.2. The default preset keeps the library defaults.
 
 For L4 comparisons, run Rapide and Steel in separate environments.
 

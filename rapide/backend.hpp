@@ -1,4 +1,5 @@
 #pragma once
+#include "rapide/integration/hinge.hpp"
 #include "rapide/contact/hard_contact.hpp"
 #include "rapide/model/forces.hpp"
 
@@ -30,8 +31,10 @@ struct SolverOptions {
   ConstraintStabilization stabilization = ConstraintStabilization::Projection;
   double baumgarte_joint_factor = .01;
   double baumgarte_contact_factor = .01;
+  HingeIntegration hinge_integration = HingeIntegration::Standard;
 
   void validate() const {
+    validate_hinge_integration(hinge_integration);
     if (stabilization != ConstraintStabilization::Projection &&
         stabilization != ConstraintStabilization::Baumgarte) {
       throw std::invalid_argument("Invalid constraint stabilization mode");
