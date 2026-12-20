@@ -1,0 +1,8 @@
+model,rows,slots,waves,groups,panels,register_rows,scalar_rows,extra_plan_bytes
+fr3,35,255,35,6,6,30,5,192
+anymal_c,60,530,30,2,8,40,20,64
+g1_arms,70,510,35,6,12,60,10,192
+h1,95,785,45,4,14,70,25,128
+g1,115,945,50,5,18,90,25,160
+payload,76,561,51,6,11,55,21,192
+inline_four,65,645,35,2,8,40,25,64

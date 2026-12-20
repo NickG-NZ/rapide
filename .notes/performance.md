@@ -1,5 +1,106 @@
 # Maximal-coordinate GPU performance
 
+## Register elimination along independent branches on 2026-12-19
+
+**Rapide reached 80.4% of Steel throughput on RTX PRO 6000 at 4,096
+worlds and 55.8% at 16,384.** The previous measurements were 74.1%
+and 51.1%. All 28 mixed-precision cases improved against the previous
+Rapide executable on the same GPU. The largest gain was Franka on L4
+at 16,384 worlds, up 27.3%. The bimanual payload beat Steel by 18.5%
+on RTX at 4,096. Steel was faster on the other 27 cases.
+
+[Protocol and raw runs](validation/branch-panels/protocol.md) ·
+[Summary](validation/branch-panels/summary.csv) ·
+[Selected pairs](validation/branch-panels/best.csv) ·
+[Tighter endpoints](validation/branch-panels/tight.csv) ·
+[All 360 pairs](validation/branch-panels/pairs.csv)
+
+### Full-step throughput and solve time
+
+Each batch repeats one joint-only mechanism with eight distinct starts
+or loads. Each result uses the median of three trials of 50 steps at
+1 ms. Each model has equal weight in the geometric mean. We repeated
+the mixed control and candidate at 4,096. At 16,384 there is one
+triplet per preset. The first two measurements below compare mixed
+Rapide `1b9c251` to `f502349` on one allocation per GPU. The last
+two compare Rapide with Steel 0.4.0. Auto continues to select FP64.
+
+| GPU | Worlds | [Mixed throughput gain](validation/branch-panels/speedup.csv) | Mixed solve time saved | Defaults / Steel | Best / Steel |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RTX PRO 6000 | 4,096 | 9.4% | 18.5% | 63.9% | 80.4% |
+| RTX PRO 6000 | 16,384 | 10.3% | 19.9% | 44.2% | 55.8% |
+| L4 | 4,096 | 10.6% | 18.6% | 46.8% | 57.1% |
+| L4 | 16,384 | 12.1% | 22.9% | 56.0% | 64.8% |
+
+### Millions of world-steps/s, Rapide / Steel
+
+We selected the fastest passing Steel setting first and then the fastest
+compatible Rapide setting. MixedDirect won all 28 Rapide selections.
+The [tuned FP64 controls](validation/branch-panels/fp64.csv) use the
+original numerical algorithm. No contacts or heterogeneous batches are
+included. A100 testing remains paused.
+
+| Mechanism | RTX 4,096 | RTX 16,384 | L4 4,096 | L4 16,384 |
+| --- | ---: | ---: | ---: | ---: |
+| Franka FR3 | 30.30 / 33.87 | 40.77 / 75.19 | 10.30 / 20.04 | 9.45 / 16.60 |
+| ANYmal C | 18.95 / 23.26 | 22.08 / 41.81 | 6.04 / 10.77 | 5.09 / 7.76 |
+| G1 dual arm | 20.06 / 24.74 | 23.57 / 44.36 | 6.32 / 11.66 | 5.07 / 7.81 |
+| H1 | 11.87 / 17.80 | 15.03 / 26.70 | 3.79 / 6.64 | 3.27 / 4.82 |
+| G1 | 10.16 / 15.11 | 11.65 / 22.12 | 2.96 / 5.35 | 2.61 / 3.87 |
+| Bimanual payload | **15.41 / 13.00** | 17.19 / 22.19 | 4.33 / 5.36 | 3.65 / 4.20 |
+| Inline-four | 14.00 / 20.23 | 16.75 / 34.92 | 4.33 / 8.78 | 3.85 / 7.73 |
+
+All default and selected pairs passed the common endpoint checks.
+The tighter criteria changed one choice. At 16,384 worlds on RTX, the
+inline-four with Steel's fastest preset differed by 0.064 mm and
+1.47 mrad. Steel's tuned preset passed at 34.79 million steps/s. This
+changed the geometric mean by 0.03 percentage points. The selection
+compares outcomes over 50 steps, with each engine's own solver settings.
+
+The mixed diagnostics covered 14,336,000 world-steps with zero retries.
+The maximum CPU state error was 1.52e-12 and maximum residual was
+1.06e-12. Across the eight distinct starts, the [old and new mixed
+endpoints](validation/branch-panels/assembly.csv) differed by at most
+3.15e-16 m and 1.02e-14 rad. All 48 CUDA cases passed on both GPUs.
+Compute Sanitizer passed on L4. Three sanitizer versions reported an
+unsupported device on the RTX allocation.
+
+
+### How the branch optimization works
+
+The planner finds independent five-row groups at the start of the existing
+pivot schedule. Each group removes a joint block and updates one neighbor.
+The warp holds the numbers in registers for five pivots before writing the
+results back. This saves shared memory traffic and synchronization during
+factorization and both directions of substitution. The remaining rows
+use the general solver. Selection uses the [matrix layout](validation/branch-panels/layout.csv)
+and applies to trees and closed loops alike. On G1 it covers 90 of 115
+rows and adds 160 bytes to the shared model plan. There is no additional
+per-world storage.
+
+We tried eliminating the first blocks while assembling the rest of the
+matrix. Even the fastest [overlap trials](validation/branch-panels/pilots.csv)
+lost 4.1% on RTX and 6.4% on L4. The final implementation keeps full
+FP64 matrix assembly ahead of elimination. On Blackwell we also limited
+the register count of the new kernel after the uncapped build regressed
+at 4,096. The final kernel uses 77 registers per thread on SM120.
+
+### Remaining gap
+
+At 16,384 worlds on RTX, [G1](validation/branch-panels/stages.csv) spent
+0.244 ms on prediction and joint rows, 0.380 ms on matrix assembly,
+0.631 ms on the solve and 0.149 ms applying impulses and integrating.
+Assembly and solve now cost about the same. The sum outside the solver
+was 0.773 ms against Steel's full 0.741 ms step. That estimate still
+exceeded Steel's wall time on six of seven mechanisms. Stage times come
+from separate CUDA event replays.
+
+**Next experiment** — evaluate the FP64 residual through the bodies as
+`J (M⁻¹ (Jᵀ p)) - b`. Measure whether this permits writing only scaled
+FP32 factors in the common case and rebuilding the original matrix only
+for rejected worlds. Compare total step time, rank, impulses and CPU
+trajectory errors, including the redundant engine loops.
+
 ## Paired sparse assembly on RTX PRO 6000 and L4 on 2026-12-19
 
 **Rapide reached 74.1% of Steel throughput at 4,096 worlds and 51.1%

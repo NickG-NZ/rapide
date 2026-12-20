@@ -1,0 +1,31 @@
+========= COMPUTE-SANITIZER
+========= Error: Device not supported. Please refer to the "Supported Devices" section of the sanitizer documentation
+=========
+========= CUDA API Warning: Selective device code recompilation in progress.
+=========     Saved host backtrace up to driver entry point at error
+=========         Host Frame: cuLibraryLoadData [0x3d3eb0] in libcuda.so.1
+=========         Host Frame:  [0x234e5] in libcudart.so.12
+=========         Host Frame:  [0x82417] in libcudart.so.12
+=========         Host Frame:  [0x2516f] in libcudart.so.12
+=========         Host Frame:  [0x3b2f1] in libcudart.so.12
+=========         Host Frame:  [0x3bab7] in libcudart.so.12
+=========         Host Frame:  [0x3bb45] in libcudart.so.12
+=========         Host Frame:  [0x3ea68] in libcudart.so.12
+=========         Host Frame:  [0x13e30] in libcudart.so.12
+=========         Host Frame: cudaLaunchKernel [0x79f87] in libcudart.so.12
+=========         Host Frame: rapide::gpu::detail::launch_joint_system(rapide::gpu::detail::BodyProperties const*, rapide::gpu::detail::JointRow const*, int, double const*, double const*, double*, unsigned long, unsigned long, rapide::gpu::detail::Vector, double, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, CUstream_st*, CUevent_st*) [0xe5253] in test_cuda
+=========         Host Frame: rapide::gpu::BatchSimulator::step(double, Eigen::Matrix<double, 3, 1, 0, 3, 1> const&) [0xcc079] in test_cuda
+=========         Host Frame: CATCH2_INTERNAL_TEST_55() [0x5954b] in test_cuda
+=========         Host Frame: Catch::RunContext::invokeActiveTestCase() [0x11fa3e] in test_cuda
+=========         Host Frame: Catch::RunContext::runCurrentTest() [0x120e7a] in test_cuda
+=========         Host Frame: Catch::RunContext::runTest(Catch::TestCaseHandle const&) [0x12134c] in test_cuda
+=========         Host Frame: Catch::Session::runInternal() [0xf0c91] in test_cuda
+=========         Host Frame: Catch::Session::run() [0xf0fdd] in test_cuda
+=========         Host Frame: main [0x29c63] in test_cuda
+=========
+Filters: "CUDA sparse*","CUDA mixed sparse*","CUDA cranktrain*","CUDA branch elimination*"
+Randomness seeded to: 4060690909
+===============================================================================
+All tests passed (556696 assertions in 8 test cases)
+
+========= ERROR SUMMARY: 2 errors

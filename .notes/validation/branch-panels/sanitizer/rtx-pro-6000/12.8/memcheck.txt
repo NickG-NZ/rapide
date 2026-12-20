@@ -1,0 +1,9 @@
+========= COMPUTE-SANITIZER
+========= Error: Device not supported. Please refer to the "Supported Devices" section of the sanitizer documentation
+=========
+Filters: "CUDA sparse*","CUDA mixed sparse*","CUDA cranktrain*","CUDA branch elimination*"
+Randomness seeded to: 1707521990
+===============================================================================
+All tests passed (556696 assertions in 8 test cases)
+
+========= ERROR SUMMARY: 1 error

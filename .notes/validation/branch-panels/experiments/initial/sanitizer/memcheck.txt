@@ -1,0 +1,7 @@
+========= COMPUTE-SANITIZER
+Filters: "CUDA sparse*","CUDA mixed sparse*","CUDA cranktrain*","CUDA branch elimination*"
+Randomness seeded to: 3375953565
+===============================================================================
+All tests passed (556696 assertions in 8 test cases)
+
+========= ERROR SUMMARY: 0 errors

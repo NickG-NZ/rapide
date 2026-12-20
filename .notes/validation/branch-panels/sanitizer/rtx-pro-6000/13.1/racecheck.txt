@@ -1,0 +1,12 @@
+========= COMPUTE-SANITIZER
+========= Error: Device not supported. Please refer to the "Supported Devices" section of the sanitizer documentation
+=========
+Filters: "CUDA sparse joints match*","CUDA branch elimination*","CUDA cranktrain*"
+Randomness seeded to: 2798858595
+===============================================================================
+All tests passed (32963 assertions in 5 test cases)
+
+========= Error: process didn't terminate successfully
+=========     The application may have hit an error when dereferencing Unified Memory from the host. Please rerun the application under cuda-gdb or a host debugger to catch host side errors.
+========= Target application returned an error
+========= RACECHECK SUMMARY: 1 hazard displayed (1 error, 0 warnings)
