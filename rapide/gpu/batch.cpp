@@ -104,9 +104,11 @@ struct BatchSimulator::Impl {
   static constexpr int max_streams = 8;
   int stream_count = 1;
   std::size_t group_size = 0;
+  std::size_t contact_group_size = 0;
+  int contact_streams = 1;
   cudaStream_t queues[max_streams] = {};
   cudaEvent_t ready[max_streams] = {};
-  std::vector<std::array<cudaEvent_t, 5>> group_events;
+  std::vector<std::array<cudaEvent_t, 6>> group_events;
   StepTimings timings;
   detail::ContactWorkspace contact_ws;
   ContactSolveReport *committed_contact_reports = nullptr;
@@ -205,9 +207,7 @@ struct BatchSimulator::Impl {
     if (sparse && rows) {
       plan = detail::plan_sparse(rows, pairs);
       detail::plan_forward_paths(rows, plan);
-      if (mixed_sparse) {
-        detail::plan_branch_panels(rows, plan);
-      }
+      detail::plan_branch_panels(rows, plan);
       pairs.swap(plan.pairs);
       couplings.reserve(pairs.size());
       for (int pair : pairs) {
@@ -256,10 +256,11 @@ struct BatchSimulator::Impl {
       allocate(current, count * detail::state_fields);
       allocate(candidate, count * detail::state_fields);
       allocate(forces, count * detail::force_fields);
-      if (mixed_sparse) {
-        setup_groups();
+      queues[0] = stream;
+      if (sparse && rows > warp_joint_rows) {
+        setup_groups(mixed_sparse);
       }
-      allocate(failure, stream_count);
+      allocate(failure, std::max(stream_count, contact_streams));
       if (rows) {
         const auto entries = detail::checked_product(worlds, rows);
         allocate(joints, rows);
@@ -386,9 +387,9 @@ struct BatchSimulator::Impl {
     allocate(solver_work, solver_work_size);
   }
 
-  // Tune only the mixed sparse path on the architectures we measured.
+  // Tune sparse joint and contact steps independently on measured devices.
   // One stream per group is useful until the solve fills the device.
-  void setup_groups() {
+  void setup_groups(bool mixed_sparse) {
     if (worlds < 4096 || model.bodies.size() > 65535) {
       return;
     }
@@ -397,28 +398,36 @@ struct BatchSimulator::Impl {
           "Read CUDA architecture");
     check(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device),
           "Read CUDA architecture");
-    // One assembly block covers up to 256 matrix entries per world.
-    // Such small systems need more worlds in flight to hide launch costs.
+    // Contact steps have a larger working set per world than joint steps.
+    // Keep the full batch on architectures where splitting loses throughput.
     if (major == 8 && minor == 9) {
-      group_size = ws.pair_count <= 256 ? 2048 : 1024;
-      stream_count = 2;
-    } else if (major == 12 && minor == 0 &&
-               (worlds >= 16384 || ws.pair_count > 256)) {
-      group_size = 2048;
-      stream_count = std::min<std::size_t>(max_streams, worlds / group_size);
+      contact_group_size = 512;
+      contact_streams = 2;
+      if (mixed_sparse) {
+        group_size = ws.pair_count <= 256 ? 2048 : 1024;
+        stream_count = 2;
+      }
+    } else if (major == 12 && minor == 0) {
+      contact_group_size = worlds >= 8192 ? 1024 : 2048;
+      contact_streams = worlds >= 8192 ? 4 : 2;
+      if (mixed_sparse && (worlds >= 16384 || ws.pair_count > 256)) {
+        group_size = 2048;
+        stream_count = std::min<std::size_t>(max_streams, worlds / group_size);
+      }
     } else {
       return;
     }
 
-    queues[0] = stream;
-    for (int i = 1; i < stream_count; ++i) {
+    for (int i = 1; i < std::max(stream_count, contact_streams); ++i) {
       check(cudaStreamCreateWithFlags(&queues[i], cudaStreamNonBlocking),
-            "Create joint stream");
+            "Create group stream");
       check(cudaEventCreateWithFlags(&ready[i], cudaEventDisableTiming),
-            "Create joint completion event");
+            "Create group completion event");
     }
     if (options.profile) {
-      group_events.resize((worlds + group_size - 1) / group_size);
+      const auto size = group_size ? std::min(group_size, contact_group_size)
+                                   : contact_group_size;
+      group_events.resize((worlds + size - 1) / size);
       for (auto &group : group_events) {
         for (auto &event : group) {
           check(cudaEventCreate(&event), "Create group timing event");
@@ -427,14 +436,10 @@ struct BatchSimulator::Impl {
     }
   }
 
-  // Each stream reuses a disjoint slice of the joint buffers. Reports
-  // persist for every world. Contacts can still use the entire workspace.
-  void submit_group(std::size_t start, detail::Vector gravity, double dt) {
-    const auto group = start / group_size;
-    const auto slot = group % stream_count;
-    const auto queue = queues[slot];
-    const auto offset = slot * group_size;
-    const auto size = std::min(group_size, worlds - start);
+  // A stream owns one scratch slice. Reports persist at their original
+  // world indices, including after that stream starts another group.
+  detail::JointWorkspace joint_slice(std::size_t start, std::size_t offset,
+                                     std::size_t size) const {
     auto local = ws;
     local.jacobian.worlds = size;
     local.jacobian.data += offset * rows * (ws.revolute_only ? 6 : 9);
@@ -442,21 +447,29 @@ struct BatchSimulator::Impl {
     local.scale += offset * rows;
     local.impulses += offset * rows;
     local.matrix += offset * ws.pair_count;
-    // One lane per body for the physical check. Only this group uses a
-    // world-major view of the Jacobian. Contact steps keep the usual layout.
+    local.reports += start;
+    if (ws.sparse.scratch) {
+      local.sparse.scratch += offset * (ws.pair_count + rows);
+    }
+    if (ws.rejected) {
+      local.rejected += offset;
+    }
+    return local;
+  }
+
+  void submit_group(std::size_t start, detail::Vector gravity, double dt) {
+    const auto group = start / group_size;
+    const auto slot = group % stream_count;
+    const auto queue = queues[slot];
+    const auto size = std::min(group_size, worlds - start);
+    auto local = joint_slice(start, slot * group_size, size);
+    // Only the mixed joint solve uses a world-major Jacobian.
     if (ws.revolute_only && ws.sparse.branch_groups &&
         model.bodies.size() <= 32 && ws.pair_count > 256) {
       local.refinement = {reinterpret_cast<detail::Vector *>(local.jacobian.data),
                           properties, joints, static_cast<int>(model.bodies.size())};
     }
-    local.reports += start;
-    if (ws.sparse.scratch) {
-      local.sparse.scratch += offset * (ws.pair_count + rows);
-    }
     auto *status = failure + slot;
-    if (ws.rejected) {
-      local.rejected += offset;
-    }
     if (group < stream_count) {
       check(cudaMemsetAsync(status, 0, sizeof(*status), queue), "Clear group status");
     } else if (ws.rejected) {
@@ -491,38 +504,97 @@ struct BatchSimulator::Impl {
     record(4);
   }
 
-  StepTimings advance_groups(double dt, detail::Vector gravity) {
+  void submit_contacts(std::size_t start, detail::Vector gravity, double dt,
+                       DeviceContactBatch input, ContactSolverOptions config) {
+    const auto group = contact_group_size ? start / contact_group_size : 0;
+    const auto slot = group % contact_streams;
+    const auto queue = queues[slot];
+    auto contacts = contact_ws;
+    auto joint = ws;
+    auto *markers = events;
+    if (contact_group_size) {
+      const auto offset = slot * contact_group_size;
+      joint = joint_slice(start, offset,
+                          std::min(contact_group_size, worlds - start));
+      const auto row = offset * contacts.stride;
+      contacts.ids += row;
+      contacts.rows += row;
+      contacts.rhs += row;
+      contacts.scale += row;
+      contacts.impulses += row;
+      contacts.matrix += row * contacts.stride;
+      contacts.factor += row * contacts.stride;
+      contacts.reports += start;
+      input.counts += start;
+      input.status += start;
+      if (input.capacity) {
+        input.contacts += start * input.capacity;
+      }
+      if (options.profile) {
+        markers = group_events[group].data();
+      }
+    }
+    contacts.previous =
+        config.warm_start ? committed_contact_reports + start : nullptr;
+    auto *status = failure + slot;
+    // A failed world invalidates the entire step, even if the next group
+    // on this stream is successful.
+    if (group < contact_streams) {
+      check(cudaMemsetAsync(status, 0, sizeof(*status), queue),
+            "Clear contact status");
+    }
+    check(detail::launch_contact_step(
+              properties, static_cast<int>(model.bodies.size()), joints, rows,
+              current + start, forces + start, candidate + start, worlds,
+              gravity, dt, input, config, contacts, joint, &status->solve,
+              queue, options.profile ? markers : nullptr),
+          "Record contact step events");
+    check(cudaGetLastError(), "Launch GPU contact ADMM");
+  }
+
+  template <class Submit>
+  bool run_groups(std::size_t size, int streams, Submit submit) {
     std::array<detail::StepStatus, max_streams> results;
     try {
-      for (std::size_t start = 0; start < worlds; start += group_size) {
-        submit_group(start, gravity, dt);
+      for (std::size_t start = 0; start < worlds; start += size) {
+        submit(start);
       }
-      for (int i = 1; i < stream_count; ++i) {
+      for (int i = 1; i < streams; ++i) {
         check(cudaEventRecord(ready[i], queues[i]), "Record group completion");
-        check(cudaStreamWaitEvent(stream, ready[i]), "Join joint streams");
+        check(cudaStreamWaitEvent(stream, ready[i]), "Join group streams");
       }
-      check(cudaMemcpyAsync(results.data(), failure, stream_count * sizeof(*failure),
+      check(cudaMemcpyAsync(results.data(), failure, streams * sizeof(*failure),
                             cudaMemcpyDeviceToHost, stream), "Read group status");
-      check(cudaStreamSynchronize(stream), "Advance joint groups");
+      check(cudaStreamSynchronize(stream), "Advance groups");
     } catch (...) {
       // A submission error can occur before the streams join. Don't let
       // pending work race a subsequent state upload or another attempt.
-      for (int i = 0; i < stream_count; ++i) {
+      for (int i = 0; i < streams; ++i) {
         cudaStreamSynchronize(queues[i]);
       }
       throw;
     }
-    for (int i = 0; i < stream_count; ++i) {
+    for (int i = 0; i < streams; ++i) {
       if (results[i].integration || results[i].solve) {
-        throw std::runtime_error("CUDA integration or joint solve failed; "
-                                 "batch step was not committed");
+        return false;
       }
     }
+    return true;
+  }
 
+  StepTimings advance_groups(double dt, detail::Vector gravity) {
+    if (!run_groups(group_size, stream_count, [&](std::size_t start) {
+          submit_group(start, gravity, dt);
+        })) {
+      throw std::runtime_error("CUDA integration or joint solve failed; "
+                               "batch step was not committed");
+    }
     StepTimings result;
     float *stages[] = {&result.rows_ms, &result.matrix_ms,
                        &result.decomposition_ms, &result.integration_ms};
-    for (const auto &group : group_events) {
+    for (std::size_t start = 0; options.profile && start < worlds;
+         start += group_size) {
+      const auto &group = group_events[start / group_size];
       for (int i = 0; i < 4; ++i) {
         float ms;
         check(cudaEventElapsedTime(&ms, group[i], group[i + 1]), "Read group time");
@@ -554,7 +626,9 @@ struct BatchSimulator::Impl {
     detail::ContactWorkspace next;
     next.stride = stride;
     try {
-      const auto entries = detail::checked_product(worlds, stride);
+      const auto slots =
+          contact_group_size ? contact_group_size * contact_streams : worlds;
+      const auto entries = detail::checked_product(slots, stride);
       const auto matrix_entries = detail::checked_product(entries, stride);
       allocate(next.ids, entries);
       allocate(next.rows, entries);
@@ -576,9 +650,13 @@ struct BatchSimulator::Impl {
                             stream), "Initialize scratch contact reports");
       if (!committed_contact_reports) {
         allocate(committed_contact_reports, worlds);
-        check(cudaMemset(committed_contact_reports, 0,
-                         worlds * sizeof(ContactSolveReport)),
+        check(cudaMemsetAsync(committed_contact_reports, 0,
+                              worlds * sizeof(ContactSolveReport), stream),
               "Initialize contact reports");
+      }
+      if (contact_streams > 1) {
+        // Other streams may consume these zeros immediately after growth.
+        check(cudaStreamSynchronize(stream), "Initialize contact groups");
       }
     } catch (...) {
       release_contacts(next);
@@ -597,7 +675,7 @@ struct BatchSimulator::Impl {
     if (stream) {
       cudaStreamSynchronize(stream);
     }
-    for (int i = 1; i < stream_count; ++i) {
+    for (int i = 1; i < std::max(stream_count, contact_streams); ++i) {
       if (queues[i]) {
         cudaStreamDestroy(queues[i]);
       }
@@ -812,22 +890,11 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
   const int slots = std::min(contacts.capacity, max_contact_solver_rows);
   p.reserve_contacts(
       std::clamp(p.rows + 3 * slots, 1, max_contact_solver_rows));
-  check(cudaMemsetAsync(&p.failure->solve, 0, sizeof(int), p.stream),
-        "Clear contact failure flag");
-  p.contact_ws.previous =
-      options.warm_start ? p.committed_contact_reports : nullptr;
-  check(detail::launch_contact_step(
-      p.properties, static_cast<int>(p.model.bodies.size()), p.joints, p.rows,
-      p.current, p.forces, p.candidate, p.worlds, detail::pack_vector(gravity),
-      dt, contacts, options, p.contact_ws, p.ws, &p.failure->solve, p.stream,
-      p.options.profile ? p.events : nullptr), "Record contact step events");
-  check(cudaGetLastError(), "Launch GPU contact ADMM");
-  int failed = 0;
-  check(cudaMemcpyAsync(&failed, &p.failure->solve, sizeof(int),
-                        cudaMemcpyDeviceToHost, p.stream),
-        "Read contact convergence status");
-  check(cudaStreamSynchronize(p.stream), "Finish GPU contact step");
-  if (failed) {
+  const auto size = p.contact_group_size ? p.contact_group_size : p.worlds;
+  const bool success = p.run_groups(size, p.contact_streams, [&](std::size_t start) {
+    p.submit_contacts(start, detail::pack_vector(gravity), dt, contacts, options);
+  });
+  if (!success) {
     std::vector<ContactSolveReport> reports(p.worlds);
     check(cudaMemcpy(reports.data(), p.contact_ws.reports,
                      reports.size() * sizeof(ContactSolveReport),
@@ -854,9 +921,16 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
     float *stages[] = {&timings.rows_ms, &timings.matrix_ms,
                        &timings.decomposition_ms, &timings.reconstruction_ms,
                        &timings.integration_ms};
-    for (int i = 0; i < 5; ++i) {
-      check(cudaEventElapsedTime(stages[i], p.events[i], p.events[i + 1]),
-            "Read contact step timing");
+    for (std::size_t start = 0; start < p.worlds; start += size) {
+      const auto *events = p.contact_group_size
+                               ? p.group_events[start / size].data()
+                               : p.events;
+      for (int i = 0; i < 5; ++i) {
+        float ms;
+        check(cudaEventElapsedTime(&ms, events[i], events[i + 1]),
+              "Read contact step timing");
+        *stages[i] += ms;
+      }
     }
   }
   std::swap(p.current, p.candidate);

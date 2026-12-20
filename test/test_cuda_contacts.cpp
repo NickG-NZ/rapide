@@ -584,7 +584,7 @@ TEST_CASE("GPU joint elimination handles a dense wave and its empty tail") {
   compare(batch.states()[0], expected);
 }
 
-TEST_CASE("GPU grouped joint steps alternate with full-batch contacts") {
+TEST_CASE("GPU grouped joint steps alternate with contact steps") {
   const bool chain = GENERATE(false, true);
   ModelBuilder builder;
   const auto hub = builder.add_body("hub", 2, Mat3::Identity());
@@ -633,6 +633,75 @@ TEST_CASE("GPU grouped joint steps alternate with full-batch contacts") {
       states[w] = reference(model, states[w], forces, active, .001, {});
       compare(actual[w], states[w]);
     }
+  }
+}
+
+TEST_CASE("GPU contact groups preserve warm starts and roll back a reused slot") {
+  // A partial group after two rounds of stream-local scratch reuse. Exercise
+  // both the reduced solver and full ADMM on the same allocation.
+  constexpr int worlds = 8195;
+  ModelBuilder builder;
+  const auto hub = builder.add_body("hub", 2, Mat3::Identity());
+  auto parent = hub;
+  for (int i = 0; i < 7; ++i) {
+    const auto link = builder.add_body(std::to_string(i), 1, Mat3::Identity());
+    builder.add_joint(JointType::Revolute, parent, link);
+    parent = link;
+  }
+  const auto model = builder.build();
+  gpu::JointSolverOptions config;
+  config.profile = true;
+  gpu::BatchSimulator batch(model, worlds, 0, config);
+  Contacts contacts(worlds, 1);
+  const HardContact point{0, hub, Vec3::Zero(), Vec3::UnitZ(), 0., .6};
+  const int active[] = {1, 513, 1025, 2049, 4097, 8194};
+  for (int w : active) {
+    contacts.counts[w] = 1;
+    contacts.set(w, 0, point);
+  }
+  batch.step_with_contacts(.001, contacts.upload());
+  const auto before = batch.states();
+  const auto reports = batch.contact_reports();
+  const auto joints = batch.joint_reports();
+  REQUIRE(batch.timings().matrix_ms > 0);
+  for (int w : active) {
+    CAPTURE(w);
+    valid(reports[w], {});
+    REQUIRE(reports[w].eliminated_joints);
+    REQUIRE(reports[w].impulses[35] > 0);
+    REQUIRE(reports[w - 1].contacts == 0);
+    REQUIRE(joints[w].iterations == reports[w].iterations);
+    REQUIRE(joints[w].stabilization_error == reports[w].feasibility_error);
+    for (int j = 0; j < gpu::max_joint_rows; ++j) {
+      REQUIRE(joints[w].impulses[j] == (j < 35 ? reports[w].impulses[j] : 0.));
+    }
+  }
+  // A later, valid group on the same stream must not clear this failure.
+  contacts.status[1537] = 1;
+  REQUIRE_THROWS_WITH(batch.step_with_contacts(.001, contacts.upload()),
+                      Catch::Matchers::ContainsSubstring("world=1537, status=1"));
+  REQUIRE(batch.time() == .001);
+  const auto after = batch.states();
+  const auto retained = batch.contact_reports();
+  for (int w : active) {
+    compare(after[w], before[w], 1e-14);
+    REQUIRE(retained[w].impulses[35] == reports[w].impulses[35]);
+  }
+  contacts.status[1537] = 0;
+  batch.step_with_contacts(.001, contacts.upload());
+  const auto warm = batch.contact_reports();
+  for (int w : active) {
+    valid(warm[w], {});
+    REQUIRE(warm[w].impulses[35] > 0);
+  }
+  gpu::ContactSolverOptions full;
+  full.eliminate_joints = false;
+  batch.step_with_contacts(.001, contacts.upload(), full);
+  const auto dense = batch.contact_reports();
+  for (int w : active) {
+    valid(dense[w], full);
+    REQUIRE_FALSE(dense[w].eliminated_joints);
+    REQUIRE(dense[w].impulses[35] > 0);
   }
 }
 

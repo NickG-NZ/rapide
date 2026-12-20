@@ -948,7 +948,10 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
   const bool paired = ws.sparse.columns && !ws.sparse.scale_matrix;
   if (grouped) {
     const dim3 grid(blocks_for(ws.jacobian.worlds), ws.joint_count);
-    if (ws.revolute_only) {
+    if (ws.revolute_only && !paired) {
+      assemble_joint_rows<true, true, false, true><<<grid, 128, 0, stream>>>(
+          bodies, joints, rows, predicted, count, worlds, bias, ws, incoming, .5 * dt);
+    } else if (ws.revolute_only) {
       assemble_joint_rows<true, true, true, true><<<grid, 128, 0, stream>>>(
           bodies, joints, rows, predicted, count, worlds, bias, ws, incoming, .5 * dt);
     } else {
@@ -992,12 +995,12 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
     return cudaSuccess;
   }
   if (ws.sparse.columns && ws.revolute_only) {
-    assemble_packed<true><<<worlds, 384, 0, stream>>>(
+    assemble_packed<true><<<ws.jacobian.worlds, 384, 0, stream>>>(
         bodies, joints, rows, ws);
     return cudaSuccess;
   }
   if (ws.sparse.columns) {
-    assemble_packed<true, true><<<worlds, 384, 0, stream>>>(
+    assemble_packed<true, true><<<ws.jacobian.worlds, 384, 0, stream>>>(
         bodies, joints, rows, ws);
     return cudaSuccess;
   }

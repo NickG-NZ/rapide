@@ -12,9 +12,10 @@ __device__ inline int branch_column(int j) { return j * (21 - j) / 2; }
 
 // The same packed triangle is consumed by the ordinary sparse tail and
 // by both refinement passes. Keep the FP64 physical matrix untouched.
+template <class Scalar>
 __device__ __forceinline__ int factor_branches(const SparseWorkspace &plan,
-                                              float *factor, float *rhs,
-                                              float threshold, bool &valid) {
+                                              Scalar *factor, Scalar *rhs,
+                                              Scalar threshold, bool &valid) {
   const int lane = threadIdx.x, i = lane % lanes_per_column;
   const unsigned mask = 0x1fu << (lane - i);
   int rank = 0;
@@ -26,7 +27,7 @@ __device__ __forceinline__ int factor_branches(const SparseWorkspace &plan,
       auto *base = factor + p.first;
       // This lane owns row i of the two lower triangles and the full
       // intervening square. The neighbor can sort before the local rows.
-      float local[5]{}, cross[5]{}, neighbor[5]{};
+      Scalar local[5]{}, cross[5]{}, neighbor[5]{};
       int diag[5], off[4];
 #pragma unroll
       for (int k = 0; k < 5; ++k) {
@@ -46,17 +47,17 @@ __device__ __forceinline__ int factor_branches(const SparseWorkspace &plan,
         }
       }
 
-      float f = rhs[a + i], g = rhs[b + i];
+      Scalar f = rhs[a + i], g = rhs[b + i];
 #pragma unroll
       for (int k = 0; k < 5; ++k) {
-        const float pivot = __shfl_sync(mask, local[k], k, 8);
-        const float inv = pivot > threshold ? 1.f / pivot : 0.f;
+        const Scalar pivot = __shfl_sync(mask, local[k], k, 8);
+        const Scalar inv = pivot > threshold ? Scalar(1) / pivot : Scalar(0);
         if (i == k) {
           valid &= finite(pivot) && pivot >= -threshold;
           keep = pivot > threshold;
           local[k] = inv;
         }
-        const float delta = __shfl_sync(mask, f, k, 8) * inv;
+        const Scalar delta = __shfl_sync(mask, f, k, 8) * inv;
         if (i > k) {
           f -= delta * local[k];
         }
@@ -64,7 +65,7 @@ __device__ __forceinline__ int factor_branches(const SparseWorkspace &plan,
 #pragma unroll
         for (int j = 0; j < 5; ++j) {
           if (j > k) {
-            const float x = __shfl_sync(mask, local[k], j, 8);
+            const Scalar x = __shfl_sync(mask, local[k], j, 8);
             if (i >= j) {
               local[j] -= (local[k] * inv) * x;
             }
@@ -75,7 +76,7 @@ __device__ __forceinline__ int factor_branches(const SparseWorkspace &plan,
               cross[j] -= (cross[k] * inv) * x;
             }
           }
-          const float y = __shfl_sync(mask, cross[k], j, 8);
+          const Scalar y = __shfl_sync(mask, cross[k], j, 8);
           if (i >= j) {
             neighbor[j] -= (cross[k] * inv) * y;
           }

@@ -26,8 +26,9 @@ __device__ void expand_joints(int nb, JointWorkspace jw, ContactWorkspace ws,
     const int r = nb + i / nb, c = i % nb;
     const auto span = ws.ids[world * ws.stride + r];
     if (c < span.first || c >= span.end) {
-      h[r * ws.stride + c] = h[c * ws.stride + r] = 0.;
+      h[r * ws.stride + c] = 0.;
     }
+    h[c * ws.stride + r] = h[r * ws.stride + c];
   }
 }
 
@@ -59,7 +60,16 @@ __global__ void factor_contact_joints(int nb, JointWorkspace jw,
     factor[jw.pair_count + i] = ws.rhs[base + i];
   }
   __syncwarp();
-  const int rank = factor_sparse(jw.sparse, factor, 1e-10, valid);
+  auto tail = jw.sparse;
+  int rank = 0;
+  if (tail.branch_groups) {
+    rank = factor_branches(tail, factor, factor + jw.pair_count, 1e-10, valid);
+    const int skip = tail.branch_groups * panel_rows;
+    tail.wave_count -= skip;
+    tail.waves += skip;
+    tail.columns += skip * max_branches;
+  }
+  rank += factor_sparse(tail, factor, 1e-10, valid);
   if (!__all_sync(full_warp, valid && rank == nb)) {
     expand_joints(nb, jw, ws, failure);
     return;
@@ -279,7 +289,7 @@ __device__ __forceinline__ void solve_columns(
       x[i] = r == basis.row(c) ? 1. : 0.;
     } else {
       const auto span = ws.ids[base + nb + start + c];
-      x[i] = r >= span.first && r < span.end ? h[r * stride + nb + start + c]
+      x[i] = r >= span.first && r < span.end ? h[(nb + start + c) * stride + r]
                                              : 0.;
     }
   }
@@ -483,7 +493,13 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
         v -= h[row * stride + r] * (c == m ? b[r] : x[r * m + c]);
       }
     }
-    response[row * stride + c] = v;
+    // Pack the warp solver's columns, including the last column (RHS).
+    // Keep larger blocks in the row layout used by the tiled solver.
+    if (m <= warp_rows) {
+      response[nb * stride + c * m + (row - nb)] = v;
+    } else {
+      response[row * stride + c] = v;
+    }
   }
 }
 
@@ -575,7 +591,7 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
     } else {
       const auto span = spans[lane - nb];
       for (int j = span.first; j < span.end; ++j) {
-        v += h[j * ws.stride] * z[j];
+        v += ws.matrix[(base + lane) * ws.stride + j] * z[j];
       }
       for (int j = nb; j < n; ++j) {
         v += h[j * ws.stride] * z[j];
@@ -604,6 +620,11 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
   const bool bad = __syncthreads_or(
       (lane < n && (!finite(z[lane]) || !finite(residual[lane]))) ||
       !finite(fe) || !finite(ce) || !finite(fre));
+  // Publish the joint report in parallel while the impulses are resident.
+  // Full ADMM still publishes its report in apply_contacts.
+  if (lane < max_joint_rows) {
+    jw.reports[world].impulses[lane] = lane < nb ? report.impulses[lane] : 0.;
+  }
   if (lane == 0) {
     double f = 0., c = 0., fr = 0.;
 #pragma unroll
@@ -612,6 +633,11 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
       c = fmax(c, peaks[w].complementarity);
       fr = fmax(fr, peaks[w].friction);
     }
+    auto &joint = jw.reports[world];
+    joint.rank = -1;
+    joint.iterations = report.iterations;
+    joint.stabilization_error = f;
+    joint.used_fallback = false;
     report.feasibility_error = f;
     report.complementarity_error = c;
     report.friction_error = fr;

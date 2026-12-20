@@ -1,5 +1,6 @@
 #include "rapide/gpu/contact_kernels.hpp"
 #include "rapide/gpu/sparse_factor.cuh"
+#include "rapide/gpu/sparse_branch.cuh"
 #include "rapide/gpu/sparse_impulse.cuh"
 #include "rapide/gpu/warp_cg.cuh"
 #include <algorithm>
@@ -103,7 +104,7 @@ __device__ __forceinline__ bool warp_ldlt(const double *h, double *l, int n,
   double row[capacity];
 #pragma unroll
   for (int j = 0; j < capacity; ++j) {
-    row[j] = lane < n && j < n ? h[lane * stride + j] : 0.;
+    row[j] = lane < n && j < n ? h[j * stride + lane] : 0.;
     if (j == lane) {
       row[j] += lane < n ? shift : 1.;
     }
@@ -463,7 +464,11 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     }
     const double value = scale[r] * scale[c] * w;
     h[r * ws.stride + c] = value;
-    h[c * ws.stride + r] = value;
+    // Reduced solves only need the contact-by-joint triangle. A fallback
+    // fills its transpose in expand_joints before running full ADMM.
+    if (!prepared || c >= nb) {
+      h[c * ws.stride + r] = value;
+    }
     if (!finite(value)) {
       atomicExch(&invalid, 1);
     }
@@ -664,10 +669,14 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
   double *l = small || wide ? local_factor
                             : ws.factor + world * ws.stride * ws.stride;
   const int pitch = small ? padded : ws.stride;
+  // A warp consumes one column at a time. The reduced block is stored
+  // column-major with its RHS last. A full small matrix is symmetric.
+  const int stride = small && offset ? n : ws.stride;
   __shared__ double z[width], dual[width], residual[width], scratch[width];
   const double scale = lane < n ? ws.scale[base + lane] : 1.;
+  const int rhs_index = small ? n * n + lane : lane * stride + n;
   const double rhs =
-      lane < n ? (offset ? h[lane * ws.stride + n] : ws.rhs[base + lane]) : 0.;
+      lane < n ? (offset ? h[rhs_index] : ws.rhs[base + lane]) : 0.;
   const bool normal = cones && lane >= nb && lane < n && (lane - nb) % 3 == 0;
   const double mu =
       normal ? input.contacts[world * input.capacity + (lane - nb) / 3].friction
@@ -687,7 +696,7 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
         // current Schur complement, including both tangents of each point.
         const bool loaded =
             lane < n && last.impulses[offset + 3 * (lane / 3)] > 0.;
-        guess = predict_sticking(h, l, n, ws.stride, pitch, rhs, normal, mu,
+        guess = predict_sticking(h, l, n, stride, pitch, rhs, normal, mu,
                                   loaded, guess);
       }
       // Compute the scaled dual from the current stationarity equation.
@@ -697,7 +706,7 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
       for (int j = 0; j < n; ++j) {
         const double zj = __shfl_sync(full_warp, guess, j);
         if (lane < n) {
-          gradient += h[lane * ws.stride + j] * zj;
+          gradient += h[j * stride + lane] * zj;
         }
       }
       const double v1 = __shfl_down_sync(full_warp, gradient, 1);
@@ -731,7 +740,7 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
     // discards the entire guess. ADMM still checks the full physical problem.
     if (!seeded && options.sticking_predictor && n > nb) {
       const auto cg =
-          warp_cg(h, n, ws.stride, 1, rhs, scale, .1 * options.tolerance, 8);
+          warp_cg(h, n, 1, stride, rhs, scale, .1 * options.tolerance, 8);
       const double t1 = __shfl_down_sync(full_warp, cg.x, 1);
       const double t2 = __shfl_down_sync(full_warp, cg.x, 2);
       bool admissible = cg.converged;
@@ -802,7 +811,7 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
     // An approximate CG seed must still go through the linear solve.
     const bool reuse = seeded && iteration == 1;
     if (need_factor && !reuse) {
-      if (!factor_system<width>(h, l, n, ws.stride, pitch, rho + proximal)) {
+      if (!factor_system<width>(h, l, n, stride, pitch, rho + proximal)) {
         if (lane == 0) {
           report.status = 2;
           atomicExch(failure, 1);
@@ -876,7 +885,7 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
       if (lane < n) {
         double r = -rhs;
         for (int j = 0; j < n; ++j) {
-          r += h[lane * ws.stride + j] * z[j];
+          r += h[small ? j * stride + lane : lane * stride + j] * z[j];
         }
         residual[lane] = r / scale;
         bad_residual = !finite(r) || !finite(residual[lane]);
@@ -999,6 +1008,7 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
   }
 }
 
+template <bool grouped>
 __global__ void apply_contacts(const BodyProperties *bodies, int body_count,
                                int nb, const double *state,
                                const double *forces, double *next,
@@ -1009,9 +1019,12 @@ __global__ void apply_contacts(const BodyProperties *bodies, int body_count,
     return;
   }
   const auto count = worlds * body_count;
-  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-       i < count; i += std::size_t(blockDim.x) * gridDim.x) {
-    const auto body = i / worlds, world = i % worlds, base = world * ws.stride;
+  for (std::size_t id = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       id < (grouped ? jw.jacobian.worlds : count);
+       id += std::size_t(blockDim.x) * gridDim.x) {
+    const auto body = grouped ? blockIdx.y : id / worlds;
+    const auto world = grouped ? id : id % worlds, base = world * ws.stride;
+    const auto i = grouped ? body * worlds + world : id;
     auto &report = ws.reports[world];
     auto result = prepared ? load_state(next, count, i)
                            : predict(bodies[body], load_state(state, count, i),
@@ -1050,7 +1063,7 @@ __global__ void apply_contacts(const BodyProperties *bodies, int body_count,
       atomicExch(&report.status, 4);
     }
     store_state(next, count, i, result);
-    if (body == 0 && jw.reports) {
+    if (body == 0 && jw.reports && !report.eliminated_joints) {
       JointSolveReport out{};
       out.rank = -1;
       out.iterations = report.iterations;
@@ -1110,7 +1123,10 @@ cudaError_t launch_contact_step(
   if ((status = mark(0)) != cudaSuccess) {
     return status;
   }
-  const auto count = static_cast<unsigned>(worlds);
+  // State and force fields retain the original pitch. Scratch and inputs
+  // start at the group's first world and all grid indices are local.
+  const auto count = static_cast<unsigned>(
+      jw.sparse.columns ? jw.jacobian.worlds : worlds);
   const int columns = std::min(ws.stride - joint_rows, warp_rows);
   const auto bytes =
       (jw.pair_count + joint_rows * (columns + 1)) * sizeof(double);
@@ -1177,7 +1193,14 @@ cudaError_t launch_contact_step(
   }
   const auto blocks = static_cast<unsigned>(
       std::min<std::size_t>((worlds * body_count + 127) / 128, 65535));
-  apply_contacts<<<blocks, 128, 0, stream>>>(
+  if (count < worlds) {
+    const dim3 grid((count + 127) / 128, body_count);
+    apply_contacts<true><<<grid, 128, 0, stream>>>(
+        bodies, body_count, joint_rows, state, forces, next, worlds, gravity, dt,
+        ws, jw, eliminate, failure);
+    return mark(5);
+  }
+  apply_contacts<false><<<blocks, 128, 0, stream>>>(
       bodies, body_count, joint_rows, state, forces, next, worlds, gravity, dt,
       ws, jw, eliminate, failure);
   return mark(5);
