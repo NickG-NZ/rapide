@@ -58,8 +58,8 @@ collide.
 </p>
 
 <p align="center">
-  <a href="docs/media/cloth-hammock-drop.mp4">
-    <img height="300" alt="A cloth sheet dropped upright onto a hammock pinned at four corners buckles, folds and settles without passing through itself" src="docs/media/cloth-hammock-drop.gif">
+  <a href="docs/media/oxford-hammock-drop.mp4">
+    <img height="300" alt="A cloth sheet dropped upright onto a hammock pinned at four corners buckles, folds and settles without passing through itself" src="docs/media/oxford-hammock-drop.gif">
   </a>
   <br>
   <em>A cloth sheet dropped onto a hammock folds and settles without passing through itself.</em>
