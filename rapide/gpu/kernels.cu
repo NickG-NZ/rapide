@@ -180,11 +180,10 @@ __device__ inline float3 float_response(const Matrix &m, float3 v) {
 // Adjacent lanes read the same Jacobian component in neighboring worlds.
 // Share only the model's inverse masses between worlds. All pose-dependent
 // values have separate, interleaved slots, including the angular responses.
-template <bool sparse, bool explicit_axes = false, int group = 1,
-          bool float_matrix = false>
-__global__ void assemble_packed(const BodyProperties *bodies,
-                                const JointRow *joints, int rows,
-                                JointWorkspace ws) {
+template <bool sparse, bool explicit_axes, int group, bool float_matrix>
+__device__ __forceinline__ void
+assemble_entries(const BodyProperties *bodies, const JointRow *joints, int rows,
+                 const JointWorkspace &ws) {
   constexpr int capacity = sparse ? max_joint_rows : HingeBand::rows;
   static_assert(group == 1 || (sparse && group == 2));
   static_assert(!float_matrix || (sparse && !explicit_axes && group == 2));
@@ -299,6 +298,25 @@ __global__ void assemble_packed(const BodyProperties *bodies,
       scaled[HingeBand::entries + slot] = w;
     }
   }
+}
+
+template <bool sparse, bool explicit_axes = false>
+__global__ void assemble_packed(const BodyProperties *bodies,
+                                const JointRow *joints, int rows,
+                                JointWorkspace ws) {
+  assemble_entries<sparse, explicit_axes, 1, false>(bodies, joints, rows, ws);
+}
+
+// Only the two-world launch has 512 threads. On Blackwell, going from
+// 40 to 42 registers per thread can displace the third block on an SM.
+template <bool explicit_axes, bool float_matrix = false>
+__global__ void
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+__launch_bounds__(512, 3)
+#endif
+assemble_paired(const BodyProperties *bodies, const JointRow *joints, int rows,
+                JointWorkspace ws) {
+  assemble_entries<true, explicit_axes, 2, float_matrix>(bodies, joints, rows, ws);
 }
 
 // Eigen retries reuse the same compact angular coefficients and recover
@@ -859,13 +877,13 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
   if (paired) {
     const auto grid = (ws.jacobian.worlds + 1) / 2;
     if (ws.refinement.angular) {
-      assemble_packed<true, false, 2, true><<<grid, 512, 0, stream>>>(
+      assemble_paired<false, true><<<grid, 512, 0, stream>>>(
           bodies, joints, rows, ws);
     } else if (ws.revolute_only) {
-      assemble_packed<true, false, 2><<<grid, 512, 0, stream>>>(
+      assemble_paired<false><<<grid, 512, 0, stream>>>(
           bodies, joints, rows, ws);
     } else {
-      assemble_packed<true, true, 2><<<grid, 512, 0, stream>>>(
+      assemble_paired<true><<<grid, 512, 0, stream>>>(
           bodies, joints, rows, ws);
     }
     return cudaSuccess;
