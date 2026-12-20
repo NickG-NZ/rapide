@@ -1,5 +1,82 @@
 # Maximal-coordinate GPU performance
 
+## Mixed precision for 33–128 joint rows on 2026-12-19
+
+**MixedDirect improved L4 throughput by 18.6% at 4,096 worlds and
+10.7% at 16,384. FP64 was faster on A100.** These are geometric means
+over the seven large joint-only cases, comparing identical settings
+with only solver precision changed. Mixed throughput was 81.7% and
+85.9% of FP64 on A100 at the two batch sizes. Keep `Auto` in FP64 and
+request `JointSolver::MixedDirect` for the L4. The coupled contact solver
+continues to run in FP64. No RTX PRO 6000 Blackwell was measured.
+
+[Fixed-preset timings](validation/sparse-mixed/precision.csv) ·
+[Best passing pairs](validation/sparse-mixed/best.csv) ·
+[All 180 comparisons](validation/sparse-mixed/pairs.csv) ·
+[Method, controls, experiments and reproduction](validation/sparse-mixed/protocol.md)
+
+### L4 at 4,096 worlds
+
+Rates are millions of world-steps/s. The fixed-preset columns combine
+two readings each with the same stabilization and 1e-8 tolerance.
+
+| Mechanism | FP64 | Mixed | Gain | Solve, FP64 → mixed (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Franka FR3 | 5.82 | 7.41 | 27.4% | 0.461 → 0.309 |
+| ANYmal C | 4.16 | 5.23 | 25.5% | 0.590 → 0.361 |
+| G1 dual arm | 3.95 | 4.90 | 24.1% | 0.611 → 0.386 |
+| H1 | 2.75 | 3.15 | 14.5% | 0.826 → 0.610 |
+| G1 | 2.21 | 2.42 | 9.7% | 1.050 → 0.852 |
+| Bimanual payload | 3.08 | 3.65 | 18.5% | 0.743 → 0.500 |
+| Inline-four | 3.28 | 3.66 | 11.7% | 0.690 → 0.536 |
+
+The mixed solve, including refinement and validation, still takes 51%
+of G1 stage time and 49% of inline-four stage time. Row and matrix
+assembly together account for another 36% and 42% respectively. The
+next profiling question is how much of the solve remains in elimination,
+substitution and the two FP64 residual passes.
+
+### Fresh Steel 0.4.0 comparison
+
+These are the first timing triplets per preset, before adding repeat
+controls. We chose both engines' fastest passing settings per mechanism.
+MixedDirect won the Rapide sweep on L4. FP64 won on A100. The means cover
+the same seven cases on each device. The four-bar and feet are excluded.
+
+| Mechanism | Rapide / Steel on L4 | Rapide / Steel on A100 |
+| --- | ---: | ---: |
+| Franka FR3 | 0.371× | 1.257× |
+| ANYmal C | 0.476× | 1.350× |
+| G1 dual arm | 0.422× | 1.240× |
+| H1 | 0.470× | 1.193× |
+| G1 | 0.459× | 1.061× |
+| Bimanual payload | 0.691× | 1.588× |
+| Inline-four | 0.419× | 1.015× |
+| **Geometric mean** | **0.464×** | **1.231×** |
+
+The first A100 G1 result was 7.46M versus Steel's 7.03M. The FP64
+repeat fell to 6.31M, so this does not establish a sustained lead.
+The A100 inline-four is also close to parity. Its selected default
+Rapide preset passes the standard checks but misses the tighter joint
+gap target. The 16,384-world runs compare Rapide precisions only.
+
+### Accuracy and implementation
+
+In `b1a01ed` MixedDirect uses the sparse graph schedule above 32 rows.
+It factors and substitutes in FP32, evaluates every original equation
+in FP64 and reuses the factors for one correction. It checks the
+corrected impulses again before integration. All 14,336,000 primary
+replay world-steps passed without an FP64 retry. The largest mixed
+residual was 9.36e-13 or less. Maximum final state error relative to CPU
+was below 1.19e-12. The 1e-4 FP32 pivot floor can still drop weak
+directions. Only worlds failing validation retry in FP64.
+
+Skipping correction at 1e-8 failed Franka and G1 trajectory checks.
+Instead we reused shared scale storage for FP64 impulses and interleaved
+the residual indices across 32 rows. The latter preserves each physical
+equation's summation order. All 64 tests passed on both GPUs, including
+forced retries, rollback and switching between joint and contact steps.
+
 ## Closed loops and fastest passing presets on 2026-12-19
 
 **Across the three closed loops at 4,096 worlds, Rapide reached 0.52×

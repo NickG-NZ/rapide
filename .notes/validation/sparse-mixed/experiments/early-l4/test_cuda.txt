@@ -1,0 +1,31 @@
+Randomness seeded to: 1701177181
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+test_cuda is a Catch2 v3.8.1 host application.
+Run with -? for options
+
+-------------------------------------------------------------------------------
+CUDA sparse joints match CPU across the warp boundary
+-------------------------------------------------------------------------------
+/workspace/rapide/test/test_cuda.cpp:814
+...............................................................................
+
+/workspace/rapide/test/test_cuda.cpp:857: FAILED:
+  REQUIRE( std::abs(reports[w].impulses[r] - cpu.report().constraint_impulses[r]) < 1e-8 )
+with expansion:
+  0.00000007117197551 < 0.00000001
+
+-------------------------------------------------------------------------------
+CUDA sparse solve checks all 128 rows even for a dense graph
+-------------------------------------------------------------------------------
+/workspace/rapide/test/test_cuda.cpp:873
+...............................................................................
+
+/workspace/rapide/test/test_cuda.cpp:886: FAILED:
+  REQUIRE( batch.states()[1].bodies[b].velocity.norm() < 1e-12 )
+with expansion:
+  0.0000000002732873 < 0.000000000001
+
+===============================================================================
+test cases:     47 |     45 passed | 2 failed
+assertions: 696120 | 696118 passed | 2 failed
