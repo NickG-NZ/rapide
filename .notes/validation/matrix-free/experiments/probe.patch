@@ -1,0 +1,211 @@
+--- a/rapide/gpu/batch.cpp
++++ b/rapide/gpu/batch.cpp
+@@ -257,0 +258,9 @@
++          if(mixed_sparse && ws.sparse.branch_groups && ws.pair_count<1600 && model.bodies.size()<=64){
++            const int v=std::getenv("VARIANT") ? std::atoi(std::getenv("VARIANT")) : 1;
++            ws.sparse.mode=v;
++            ws.sparse.nb=int(model.bodies.size());
++            ws.sparse.props=properties;
++            ws.sparse.joints=joints;
++            if(v==3||v==7)allocate(ws.sparse.cache,detail::checked_product(entries,9));
++            if(v==4)allocate(ws.sparse.cache,detail::checked_product(worlds,ws.pair_count));
++          }
+@@ -434,0 +444 @@
++    cudaFree(ws.sparse.cache);
+--- a/rapide/gpu/kernels.cu
++++ b/rapide/gpu/kernels.cu
+@@ -167 +167 @@
+-template <bool sparse, bool explicit_axes = false, int group = 1>
++template <bool sparse, bool explicit_axes = false, int group = 1, int mode = 0>
+@@ -179 +179 @@
+-  __shared__ double scale[capacity];
++  __shared__ double scale[capacity * group];
+@@ -207,2 +207,13 @@
+-    if constexpr (group == 1) {
+-      scale[i] = s;
++    if constexpr(mode==3){
++      auto *dst=reinterpret_cast<Vector*>(ws.sparse.cache)+world*rows*3;
++      for(int j=0;j<2;++j){
++        auto v=angular[(i+j*capacity)*group+lane];
++        dst[i+j*rows]={v.x,v.y,v.z};
++      }
++      if constexpr(explicit_axes){
++        auto v=axes[i*group+lane];
++        dst[i+2*rows]={v.x,v.y,v.z};
++      }
++    }
++    if constexpr (group == 1 || mode) {
++      scale[i*group+lane] = s;
+@@ -246 +257,11 @@
+-      ws.matrix[world * entries + slot] = w;
++      if constexpr(mode){
++        const double scaled=w*scale[a*group+lane]*scale[b*group+lane];
++        if constexpr(mode==4){
++          ws.matrix[world*entries+slot]=w;
++          reinterpret_cast<float*>(ws.sparse.cache)[world*entries+slot]=float(scaled);
++        }else if constexpr(mode==6){
++          ws.matrix[world*entries+slot]=scaled;
++        }else{
++          reinterpret_cast<float*>(ws.matrix+world*entries)[slot]=float(scaled);
++        }
++      }else ws.matrix[world * entries + slot] = w;
+@@ -797,0 +819,26 @@
++    switch(ws.sparse.mode){
++    case 1:
++      if(ws.revolute_only)assemble_packed<true,false,2,1><<<grid,512,0,stream>>>(bodies,joints,rows,ws);
++      else assemble_packed<true,true,2,1><<<grid,512,0,stream>>>(bodies,joints,rows,ws);
++      return cudaSuccess;
++    case 2:
++      if(ws.revolute_only)assemble_packed<true,false,2,1><<<grid,512,0,stream>>>(bodies,joints,rows,ws);
++      else assemble_packed<true,true,2,1><<<grid,512,0,stream>>>(bodies,joints,rows,ws);
++      return cudaSuccess;
++    case 3:
++      if(ws.revolute_only)assemble_packed<true,false,2,3><<<grid,512,0,stream>>>(bodies,joints,rows,ws);
++      else assemble_packed<true,true,2,3><<<grid,512,0,stream>>>(bodies,joints,rows,ws);
++      return cudaSuccess;
++    case 4:
++      if(ws.revolute_only)assemble_packed<true,false,2,4><<<grid,512,0,stream>>>(bodies,joints,rows,ws);
++      else assemble_packed<true,true,2,4><<<grid,512,0,stream>>>(bodies,joints,rows,ws);
++      return cudaSuccess;
++    case 6:
++      if(ws.revolute_only)assemble_packed<true,false,2,6><<<grid,512,0,stream>>>(bodies,joints,rows,ws);
++      else assemble_packed<true,true,2,6><<<grid,512,0,stream>>>(bodies,joints,rows,ws);
++      return cudaSuccess;
++    case 7:
++      if(ws.revolute_only)assemble_packed<true,false,2,3><<<grid,512,0,stream>>>(bodies,joints,rows,ws);
++      else assemble_packed<true,true,2,3><<<grid,512,0,stream>>>(bodies,joints,rows,ws);
++      return cudaSuccess;
++    }
+--- a/rapide/gpu/kernels.hpp
++++ b/rapide/gpu/kernels.hpp
+@@ -19,0 +20,4 @@
++  int mode=0, nb=0;
++  const BodyProperties *props=nullptr;
++  const JointRow *joints=nullptr;
++  double *cache=nullptr;
+--- a/rapide/gpu/sparse.cuh
++++ b/rapide/gpu/sparse.cuh
+@@ -78 +78 @@
+-template <class Scalar, bool use_scratch, bool panels>
++template <class Scalar, bool use_scratch, bool panels,int mode=0>
+@@ -100,0 +101,17 @@
++  constexpr bool bodies=mode==1 || mode==2 || mode==3 || mode==7;
++  auto *aux=reinterpret_cast<double*>(rhs+rows+((ws.pair_count+rows)%2));
++  auto *vel=reinterpret_cast<Vector*>(aux);
++  auto *jac=bodies ? vel+plan.nb*2 : nullptr;
++  if constexpr(mode==7)jac=reinterpret_cast<Vector*>(plan.cache)+world*rows*3;
++  if constexpr(mode==2||mode==3) {
++    if constexpr(mode==2){
++      for(int i=lane;i<rows;i+=32){
++        jac[i]=ws.jacobian.load(world,i,0);
++        jac[i+rows]=ws.jacobian.load(world,i,1);
++        if(!ws.revolute_only)jac[i+2*rows]=ws.jacobian.direction(world,i,rows);
++      }
++    }else{
++      const int n=(ws.revolute_only?6:9)*rows;
++      for(int i=lane;i<n;i+=32)reinterpret_cast<double*>(jac)[i]=plan.cache[world*rows*9+i];
++    }
++  }
+@@ -101,0 +119,4 @@
++    if constexpr(bodies)factor[i]=reinterpret_cast<float*>(ws.matrix+base)[i];
++    else if constexpr(mode==4)factor[i]=reinterpret_cast<float*>(plan.cache)[base+i];
++    else if constexpr(mode==6)factor[i]=ws.matrix[base+i];
++    else{
+@@ -102,0 +124,15 @@
++    if constexpr(!mixed)if(plan.mode && plan.mode!=4){
++      const auto rc=plan.couplings[i];
++      int a=rc.p%128,b=rc.q%128;
++      double trans=rc.linear, w=0;
++      if(!ws.revolute_only)trans*=dot(ws.jacobian.direction(world,a,rows),ws.jacobian.direction(world,b,rows));
++      for(int j=0;j<rc.count;++j){
++        const int p=(rc.p/128)^j,q=(rc.q/128)^j;
++        int id=p?plan.joints[a].b:plan.joints[a].a;
++        auto v=ws.jacobian.load(world,a,p);
++        auto u=plan.props[id].inverse_inertia*ws.jacobian.load(world,b,q);
++        w+=dot(v,u)+trans*plan.props[id].inverse_mass;
++      }
++      ws.matrix[base+i]=w;
++    }
++    if constexpr(mode==5)aux[i]=ws.matrix[base+i];
+@@ -104,0 +141 @@
++    }
+@@ -150,0 +188,35 @@
++    if constexpr(bodies){
++      for(int id=lane;id<plan.nb;id+=32) {
++        Vector angular{},linear{};
++        const auto &body=plan.props[id];
++        if(body.inverse_mass){
++          if constexpr(mode==1) {
++            if(ws.revolute_only)accumulate_joint_impulses<true>(ws,world,id,rows,impulse,angular,linear);
++            else accumulate_joint_impulses<false>(ws,world,id,rows,impulse,angular,linear);
++          }else{
++            for(int t=plan.body_offsets[id];t<plan.body_offsets[id+1];++t) {
++              const int ep=plan.endpoints[t],r=ep/2;
++              const bool right=ep&1;
++              auto *coeff=jac+r+rows*right;
++              if(ws.revolute_only){
++                Vector v{impulse[r],impulse[r+1],impulse[r+2]};
++                linear=right?linear+v:linear-v;
++#pragma unroll
++                for(int h=0;h<5;++h)angular=angular+coeff[h]*impulse[r+h];
++              }else{
++                const Vector v=jac[r+2*rows]*impulse[r];
++                linear=right?linear+v:linear-v;
++                angular=angular+coeff[0]*impulse[r];
++              }
++            }
++          }
++        }
++        vel[id]=body.inverse_inertia*angular;
++        vel[id+plan.nb]=linear*body.inverse_mass;
++      }
++      __syncwarp();
++    }
++    if constexpr(mode==6){
++      for(int j=lane;j<rows;j+=32)aux[j]=impulse[j]/ws.scale[offset+j];
++      __syncwarp();
++    }
+@@ -156 +228,20 @@
+-      for (int i = row.first; i < row.end; i += residual_stride) {
++      if constexpr(bodies){
++        const auto &joint=plan.joints[r];
++        auto x=mode==1?ws.jacobian.load(world,r,0):jac[r];
++        auto y=mode==1?ws.jacobian.load(world,r,1):jac[r+rows];
++        auto linear=vel[joint.b+plan.nb]-vel[joint.a+plan.nb];
++        residual+=dot(x,vel[joint.a])+dot(y,vel[joint.b]);
++        if(ws.revolute_only) {
++          if(r%5<3)residual+=component(linear,r%5);
++        }else{
++          auto dir=mode==1?ws.jacobian.direction(world,r,rows):jac[r+2*rows];
++          residual+=dot(dir,linear);
++        }
++      }else if constexpr(mode==6){
++        double w=0;
++        for(int i=row.first;i<row.end;i+=residual_stride) {
++          auto t=plan.terms[i];
++          w+=ws.matrix[base+t.slot]*aux[t.other];
++        }
++        residual+=w/ws.scale[offset+r];
++      }else for (int i = row.first; i < row.end; i += residual_stride) {
+@@ -158 +249 @@
+-        residual += ws.matrix[base + t.slot] * impulse[t.other];
++        residual += (mode==5?aux[t.slot]:ws.matrix[base + t.slot]) * impulse[t.other];
+@@ -204,0 +296 @@
++template<int mode>
+@@ -212 +304 @@
+-  solve_sparse_world<float, false, true>(rows, blockIdx.x, options, ws, failure,
++  solve_sparse_world<float, false, true,mode>(rows, blockIdx.x, options, ws, failure,
+@@ -226,2 +318,11 @@
+-      solve_sparse_branches<<<worlds, 32, bytes, stream>>>(
+-          rows, options, ws, failure);
++      int n=ws.sparse.nb;
++      switch(ws.sparse.mode){
++      case 0:solve_sparse_branches<0><<<worlds,32,bytes+8+(0),stream>>>(rows,options,ws,failure);break;
++      case 1:solve_sparse_branches<1><<<worlds,32,bytes+8+(48*n),stream>>>(rows,options,ws,failure);break;
++      case 2:solve_sparse_branches<2><<<worlds,32,bytes+8+(48*n+72*rows),stream>>>(rows,options,ws,failure);break;
++      case 3:solve_sparse_branches<3><<<worlds,32,bytes+8+(48*n+72*rows),stream>>>(rows,options,ws,failure);break;
++      case 4:solve_sparse_branches<4><<<worlds,32,bytes+8+(0),stream>>>(rows,options,ws,failure);break;
++      case 5:solve_sparse_branches<5><<<worlds,32,bytes+8+(8*ws.pair_count),stream>>>(rows,options,ws,failure);break;
++      case 6:solve_sparse_branches<6><<<worlds,32,bytes+8+(8*rows),stream>>>(rows,options,ws,failure);break;
++      case 7:solve_sparse_branches<7><<<worlds,32,bytes+8+(48*n),stream>>>(rows,options,ws,failure);break;
++      }

@@ -1,5 +1,93 @@
 # Maximal-coordinate GPU performance
 
+## Matrix-free residuals and 32,768 worlds on 2026-12-19
+
+**At 32,768 worlds Rapide reached 56.2% of Steel throughput on RTX PRO
+6000 Blackwell and 78.9% on L4.** These are geometric means over seven
+homogeneous joint-only mechanisms. The bimanual payload was near parity
+on L4, ahead by 1.5% and 2.4% on two allocations. Steel led on the
+other 13 model and GPU combinations. We kept the existing solver.
+
+[Protocol and raw data](validation/matrix-free/protocol.md) ·
+[Summary](validation/matrix-free/summary.csv) ·
+[Selected pairs](validation/matrix-free/best.csv) ·
+[All 180 pairs](validation/matrix-free/pairs.csv) ·
+[Repeat](validation/matrix-free/repeat.csv)
+
+### Scaling against Steel 0.4.0
+
+| GPU | [4,096 best](validation/branch-panels/best.csv) | [16,384 best](validation/branch-panels/best.csv) | 32,768 best | 32,768 defaults |
+| --- | ---: | ---: | ---: | ---: |
+| RTX PRO 6000 | 80.4% | 55.8% | 56.2% | 43.8% |
+| L4 | 57.1% | 64.8% | 78.9% | 66.8% |
+
+The smaller sizes come from the previous measurements of the same solver.
+From 16,384 to 32,768, throughput on RTX rose by 4.1% for Rapide and
+3.2% for Steel. On L4 it fell by 5.7% and 22.5% respectively. A second
+L4 running both sizes in reverse order showed the same pattern on G1
+and the payload. The larger batch closes part of the relative gap on
+L4 while lowering absolute throughput.
+
+### Millions of world-steps/s at 32,768 worlds
+
+| Mechanism | RTX Rapide / Steel | Ratio | L4 Rapide / Steel | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Franka FR3 | 41.54 / 82.77 | 50.2% | 8.68 / 13.20 | 65.8% |
+| ANYmal C | 23.52 / 43.13 | 54.5% | 4.76 / 6.03 | 78.8% |
+| G1 dual arm | 24.31 / 43.65 | 55.7% | 4.77 / 5.97 | 79.9% |
+| H1 | 15.58 / 26.80 | 58.1% | 3.13 / 3.67 | 85.2% |
+| G1 | 12.22 / 21.79 | 56.1% | 2.50 / 2.94 | 84.8% |
+| Bimanual payload | 17.99 / 22.62 | 79.5% | **3.49 / 3.43** | **101.5%** |
+| Inline-four | 17.39 / 38.74 | 44.9% | 3.62 / 5.76 | 62.8% |
+
+Each rate uses the median of three 50-step trials. Each world advances
+by 1 ms per step. Both engines run on the same device for each pair.
+All 14 selected pairs used mixed Rapide and passed the tight checks
+of 0.05 mm for anchor gaps and position differences and 0.5 mrad for
+angular differences. These limits compare final outcomes on eight
+distinct starts or loads. They do not equalize solver settings.
+Rapide kept its 1e-8 tolerance. There were no FP64 retries in 22,937,600
+world-steps of mixed diagnostic replays. No contacts were active.
+
+### Computing the residual through bodies
+
+We tried replacing both FP64 matrix-vector products with
+`J (M⁻¹ (Jᵀ p)) − b`. The direct solve still factors the sparse matrix.
+The experiment writes scaled FP32 entries and only reconstructs a full
+FP64 matrix for a rejected world. Of four [layouts](validation/matrix-free/pilots.csv),
+the fastest stored each world's Jacobian contiguously during assembly.
+The cost of writing this extra copy outweighed the savings across the suite.
+
+| GPU | Worlds | Full-step throughput change | Assembly plus solve time change |
+| --- | ---: | ---: | ---: |
+| RTX PRO 6000 | 4,096 | −11.2% | +18.8% |
+| RTX PRO 6000 | 32,768 | −11.2% | +18.4% |
+| L4 | 4,096 | −10.7% | +15.4% |
+| L4 | 32,768 | −10.6% | +18.2% |
+
+[G1 on RTX](validation/matrix-free/changes.csv) gained 8.2% at 4,096.
+At 32,768 the solve fell from 1.124 to 1.105 ms while assembly rose
+from 0.752 to 0.840 ms. Throughput fell 2.4%. Across the matrix-free
+variants, per-step impulse differences from the original arithmetic
+stayed below 4.07e-13 on the nine-world accuracy runs. CPU state error
+stayed below 2.16e-12. All ranks matched, including 53 of 65 rows on
+the inline-four.
+
+### Where to look next
+
+At 32,768, [stage replays](validation/matrix-free/stages.csv) put
+39.5% of RTX time in the solve, 28.9% in matrix assembly, 19.8% in
+prediction and rows, and 11.7% in integration. On six of seven RTX
+models the other stages together still exceed Steel's entire wall
+time even if the solve were free. G1 takes 1.562 ms outside the solve
+against 1.504 ms for Steel's whole step.
+
+Test processing successive groups of worlds through all four stages
+within one synchronized step. Measure whether reusing the same temporary
+buffers keeps the Jacobian and physical matrix in cache long enough to
+offset the added kernel launches. Compare 4,096, 8,192 and 16,384 worlds
+per group at 32,768 total, retaining per-world retry and rollback.
+
 ## Register elimination along independent branches on 2026-12-19
 
 **Rapide reached 80.4% of Steel throughput on RTX PRO 6000 at 4,096
