@@ -170,51 +170,71 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
   }
 }
 
+__device__ inline float3 float_response(const Matrix &m, float3 v) {
+  const double *a = m.values;
+  return make_float3(float(a[0]) * v.x + float(a[1]) * v.y + float(a[2]) * v.z,
+                     float(a[3]) * v.x + float(a[4]) * v.y + float(a[5]) * v.z,
+                     float(a[6]) * v.x + float(a[7]) * v.y + float(a[8]) * v.z);
+}
+
 // Adjacent lanes read the same Jacobian component in neighboring worlds.
 // Share only the model's inverse masses between worlds. All pose-dependent
 // values have separate, interleaved slots, including the angular responses.
-template <bool sparse, bool explicit_axes = false, int group = 1>
+template <bool sparse, bool explicit_axes = false, int group = 1,
+          bool float_matrix = false>
 __global__ void assemble_packed(const BodyProperties *bodies,
                                 const JointRow *joints, int rows,
                                 JointWorkspace ws) {
   constexpr int capacity = sparse ? max_joint_rows : HingeBand::rows;
   static_assert(group == 1 || (sparse && group == 2));
+  static_assert(!float_matrix || (sparse && !explicit_axes && group == 2));
+  using Real = std::conditional_t<float_matrix, float, double>;
+  using Triple = std::conditional_t<float_matrix, float3, double3>;
   const int lane = threadIdx.x % group, i = threadIdx.x / group;
   const auto world = std::size_t(blockIdx.x) * group + lane;
   const auto o = world * rows;
-  __shared__ double3 angular[2 * capacity * group], response[2 * capacity * group];
-  __shared__ double inverse_mass[2 * capacity];
+  __shared__ Triple angular[2 * capacity * group], response[2 * capacity * group];
+  __shared__ Real inverse_mass[2 * capacity];
   __shared__ int body[sparse ? 1 : 2 * capacity];
-  __shared__ double scale[capacity];
+  __shared__ Real scale[capacity * (float_matrix ? group : 1)];
   __shared__ double3 axes[explicit_axes ? capacity * group : 1];
   const bool active = group == 1 || world < ws.jacobian.worlds;
   if (active && i < rows) {
-    double linear_norm2 = i % 5 < 3 ? 1. : 0.;
+    Real linear_norm2 = i % 5 < 3 ? 1 : 0;
     if constexpr (explicit_axes) {
       const auto v = ws.jacobian.direction(world, i, rows);
       axes[i * group + lane] = make_double3(v.x, v.y, v.z);
       linear_norm2 = dot(v, v);
     }
-    double diagonal = 0;
+    Real diagonal = 0;
 #pragma unroll
     for (int side = 0; side < 2; ++side) {
       const int k = i + side * capacity;
       const int id = side == 0 ? joints[i].a : joints[i].b;
-      const auto v = ws.jacobian.load(world, i, side);
-      const auto u = bodies[id].inverse_inertia * v;
-      angular[k * group + lane] = make_double3(v.x, v.y, v.z);
-      response[k * group + lane] = make_double3(u.x, u.y, u.z);
+      const auto exact = ws.jacobian.load(world, i, side);
+      const Triple v{Real(exact.x), Real(exact.y), Real(exact.z)};
+      Triple u;
+      if constexpr (float_matrix) {
+        ws.refinement.angular[2 * o + side * rows + i] = exact;
+        u = float_response(bodies[id].inverse_inertia, v);
+      } else {
+        const auto b = bodies[id].inverse_inertia * exact;
+        u = make_double3(b.x, b.y, b.z);
+      }
+      angular[k * group + lane] = v;
+      response[k * group + lane] = u;
+      const Real mass = Real(bodies[id].inverse_mass);
       if (lane == 0) {
-        inverse_mass[k] = bodies[id].inverse_mass;
+        inverse_mass[k] = mass;
       }
       if constexpr (!sparse) {
         body[k] = id;
       }
-      diagonal += dot(v, u) + linear_norm2 * bodies[id].inverse_mass;
+      diagonal += (v.x * u.x + v.y * u.y + v.z * u.z) + linear_norm2 * mass;
     }
-    const double s = diagonal > 0 ? 1 / sqrt(diagonal) : 1;
-    if constexpr (group == 1) {
-      scale[i] = s;
+    const Real s = diagonal > 0 ? Real(1) / sqrt(diagonal) : Real(1);
+    if constexpr (group == 1 || float_matrix) {
+      scale[i * group + lane] = s;
     }
     ws.scale[o + i] = s;
   }
@@ -225,13 +245,13 @@ __global__ void assemble_packed(const BodyProperties *bodies,
   }
   const int entries = sparse ? ws.pair_count : HingeBand::entries;
   for (int slot = i; slot < entries; slot += blockDim.x / group) {
-    double w = 0;
+    Real w = 0;
     if constexpr (sparse) {
       // The model determines which moving bodies contribute, including
       // pairs with two common endpoints and fill with no contribution.
       const auto pair = ws.sparse.couplings[slot];
       const int a = pair.p % capacity, b = pair.q % capacity;
-      double translation = pair.linear;
+      Real translation = pair.linear;
       if constexpr (explicit_axes) {
         const auto x = axes[a * group + lane], y = axes[b * group + lane];
         translation *= x.x * y.x + x.y * y.y + x.z * y.z;
@@ -245,14 +265,18 @@ __global__ void assemble_packed(const BodyProperties *bodies,
                translation * inverse_mass[p];
         }
       }
-      // Scale once while the row factors are still in shared memory.
-      // The joint-only solver needs physical entries for its residuals.
-      if constexpr (group == 1) {
-        if (ws.sparse.scale_matrix) {
-          w = scale[a] * scale[b] * w;
+      if constexpr (float_matrix) {
+        // Each world retains its full double stride for an in-place retry.
+        auto *scaled = reinterpret_cast<float *>(ws.matrix + world * entries);
+        scaled[slot] = w * scale[a * group + lane] * scale[b * group + lane];
+      } else {
+        if constexpr (group == 1) {
+          if (ws.sparse.scale_matrix) {
+            w = scale[a] * scale[b] * w;
+          }
         }
+        ws.matrix[world * entries + slot] = w;
       }
-      ws.matrix[world * entries + slot] = w;
     } else {
       const int pair = ws.pairs[slot];
       const int a = pair % capacity, b = pair / capacity;
@@ -834,7 +858,10 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
   }
   if (paired) {
     const auto grid = (ws.jacobian.worlds + 1) / 2;
-    if (ws.revolute_only) {
+    if (ws.refinement.angular) {
+      assemble_packed<true, false, 2, true><<<grid, 512, 0, stream>>>(
+          bodies, joints, rows, ws);
+    } else if (ws.revolute_only) {
       assemble_packed<true, false, 2><<<grid, 512, 0, stream>>>(
           bodies, joints, rows, ws);
     } else {

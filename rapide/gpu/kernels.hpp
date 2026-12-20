@@ -15,6 +15,15 @@ struct StepStatus {
   int mixed; // Queue length for the FP64 Direct or SparseDirect retry.
 };
 
+// Only grouped, hinge-only mixed steps use a float matrix. Each solve
+// warp reads a contiguous copy of its world's unrounded angular rows.
+struct HingeRefinement {
+  Vector *angular = nullptr;
+  const BodyProperties *bodies = nullptr;
+  const JointRow *joints = nullptr;
+  int body_count = 0;
+};
+
 struct SparseWorkspace {
   int wave_count = 0;
   int branch_groups = 0;
@@ -37,6 +46,7 @@ struct SparseWorkspace {
 
 struct JointWorkspace {
   SparseWorkspace sparse;
+  HingeRefinement refinement;
   int joint_count = 0;
   int offsets[max_joint_rows / 3 + 1] = {};
   int pair_count = 0;

@@ -1107,9 +1107,55 @@ TEST_CASE("CUDA branch elimination matches robot impulses and states") {
   }
 }
 
+TEST_CASE("CUDA grouped hinge refinement matches physical impulses") {
+  // Reuse the first stream's scratch and finish with an odd partial block.
+  constexpr int worlds = 16387;
+  const auto model = examples::robot_model("g1");
+  gpu::JointSolverOptions config;
+  config.solver = gpu::JointSolver::MixedDirect;
+  config.baumgarte_factor = .2;
+  gpu::BatchSimulator batch(model, worlds, 0, config);
+  std::vector<State> initial;
+  std::vector<Forces> loads(worlds, zero_forces(model));
+  for (int w = 0; w < worlds; ++w) {
+    initial.push_back(examples::robot_start(model, "g1", w));
+    loads[w].back().force = {.001 * w, -.7, .1};
+  }
+  batch.set_states(initial);
+  batch.set_forces(loads);
+  for (int k = 0; k < 5; ++k) {
+    batch.step(.001);
+  }
+  const auto states = batch.states();
+  const auto reports = batch.joint_reports();
+  SolverOptions options;
+  options.stabilization = ConstraintStabilization::Baumgarte;
+  options.baumgarte_joint_factor = config.baumgarte_factor;
+  for (int w : {0, 1023, 1024, 2047, 2048, 4096, 16383, 16384, worlds - 1}) {
+    CAPTURE(w);
+    maximal::MaximalBackend cpu;
+    cpu.setup(model, options);
+    cpu.set_state(initial[w]);
+    for (int k = 0; k < 5; ++k) {
+      cpu.advance(.001, loads[w], {0, 0, -9.81});
+    }
+    check_joint_state(states[w], cpu.state());
+    REQUIRE_FALSE(reports[w].used_fallback);
+    REQUIRE(reports[w].rank == cpu.report().rank);
+    REQUIRE(reports[w].stabilization_error <= config.velocity_tolerance);
+    for (int r = 0; r < cpu.report().constraint_rows; ++r) {
+      REQUIRE(std::abs(reports[w].impulses[r] -
+                       cpu.report().constraint_impulses[r]) < 1e-8);
+    }
+  }
+}
+
 TEST_CASE("CUDA branch elimination retries a skipped pivot inside a chain") {
+  const bool grouped = GENERATE(false, true);
+  const int links = grouped ? 12 : 7;
+  const int worlds = grouped ? 16387 : 3;
   ModelBuilder builder;
-  for (int i = 0; i < 7; ++i) {
+  for (int i = 0; i < links; ++i) {
     // The second hinge's translation pivots drop below the mixed cutoff
     // once the first hinge fixes the light link's linear velocity.
     const auto id = builder.add_body("link" + std::to_string(i),
@@ -1120,9 +1166,14 @@ TEST_CASE("CUDA branch elimination retries a skipped pivot inside a chain") {
   gpu::JointSolverOptions config;
   config.solver = gpu::JointSolver::MixedDirect;
   config.direct_fallback = GENERATE(false, true);
-  gpu::BatchSimulator batch(model, 3, 0, config);
-  std::vector<Forces> loads(3, zero_forces(model));
-  loads[1][2].force = {1e5, 0., 0.};
+  gpu::BatchSimulator batch(model, worlds, 0, config);
+  std::vector<Forces> loads(worlds, zero_forces(model));
+  const auto hard = [](int w) { return w % 3 == 1; };
+  for (int w = 0; w < worlds; ++w) {
+    if (hard(w)) {
+      loads[w][2].force = {1e5, 0., 0.};
+    }
+  }
   batch.set_forces(loads);
   if (!config.direct_fallback) {
     REQUIRE_THROWS_AS(batch.step(.001, Vec3::Zero()), std::runtime_error);
@@ -1134,9 +1185,9 @@ TEST_CASE("CUDA branch elimination retries a skipped pivot inside a chain") {
   }
   batch.step(.001, Vec3::Zero());
   const auto reports = batch.joint_reports();
-  for (int w = 0; w < 3; ++w) {
-    REQUIRE(reports[w].used_fallback == (w == 1));
-    REQUIRE(reports[w].rank == (w == 1 ? 35 : 32));
+  for (int w = 0; w < worlds; ++w) {
+    REQUIRE(reports[w].used_fallback == hard(w));
+    REQUIRE(reports[w].rank == 5 * links - (hard(w) ? 0 : 3));
     REQUIRE(reports[w].stabilization_error <= config.velocity_tolerance);
   }
   for (const auto &state : batch.states()) {

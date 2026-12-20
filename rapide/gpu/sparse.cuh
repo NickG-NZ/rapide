@@ -73,9 +73,53 @@ __device__ __forceinline__ void sparse_substitute(const SparseWorkspace &plan,
   }
 }
 
+// A rejected world no longer needs its float matrix. Rebuild only that
+// world's physical entries and scaling before the regular double solve.
+__device__ inline void rebuild_hinge_matrix(const JointWorkspace &ws,
+                                            const Vector *jac, int rows,
+                                            double *matrix, double *scale) {
+  for (int i = threadIdx.x; i < ws.pair_count; i += 32) {
+    const auto pair = ws.sparse.couplings[i];
+    const int a = pair.p % max_joint_rows, b = pair.q % max_joint_rows;
+    double w = 0;
+    for (int k = 0; k < pair.count; ++k) {
+      const int p = (pair.p / max_joint_rows) ^ k;
+      const int q = (pair.q / max_joint_rows) ^ k;
+      const auto &joint = ws.refinement.joints[a];
+      const auto &body = ws.refinement.bodies[p ? joint.b : joint.a];
+      w += dot(jac[a + p * rows], body.inverse_inertia * jac[b + q * rows]) +
+           pair.linear * body.inverse_mass;
+    }
+    matrix[i] = w;
+    if (a == b) {
+      scale[a] = w > 0 ? 1 / sqrt(w) : 1;
+    }
+  }
+  __syncwarp();
+}
+
+// Evaluate M^-1 J^T p in double using the same signs and endpoint lists
+// as integration. The result is shared by every row incident on each body.
+__device__ inline void hinge_response(const JointWorkspace &ws, int rows,
+                                      const Vector *jac, const double *impulse,
+                                      Vector *velocity) {
+  const int id = threadIdx.x;
+  if (id < ws.refinement.body_count) {
+    const auto &body = ws.refinement.bodies[id];
+    Vector angular{}, linear{};
+    if (body.inverse_mass) {
+      accumulate_joint_impulses<true, true>(ws, 0, id, rows, impulse, angular,
+                                            linear, jac);
+    }
+    velocity[id] = body.inverse_inertia * angular;
+    velocity[id + ws.refinement.body_count] = linear * body.inverse_mass;
+  }
+  __syncwarp();
+}
+
 // One warp owns a world. Float factors fit in shared memory even for a
 // full triangle. Double factors may require scratch for dense graphs.
-template <class Scalar, bool use_scratch, bool panels>
+template <class Scalar, bool use_scratch, bool panels, bool float_matrix = false>
 __device__ __forceinline__ void
 solve_sparse_world(int rows, std::size_t world, JointSolverOptions options,
                    const JointWorkspace &ws, StepStatus *failure,
@@ -91,6 +135,18 @@ solve_sparse_world(int rows, std::size_t world, JointSolverOptions options,
     factor = plan.scratch + base + offset;
   }
   auto *rhs = factor + ws.pair_count;
+  const auto &ref = ws.refinement;
+  const auto *jac = ref.angular ? ref.angular + 2 * offset : nullptr;
+  Vector *velocity = nullptr;
+  if constexpr (float_matrix) {
+    static_assert(mixed && panels);
+    // Align double vectors after the float factor and RHS.
+    velocity = reinterpret_cast<Vector *>(rhs + rows + (ws.pair_count + rows) % 2);
+  } else if constexpr (!mixed) {
+    if (jac) {
+      rebuild_hinge_matrix(ws, jac, rows, ws.matrix + base, ws.scale + offset);
+    }
+  }
   bool valid = true;
   for (int r = lane; r < rows; r += 32) {
     scale[r] = ws.scale[offset + r];
@@ -99,9 +155,13 @@ solve_sparse_world(int rows, std::size_t world, JointSolverOptions options,
   }
   __syncwarp();
   for (int i = lane; i < ws.pair_count; i += 32) {
-    const int pair = ws.pairs[i];
-    factor[i] = ws.matrix[base + i] * scale[pair % max_joint_rows] *
-                scale[pair / max_joint_rows];
+    if constexpr (float_matrix) {
+      factor[i] = reinterpret_cast<const float *>(ws.matrix + base)[i];
+    } else {
+      const int pair = ws.pairs[i];
+      factor[i] = ws.matrix[base + i] * scale[pair % max_joint_rows] *
+                  scale[pair / max_joint_rows];
+    }
   }
   __syncwarp();
 
@@ -149,13 +209,26 @@ solve_sparse_world(int rows, std::size_t world, JointSolverOptions options,
     }
     __syncwarp();
     // Verify every original unscaled row, including skipped pivots.
+    if constexpr (float_matrix) {
+      hinge_response(ws, rows, jac, impulse, velocity);
+    }
     error = 0;
     for (int r = lane; r < rows; r += 32) {
-      const auto row = plan.residual_rows[r];
       double residual = -ws.rhs[offset + r];
-      for (int i = row.first; i < row.end; i += residual_stride) {
-        const auto t = plan.terms[i];
-        residual += ws.matrix[base + t.slot] * impulse[t.other];
+      if constexpr (float_matrix) {
+        const auto &joint = ref.joints[r];
+        residual += dot(jac[r], velocity[joint.a]) +
+                    dot(jac[r + rows], velocity[joint.b]);
+        if (r % 5 < 3) {
+          const auto *linear = velocity + ref.body_count;
+          residual += component(linear[joint.b] - linear[joint.a], r % 5);
+        }
+      } else {
+        const auto row = plan.residual_rows[r];
+        for (int i = row.first; i < row.end; i += residual_stride) {
+          const auto t = plan.terms[i];
+          residual += ws.matrix[base + t.slot] * impulse[t.other];
+        }
       }
       valid &= finite(residual);
       error = fmax(error, fabs(residual));
@@ -202,6 +275,7 @@ __global__ void solve_sparse(int rows, JointSolverOptions options,
 // Only the first mixed attempt uses panels. Every block owns one world.
 // On SM120 the extra live panel values can push short systems past an
 // occupancy threshold. Leave the scalar kernels and other targets alone.
+template <bool float_matrix>
 __global__ void
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
 __maxnreg__(80)
@@ -209,8 +283,8 @@ __maxnreg__(80)
 solve_sparse_branches(int rows, JointSolverOptions options, JointWorkspace ws,
                       StepStatus *failure) {
   extern __shared__ double storage[];
-  solve_sparse_world<float, false, true>(rows, blockIdx.x, options, ws, failure,
-                                         storage);
+  solve_sparse_world<float, false, true, float_matrix>(
+      rows, blockIdx.x, options, ws, failure, storage);
 }
 
 static void launch_sparse(int rows, std::size_t worlds, JointSolverOptions options,
@@ -218,12 +292,16 @@ static void launch_sparse(int rows, std::size_t worlds, JointSolverOptions optio
                           cudaStream_t stream) {
   if (options.solver == JointSolver::MixedDirect) {
     constexpr int limit = max_joint_rows;
-    static_assert((limit * (limit + 1) / 2 + limit) * sizeof(float) +
-                      limit * sizeof(double) <= 48 * 1024);
+    static_assert((limit * (limit + 1) / 2 + limit + 1) * sizeof(float) +
+                      limit * sizeof(double) + 64 * sizeof(Vector) <= 48 * 1024);
     const int bytes = rows * sizeof(double) +
                       (ws.pair_count + rows) * sizeof(float);
-    if (ws.sparse.branch_groups) {
-      solve_sparse_branches<<<worlds, 32, bytes, stream>>>(
+    if (ws.refinement.angular) {
+      const int extra = sizeof(float) + 2 * ws.refinement.body_count * sizeof(Vector);
+      solve_sparse_branches<true><<<worlds, 32, bytes + extra, stream>>>(
+          rows, options, ws, failure);
+    } else if (ws.sparse.branch_groups) {
+      solve_sparse_branches<false><<<worlds, 32, bytes, stream>>>(
           rows, options, ws, failure);
     } else {
       solve_sparse<float><<<worlds, 32, bytes, stream>>>(rows, options, ws, failure);
