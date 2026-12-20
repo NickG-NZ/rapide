@@ -64,29 +64,57 @@ template <int width>
 __device__ bool cholesky(const double *h, double *l, int n, int stride,
                          int pitch, double shift) {
   const int row = threadIdx.x;
-  for (int k = 0; k < n; ++k) {
-    double v = 0;
-    if (row >= k && row < n) {
-      v = h[row * stride + k];
-      if (row == k) {
-        v += shift;
+  // Work on four adjacent columns of the packed Schur block. Each lane
+  // reads its earlier row coefficients once and accumulates independent
+  // dot products. Finish the dependent part in the original pivot order.
+  constexpr int tile = width == reduced_rows ? 4 : 1;
+  for (int first = 0; first < n; first += tile) {
+    double v[tile]{};
+    if (row >= first && row < n) {
+#pragma unroll
+      for (int t = 0; t < tile; ++t) {
+        const int k = first + t;
+        if (row >= k) {
+          v[t] = h[row * stride + k];
+          if (row == k) {
+            v[t] += shift;
+          }
+        }
       }
-      for (int j = 0; j < k; ++j) {
-        v -= l[lower<width>(row, j, pitch)] * l[lower<width>(k, j, pitch)];
-      }
-      if (row == k) {
-        l[lower<width>(k, k, pitch)] = sqrt(v);
+      for (int j = 0; j < first; ++j) {
+        const double a = l[lower<width>(row, j, pitch)];
+#pragma unroll
+        for (int t = 0; t < tile; ++t) {
+          if (row >= first + t) {
+            v[t] -= a * l[lower<width>(first + t, j, pitch)];
+          }
+        }
       }
     }
-    if (__syncthreads_or(!finite(v) || (row == k && v <= 0))) {
-      return false;
-    }
-    if (row > k && row < n) {
-      v /= l[lower<width>(k, k, pitch)];
-      l[lower<width>(row, k, pitch)] = v;
-    }
-    if (__syncthreads_or(!finite(v))) {
-      return false;
+#pragma unroll
+    for (int t = 0; t < tile; ++t) {
+      const int k = first + t;
+      if (k < n) {
+        if (row >= k && row < n) {
+#pragma unroll
+          for (int i = 0; i < t; ++i) {
+            v[t] -= v[i] * l[lower<width>(k, first + i, pitch)];
+          }
+          if (row == k) {
+            l[lower<width>(k, k, pitch)] = sqrt(v[t]);
+          }
+        }
+        if (__syncthreads_or(!finite(v[t]) || (row == k && v[t] <= 0))) {
+          return false;
+        }
+        if (row > k && row < n) {
+          v[t] /= l[lower<width>(k, k, pitch)];
+          l[lower<width>(row, k, pitch)] = v[t];
+        }
+        if (__syncthreads_or(!finite(v[t]))) {
+          return false;
+        }
+      }
     }
   }
   return true;
