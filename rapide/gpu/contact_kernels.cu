@@ -301,6 +301,14 @@ __device__ __forceinline__ double contact_residual(
   return v;
 }
 
+// The compact predictor reserves 11-24 rows beyond the joint block.
+// Its reduced system and RHS occupy m*(m+1) entries starting at row
+// nb, leaving the last row free. Only the subsequent FP64 pass may
+// overwrite that row, after the prediction has already been checked.
+__device__ double *predicted_load(const ContactWorkspace &ws, std::size_t world) {
+  return ws.factor + ((world + 1) * ws.stride - 1) * ws.stride;
+}
+
 // Prepared batches reuse the same body predictions, joint Jacobians and
 // sparse matrix as a joint-only step. Each contact adds only its incident
 // joint coefficients and the contact-contact triangle.
@@ -323,7 +331,15 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
   extern __shared__ ContactResponse moving[];
 
   auto &report = ws.reports[world];
+  const bool compact_prediction = predict_delta && jw.sparse.serial_rows == 25;
+  __shared__ bool extrapolate;
   if (thread == 0) {
+    if (compact_prediction) {
+      // Avoid carrying a sudden impact into the next prediction.
+      extrapolate = ws.older_valid && matching_history(ws, world, report) &&
+                    report.rows > 0 && report.iterations <= 4 &&
+                    ws.previous[world].iterations <= 4;
+    }
     invalid = input.status[world] != 0;
     nc = input.counts[world];
     cones = 0;
@@ -337,6 +353,15 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     report.used_mixed_precision = report.used_fallback = false;
     report.primal_error = report.dual_error = report.feasibility_error = 0;
     report.complementarity_error = report.friction_error = report.penalty = 0;
+  }
+  if (compact_prediction) {
+    __syncthreads();
+    // Each lane reads its own old impulse before clearing that slot.
+    if (thread < ws.stride) {
+      const double last = ws.previous[world].impulses[thread];
+      const double delta = extrapolate ? last - report.impulses[thread] : 0.;
+      predicted_load(ws, world)[thread] = last + delta;
+    }
   }
   // Clear the entire report, including slots from a larger manifold.
   for (int r = thread; r < lanes; r += threads) {
@@ -611,13 +636,15 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
       matching_history(ws, world, report)) {
     // Solve H dz = b - H z0. Form z0 with today's scales, reusing shared
     // storage after the last matrix write. Keep the original RHS intact.
+    const auto *prior = compact_prediction ? predicted_load(ws, world)
+                                           : ws.previous[world].impulses;
     __shared__ Vector velocity[2 * max_response_bodies];
     if (jw.refinement.angular) {
       const auto *jac = jw.refinement.angular + 2 * world * nb;
-      hinge_body_response(jw, nb, jac, ws.previous[world].impulses, velocity);
+      hinge_body_response(jw, nb, jac, prior, velocity);
     }
     if (thread < n) {
-      scale[thread] = ws.previous[world].impulses[thread] / scale[thread];
+      scale[thread] = prior[thread] / scale[thread];
     }
     __syncthreads();
     if (thread < n) {
@@ -679,7 +706,11 @@ __device__ double predict_sticking(const double *h, double *l, int n,
   // The mixed hinge projection can perturb nearly dependent directions
   // by more than the usual shift. Stabilize the change from the last
   // load so that a larger shift does not bias the guess toward zero.
-  const double shift = compact_prediction ? 1e-5 : 1e-9;
+  // Once points have lifted, the larger shift can mask the remaining
+  // load transfer. Use the ordinary shift for partial support.
+  const bool full_support =
+      compact_prediction && !__any_sync(full_warp, normal && !loaded);
+  const double shift = full_support ? 1e-5 : 1e-9;
   const double center = compact_prediction ? fallback : 0.;
   unsigned active = __ballot_sync(full_warp, loaded);
   // Allow two changes of support before falling back to the last impulse.
@@ -852,10 +883,13 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
       double guess =
           matched && lane < n ? last.impulses[offset + lane] / scale : 0.;
       if constexpr (predict_delta) {
+        const double origin = compact_prediction && lane < n
+                                  ? predicted_load(ws, world)[offset + lane] / scale
+                                  : guess;
         // Project absolute contact impulses, never their differences.
         // The reduced RHS for dz needs S z0 added back for ADMM.
         for (int j = 0; j < n; ++j) {
-          const double prior = __shfl_sync(full_warp, guess, j);
+          const double prior = __shfl_sync(full_warp, origin, j);
           if (lane < n) {
             rhs += h[j * stride + lane] * prior;
           }

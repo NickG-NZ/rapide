@@ -738,8 +738,11 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
   }
   const double scale = lane < n ? ws.scale[base + lane] : 1.;
   static_assert(!predict_delta || deferred);
-  const double prior =
-      predict_delta && lane < n ? ws.previous[world].impulses[lane] : 0.;
+  double prior = 0.;
+  if (predict_delta && lane < n) {
+    prior = jw.sparse.serial_rows == 25 ? predicted_load(ws, world)[lane]
+                                        : ws.previous[world].impulses[lane];
+  }
   if (lane >= nb && lane < n) {
     spans[lane - nb] = ws.ids[base + lane];
     z[lane] = (report.impulses[lane] - prior) / scale;

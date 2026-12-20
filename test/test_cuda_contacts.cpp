@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cuda_runtime_api.h>
 #include <limits>
+#include <utility>
 
 using namespace rapide;
 
@@ -893,6 +894,7 @@ TEST_CASE("GPU mixed elimination retries an impact within a warm contact batch")
     gpu::ContactSolverOptions options;
     options.penalty = .03;
     options.mixed_elimination = mixed;
+    contacts.counts[1] = points;
     contacts.counts.back() = points;
     contacts.host[points].gap = gap;
     batch.step_with_contacts(.001, contacts.upload(), options);
@@ -933,12 +935,26 @@ TEST_CASE("GPU mixed elimination retries an impact within a warm contact batch")
     contacts.status.back() = 0;
     REQUIRE(batch.time() == time);
     REQUIRE(batch.contact_reports()[0].used_mixed_precision == eligible);
-    return batch.states();
+    auto after_impact = batch.states();
+    // Discard the failed scratch reports, then exercise a pair of valid
+    // histories in the compact projection, including a partial group.
+    contacts.counts[1] = 0;
+    for (int k = 0; k < 2; ++k) {
+      batch.step_with_contacts(.001, contacts.upload(), options);
+      const auto warm = batch.contact_reports();
+      for (int w : {0, 1, 2, 3, 4, worlds - 1}) {
+        valid(warm[w], options);
+      }
+      REQUIRE(warm[0].used_mixed_precision == eligible);
+    }
+    return std::array{std::move(after_impact), batch.states()};
   };
   const auto reference = run(false);
   const auto mixed = run(true);
-  for (int w : {0, 1, 2, 3, 4, worlds - 1}) {
-    compare(mixed[w], reference[w]);
+  for (int step : {0, 1}) {
+    for (int w : {0, 1, 2, 3, 4, worlds - 1}) {
+      compare(mixed[step][w], reference[step][w]);
+    }
   }
 }
 

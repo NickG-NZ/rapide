@@ -511,11 +511,12 @@ struct BatchSimulator::Impl {
 
   void submit_contacts(std::size_t start, detail::Vector gravity, double dt,
                        DeviceContactBatch input, ContactSolverOptions config,
-                       int &event_count) {
+                       bool older_valid, int &event_count) {
     const auto group = contact_group_size ? start / contact_group_size : 0;
     const auto slot = group % contact_streams;
     const auto queue = queues[slot];
     auto contacts = contact_ws;
+    contacts.older_valid = older_valid;
     auto joint = ws;
     auto *markers = events;
     if (contact_group_size) {
@@ -613,6 +614,7 @@ struct BatchSimulator::Impl {
 
   void commit(double dt, StepTimings result) {
     timings = result;
+    contact_ws.older_valid = false;
     std::swap(current, candidate);
     if (rows) {
       std::swap(committed_reports, ws.reports);
@@ -787,6 +789,7 @@ void BatchSimulator::set_states(std::span<const State> states) {
           "Reset joint reports");
   }
   if (p.committed_contact_reports) {
+    p.contact_ws.older_valid = false;
     check(cudaMemsetAsync(p.committed_contact_reports, 0,
                           p.worlds * sizeof(ContactSolveReport), p.stream),
           "Reset contact reports");
@@ -905,9 +908,12 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
   // All groups launch the same stages, even when only a subset of
   // their worlds need the FP64 pass.
   int event_count = 0;
+  // Scratch reports stop being valid history as soon as any group
+  // writes. A failed submission must never seed a later attempt.
+  const bool older_valid = std::exchange(p.contact_ws.older_valid, false);
   const bool success = p.run_groups(size, p.contact_streams, [&](std::size_t start) {
     p.submit_contacts(start, detail::pack_vector(gravity), dt, contacts, options,
-                      event_count);
+                      older_valid, event_count);
   });
   if (!success) {
     std::vector<ContactSolveReport> reports(p.worlds);
@@ -957,6 +963,7 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
   }
   std::swap(p.current, p.candidate);
   std::swap(p.committed_contact_reports, p.contact_ws.reports);
+  p.contact_ws.older_valid = true;
   if (p.rows) {
     std::swap(p.committed_reports, p.ws.reports);
   }

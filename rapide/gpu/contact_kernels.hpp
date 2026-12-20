@@ -21,6 +21,8 @@ struct ContactWorkspace {
   double *scale = nullptr, *impulses = nullptr;
   ContactSolveReport *reports = nullptr;
   const ContactSolveReport *previous = nullptr; // non-owning, per step
+  // On entry, reports can still contain the step before previous.
+  bool older_valid = false;
 };
 
 // Six timestamps for a normal step. The optional predictor records
