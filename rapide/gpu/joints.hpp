@@ -20,7 +20,11 @@ enum class ImpulseReconstruction { ThreadPerWorld, WarpPerWorld };
 // Auto uses FP64 Direct through 32 rows, with per-world Eigen retry by
 // default, and SparseDirect for larger systems. Select Eigen explicitly
 // for minimum-norm impulses in the diagonally scaled system.
-enum class JointSolver { Eigen, PCG, Direct, MixedDirect, SparseDirect, Auto };
+// Articulated opts into velocity ABA for forests and matrix-free contact
+// PGS. It uses separate reports and does not change Auto selection.
+enum class JointSolver {
+  Eigen, PCG, Direct, MixedDirect, SparseDirect, Auto, Articulated
+};
 inline constexpr int max_joint_rows = 128;
 inline constexpr int warp_joint_rows = 32;
 

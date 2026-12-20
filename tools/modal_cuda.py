@@ -53,7 +53,8 @@ for directory in ("rapide", "examples", "test"):
         ignore=lambda p: "__pycache__" in p.parts or p.suffix == ".pyc"
         or "newton_contacts" in p.parts,
     )
-image = image.run_commands(
+source_image = image
+image = source_image.run_commands(
     # Conan runs before CMakeLists.txt is copied, so no root preset is generated.
     f"{UV} cmake -S . -B build/Release -G Ninja "
     "-DCMAKE_TOOLCHAIN_FILE=build/Release/generators/conan_toolchain.cmake "

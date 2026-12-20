@@ -51,6 +51,12 @@ struct ContactSolverOptions {
   bool mixed_elimination = true;
 };
 
+struct ArticulatedSolveReport {
+  int contacts = 0, iterations = 0;
+  double joint_error = 0, feasibility_error = 0;
+  double complementarity_error = 0, friction_error = 0;
+};
+
 struct ContactSolveReport {
   // 0 converged; scratch failure diagnostics: 1 input, 2 factor, 3 ADMM, 4
   // integration.

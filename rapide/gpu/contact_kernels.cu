@@ -18,22 +18,6 @@ constexpr int reduced_rows = 96;
 static_assert(max_joint_rows + reduced_rows <= lanes);
 constexpr unsigned full_warp = 0xffffffffu;
 
-__device__ Vector cone(Vector value, double mu) {
-  const double tangent = hypot(value.y, value.z);
-  if (mu == 0) {
-    return {fmax(0., value.x), 0, 0};
-  }
-  if (value.x >= 0 && tangent <= mu * value.x) {
-    return value;
-  }
-  const double normal = (value.x + mu * tangent) / (1 + mu * mu);
-  if (normal <= 0) {
-    return {};
-  }
-  const double k = mu * normal / tangent;
-  return {normal, k * value.y, k * value.z};
-}
-
 template <int width> __device__ double maximum(double v, double *scratch) {
   if constexpr (width == warp_rows) {
     return warp_max(v);

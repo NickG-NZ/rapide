@@ -1,0 +1,1 @@
+h1: CUDA ABA/PGS step was not committed: world=2592, contacts=8, iterations=2000, feasibility=7.42882e-07, complementarity=1.48498e-06, friction=9.51965e-06

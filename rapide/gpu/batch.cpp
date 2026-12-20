@@ -1,4 +1,6 @@
 #include "rapide/gpu/batch.hpp"
+#include "rapide/gpu/articulated_kernels.hpp"
+#include "rapide/gpu/articulated_plan.hpp"
 #include "rapide/gpu/contact_kernels.hpp"
 #include "rapide/gpu/kernels.hpp"
 #include "rapide/gpu/packing.hpp"
@@ -97,6 +99,9 @@ struct BatchSimulator::Impl {
   detail::JointRow *joints = nullptr;
   detail::JointWorkspace ws;
   detail::HingeTree tree;
+  detail::articulated::Node *nodes = nullptr;
+  detail::articulated::BodyWork *body_work = nullptr;
+  detail::articulated::Results scratch, committed;
   JointSolveReport *committed_reports = nullptr;
   double *solver_work = nullptr;
   cusolverDnHandle_t solver = nullptr;
@@ -137,12 +142,25 @@ struct BatchSimulator::Impl {
          options.solver != JointSolver::Direct &&
          options.solver != JointSolver::MixedDirect &&
          options.solver != JointSolver::SparseDirect &&
+         options.solver != JointSolver::Articulated &&
          options.solver != JointSolver::Auto) ||
         options.pcg_max_iterations < 1 || options.pcg_max_iterations > 10000) {
       throw std::invalid_argument(
           "Invalid CUDA joint solver selection or PCG limit");
     }
-    const auto packed_joints = detail::pack_joints(model);
+    const bool articulated = options.solver == JointSolver::Articulated;
+    std::vector<detail::articulated::Node> forest;
+    std::vector<detail::JointRow> packed_joints;
+    if (articulated) {
+      if (options.hinge_integration != HingeIntegration::Standard ||
+          worlds > INT_MAX || model.bodies.size() > INT_MAX) {
+        throw std::invalid_argument("CUDA ABA requires Standard integration "
+                                    "and 32-bit world and body counts");
+      }
+      forest = detail::articulated::plan(model);
+    } else {
+      packed_joints = detail::pack_joints(model);
+    }
     rows = static_cast<int>(packed_joints.size());
     if (options.solver == JointSolver::Auto) {
       options.solver = rows > warp_joint_rows ? JointSolver::SparseDirect
@@ -164,11 +182,13 @@ struct BatchSimulator::Impl {
     }
     const auto packed_model = detail::pack_model(model);
     // At least three rows per joint. The plan is shared by all worlds.
-    for (const auto &joint : model.joints) {
-      ws.revolute_only &= joint.type == JointType::Revolute;
-      const int end = ws.offsets[ws.joint_count] +
-                      maximal::JointConstraints(joint.type).rows();
-      ws.offsets[++ws.joint_count] = end;
+    if (!articulated) {
+      for (const auto &joint : model.joints) {
+        ws.revolute_only &= joint.type == JointType::Revolute;
+        const int end = ws.offsets[ws.joint_count] +
+                        maximal::JointConstraints(joint.type).rows();
+        ws.offsets[++ws.joint_count] = end;
+      }
     }
     validate_hinge_integration(options.hinge_integration);
     if (options.hinge_integration != HingeIntegration::Standard) {
@@ -263,6 +283,19 @@ struct BatchSimulator::Impl {
         setup_groups(mixed_sparse);
       }
       allocate(failure, std::max(stream_count, contact_streams));
+      if (articulated) {
+        allocate(nodes, forest.size());
+        allocate(body_work, count);
+        allocate(scratch.reports, worlds);
+        allocate(committed.reports, worlds);
+        check(cudaMemcpyAsync(nodes, forest.data(),
+                              forest.size() * sizeof(*nodes),
+                              cudaMemcpyHostToDevice, stream),
+              "Upload ABA forest");
+        check(cudaMemsetAsync(committed.reports, 0,
+                              worlds * sizeof(*committed.reports), stream),
+              "Zero ABA reports");
+      }
       if (rows) {
         const auto entries = detail::checked_product(worlds, rows);
         allocate(joints, rows);
@@ -626,6 +659,57 @@ struct BatchSimulator::Impl {
     }
   }
 
+  void advance_articulated(double dt, detail::Vector gravity,
+                           DeviceContactBatch input,
+                           ContactSolverOptions config) {
+    if (config.friction_model != ContactFrictionModel::Coulomb) {
+      throw std::invalid_argument("CUDA ABA/PGS requires Coulomb friction");
+    }
+    if (scratch.capacity < input.capacity) {
+      detail::Vector *next = nullptr;
+      allocate(next, detail::checked_product(worlds, input.capacity));
+      cudaFree(scratch.impulses);
+      scratch.impulses = next;
+      scratch.capacity = input.capacity;
+    }
+    check(cudaMemsetAsync(failure, 0, sizeof(*failure), stream),
+          "Clear ABA status");
+    mark(0);
+    detail::articulated::launch(
+        {nodes, properties, int(model.bodies.size()), worlds, 0, current,
+         forces, candidate, body_work, dt, gravity},
+        input, config, scratch, &failure->solve, stream);
+    check(cudaGetLastError(), "Launch ABA/PGS");
+    mark(1);
+    int failed = 0;
+    check(cudaMemcpyAsync(&failed, &failure->solve, sizeof(int),
+                          cudaMemcpyDeviceToHost, stream),
+          "Read ABA status");
+    check(cudaStreamSynchronize(stream), "Finish ABA step");
+    if (failed) {
+      ArticulatedSolveReport report;
+      check(cudaMemcpy(&report, scratch.reports + (failed - 1), sizeof(report),
+                       cudaMemcpyDeviceToHost),
+            "Read failed ABA world");
+      std::ostringstream message;
+      message << "CUDA ABA/PGS step was not committed: world=" << failed - 1
+              << ", contacts=" << report.contacts
+              << ", iterations=" << report.iterations
+              << ", feasibility=" << report.feasibility_error
+              << ", complementarity=" << report.complementarity_error
+              << ", friction=" << report.friction_error;
+      throw std::runtime_error(message.str());
+    }
+    StepTimings result;
+    if (options.profile) {
+      check(
+          cudaEventElapsedTime(&result.decomposition_ms, events[0], events[1]),
+          "Read ABA timing");
+    }
+    std::swap(scratch, committed);
+    commit(dt, result);
+  }
+
   void reserve_contacts(int stride) {
     if (contact_ws.stride >= stride) {
       return;
@@ -712,6 +796,12 @@ struct BatchSimulator::Impl {
     if (solver_params) {
       cusolverDnDestroySyevjInfo(solver_params);
     }
+    cudaFree(nodes);
+    cudaFree(body_work);
+    cudaFree(scratch.reports);
+    cudaFree(scratch.impulses);
+    cudaFree(committed.reports);
+    cudaFree(committed.impulses);
     cudaFree(solver_work);
     release_contacts(contact_ws);
     cudaFree(committed_contact_reports);
@@ -786,6 +876,11 @@ void BatchSimulator::set_states(std::span<const State> states) {
                           p.worlds * sizeof(JointSolveReport), p.stream),
           "Reset joint reports");
   }
+  if (p.nodes) {
+    check(cudaMemsetAsync(p.committed.reports, 0,
+                          p.worlds * sizeof(*p.committed.reports), p.stream),
+          "Reset ABA reports");
+  }
   if (p.committed_contact_reports) {
     check(cudaMemsetAsync(p.committed_contact_reports, 0,
                           p.worlds * sizeof(ContactSolveReport), p.stream),
@@ -837,6 +932,9 @@ void BatchSimulator::copy_pair_poses_to_device(
 
 std::vector<JointSolveReport> BatchSimulator::joint_reports() const {
   const auto &p = *impl_;
+  if (p.nodes) {
+    throw std::logic_error("Use articulated_reports() for ABA/PGS");
+  }
   std::vector<JointSolveReport> reports(p.worlds);
   if (p.rows) {
     DeviceScope scope(p.device);
@@ -851,6 +949,9 @@ std::vector<JointSolveReport> BatchSimulator::joint_reports() const {
 
 std::vector<ContactSolveReport> BatchSimulator::contact_reports() const {
   const auto &p = *impl_;
+  if (p.nodes) {
+    throw std::logic_error("Use articulated_reports() for ABA/PGS");
+  }
   std::vector<ContactSolveReport> reports(p.worlds);
   if (p.committed_contact_reports) {
     DeviceScope scope(p.device);
@@ -861,6 +962,41 @@ std::vector<ContactSolveReport> BatchSimulator::contact_reports() const {
     check(cudaStreamSynchronize(p.stream), "Finish contact report download");
   }
   return reports;
+}
+
+std::vector<BatchSimulator::ArticulatedReport>
+BatchSimulator::articulated_reports() const {
+  const auto &p = *impl_;
+  if (!p.nodes) {
+    throw std::logic_error("articulated_reports() requires the ABA/PGS solver");
+  }
+  DeviceScope scope(p.device);
+  std::vector<ArticulatedSolveReport> results(p.worlds);
+  check(cudaMemcpy(results.data(), p.committed.reports,
+                   results.size() * sizeof(ArticulatedSolveReport),
+                   cudaMemcpyDeviceToHost),
+        "Download ABA reports");
+  int peak = 0;
+  for (const auto &r : results) {
+    peak = std::max(peak, r.contacts);
+  }
+  std::vector<detail::Vector> impulses(detail::checked_product(p.worlds, peak));
+  if (peak) {
+    check(cudaMemcpy(impulses.data(), p.committed.impulses,
+                     impulses.size() * sizeof(detail::Vector),
+                     cudaMemcpyDeviceToHost),
+          "Download PGS impulses");
+  }
+  std::vector<ArticulatedReport> out(p.worlds);
+  for (std::size_t w = 0; w < p.worlds; ++w) {
+    out[w].solve = results[w];
+    out[w].impulses.reserve(results[w].contacts);
+    for (int i = 0; i < results[w].contacts; ++i) {
+      out[w].impulses.push_back(
+          detail::unpack_vector(impulses[i * p.worlds + w]));
+    }
+  }
+  return out;
 }
 
 void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
@@ -895,6 +1031,10 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
   check_device_pointer(contacts.status, p.device);
   if (contacts.capacity) {
     check_device_pointer(contacts.contacts, p.device);
+  }
+  if (p.nodes) {
+    p.advance_articulated(dt, detail::pack_vector(gravity), contacts, options);
+    return;
   }
   // The collision buffer's pitch can be larger than the active manifold.
   // Clamp before multiplication. Assembly checks actual row counts on device.
@@ -985,6 +1125,13 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
         "Invalid timestep, gravity, or accumulated time");
   }
   DeviceScope scope(p.device);
+  if (p.nodes) {
+    ContactSolverOptions config;
+    config.joint_baumgarte = p.options.baumgarte_factor;
+    config.tolerance = p.options.velocity_tolerance;
+    p.advance_articulated(dt, detail::pack_vector(gravity), {}, config);
+    return;
+  }
   if (p.group_size) {
     p.commit(dt, p.advance_groups(dt, detail::pack_vector(gravity)));
     return;

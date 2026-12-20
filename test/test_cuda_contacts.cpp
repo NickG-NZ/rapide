@@ -1481,3 +1481,102 @@ TEST_CASE(
     REQUIRE(joints.position_error() < 1e-4);
   }
 }
+
+TEST_CASE("CUDA ABA matches maximal on a floating robot with contact") {
+  const auto m = examples::robot_model("anymal_c");
+  const auto feet = examples::robot_feet("anymal_c");
+  constexpr int worlds = 65;
+  gpu::JointSolverOptions options;
+  options.solver = gpu::JointSolver::Articulated;
+  gpu::BatchSimulator batch(m, worlds, 0, options);
+  gpu::BatchSimulator maximal_batch(m, worlds);
+  std::vector<State> initial(worlds, examples::foot_start(m, feet, false, 0));
+  Contacts contacts(worlds, 1);
+  for (int w = 0; w < worlds; ++w) {
+    const auto &foot = feet.spheres[w % feet.spheres.size()];
+    Vec3 point = world_point(m, initial[w], foot.body, foot.center);
+    point.z() -= foot.radius;
+    contacts.counts[w] = w % 3 != 1;
+    contacts.set(w, 0, {0, foot.body, point, Vec3::UnitZ(), point.z(), .6});
+  }
+  const auto input = contacts.upload();
+  batch.set_states(initial);
+  maximal_batch.set_states(initial);
+  batch.step_with_contacts(.001, input);
+  maximal_batch.step_with_contacts(.001, input);
+  const auto reports = batch.articulated_reports();
+  for (int w = 0; w < worlds; ++w) {
+    REQUIRE(int(reports[w].impulses.size()) == contacts.counts[w]);
+    REQUIRE(reports[w].solve.joint_error <= 1e-8);
+    REQUIRE(reports[w].solve.friction_error <= 1e-8);
+  }
+  batch.step(.001);
+  maximal_batch.step(.001);
+  const auto actual = batch.states(), expected = maximal_batch.states();
+  for (int w = 0; w < worlds; ++w) {
+    compare(actual[w], expected[w], 2e-6);
+  }
+  REQUIRE(batch.articulated_reports()[0].impulses.empty());
+}
+
+TEST_CASE("CUDA ABA/PGS passes 1024 rows and rolls back failed batches") {
+  ModelBuilder b;
+  constexpr int n = 345, worlds = 3;
+  Contacts contacts(worlds, n);
+  for (int i = 0; i < n; ++i) {
+    const int id = b.add_body("slider", 1, Mat3::Identity());
+    b.add_joint(JointType::Prismatic, id, 0);
+    for (int w = 0; w < worlds; ++w) {
+      contacts.set(w, i, {0, id, Vec3::Zero(), Vec3::UnitZ(), 0, .5});
+      contacts.counts[w] = n - w;
+    }
+  }
+  gpu::JointSolverOptions options;
+  options.solver = gpu::JointSolver::Articulated;
+  gpu::BatchSimulator batch(b.build(), worlds, 0, options);
+  batch.step_with_contacts(.001, contacts.upload());
+  const auto before = batch.states();
+  const auto reports = batch.articulated_reports();
+  for (int w = 0; w < worlds; ++w) {
+    REQUIRE(reports[w].solve.contacts == n - w);
+    REQUIRE(reports[w].solve.iterations == 1);
+    REQUIRE(std::abs(reports[w].impulses.back().x() - .00981) < 1e-12);
+  }
+  contacts.status[1] = 1;
+  REQUIRE_THROWS_AS(batch.step_with_contacts(.001, contacts.upload()),
+                    std::runtime_error);
+  contacts.status[1] = 0;
+  contacts.counts[2] = n + 1;
+  REQUIRE_THROWS_AS(batch.step_with_contacts(.001, contacts.upload()),
+                    std::runtime_error);
+  REQUIRE(batch.time() == .001);
+  const auto after = batch.states();
+  for (int w = 0; w < worlds; ++w) {
+    compare(before[w], after[w], 1e-15);
+  }
+  REQUIRE(batch.articulated_reports()[1].impulses == reports[1].impulses);
+  batch.set_states(before);
+  REQUIRE(batch.articulated_reports()[1].impulses.empty());
+}
+
+TEST_CASE("CUDA ABA/PGS rejects unconverged contact without partial updates") {
+  ModelBuilder builder;
+  builder.add_body("block", 1, Mat3::Identity());
+  gpu::JointSolverOptions config;
+  config.solver = gpu::JointSolver::Articulated;
+  gpu::BatchSimulator batch(builder.build(), 2, 0, config);
+  Contacts contacts(2, 2);
+  contacts.counts[1] = 2;
+  contacts.set(1, 0, {0, 1, {-.5, 0, 0}, Vec3::UnitZ(), 0, 0});
+  contacts.set(1, 1, {0, 1, {.5, 0, 0}, Vec3::UnitZ(), 0, 0});
+  const auto input = contacts.upload();
+  gpu::ContactSolverOptions options;
+  options.max_iterations = 1;
+  REQUIRE_THROWS_WITH(batch.step_with_contacts(.001, input, options),
+                      Catch::Matchers::ContainsSubstring("world=1"));
+  REQUIRE(batch.time() == 0);
+  REQUIRE(batch.states()[0].bodies[1].velocity.norm() == 0);
+  REQUIRE(batch.articulated_reports()[1].impulses.empty());
+  batch.step_with_contacts(.001, input);
+  REQUIRE(batch.articulated_reports()[1].solve.iterations > 1);
+}

@@ -62,23 +62,27 @@ inline std::vector<BodyProperties> pack_model(const Model &model) {
   return out;
 }
 
+inline JointRow pack_joint(const Model &model, const Joint &joint) {
+  const auto pack_q = [](const Eigen::Quaterniond &q) {
+    return Quaternion{q.w(), q.x(), q.y(), q.z()};
+  };
+  return {joint.a, joint.b, 0, false, joint.type == JointType::Prismatic,
+          pack_vector(joint.frame_a.position - model.bodies[joint.a].com),
+          pack_vector(joint.frame_b.position - model.bodies[joint.b].com),
+          pack_q(joint.frame_a.orientation), pack_q(joint.frame_b.orientation)};
+}
+
 inline std::vector<JointRow> pack_joints(const Model &model) {
   model.validate();
   std::vector<JointRow> out;
   for (const auto &joint : model.joints) {
     const maximal::JointConstraints layout(joint.type);
-    const auto pack_q = [](const Eigen::Quaterniond &q) {
-      return Quaternion{q.w(), q.x(), q.y(), q.z()};
-    };
     for (int k = 0; k < layout.rows(); ++k) {
       const bool angular = k >= layout.linear_rows;
-      out.push_back(
-          {joint.a, joint.b, angular ? k - layout.linear_rows : k, angular,
-           joint.type == JointType::Prismatic,
-           pack_vector(joint.frame_a.position - model.bodies[joint.a].com),
-           pack_vector(joint.frame_b.position - model.bodies[joint.b].com),
-           pack_q(joint.frame_a.orientation),
-           pack_q(joint.frame_b.orientation)});
+      auto row = pack_joint(model, joint);
+      row.angular = angular;
+      row.axis = angular ? k - layout.linear_rows : k;
+      out.push_back(row);
     }
     if (out.size() > max_joint_rows) {
       throw std::invalid_argument(

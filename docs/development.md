@@ -145,8 +145,8 @@ batch.step(.001);
 auto reports = batch.joint_reports(); // Explicit download, one per world.
 ```
 
-The joint-only `step` accepts up to 128 scalar rows per world. A revolute
-or prismatic joint contributes five, a ball joint three and a fixed joint
+The maximal-coordinate joint solvers accept up to 128 scalar rows per world.
+A revolute or prismatic joint contributes five, a ball joint three and a fixed joint
 six. Every solver checks all original constraints against
 `velocity_tolerance` in double precision.
 
@@ -167,8 +167,8 @@ FP64 regardless of the joint-only solver selection.
 Only worlds that fail validation advance to the next solver. In a 20-row
 batch, if two worlds fail MixedDirect and one also fails Direct, only that last
 world goes to Eigen. Both retried worlds report `used_fallback = true`.
-Every report retains the impulses, rank, iteration count and maximum
-biased velocity residual from the solver that accepted that world.
+Each maximal joint report retains the impulses, rank, iteration count and
+maximum biased velocity residual from the solver that accepted that world.
 
 For joint-only Baumgarte steps, set `hinge_integration` on
 `rapide::SolverOptions` or `rapide::gpu::JointSolverOptions`. The two
@@ -229,8 +229,8 @@ contacts in a velocity solve with Coulomb friction and Baumgarte
 correction, then integrates. `DeviceContactBatch` points to world-major contact
 records on the device (body pair, world point, A-to-B normal, signed gap,
 friction), per-world counts and a status flag; nonzero status rejects the step.
-Each world can have up to 224 active rows including joints. Each point takes
-one row if all points are frictionless, three otherwise. A G1 with 115 joint
+The ADMM path allows up to 224 active rows per world including joints.
+Each point takes one row if all points are frictionless, three otherwise. A G1 with 115 joint
 rows uses 139 rows for eight frictional foot points and can fit up to 36
 such points. A larger collision buffer is allowed. Excess active rows reject
 the entire step. The two dense work matrices grow quadratically with the
@@ -247,6 +247,46 @@ after joint elimination. The solver checks guesses against the current
 constraints. Set `ContactSolverOptions::warm_start = false` for a cold start.
 With profiling enabled, the five timing fields cover assembly, elimination,
 ADMM, recovery with residual checks, and integration in order.
+
+### Articulated trees with contact
+
+Select `JointSolver::Articulated` at batch construction to run velocity-level
+ABA with projected Gauss–Seidel (PGS) contacts. This path supports floating
+and grounded forests of fixed, revolute and prismatic joints, including free
+bodies and contact between links of one tree. Each connected component may
+have at most one static mount. Use `HingeIntegration::Standard`. Construction
+rejects loops and ball joints. `Auto` keeps the maximal solver selection.
+
+```cpp
+rapide::gpu::JointSolverOptions options;
+options.solver = rapide::gpu::JointSolver::Articulated;
+rapide::gpu::BatchSimulator batch(model, 4096, 0, options);
+// contacts is a DeviceContactBatch describing the current poses.
+batch.step_with_contacts(.001, contacts);
+auto reports = batch.articulated_reports();
+```
+
+ABA eliminates the tree joints at the current pose. PGS processes one point
+at a time in input order and propagates impulses along its ancestor paths.
+One CUDA thread handles each world. Workspace grows linearly with bodies and
+contact buffer capacity, so the maximal solver's fixed row limits do not apply.
+
+Use `step` for joint-only motion. For `step_with_contacts`, use Coulomb
+friction and set `joint_baumgarte`, `contact_baumgarte`, `position_slop`,
+`max_iterations` and `tolerance` on `ContactSolverOptions`. PGS starts from
+zero impulse on every step. ADMM settings such as penalty, warm starts and
+mixed elimination have no effect. Each sweep checks contact feasibility,
+complementarity and friction using recovered body velocities. The final
+joint check uses the same velocity tolerance as contact. A failed check
+or exhausted iteration budget rolls back the batch.
+
+`articulated_reports()` downloads one report per world from the last
+successful step. Its `solve` field contains the point count, sweep count
+and maximum residuals. Its `impulses` vector gives the normal and two
+tangent components at each point. ABA does not recover joint impulses.
+The fixed-size `joint_reports()` and `contact_reports()` accessors reject
+this solver. With profiling enabled, `decomposition_ms` covers the fused
+kernel.
 
 ### Single-world adapter
 

@@ -34,6 +34,22 @@ struct Vector {
   RAPIDE_GPU_HD double squared_norm() const { return x * x + y * y + z * z; }
 };
 
+RAPIDE_GPU_HD inline Vector cone(Vector value, double mu) {
+  const double tangent = ::hypot(value.y, value.z);
+  if (mu == 0) {
+    return {::fmax(0., value.x), 0, 0};
+  }
+  if (value.x >= 0 && tangent <= mu * value.x) {
+    return value;
+  }
+  const double normal = (value.x + mu * tangent) / (1 + mu * mu);
+  if (normal <= 0) {
+    return {};
+  }
+  const double k = mu * normal / tangent;
+  return {normal, k * value.y, k * value.z};
+}
+
 struct Quaternion {
   double w = 1, x = 0, y = 0, z = 0;
 
