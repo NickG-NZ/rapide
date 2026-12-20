@@ -852,8 +852,10 @@ TEST_CASE("GPU small and wide workspaces agree on branched contact loads") {
 
 TEST_CASE("GPU mixed elimination retries an impact within a warm contact batch") {
   constexpr int worlds = 4097;
-  const auto model = examples::robot_model("anymal_c");
-  const auto feet = examples::robot_feet("anymal_c");
+  const auto name = GENERATE("anymal_c", "g1", "h1");
+  CAPTURE(name);
+  const auto model = examples::robot_model(name);
+  const auto feet = examples::robot_feet(name);
   const auto state = examples::foot_start(model, feet, false, 0);
   const std::vector<State> initial(worlds, state);
   gpu::BatchSimulator batch(model, worlds);
@@ -874,6 +876,10 @@ TEST_CASE("GPU mixed elimination retries an impact within a warm contact batch")
   const Vec3 mid = (world_point(model, state, a.body, a.center) +
                     world_point(model, state, b.body, b.center)) * .5;
   contacts.set(2, 0, {a.body, b.body, mid, Vec3::UnitZ(), -.0001, .6});
+  // Flight has no response columns. A single loaded foot uses only
+  // one half of the compact basis on the 25-row plans.
+  contacts.counts[3] = 0;
+  contacts.counts[4] = points / 2;
 
   int device, major, minor;
   checked(cudaGetDevice(&device));
@@ -900,8 +906,9 @@ TEST_CASE("GPU mixed elimination retries an impact within a warm contact batch")
     --contacts.counts.back();
     batch.step_with_contacts(.001, contacts.upload(), options);
     const auto reports = batch.contact_reports();
-    for (int w : {0, 1, 2, worlds - 1}) {
+    for (int w : {0, 1, 2, 3, 4, worlds - 1}) {
       REQUIRE(reports[w].status == 0);
+      REQUIRE(reports[w].contacts == contacts.counts[w]);
       valid(reports[w], options);
     }
     const bool eligible = mixed && major == 12 && minor == 0;
@@ -909,6 +916,12 @@ TEST_CASE("GPU mixed elimination retries an impact within a warm contact batch")
     REQUIRE_FALSE(reports[0].used_fallback);
     REQUIRE_FALSE(reports[1].used_mixed_precision);
     REQUIRE(reports[1].used_fallback == eligible);
+    if (points == 8) {
+      // The two-body contact cannot use the compact hinge projection.
+      REQUIRE_FALSE(reports[2].used_mixed_precision);
+      REQUIRE_FALSE(reports[2].used_fallback);
+    }
+    REQUIRE(reports[3].used_mixed_precision == eligible);
     REQUIRE_FALSE(reports.back().used_mixed_precision);
     REQUIRE_FALSE(reports.back().used_fallback);
     // Bad input still vetoes the whole step, preserving the last valid
@@ -924,7 +937,7 @@ TEST_CASE("GPU mixed elimination retries an impact within a warm contact batch")
   };
   const auto reference = run(false);
   const auto mixed = run(true);
-  for (int w : {0, 1, 2, worlds - 1}) {
+  for (int w : {0, 1, 2, 3, 4, worlds - 1}) {
     compare(mixed[w], reference[w]);
   }
 }

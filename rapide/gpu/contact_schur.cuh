@@ -32,6 +32,50 @@ __device__ void expand_joints(int nb, JointWorkspace jw, ContactWorkspace ws,
   }
 }
 
+// If every column of B touches one of at most two five-row hinges,
+// write B = E W. E selects their rows and W holds the coefficients.
+// Only ten solves for A^-1 E are needed regardless of the point count.
+struct HingeBasis {
+  static constexpr int width = 5;
+  static constexpr int columns = 2 * width;
+  int first, second;
+  bool active;
+
+  __device__ int row(int column) const {
+    return (column < width ? first : second) + column % width;
+  }
+
+  // A single hinge uses just the first half, even if both bases coincide.
+  __device__ int offset(int start) const { return start == first ? 0 : width; }
+};
+
+// All warps see the same immutable contact spans. Recompute this choice
+// in recovery so the compact and general paths need no extra global state.
+__device__ HingeBasis contact_basis(const JointWorkspace &jw,
+                                    const ContactEndpoints *spans, int m) {
+  // The intermediate E' A^-1 E W must fit in the retired factor buffer.
+  if (!jw.revolute_only || m <= HingeBasis::columns ||
+      jw.pair_count < HingeBasis::columns * m) {
+    return {};
+  }
+  const int k = threadIdx.x % warp_rows;
+  const int first = spans[0].first;
+  int second = first;
+  for (int start = 0; start < m; start += warp_rows) {
+    const auto span = spans[start + k < m ? start + k : 0];
+    if (second == first) {
+      const auto other = __ballot_sync(full_warp, span.first != first);
+      second = __shfl_sync(full_warp, span.first, other ? __ffs(other) - 1 : 0);
+    }
+    if (!__all_sync(full_warp,
+                    span.end == span.first + HingeBasis::width &&
+                        (span.first == first || span.first == second))) {
+      return {};
+    }
+  }
+  return {first, second, true};
+}
+
 // Factor without reserving shared storage for the response columns.
 // Each resident warp works on a different world. The second kernel
 // reuses the same scratch range once it has loaded the factor.
@@ -49,6 +93,14 @@ __global__ void factor_contact_joints(int nb, JointWorkspace jw,
   }
   if constexpr (mixed) {
     if (!matching_history(ws, world, report)) {
+      return;
+    }
+    // The 25-row predictor only projects through a compact hinge basis.
+    // Flight needs just the factored free RHS. Other layouts go directly
+    // to the regular pass, including changes that preserve the row count.
+    const int m = report.rows - nb;
+    if (jw.sparse.serial_rows == 25 && m &&
+        !contact_basis(jw, ws.ids + base + nb, m).active) {
       return;
     }
   } else if (report.status) {
@@ -122,50 +174,6 @@ __global__ void factor_contact_joints(int nb, JointWorkspace jw,
   if (lane == 0) {
     report.eliminated_joints = true;
   }
-}
-
-// If every column of B touches one of at most two five-row hinges,
-// write B = E W. E selects their rows and W holds the coefficients.
-// Only ten solves for A^-1 E are needed regardless of the point count.
-struct HingeBasis {
-  static constexpr int width = 5;
-  static constexpr int columns = 2 * width;
-  int first, second;
-  bool active;
-
-  __device__ int row(int column) const {
-    return (column < width ? first : second) + column % width;
-  }
-
-  // A single hinge uses just the first half, even if both bases coincide.
-  __device__ int offset(int start) const { return start == first ? 0 : width; }
-};
-
-// All warps see the same immutable contact spans. Recompute this choice
-// in recovery so the compact and general paths need no extra global state.
-__device__ HingeBasis contact_basis(const JointWorkspace &jw,
-                                    const ContactEndpoints *spans, int m) {
-  // The intermediate E' A^-1 E W must fit in the retired factor buffer.
-  if (!jw.revolute_only || m <= HingeBasis::columns ||
-      jw.pair_count < HingeBasis::columns * m) {
-    return {};
-  }
-  const int k = threadIdx.x % warp_rows;
-  const int first = spans[0].first;
-  int second = first;
-  for (int start = 0; start < m; start += warp_rows) {
-    const auto span = spans[start + k < m ? start + k : 0];
-    if (second == first) {
-      const auto other = __ballot_sync(full_warp, span.first != first);
-      second = __shfl_sync(full_warp, span.first, other ? __ffs(other) - 1 : 0);
-    }
-    if (!__all_sync(full_warp,
-                    span.end == span.first + HingeBasis::width &&
-                        (span.first == first || span.first == second))) {
-      return {};
-    }
-  }
-  return {first, second, true};
 }
 
 // Column k retains the diagonal, the common external rows and the
@@ -502,13 +510,14 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
   const int stride = ws.stride, m = report.rows - nb, lane = threadIdx.x;
   const double *h = ws.matrix + base * stride;
   constexpr bool mixed = std::is_same_v<Scalar, float>;
-  static_assert(!mixed || (deferred && !compact));
+  static_assert(!mixed || (deferred && (compact == (serial == 25))));
   const double *rhs = (mixed ? ws.impulses : ws.rhs) + base;
   Scalar *b = factor + jw.pair_count;
   Scalar *x = b + nb;
-  // A small predictor uses one column per contact direction.
-  const auto basis =
-      mixed ? HingeBasis{} : contact_basis(jw, ws.ids + base + nb, m);
+  // The 20-row predictor uses one column per contact direction.
+  const auto basis = mixed && !compact
+                         ? HingeBasis{}
+                         : contact_basis(jw, ws.ids + base + nb, m);
   if (compact != basis.active) {
     return;
   }
@@ -609,8 +618,10 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
     }
   }
   if constexpr (compact) {
-    // Only the ten hinge rows enter the Schur product. Reuse the
-    // factor's shared storage for these rows of A^-1 B.
+    // Keep both contractions with the contact border in FP64. Rounding
+    // the intermediate to float spoils cancellation at redundant points.
+    // Even in floats, factor + RHS + X fits this many doubles because
+    // pair_count >= 10*m (contact_basis) and nb > 32 >= m.
     for (int i = lane; i < HingeBasis::columns * m; i += blockDim.x) {
       const int t = i / m, c = i % m;
       const int r = basis.row(t);
@@ -623,7 +634,7 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
                                   : x[r * columns + offset + j];
         v += a * h[(nb + c) * stride + start + j];
       }
-      factor[i] = v;
+      storage[i] = v;
     }
     __syncthreads();
   }
@@ -643,7 +654,7 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
       for (int j = 0; j < HingeBasis::width; ++j) {
         const int r = span.first + j;
         const double free = deferred ? gram[columns * columns + t + j] : b[r];
-        v -= h[row * stride + r] * (c == m ? free : factor[(t + j) * m + c]);
+        v -= h[row * stride + r] * (c == m ? free : storage[(t + j) * m + c]);
       }
     } else {
       for (int r = span.first; r < span.end; ++r) {
@@ -734,7 +745,9 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
     z[lane] = (report.impulses[lane] - prior) / scale;
   }
   __syncthreads();
-  const auto basis = predict_delta ? HingeBasis{} : contact_basis(jw, spans, m);
+  const auto basis = predict_delta && jw.sparse.serial_rows == 20
+                         ? HingeBasis{}
+                         : contact_basis(jw, spans, m);
   if (basis.active) {
     // Form W z once per world, then contract A^-1 E with that load.
     if (lane < HingeBasis::columns) {

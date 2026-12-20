@@ -675,17 +675,21 @@ __device__ PhysicalErrors physical_errors(int nb, int n, bool cones, double mu,
 __device__ double predict_sticking(const double *h, double *l, int n,
                                    int stride, int pitch, double rhs,
                                    bool normal, double mu, bool loaded,
-                                   double fallback) {
-  constexpr double shift = 1e-9;
+                                   double fallback, bool compact_prediction) {
+  // The mixed hinge projection can perturb nearly dependent directions
+  // by more than the usual shift. Stabilize the change from the last
+  // load so that a larger shift does not bias the guess toward zero.
+  const double shift = compact_prediction ? 1e-5 : 1e-9;
+  const double center = compact_prediction ? fallback : 0.;
   unsigned active = __ballot_sync(full_warp, loaded);
   // Allow two changes of support before falling back to the last impulse.
   for (int attempt = 0; attempt < 3 && active; ++attempt) {
     if (!factor_system<warp_rows>(h, l, n, stride, pitch, shift, active)) {
       break;
     }
-    // For y = (H + shift I)^-1 rhs the active residual is shift * y.
-    double y = warp_solve(rhs, l, n, pitch);
-    y += warp_solve(shift * y, l, n, pitch);
+    // Refine once using the active residual of the unshifted equations.
+    double y = warp_solve(rhs + shift * center, l, n, pitch);
+    y += warp_solve(shift * (y - center), l, n, pitch);
     if (!__all_sync(full_warp, finite(y))) {
       break;
     }
@@ -795,7 +799,8 @@ struct ContactHistory {
 template <int width, bool predict_delta = false>
 __global__ void solve_contacts(int nb, DeviceContactBatch input,
                                ContactSolverOptions options,
-                               ContactWorkspace ws, int *failure) {
+                               ContactWorkspace ws, int *failure,
+                               bool compact_prediction = false) {
   const std::size_t world = blockIdx.x;
   const int lane = threadIdx.x;
   auto &report = ws.reports[world];
@@ -864,8 +869,8 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
         }
         const bool loaded =
             lane < n && (fresh || last.impulses[offset + 3 * (lane / 3)] > 0.);
-        guess = predict_sticking(h, l, n, stride, pitch, rhs, normal, mu,
-                                  loaded, guess);
+        guess = predict_sticking(h, l, n, stride, pitch, rhs, normal, mu, loaded,
+                                  guess, predict_delta && compact_prediction);
       }
       // Compute the scaled dual from the current stationarity equation.
       // Reordering or changing contacts can make an old impulse useless.
@@ -1337,12 +1342,15 @@ cudaError_t launch_contact_step(
   const auto bytes = entries * sizeof(double);
   const bool eliminate = options.eliminate_joints && joint_rows > warp_rows &&
                          jw.sparse.wave_count && bytes <= shared_limit;
-  // Only the short serial tail with at most four frictional points
-  // amortized the extra FP64 check in the SM120 contact sweeps.
+  // Use direct columns for small systems. With a 25-row tail the
+  // factor kernel checks for a compact contact basis in each world.
+  const bool compact_prediction =
+      jw.sparse.serial_rows == 25 && jw.revolute_only &&
+      columns > HingeBasis::columns && columns <= 24;
   const bool predict_delta =
       eliminate && options.mixed_elimination && ws.previous &&
-      defer_substitution(joint_rows, jw, ws) && jw.sparse.serial_rows == 20 &&
-      columns <= 12;
+      defer_substitution(joint_rows, jw, ws) &&
+      ((jw.sparse.serial_rows == 20 && columns <= 12) || compact_prediction);
   if (eliminate) {
     jw.sparse.scale_matrix = true;
     jw.sparse.paired_contacts = ws.prefer_deferred && jw.revolute_only;
@@ -1392,14 +1400,22 @@ cudaError_t launch_contact_step(
       const auto float_bytes = (jw.pair_count + joint_rows) * sizeof(float);
       factor_contact_joints<float><<<count, warp_rows, float_bytes, stream>>>(
           joint_rows, jw, ws, nullptr);
-      eliminate_contacts<false, false, true, 20, true, float>
-          <<<count, warp_rows * max_branches, entries * sizeof(float), stream>>>(
-              joint_rows, jw, ws);
+      constexpr int workers = warp_rows * max_branches;
+      if (compact_prediction) {
+        const auto basis_bytes =
+            float_bytes + joint_rows * HingeBasis::columns * sizeof(float);
+        eliminate_contacts<false, true, true, 25, true, float>
+            <<<count, workers, basis_bytes, stream>>>(joint_rows, jw, ws);
+      } else {
+        eliminate_contacts<false, false, true, 20, true, float>
+            <<<count, workers, entries * sizeof(float), stream>>>(
+                joint_rows, jw, ws);
+      }
       if ((status = mark()) != cudaSuccess) {
         return status;
       }
       solve_contacts<warp_rows, true><<<count, warp_rows, 0, stream>>>(
-          joint_rows, contacts, trial, ws, nullptr);
+          joint_rows, contacts, trial, ws, nullptr, compact_prediction);
       if ((status = mark()) != cudaSuccess) {
         return status;
       }
