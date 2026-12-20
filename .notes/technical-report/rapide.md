@@ -8,7 +8,7 @@
 
 Maximal coordinates simplify the representation of closed kinematic chains but require a coupled constraint solve at every timestep. We investigate whether block sparsity exposes sufficient GPU parallelism to make this formulation competitive with specialized articulated solvers.
 
-We present Rapide, a GPU simulator that represents each rigid body by its pose and twist. Rapide derives a parallel elimination schedule from the joint graph and reuses each world's joint factorization across contacts. For joint-only systems, we evaluate mixed-precision iterative refinement at the same residual tolerance as the double-precision solver.
+We present Rapide, a GPU simulator that represents each rigid body by its pose and twist. Rapide derives a parallel elimination schedule from the joint graph and reuses each world's joint factorization across contacts. We investigate mixed-precision joint elimination with double-precision residual evaluation in systems with and without frictional contact.
 
 Parallel elimination increased full-step throughput by 48% for the G1 humanoid and 6% for a serial arm. On NVIDIA H100, Rapide outperformed Steel 0.4.0 on all 13 workloads at 4,096 worlds and on 9 of 13 at 32,768 worlds. Longer rollouts revealed finite-step hinge drift despite small velocity residuals.
 
@@ -54,7 +54,7 @@ One warp of 32 GPU threads handles a world on the sparse path. Lanes share the u
 
 Rounding the constraint matrix perturbs the linear system. A small residual for the perturbed system does not imply a small residual for the original equations. We therefore evaluate the residual using the original Jacobian and body inertias. For eligible hinge batches, this avoids storing a second matrix in double precision [2].
 
-## Factorization and residual evaluation
+## Iterative refinement for joint-only systems
 
 **Initial solve.** Rapide computes the constraint geometry and right-hand side in double precision (FP64). The diagonal scaling matrix S contains the reciprocal square roots of the positive diagonal entries of W. The mixed solver factors the scaled system and performs triangular substitution in single precision (FP32). Eligible hinge batches also use FP32 for matrix assembly.
 
@@ -76,7 +76,7 @@ The solver queues the indices of rejected worlds on the GPU and repeats only tho
 
 # 3 | Joint elimination in frictional contact
 
-Each foot contact contributes a normal and two tangents. Eight points bring G1 from 115 to 139 rows. Factoring the joint block once per world and step leaves just 24 contact rows for the iterative solver [4].
+Each frictional contact contributes three rows. Eliminating the 115 joint rows of G1 leaves 24 contact rows for eight foot contacts [4].
 
 ## Eliminating the bilateral constraints
 
@@ -84,9 +84,11 @@ Write A for the scaled joint block, B for joint-contact coupling, C for the cont
 
 > A y = b       A X = B       C′ = C − Bᵀ X       c′ = c − Bᵀ y
 
-The alternating direction method of multipliers (ADMM) solves the contact problem with the Schur complement C′ and right-hand side c′. Given contact impulses q, the joint impulses are y − X q in scaled coordinates. Acceptance requires convergence of the original coupled equations and friction residuals. If the joint block is rank deficient or the response system exceeds the available workspace, ADMM operates on the full system.
+The alternating direction method of multipliers (ADMM) solves the reduced problem defined by the Schur complement C′ and right-hand side c′. For contact impulses q, the scaled joint impulses are y − X q. ADMM operates on the full system if A is rank deficient or the response exceeds available workspace.
 
-When the contact columns touch only two ankle hinges, ten basis responses span all 24 columns. The solver combines them with each point’s coefficients. Each point retains its own friction cone, so loads can still shift across the sole.
+When B couples the contacts to only two ankle hinges, ten basis responses span all 24 columns of X. Each contact retains its own friction cone.
+
+**Mixed-precision extension.** On RTX PRO 6000, an experimental solver uses FP32 joint elimination to estimate changes relative to the previous impulses. ADMM operates on absolute contact impulses in FP64. Joint recovery and residual evaluation also use FP64. Rejected worlds repeat the solve in FP64. Only ANYmal C met the eligibility criteria in this suite. Table 3 reports the earlier FP64 baseline.
 
 ![Per-step peak iterations for H1 landings before and after the contact changes](figures/landing.png)
 
@@ -94,9 +96,9 @@ When the contact columns touch only two ankle hinges, ten basis responses span a
 
 ## Convergence across synchronized worlds
 
-During steps 15 through 70, fewer than 0.2% of baseline world-steps required over 200 iterations. However, 46 of the 56 synchronized batches contained a world requiring over 1,000. We use the previous load distribution to initialize sticking impulses and temporarily adjust the ADMM penalty when load redistribution stalls. The convergence criteria apply to all active contacts.
+During steps 15 through 70, fewer than 0.2% of baseline world-steps required over 200 iterations, yet 46 of the 56 batches contained a world requiring over 1,000. We initialize sticking impulses from prior loads and temporarily adjust the ADMM penalty when load redistribution stalls.
 
-Over 200 steps, the number of batches exceeding 1,000 iterations fell from 53 to five. The maximum remained at 1,689 iterations. The reduction in runtime thus coincided with fewer prolonged solves during load transfer, with no reduction in the worst-case iteration count.
+Over 200 steps, this strategy reduced the number of batches exceeding 1,000 iterations from 53 to five. The maximum remained at 1,689 iterations.
 
 ---
 
@@ -106,7 +108,7 @@ A joint can satisfy its velocity equations at every step and still drift apart. 
 
 ## Velocity residuals and CPU agreement
 
-Across 37.27 million mixed-precision world-steps [2], the physical residual stayed below 4.51 × 10⁻¹² against a 10⁻⁸ limit. No world needed an FP64 retry. In a 250-step replay of four models, GPU states and impulses agreed with the FP64 CPU solver at every step, even when the hinges drifted apart.
+Across 37.27 million joint-only mixed-precision world-steps [2], the physical residual stayed below 4.51 × 10⁻¹² against a 10⁻⁸ limit. No world needed an FP64 retry. In a 250-step replay of four models, GPU states and impulses agreed with the FP64 CPU solver at every step, even when the hinges drifted apart.
 
 ## Finite-step hinge closure
 
@@ -225,7 +227,7 @@ Paths start at `.notes/validation/` unless specified. The paired suites use CUDA
 
 [1] [**Parallel elimination.**](../validation/branches-l4/) `branches-l4/` compares `0939b08` with `630c203`. See `baseline.csv` and `parallel.csv`. Figure 1 uses `examples/models/robots/g1.txt` in the repository.
 
-[2] [**Jacobian reuse.**](../validation/hinge-jacobian/protocol.md) `hinge-jacobian/` compares `8dc3720` and `b6dd3e3`. See `tight.csv`, `speedup.csv` and `experiments.csv`. The grouped FP32 assembly applies to four larger hinge models on L4 and RTX PRO 6000 Blackwell. Contact uses FP64.
+[2] [**Jacobian reuse.**](../validation/hinge-jacobian/protocol.md) `hinge-jacobian/` compares `8dc3720` and `b6dd3e3`. See `tight.csv`, `speedup.csv` and `experiments.csv`. The grouped FP32 assembly applies to four larger hinge models on L4 and RTX PRO 6000 Blackwell.
 
 [3] [**Recovery.**](../validation/per-world-l4/retry.csv) `per-world-l4/retry.csv` varies near-singular starts. Each plotted time averages four paired median times. See `joint-retry/retry.cpp` for the fixture.
 
