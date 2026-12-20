@@ -686,8 +686,8 @@ static void launch_direct(int rows, std::size_t worlds, JointSolverOptions optio
 void launch_joint_warp(int rows, std::size_t worlds, JointSolverOptions options,
                        JointWorkspace ws, StepStatus *failure,
                        cudaStream_t stream) {
-  if (options.solver == JointSolver::SparseDirect) {
-    launch_sparse(rows, worlds, options, ws, &failure->solve, stream);
+  if (ws.sparse.wave_count) {
+    launch_sparse(rows, worlds, options, ws, failure, stream);
     return;
   }
   if (options.solver == JointSolver::PCG) {

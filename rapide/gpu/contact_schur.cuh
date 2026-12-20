@@ -561,7 +561,8 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
     // both endpoints of every physical pair and exclude all factor fill.
     if (lane < nb) {
       const auto plan = jw.sparse;
-      for (int i = plan.offsets[lane]; i < plan.offsets[lane + 1]; ++i) {
+      const auto row = plan.residual_rows[lane];
+      for (int i = row.first; i < row.end; i += residual_stride) {
         const auto t = plan.terms[i];
         const double a = cached ? coefficients[t.slot] : matrix[t.slot];
         v += a * z[t.other];

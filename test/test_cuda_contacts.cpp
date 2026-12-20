@@ -585,6 +585,7 @@ TEST_CASE("GPU joint elimination handles a dense wave and its empty tail") {
 }
 
 TEST_CASE("GPU joint elimination switches between scaled and physical blocks") {
+  const auto solver = GENERATE(gpu::JointSolver::Auto, gpu::JointSolver::MixedDirect);
   for (auto first : {JointType::Revolute, JointType::Fixed,
                      JointType::Prismatic, JointType::Ball}) {
     ModelBuilder builder;
@@ -601,6 +602,7 @@ TEST_CASE("GPU joint elimination switches between scaled and physical blocks") {
     const auto model = builder.build();
     gpu::JointSolverOptions joints;
     gpu::ContactSolverOptions options;
+    joints.solver = solver;
     joints.baumgarte_factor = options.joint_baumgarte;
     gpu::BatchSimulator batch(model, 1, 0, joints);
     Contacts contacts(1, 1);

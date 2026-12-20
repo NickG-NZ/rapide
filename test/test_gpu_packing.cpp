@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <limits>
 #include <numbers>
 #include <utility>
@@ -233,7 +234,7 @@ TEST_CASE("Sparse elimination adds fill but residuals use physical rows only") {
   // Four-node cycle. Eliminating node zero fills the missing edge (1,3).
   const auto plan = packed::plan_sparse(4, {0, 1, 3, 5, 6, 10, 11, 15});
   REQUIRE(plan.pairs.size() == 9);
-  REQUIRE(plan.terms.size() == 12);
+  REQUIRE(plan.residual_rows.size() == 4);
   REQUIRE(plan.waves.size() == 4);
   const auto fill = std::find(plan.pairs.begin(), plan.pairs.end(), 7);
   REQUIRE(fill != plan.pairs.end());
@@ -242,13 +243,45 @@ TEST_CASE("Sparse elimination adds fill but residuals use physical rows only") {
                         plan.updates.begin() + plan.waves[0].end,
                         [slot](const auto &u) { return u.target == slot; }) == 1);
   for (int r = 0; r < 4; ++r) {
-    REQUIRE(plan.offsets[r + 1] - plan.offsets[r] == 3);
-    for (int j = plan.offsets[r]; j < plan.offsets[r + 1]; ++j) {
+    const auto row = plan.residual_rows[r];
+    REQUIRE(row.end - row.first == 3 * packed::residual_stride);
+    for (int j = row.first; j < row.end; j += packed::residual_stride) {
       const auto &term = plan.terms.at(j);
       const int pair = plan.pairs.at(term.slot);
       REQUIRE(((pair % 4 == r && pair / 4 == term.other) ||
                (pair / 4 == r && pair % 4 == term.other)));
       REQUIRE(term.slot != slot);
+    }
+  }
+}
+
+TEST_CASE("Sparse residuals preserve term order across partial row groups") {
+  const int n = GENERATE(33, 65, gpu::max_joint_rows);
+  // The first row touches every other row, the rest have two entries.
+  std::vector<int> pairs{0};
+  for (int r = 1; r < n; ++r) {
+    pairs.push_back(r);
+    pairs.push_back(r * n + r);
+  }
+  const auto plan = packed::plan_sparse(n, pairs);
+  for (int r = 0; r < n; ++r) {
+    const auto row = plan.residual_rows.at(r);
+    REQUIRE(row.first % packed::residual_stride == r % packed::residual_stride);
+    std::vector<int> actual;
+    for (int i = row.first; i < row.end; i += packed::residual_stride) {
+      const auto t = plan.terms.at(i);
+      const int p = plan.pairs.at(t.slot);
+      REQUIRE(((p % n == r && p / n == t.other) ||
+               (p / n == r && p % n == t.other)));
+      actual.push_back(t.other);
+    }
+    if (r) {
+      REQUIRE((actual == std::vector<int>{0, r}));
+    } else {
+      REQUIRE(actual.size() == std::size_t(n));
+      for (int i = 0; i < n; ++i) {
+        REQUIRE(actual[i] == i);
+      }
     }
   }
 }

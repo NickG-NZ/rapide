@@ -260,11 +260,14 @@ TEST_CASE(
   model.joints.insert(model.joints.end(), mechanism.model.joints.begin(),
                       mechanism.model.joints.end());
   options = {};
-  options.solver = gpu::JointSolver::MixedDirect;
+  options.solver = gpu::JointSolver::Direct;
   REQUIRE_THROWS_AS(gpu::BatchSimulator(model, 1, 0, options),
                     std::invalid_argument);
   model.joints.assign(26, mechanism.model.joints.front());
   REQUIRE_THROWS_AS(gpu::BatchSimulator(model, 1), std::invalid_argument);
+  options.solver = gpu::JointSolver::MixedDirect;
+  REQUIRE_THROWS_AS(gpu::BatchSimulator(model, 1, 0, options),
+                    std::invalid_argument);
 }
 
 TEST_CASE("CUDA joint types match CPU with rotated offset attachment frames") {
@@ -824,7 +827,10 @@ TEST_CASE("CUDA sparse joints match CPU across the warp boundary") {
     builder.add_joint(kind, id - 1, id, frame, frame);
   }
   const auto model = builder.build();
-  gpu::BatchSimulator batch(model, 33);
+  gpu::JointSolverOptions config;
+  config.solver = GENERATE(gpu::JointSolver::Auto, gpu::JointSolver::MixedDirect);
+  config.direct_fallback = false;
+  gpu::BatchSimulator batch(model, 33, 0, config);
   std::vector<Forces> forces(33, zero_forces(model));
   for (int i = 0; i < 33; ++i) {
     forces[i].back().force = {.1 * i, -.6, .3};
@@ -872,12 +878,14 @@ TEST_CASE("CUDA sparse solve checks all 128 rows even for a dense graph") {
   }
   builder.add_joint(JointType::Ball, 0, b);
   auto model = builder.build();
-  gpu::BatchSimulator batch(model, 2);
+  gpu::JointSolverOptions config;
+  config.solver = GENERATE(gpu::JointSolver::Auto, gpu::JointSolver::MixedDirect);
+  gpu::BatchSimulator batch(model, 2, 0, config);
   batch.step(.001);
   REQUIRE(batch.joint_reports()[1].rank == 5);
   REQUIRE(batch.states()[1].bodies[b].velocity.norm() < 1e-12);
   model.joints.back().frame_a.position.z() = .1;
-  gpu::BatchSimulator inconsistent(model, 2);
+  gpu::BatchSimulator inconsistent(model, 2, 0, config);
   REQUIRE_THROWS_AS(inconsistent.step(.001), std::runtime_error);
   REQUIRE(inconsistent.time() == 0);
   REQUIRE(inconsistent.joint_reports()[0].rank == 0);
@@ -1045,6 +1053,7 @@ TEST_CASE("CUDA branch elimination matches robot impulses and states") {
   const auto model = examples::robot_model(name);
   const int worlds = 9;
   gpu::JointSolverOptions config;
+  config.solver = GENERATE(gpu::JointSolver::Auto, gpu::JointSolver::MixedDirect);
   config.baumgarte_factor = .2;
   gpu::BatchSimulator batch(model, worlds, 0, config);
   std::vector<State> initial;
@@ -1084,6 +1093,7 @@ TEST_CASE("CUDA branch elimination matches robot impulses and states") {
 TEST_CASE("CUDA cranktrain preserves the net impulse of redundant slider loops") {
   const auto model = examples::inline_four();
   gpu::JointSolverOptions config;
+  config.solver = GENERATE(gpu::JointSolver::Auto, gpu::JointSolver::MixedDirect);
   config.baumgarte_factor = .2;
   gpu::BatchSimulator batch(model, 2, 0, config);
   const std::vector<Forces> loads{
@@ -1133,6 +1143,7 @@ TEST_CASE("CUDA branch elimination rolls back a failure in the last branch") {
   }
   const auto model = builder.build();
   gpu::JointSolverOptions config;
+  config.solver = GENERATE(gpu::JointSolver::Auto, gpu::JointSolver::MixedDirect);
   config.rank_threshold = 1e-4;
   gpu::BatchSimulator batch(model, 3, 0, config);
   batch.step(.001);
@@ -1153,4 +1164,58 @@ TEST_CASE("CUDA branch elimination rolls back a failure in the last branch") {
   batch.set_forces(std::vector<Forces>(3, zero_forces(model)));
   batch.step(.001);
   REQUIRE(batch.time() == .002);
+}
+
+TEST_CASE("CUDA mixed sparse retries only rejected worlds across the grid") {
+  ModelBuilder builder;
+  const auto id = builder.add_body("rotor", 1, Mat3::Identity());
+  builder.add_joint(JointType::Ball, 0, id);
+  // Loading the offset anchor requires a pivot below the FP32 cutoff.
+  const Pose anchor{{.005, 0, 0}};
+  builder.add_joint(JointType::Ball, 0, id, anchor, anchor);
+  for (int k = 0; k < 6; ++k) {
+    const auto link = builder.add_body("link" + std::to_string(k), 1,
+                                       Mat3::Identity());
+    builder.add_joint(JointType::Revolute, 0, link);
+  }
+  const auto model = builder.build();
+  gpu::JointSolverOptions config;
+  config.solver = gpu::JointSolver::MixedDirect;
+  config.direct_fallback = GENERATE(false, true);
+  constexpr int worlds = 1031;
+  gpu::BatchSimulator batch(model, worlds, 0, config);
+  batch.step(.01, Vec3::Zero());
+  const auto before = batch.joint_reports();
+  REQUIRE(before.front().rank == 33);
+  const auto hard = [](int w) { return w % 3 != 0; };
+  std::vector<Forces> loads(worlds, zero_forces(model));
+  for (int w = 0; w < worlds; ++w) {
+    loads[w][id].torque = hard(w) ? Vec3{0, 1, 0} : Vec3{1, 0, 0};
+  }
+  batch.set_forces(loads);
+  if (config.direct_fallback) {
+    batch.step(.01, Vec3::Zero());
+    REQUIRE(batch.time() == .02);
+    const auto after = batch.joint_reports();
+    const auto states = batch.states();
+    for (int w = 0; w < worlds; ++w) {
+      REQUIRE(after[w].used_fallback == hard(w));
+      REQUIRE(after[w].rank == (hard(w) ? 35 : 33));
+      REQUIRE(after[w].stabilization_error <= config.velocity_tolerance);
+      const auto expected = hard(w) ? Vec3{0, 0, 0} : Vec3{.01, 0, 0};
+      REQUIRE((states[w].bodies[id].omega - expected).norm() < 1e-10);
+    }
+  } else {
+    REQUIRE_THROWS_AS(batch.step(.01, Vec3::Zero()), std::runtime_error);
+    REQUIRE(batch.time() == .01);
+    const auto after = batch.joint_reports();
+    for (int w = 0; w < worlds; ++w) {
+      check_joint_report(after[w], before[w]);
+    }
+  }
+  batch.set_forces(std::vector<Forces>(worlds, zero_forces(model)));
+  batch.step(.01, Vec3::Zero());
+  for (const auto &report : batch.joint_reports()) {
+    REQUIRE_FALSE(report.used_fallback);
+  }
 }

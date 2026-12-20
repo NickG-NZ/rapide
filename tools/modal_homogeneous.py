@@ -41,7 +41,9 @@ def benchmark(sizes: list[int], study: str):
                 continue
             if study == "joints" and group == "robot":
                 names[names.index("payload")] = "payload_study"
-            if study == "best":
+            if study == "sparse" and group != "robot":
+                continue
+            if study in ("best", "sparse"):
                 loops = {"four_bar", "payload", "inline_four"}
                 names = [name + "_study" if group == "foot" or name in loops else name
                          for name in names]
@@ -54,7 +56,7 @@ def benchmark(sizes: list[int], study: str):
                 presets = ["default", "tuned"]
                 if group == "foot":
                     presets.append("relaxed")
-                if group == "joint" and study == "best":
+                if group in ("joint", "robot") and study in ("best", "sparse"):
                     presets.append("mixed")
                 for preset in presets:
                     print(prefix, "Rapide", preset, flush=True)
@@ -90,9 +92,10 @@ def main(gpu: str = "L4", worlds: str = "4096,1024,16384,65536",
         raise ValueError("Use multiples of eight from 8 to 65536")
     output = Path(output_dir) / gpu.lower()
     if study:
-        folders = {"joints": "repeat", "contacts": "repeat-contact", "best": "best"}
+        folders = {"joints": "repeat", "contacts": "repeat-contact",
+                   "best": "best", "sparse": "sparse"}
         if study not in folders or max(sizes) > 16384:
-            raise ValueError("Use --study joints, contacts or best up to 16384 worlds")
+            raise ValueError("Use --study joints, contacts, best or sparse up to 16384 worlds")
         output = output.parent / folders[study] / output.name
     failures = []
     for name, content in benchmark.with_options(gpu=gpu).remote_gen(sizes, study):

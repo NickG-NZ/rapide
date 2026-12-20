@@ -10,9 +10,9 @@ void launch_copy_pair_poses(const double *state, std::size_t count,
 // Only outstanding solves prevent integration. The mixed count is consumed
 // on device before impulse application, without a separate status transfer.
 struct StepStatus {
-  int solve; // Outstanding warp rejections, or a terminal Eigen failure.
+  int solve; // Outstanding warp rejections, or a terminal solve failure.
   int integration;
-  int mixed; // Queue length for the FP64 Direct retry.
+  int mixed; // Queue length for the FP64 Direct or SparseDirect retry.
 };
 
 struct SparseWorkspace {
@@ -24,7 +24,7 @@ struct SparseWorkspace {
   SparseColumn *forward_paths = nullptr;
   RowCoupling *couplings = nullptr;
   SparseUpdate *updates = nullptr;
-  int *offsets = nullptr;
+  ResidualRow *residual_rows = nullptr;
   SparseTerm *terms = nullptr;
   int *body_offsets = nullptr, *endpoints = nullptr;
   // Dense graphs store the packed factor and trailing RHS in device

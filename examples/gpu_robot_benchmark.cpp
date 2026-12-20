@@ -14,7 +14,8 @@ constexpr int steps = 50, trials = 3, variants = 8;
 constexpr double dt = .001;
 
 static void run(const examples::RobotCase &robot, int worlds, std::ostream &poses,
-                const examples::BenchmarkSweep *sweep = nullptr) {
+                const examples::BenchmarkSweep *sweep = nullptr,
+                bool mixed = false) {
   const std::string name = robot.name;
   const Model model = examples::robot_model(name);
   std::vector<State> initial, reference;
@@ -24,6 +25,9 @@ static void run(const examples::RobotCase &robot, int worlds, std::ostream &pose
   SolverOptions options;
   options.stabilization = ConstraintStabilization::Baumgarte;
   gpu::JointSolverOptions config;
+  if (mixed) {
+    config.solver = gpu::JointSolver::MixedDirect;
+  }
   if (!sweep || !sweep->defaults) {
     config.baumgarte_factor = .2;
   }
@@ -49,6 +53,7 @@ static void run(const examples::RobotCase &robot, int worlds, std::ostream &pose
 
   std::array<double, trials> wall{};
   double error = 0, residual = 0, gap = 0, angle = 0;
+  std::size_t retries = 0;
   {
     gpu::BatchSimulator batch(model, worlds, 0, config);
     batch.set_states(initial);
@@ -68,7 +73,7 @@ static void run(const examples::RobotCase &robot, int worlds, std::ostream &pose
     const auto states = batch.states();
     for (int w = 0; w < worlds; ++w) {
       const auto &report = reports[w];
-      if (report.rank != robot.rank || report.used_fallback ||
+      if (report.rank != robot.rank || (!mixed && report.used_fallback) ||
           !(report.stabilization_error <= config.velocity_tolerance)) {
         throw std::runtime_error(name + " bad joint diagnostics");
       }
@@ -101,6 +106,21 @@ static void run(const examples::RobotCase &robot, int worlds, std::ostream &pose
     if (gap > 1e-4 || angle > 1e-4) {
       throw std::runtime_error(name + " joint closure failed");
     }
+    // Count all retries on a separate replay, outside both timings.
+    if (mixed) {
+      batch.set_states(initial);
+      for (int k = 0; k < steps; ++k) {
+        batch.step(dt);
+        for (const auto &report : batch.joint_reports()) {
+          retries += report.used_fallback;
+          residual = std::max(residual, report.stabilization_error);
+          if (report.rank != robot.rank ||
+              !(report.stabilization_error <= config.velocity_tolerance)) {
+            throw std::runtime_error(name + " bad replay diagnostics");
+          }
+        }
+      }
+    }
   }
 
   // Separate instrumentation from wall timing. Use the same starting states.
@@ -124,13 +144,19 @@ static void run(const examples::RobotCase &robot, int worlds, std::ostream &pose
   for (double ms : stage) {
     std::cout << ',' << ms / steps;
   }
-  std::cout << ',' << error << ',' << residual << ',' << gap << ',' << angle << std::endl;
+  std::cout << ',' << error << ',' << residual << ',' << gap << ',' << angle;
+  if (mixed) {
+    std::cout << ',' << retries;
+  }
+  std::cout << std::endl;
 }
 
 int main(int argc, char **argv) try {
   if (argc != 2 && argc != 4) {
-    throw std::invalid_argument("Usage: gpu_robot_benchmark <poses.csv> [worlds preset]");
+    throw std::invalid_argument(
+        "Usage: gpu_robot_benchmark <poses.csv> [worlds default|tuned|mixed]");
   }
+  const bool mixed = argc == 4 && std::string_view(argv[3]) == "mixed";
   std::ofstream poses;
   poses.exceptions(std::ios::failbit | std::ios::badbit);
   poses.open(argv[1]);
@@ -139,16 +165,17 @@ int main(int argc, char **argv) try {
   std::cout << std::setprecision(10)
             << "model,worlds,bodies,rows,rank,steps,trials,wall_ms,min_ms,max_ms,"
                "world_steps_per_second,rows_ms,matrix_ms,solve_ms,integration_ms,"
-               "max_state_error,max_residual,max_gap,max_angle\n";
+               "max_state_error,max_residual,max_gap,max_angle"
+            << (mixed ? ",fallback_world_steps" : "") << '\n';
   if (argc == 4) {
-    const examples::BenchmarkSweep sweep(argv[2], argv[3]);
+    const examples::BenchmarkSweep sweep(argv[2], mixed ? "tuned" : argv[3]);
     int failures = 0;
     for (const auto &robot : examples::robot_cases) {
       if (sweep.worlds > 16384 && std::string_view(robot.name) != "g1") {
         continue;
       }
       try {
-        run(robot, sweep.worlds, poses, &sweep);
+        run(robot, sweep.worlds, poses, &sweep, mixed);
       } catch (const std::exception &e) {
         std::cerr << robot.name << ' ' << e.what() << std::endl;
         ++failures;

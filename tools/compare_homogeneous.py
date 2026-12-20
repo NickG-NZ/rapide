@@ -161,7 +161,10 @@ def compare(directory, *, all_pairs=False):
             ]
         if all_pairs:
             rapide = ["default", "tuned"]
-            if group == "joint":
+            # Older robot archives predate the sparse mixed solver.
+            if group == "joint" or (
+                group == "robot" and (directory / "rapide-mixed.csv").exists()
+            ):
                 rapide.append("mixed")
             if group == "foot":
                 rapide.append("relaxed")

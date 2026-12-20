@@ -24,8 +24,16 @@ struct alignas(8) SparseWave {
 struct alignas(8) SparseUpdate {
   SparseIndex left, right, inverse, target;
 };
-struct SparseTerm {
-  int slot, other;
+// Residual rows are interleaved in groups of 32. A lane advances one
+// stride per term, preserving the order of the original physical entries.
+inline constexpr int residual_stride = 32;
+static_assert(max_joint_rows % residual_stride == 0);
+static_assert(max_joint_rows * max_joint_rows + residual_stride <= 65535);
+struct alignas(4) SparseTerm {
+  SparseIndex slot, other;
+};
+struct alignas(4) ResidualRow {
+  SparseIndex first, end;
 };
 
 // Endpoint indices address the two halves of the matrix kernel's shared
@@ -71,7 +79,7 @@ struct SparsePlan {
   std::vector<SparseColumn> forward_paths;
   SparseIndex serial_rows = 0; // Final pivots handled outside the forward paths.
   std::vector<SparseUpdate> updates;
-  std::vector<int> offsets;
+  std::vector<ResidualRow> residual_rows;
   std::vector<SparseTerm> terms;
   // Group incident rows (or the first row per hinge) by body for application.
   std::vector<int> body_offsets, endpoints;
@@ -300,15 +308,28 @@ inline SparsePlan plan_sparse(int n, const std::vector<int> &physical) {
   std::vector<std::vector<SparseTerm>> terms(n);
   for (int pair : physical) {
     const int a = pair % n, b = pair / n;
-    terms[a].push_back({slot[pair], b});
+    terms[a].push_back({SparseIndex(slot[pair]), SparseIndex(b)});
     if (a != b) {
-      terms[b].push_back({slot[pair], a});
+      terms[b].push_back({SparseIndex(slot[pair]), SparseIndex(a)});
     }
   }
-  plan.offsets.push_back(0);
-  for (const auto &row : terms) {
-    plan.terms.insert(plan.terms.end(), row.begin(), row.end());
-    plan.offsets.push_back(static_cast<int>(plan.terms.size()));
+  for (int first = 0; first < n; first += residual_stride) {
+    const int end = std::min(first + residual_stride, n);
+    const auto base = plan.terms.size();
+    std::size_t height = 0;
+    for (int r = first; r < end; ++r) {
+      height = std::max(height, terms[r].size());
+    }
+    plan.terms.resize(base + residual_stride * height);
+    for (int r = first; r < end; ++r) {
+      const auto start = base + (r - first);
+      auto next = start;
+      for (auto term : terms[r]) {
+        plan.terms[next] = term;
+        next += residual_stride;
+      }
+      plan.residual_rows.push_back({SparseIndex(start), SparseIndex(next)});
+    }
   }
   return plan;
 }

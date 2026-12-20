@@ -156,14 +156,16 @@ six. Every solver checks all original constraints against
 | `SparseDirect` | FP64 sparse symmetric elimination through 128 rows | None |
 | `Eigen` | FP64 symmetric eigendecomposition | None |
 | `Direct` | FP64 symmetric elimination | Eigen |
-| `MixedDirect` | FP32 elimination and one correction using the FP64 residual | Direct, then Eigen |
+| `MixedDirect` | FP32 elimination and one correction using the FP64 residual | Direct, then Eigen through 32 rows. SparseDirect above 32 |
 | `PCG` | Preconditioned conjugate gradient | Eigen |
 
-Eigen, Direct, MixedDirect and PCG support up to 32 rows. SparseDirect
-rejects a failed solve immediately.
+Eigen, Direct and PCG support up to 32 rows. MixedDirect uses the sparse
+schedule from 33 through 128 rows. If a sparse FP64 solve fails, the
+whole step rolls back. The coupled `step_with_contacts` solve stays in
+FP64 regardless of the joint-only solver selection.
 
-Only worlds that fail validation advance to the next solver. For example,
-if two worlds fail MixedDirect and one also fails Direct, only that last
+Only worlds that fail validation advance to the next solver. In a 20-row
+batch, if two worlds fail MixedDirect and one also fails Direct, only that last
 world goes to Eigen. Both retried worlds report `used_fallback = true`.
 Every report retains the impulses, rank, iteration count and maximum
 biased velocity residual from the solver that accepted that world.
@@ -319,6 +321,8 @@ Run the following commands from the repository root with CUDA enabled.
 ```bash
 build/Release/gpu_joint_benchmark --large > build/scale.csv
 build/Release/gpu_robot_benchmark build/poses.csv > build/robots.csv
+build/Release/gpu_robot_benchmark build/poses-tuned.csv 4096 tuned > build/robots-tuned.csv
+build/Release/gpu_robot_benchmark build/poses-mixed.csv 4096 mixed > build/robots-mixed.csv
 ```
 
 The four-bar sweep uses 4,096 to 65,536 worlds. The robot benchmark uses
@@ -356,11 +360,15 @@ uv run --locked --group viewer python tools/compare_homogeneous.py build/homogen
 uv run --locked --group viewer python tools/compare_homogeneous.py build/homogeneous/best --best > build/best.csv
 ```
 
-The sweep adds `gpu_joint_benchmark 4096 mixed` for the four-bar. This
-preset uses MixedDirect with the same stabilization as `tuned`. A separate
-replay counts world-steps that retried in higher precision and records
-the maximum physical residual. The larger mechanisms use FP64 SparseDirect.
-The Steel runs vary loop settings and contact iteration counts.
+The sweep adds the `mixed` preset for the four-bar and all seven joint-only
+robot and mechanism cases. This preset uses MixedDirect with the same
+stabilization as `tuned`. A separate replay counts world-steps that retried
+in higher precision and records the maximum physical residual over all
+50 steps. The other robot presets report the final step's residual. The
+Steel runs vary loop settings and contact iteration counts.
+
+To run only the seven sparse joint-only cases, use `--study sparse` and
+point the comparison commands at `build/homogeneous/sparse`.
 
 `--all-pairs` compares the measured presets for each task. `--best`
 excludes Rapide's relaxed tolerances, then picks the fastest Steel preset

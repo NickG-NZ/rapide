@@ -248,11 +248,13 @@ Each step recomputes the numerical coefficients from the current poses.
 One warp per world takes the pivot reciprocals together, then distributes
 the matrix and right-hand side updates across all lanes. In reverse
 order, four groups of eight lanes perform back substitution for the
-independent columns. The factor and right-hand side use shared memory
-when they fit and device scratch space for denser graphs. All arithmetic
-remains FP64. The solver sets impulses for skipped pivots to zero and
-checks the complete physical system in original row order. A rejected
-solve rolls back the batch.
+independent columns. SparseDirect uses FP64 throughout. Its factor and
+right-hand side use shared memory when they fit and device scratch space
+for denser graphs. The solver sets impulses for skipped pivots to zero
+and checks every physical row. The plan interleaves the terms of 32
+successive rows so adjacent lanes read adjacent indices while preserving
+each row's summation order. It omits fill entries from the residual.
+A rejected FP64 sparse solve rolls back the batch.
 
 The smaller PCG and direct kernels use one lane per row of `A`. PCG applies
 conjugate gradients to the diagonally scaled system. Direct uses symmetric
@@ -288,12 +290,23 @@ accumulates `p += S x` in FP64. Every solver must satisfy the original
 unscaled equation `max(abs(W p - b)) <= velocity_tolerance`, including
 discarded rows.
 
-Each rejected warp appends its original world index to a device queue
-with one atomic increment. With retries enabled, MixedDirect queues the
-FP64 Direct kernel on the same stream. The warps read the rejection
+Above 32 rows MixedDirect follows the same sparse schedule as SparseDirect.
+The FP32 factor and right-hand side fit in shared memory even for a full
+128-row triangle. After scaling the matrix, the warp reuses the shared
+scale vector to accumulate impulses in FP64. The first right-hand side
+passes through elimination with the matrix. To solve for the correction,
+the warp traverses the saved columns in forward order, updating disjoint
+neighbor rows within each wave, then performs back substitution again.
+Rejected worlds repeat the solve with SparseDirect using the original
+FP64 inputs. There is no dense eigendecomposition for these systems.
+
+With retries enabled, each rejected warp appends its original world index
+to a device queue with one atomic increment. MixedDirect queues the
+appropriate FP64 kernel on the same stream. The warps read the rejection
 count on the GPU and solve only the listed systems, using the original
 matrices, scales and right-hand sides. An empty queue skips all FP64
-solves. The first queue borrows cuSOLVER’s idle status array. Direct
+solves. The sparse path allocates one queue. For small systems the first
+queue borrows cuSOLVER’s idle status array. Direct
 and PCG write their rejections to a separate preallocated queue that
 survives the eigendecomposition.
 

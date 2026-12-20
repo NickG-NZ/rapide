@@ -134,13 +134,16 @@ struct BatchSimulator::Impl {
       options.solver = rows > warp_joint_rows ? JointSolver::SparseDirect
                                               : JointSolver::Direct;
     }
-    const bool sparse = options.solver == JointSolver::SparseDirect;
+    const bool mixed_sparse = options.solver == JointSolver::MixedDirect &&
+                              rows > warp_joint_rows;
+    const bool sparse =
+        options.solver == JointSolver::SparseDirect || mixed_sparse;
     if (rows > warp_joint_rows && !sparse) {
-      throw std::invalid_argument("Use Auto or SparseDirect above 32 joint rows");
+      throw std::invalid_argument(
+          "Use Auto, SparseDirect or MixedDirect above 32 joint rows");
     }
-    if (sparse) {
-      // No dense eigen retry. The physical acceptance test gates commit.
-      options.direct_fallback = false;
+    if (sparse && worlds > INT_MAX) {
+      throw std::length_error("CUDA sparse batch exceeds grid index range");
     }
     if (!sparse && rows && detail::checked_product(worlds, rows * rows) > INT_MAX) {
       throw std::length_error("CUDA joint batch exceeds cuSOLVER index range");
@@ -252,11 +255,15 @@ struct BatchSimulator::Impl {
           upload(ws.sparse.forward_paths, plan.forward_paths);
           upload(ws.sparse.couplings, couplings);
           upload(ws.sparse.updates, plan.updates);
-          upload(ws.sparse.offsets, plan.offsets);
+          upload(ws.sparse.residual_rows, plan.residual_rows);
           upload(ws.sparse.terms, plan.terms);
           upload(ws.sparse.body_offsets, plan.body_offsets);
           upload(ws.sparse.endpoints, plan.endpoints);
-          if (ws.pair_count + 2 * rows > 48 * 1024 / int(sizeof(double))) {
+          if (mixed_sparse && options.direct_fallback) {
+            allocate(ws.rejected, worlds);
+          }
+          if ((!mixed_sparse || options.direct_fallback) &&
+              ws.pair_count + 2 * rows > 48 * 1024 / int(sizeof(double))) {
             allocate(ws.sparse.scratch,
                      detail::checked_product(worlds, ws.pair_count + rows));
           }
@@ -423,7 +430,7 @@ struct BatchSimulator::Impl {
     cudaFree(ws.sparse.forward_paths);
     cudaFree(ws.sparse.couplings);
     cudaFree(ws.sparse.updates);
-    cudaFree(ws.sparse.offsets);
+    cudaFree(ws.sparse.residual_rows);
     cudaFree(ws.sparse.terms);
     cudaFree(ws.sparse.body_offsets);
     cudaFree(ws.sparse.endpoints);
@@ -693,9 +700,9 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
 
   // Submit solve and integration together. A rejected solve leaves the
   // prediction untouched. A failed integration is terminal for this step.
-  const bool fallback = p.options.solver == JointSolver::PCG
-                            ? p.options.pcg_fallback
-                            : p.options.direct_fallback;
+  // Sparse retries finish on device. Only the small systems can proceed
+  // to Eigen, which needs a host-side count and a dense workspace.
+  const bool can_retry_eigen = p.ws.rejected && !p.ws.sparse.wave_count;
   bool eigen = p.options.solver == JointSolver::Eigen;
   auto active = p.worlds;
   auto attempt = p.ws;
@@ -752,7 +759,7 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
     if (!failed.solve && !failed.integration) {
       break;
     }
-    if (failed.integration || !fallback || eigen) {
+    if (failed.integration || !can_retry_eigen || eigen) {
       throw std::runtime_error("CUDA integration or joint solve failed; "
                                "batch step was not committed");
     }

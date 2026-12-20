@@ -1,19 +1,58 @@
 // Included inside rapide::gpu::detail in kernels.cu.
 
-// One warp owns a world. Lanes stride over sparse entries rather than owning
-// rows, so any column may span more than 32 rows. Factors and RHS use the
-// symbolic ordering, with body-facing vectors indexed in original row order.
-template <bool use_scratch>
-__global__ void solve_sparse(int rows, JointSolverOptions options,
-                             JointWorkspace ws, int *failure) {
-  extern __shared__ double storage[];
-  const auto world = std::size_t(blockIdx.x);
+// Each eight-lane group handles one independent column. Forward correction
+// scatters into disjoint targets, and back substitution reduces each column.
+template <bool forward, class Scalar>
+__device__ __forceinline__ void sparse_substitute(const SparseWorkspace &plan,
+                                                  const int *pairs,
+                                                  const Scalar *factor,
+                                                  Scalar *rhs) {
+  constexpr int width = 32 / max_branches;
+  const int lane = threadIdx.x, group = lane / width, local = lane % width;
+  const unsigned mask = ((1u << width) - 1) << (group * width);
+  for (int step = 0; step < plan.wave_count; ++step) {
+    const int k = forward ? step : plan.wave_count - 1 - step;
+    const auto col = plan.columns[k * max_branches + group];
+    if (col.end) {
+      if constexpr (forward) {
+        const Scalar value = rhs[col.row] * factor[col.first];
+        for (int i = col.first + 1 + local; i < col.end; i += width) {
+          rhs[pairs[i] % max_joint_rows] -= factor[i] * value;
+        }
+      } else {
+        Scalar sum = 0;
+        for (int i = col.first + 1 + local; i < col.end; i += width) {
+          sum += factor[i] * rhs[pairs[i] % max_joint_rows];
+        }
+        for (int shift = width / 2; shift; shift /= 2) {
+          sum += __shfl_down_sync(mask, sum, shift, width);
+        }
+        if (local == 0) {
+          rhs[col.row] = (rhs[col.row] - sum) * factor[col.first];
+        }
+      }
+    }
+    __syncwarp();
+  }
+}
+
+// One warp owns a world. Float factors fit in shared memory even for a
+// full triangle. Double factors may require scratch for dense graphs.
+template <class Scalar, bool use_scratch>
+__device__ __forceinline__ void
+solve_sparse_world(int rows, std::size_t world, JointSolverOptions options,
+                   const JointWorkspace &ws, StepStatus *failure,
+                   double *storage) {
+  constexpr bool mixed = std::is_same_v<Scalar, float>;
   const auto offset = world * rows;
   const auto base = world * ws.pair_count;
   const int lane = threadIdx.x;
   const auto plan = ws.sparse;
   auto *scale = storage;
-  auto *factor = use_scratch ? plan.scratch + base + offset : scale + rows;
+  auto *factor = reinterpret_cast<Scalar *>(scale + rows);
+  if constexpr (use_scratch) {
+    factor = plan.scratch + base + offset;
+  }
   auto *rhs = factor + ws.pair_count;
   bool valid = true;
   for (int r = lane; r < rows; r += 32) {
@@ -29,72 +68,109 @@ __global__ void solve_sparse(int rows, JointSolverOptions options,
   }
   __syncwarp();
 
-  const int rank = factor_sparse(plan, factor, options.rank_threshold, valid);
+  const Scalar cutoff = mixed ? fmax(options.rank_threshold, 1e-4)
+                              : options.rank_threshold;
+  const int rank = factor_sparse(plan, factor, cutoff, valid);
+  auto &report = ws.reports[world];
+  double *impulse;
+  if constexpr (mixed) {
+    // All columns have already been scaled. Reuse the shared scale
+    // vector for the FP64 accumulator and reread scales in row order.
+    impulse = scale;
+  } else {
+    impulse = rhs;
+  }
 
-  // Back substitution reverses the wave order. Each eight-lane group
-  // reduces a single column, striding over longer columns as needed.
-  constexpr int width = 32 / max_branches;
-  const int group = lane / width, local = lane % width;
-  const unsigned mask = ((1u << width) - 1) << (group * width);
-  for (int k = plan.wave_count - 1; k >= 0; --k) {
-    const auto col = plan.columns[k * max_branches + group];
-    if (col.end) {
-      double sum = 0;
-      for (int i = col.first + 1 + local; i < col.end; i += width) {
-        sum += factor[i] * rhs[ws.pairs[i] % max_joint_rows];
+  double error = 0;
+  for (int pass = 0; pass < (mixed ? 2 : 1); ++pass) {
+    if (pass) {
+      sparse_substitute<true>(plan, ws.pairs, factor, rhs);
+    }
+    sparse_substitute<false>(plan, ws.pairs, factor, rhs);
+    for (int r = lane; r < rows; r += 32) {
+      const double s = mixed ? ws.scale[offset + r] : scale[r];
+      const double delta = double(rhs[r]) * s;
+      impulse[r] = pass ? impulse[r] + delta : delta;
+      valid &= finite(impulse[r]);
+    }
+    __syncwarp();
+    // Verify every original unscaled row, including skipped pivots.
+    error = 0;
+    for (int r = lane; r < rows; r += 32) {
+      const auto row = plan.residual_rows[r];
+      double residual = -ws.rhs[offset + r];
+      for (int i = row.first; i < row.end; i += residual_stride) {
+        const auto t = plan.terms[i];
+        residual += ws.matrix[base + t.slot] * impulse[t.other];
       }
-      for (int shift = width / 2; shift; shift /= 2) {
-        sum += __shfl_down_sync(mask, sum, shift, width);
-      }
-      if (local == 0) {
-        rhs[col.row] = (rhs[col.row] - sum) * factor[col.first];
+      valid &= finite(residual);
+      error = fmax(error, fabs(residual));
+      if (mixed && pass == 0) {
+        rhs[r] = -residual * ws.scale[offset + r];
       }
     }
     __syncwarp();
   }
-
-  auto &report = ws.reports[world];
   for (int r = lane; r < rows; r += 32) {
-    rhs[r] *= scale[r];
-    ws.impulses[offset + r] = rhs[r];
-    report.impulses[r] = rhs[r];
-    valid &= finite(rhs[r]);
-  }
-  __syncwarp();
-  // Check original, unscaled physical equations, including skipped pivots.
-  double error = 0;
-  for (int r = lane; r < rows; r += 32) {
-    double residual = -ws.rhs[offset + r];
-    for (int i = plan.offsets[r]; i < plan.offsets[r + 1]; ++i) {
-      const auto t = plan.terms[i];
-      residual += ws.matrix[base + t.slot] * rhs[t.other];
-    }
-    valid &= finite(residual);
-    error = fmax(error, fabs(residual));
+    ws.impulses[offset + r] = impulse[r];
+    report.impulses[r] = impulse[r];
   }
   const bool accepted = __all_sync(0xffffffffu, valid);
   error = warp_max(error);
   if (lane == 0) {
     report.rank = rank;
     report.iterations = 0;
-    report.used_fallback = false;
+    report.used_fallback = ws.selection != nullptr;
     report.stabilization_error = error;
     if (!accepted || error > options.velocity_tolerance) {
-      atomicExch(failure, 1);
+      if (mixed && options.direct_fallback) {
+        ws.rejected[atomicAdd(&failure->mixed, 1)] = int(world);
+      } else {
+        atomicExch(&failure->solve, 1);
+      }
     }
   }
 }
 
+template <class Scalar, bool use_scratch = false>
+__global__ void solve_sparse(int rows, JointSolverOptions options,
+                             JointWorkspace ws, StepStatus *failure) {
+  extern __shared__ double storage[];
+  const unsigned count = ws.selection ? failure->mixed : gridDim.x;
+  for (unsigned slot = blockIdx.x; slot < count; slot += gridDim.x) {
+    const auto world = ws.selection ? ws.selection[slot] : slot;
+    solve_sparse_world<Scalar, use_scratch>(rows, world, options, ws, failure,
+                                            storage);
+    __syncwarp();
+  }
+}
+
 static void launch_sparse(int rows, std::size_t worlds, JointSolverOptions options,
-                          JointWorkspace ws, int *failure, cudaStream_t stream) {
+                          JointWorkspace ws, StepStatus *failure,
+                          cudaStream_t stream) {
+  if (options.solver == JointSolver::MixedDirect) {
+    constexpr int limit = max_joint_rows;
+    static_assert((limit * (limit + 1) / 2 + limit) * sizeof(float) +
+                      limit * sizeof(double) <= 48 * 1024);
+    const int bytes = rows * sizeof(double) +
+                      (ws.pair_count + rows) * sizeof(float);
+    solve_sparse<float><<<worlds, 32, bytes, stream>>>(rows, options, ws, failure);
+    if (!options.direct_fallback) {
+      return;
+    }
+    // An empty queue costs only the count check. Larger retry sets
+    // reuse blocks without another host synchronization.
+    ws.selection = ws.rejected;
+    worlds = std::min<std::size_t>(512, worlds);
+  }
   // Select the address space at launch so that the common path uses
   // shared-memory instructions throughout elimination and substitution.
   if (ws.sparse.scratch) {
-    solve_sparse<true><<<worlds, 32, rows * sizeof(double), stream>>>(
+    solve_sparse<double, true><<<worlds, 32, rows * sizeof(double), stream>>>(
         rows, options, ws, failure);
   } else {
     const int doubles = 2 * rows + ws.pair_count;
-    solve_sparse<false><<<worlds, 32, doubles * sizeof(double), stream>>>(
+    solve_sparse<double><<<worlds, 32, doubles * sizeof(double), stream>>>(
         rows, options, ws, failure);
   }
 }

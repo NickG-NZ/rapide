@@ -13,6 +13,7 @@ enum class ImpulseReconstruction { ThreadPerWorld, WarpPerWorld };
 // Direct uses unregularized symmetric elimination. Redundant rows may have
 // different individual impulses from Eigen, with the same net body response.
 // MixedDirect factors in float, then refines once using the double residual.
+// Above 32 rows it uses the sparse schedule and retries with SparseDirect.
 // Body states, assembly, the physical acceptance test and integration stay FP64.
 // Auto uses FP64 Direct through 32 rows, with per-world Eigen retry by
 // default, and SparseDirect for larger systems. Select Eigen explicitly
@@ -33,7 +34,8 @@ struct JointSolverOptions {
   JointSolver solver = JointSolver::Auto;
   int pcg_max_iterations = 128;
   bool pcg_fallback = true;
-  // Retry only rejected worlds with Direct (if mixed), then Eigen.
+  // Retry only rejected worlds. MixedDirect retries in FP64. Eigen is
+  // the final retry for Direct and MixedDirect through 32 rows only.
   // Disabling this rejects the entire step on the first failure.
   bool direct_fallback = true;
 };

@@ -3,13 +3,15 @@
 #include <cuda_runtime.h>
 
 namespace rapide::gpu::detail {
-__device__ inline void apply_sparse_update(double *factor, SparseUpdate u) {
+template <class Scalar>
+__device__ inline void apply_sparse_update(Scalar *factor, SparseUpdate u) {
   factor[u.target] -= (factor[u.left] * factor[u.inverse]) * factor[u.right];
 }
 
 // The right hand side follows the packed matrix in the update schedule.
-__device__ inline int factor_sparse(SparseWorkspace plan, double *factor,
-                                    double threshold, bool &valid) {
+template <class Scalar>
+__device__ inline int factor_sparse(SparseWorkspace plan, Scalar *factor,
+                                    Scalar threshold, bool &valid) {
   const int lane = threadIdx.x;
   int rank = 0;
   for (int k = 0; k < plan.wave_count; ++k) {
@@ -31,10 +33,10 @@ __device__ inline int factor_sparse(SparseWorkspace plan, double *factor,
     const auto col = plan.columns[k * max_branches + lane % max_branches];
     bool keep = false;
     if (lane < max_branches && col.end) {
-      const double pivot = factor[col.first];
+      const Scalar pivot = factor[col.first];
       keep = pivot > threshold;
       valid &= finite(pivot) && pivot >= -threshold;
-      factor[col.first] = keep ? 1 / pivot : 0;
+      factor[col.first] = keep ? Scalar(1) / pivot : 0;
     }
     rank += __popc(__ballot_sync(0xffffffffu, keep));
     __syncwarp();
