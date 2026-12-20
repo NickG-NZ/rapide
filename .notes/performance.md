@@ -1,5 +1,91 @@
 # Maximal-coordinate GPU performance
 
+## Paired sparse assembly on RTX PRO 6000 and L4 on 2026-12-19
+
+**Rapide reached 74.1% of Steel throughput at 4,096 worlds and 51.1%
+at 16,384 on RTX PRO 6000 Blackwell Server Edition.** The previous
+measurements were 69.0% and 47.3%. Rapide beat Steel in one of 28 cases,
+the bimanual payload at 4,096 on RTX, by 10.8%. To reach parity across
+the seven mechanisms on RTX, Rapide still needs about 1.35× its current
+throughput at 4,096 and 1.96× at 16,384.
+
+[Protocol and raw runs](validation/paired-assembly/protocol.md) ·
+[Summary](validation/paired-assembly/summary.csv) ·
+[Best pairs](validation/paired-assembly/best.csv) ·
+[Tighter checks](validation/paired-assembly/tight.csv) ·
+[All 360 comparisons](validation/paired-assembly/pairs.csv)
+
+Each batch repeats one joint-only mechanism with eight starts or loads.
+Both engines used the same GPU and fixed world count. One world-step
+advances 1 ms. Results are geometric means of per-model ratios. The
+first three columns of measurements compare Rapide `653f923` against
+`4b8102e` on the same allocation. The last two compare Rapide with
+Steel 0.4.0. At 4,096 we repeated both mixed runs. At 16,384 each
+preset had one set of three timing trials. Small gains can vary.
+
+| GPU | Worlds | [Assembly time saved, mixed](validation/paired-assembly/assembly.csv) | [Mixed throughput gain](validation/paired-assembly/speedup.csv) | [Tuned FP64 gain](validation/paired-assembly/fp64.csv) | Defaults / Steel | Best / Steel |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| RTX PRO 6000 | 4,096 | 12.1% | 7.2% | 4.0% | 64.3% | 74.1% |
+| RTX PRO 6000 | 16,384 | 10.8% | 7.1% | 3.8% | 44.6% | 51.1% |
+| L4 | 4,096 | 5.7% | 2.8% | 2.0% | 46.2% | 51.1% |
+| L4 | 16,384 | 5.7% | 3.2% | 2.7% | 56.1% | 59.6% |
+
+### Millions of world-steps/s, Rapide / Steel
+
+We selected the fastest passing Steel preset first, then the fastest
+compatible Rapide preset. MixedDirect won all 28 Rapide selections.
+It remains opt-in. Auto uses FP64.
+
+| Mechanism | RTX 4,096 | RTX 16,384 | L4 4,096 | L4 16,384 |
+| --- | ---: | ---: | ---: | ---: |
+| Franka FR3 | 25.66 / 33.48 | 33.35 / 74.75 | 8.31 / 19.98 | 7.85 / 16.97 |
+| ANYmal C | 17.84 / 23.13 | 21.27 / 41.47 | 5.76 / 11.05 | 5.00 / 7.92 |
+| G1 dual arm | 18.14 / 24.60 | 20.68 / 43.88 | 5.63 / 11.69 | 4.66 / 7.97 |
+| H1 | 11.10 / 17.88 | 14.01 / 26.64 | 3.50 / 6.88 | 3.15 / 4.91 |
+| G1 | 9.19 / 15.05 | 10.63 / 22.06 | 2.74 / 5.42 | 2.51 / 3.99 |
+| Bimanual payload | **14.50 / 13.08** | 15.67 / 22.10 | 3.95 / 5.51 | 3.49 / 4.33 |
+| Inline-four | 13.58 / 20.23 | 16.22 / 34.74 | 4.16 / 8.83 | 3.88 / 8.04 |
+
+All 28 default pairs and all 28 selections passed the shared endpoint
+checks. With the tighter 0.05 mm and 0.5 mrad criteria, only the large
+RTX inline-four selection changed. Its original difference was 0.064 mm
+and 1.47 mrad. Steel's tuned preset passed at 34.66 million world-steps/s.
+The aggregate ratio changed by 0.015 percentage points. These checks
+compare outcomes over 50 steps. Each engine retains its own solver settings.
+
+In 14,336,000 mixed diagnostic world-steps, no world needed an FP64
+retry. Maximum physical residual was 1.23e-12 and maximum CPU state
+error was 1.78e-12. Across the eight starts, the largest mixed endpoint
+changes against the previous executable were 3.15e-16 m and 1.35e-14 rad
+or less. There is no contact, four-bar or heterogeneous batch result in
+this sweep. A100 remains paused.
+
+### What changed and where time remains
+
+One CUDA block now assembles two independent sparse systems. Neighboring
+threads read the same Jacobian component from adjacent worlds. For
+hinge-only models we also skip arithmetic with known zero components.
+SM120 prefetches four factor updates per lane in FP32. The equations,
+128-row limit, mixed refinement and coupled contact path are unchanged.
+The changes use mechanism structure without dispatching on robot names.
+[Fusing rows and matrix assembly](validation/paired-assembly/pilots.csv)
+lost at least 15% of throughput across the suite, so they remain separate.
+
+The [G1 stage profile](validation/paired-assembly/stages.csv) on RTX
+at 16,384 worlds was 0.243 ms for prediction and joint rows, 0.377 ms for
+the matrix, 0.768 ms for the solve and 0.149 ms for integration. Even
+with a free solve, the other stages total 0.768 ms against Steel's entire
+0.743 ms step. This estimate exceeds Steel wall time in six of seven
+cases at 16,384, versus zero at 4,096. Stage times come from a separate
+replay. The [first-pass measurements](validation/paired-assembly/refinement/summary.csv)
+also rule out simply removing the mixed correction. Only 1,222 out of
+2,800 samples met the current tolerance before refinement.
+
+**Next target** — test eliminating joint blocks along independent branches
+before writing the complete sparse matrix. Measure combined assembly and
+solve time on G1, then verify closed-loop rank, impulses and CPU trajectories
+on the payload and cranktrain. Reducing both stages matters at 16,384.
+
 ## Sparse substitution on RTX PRO 6000 Blackwell and L4 on 2026-12-19
 
 **Rapide reached 69.0% of Steel's throughput at 4,096 worlds and

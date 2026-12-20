@@ -1,0 +1,9 @@
+--- a/rapide/gpu/sparse.cuh
++++ b/rapide/gpu/sparse.cuh
+@@ -148,0 +149,6 @@
++    if (mixed && options.profile && pass == 0 && world < 8) {
++      const double first = warp_max(error);
++      if (!lane) {
++        printf("first,%d,%d,%.17g\n", rows, int(world), first);
++      }
++    }

@@ -1,0 +1,7 @@
+========= COMPUTE-SANITIZER
+Filters: "CUDA sparse joints match*","CUDA sparse solve checks*","CUDA cranktrain*"
+Randomness seeded to: 1594368473
+===============================================================================
+All tests passed (17150 assertions in 3 test cases)
+
+========= ERROR SUMMARY: 0 errors
