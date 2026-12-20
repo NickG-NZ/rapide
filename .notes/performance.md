@@ -1,5 +1,64 @@
 # Maximal-coordinate GPU performance
 
+## Correcting finite-step drift in grounded hinges, 20 December 2026
+
+**G1 arms passes a full second at the original 1 ms timestep.** The old
+update first exceeded the 0.1 mrad angular limit at 138 ms. At 250 ms
+the worst anchor separation fell from 0.1964 mm to 0.000824 mm. The
+selected update reached a peak of 0.00110 mm and 0.0499 mrad over a
+full second. We measured every step in 4,099 worlds on each GPU with
+eight repeated initial states. Both runs passed the 1e-8 state and
+impulse checks against the FP64 CPU solver without retries.
+
+[Protocol and raw results](validation/hinge-projection/protocol.md) ·
+[Timing controls](validation/hinge-projection/sustained.csv) ·
+[Short runs](validation/hinge-projection/short.csv) ·
+[CPU convergence](validation/hinge-projection/convergence.csv) ·
+[Stabilization sweep](validation/hinge-projection/rollout.csv)
+
+### G1 arms throughput
+
+These are millions of synchronized world-steps/s on homogeneous
+joint-only batches without contacts or rendering. The 250-step runs
+compare the three updates at the same Baumgarte factor of 0.2 in one
+binary. Standard fails the closure limit. The last column is a separate
+1,000-step run with the final tuned mixed preset and a factor of 1.
+
+| GPU | Worlds | Standard, 250 | Curvature, 250 | Projected, 250 | Curvature, 1,000 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RTX PRO 6000 | 4,096 | 22.70 | 22.16 | 19.45 | [22.52](validation/hinge-projection/long/rtx-pro-6000/4096/long.csv) |
+| RTX PRO 6000 | 32,768 | 33.55 | 32.49 | 27.13 | [32.85](validation/hinge-projection/long/rtx-pro-6000/32768/long.csv) |
+| L4 | 4,096 | 7.34 | 7.11 | 5.77 | [6.91](validation/hinge-projection/long/l4/4096/long.csv) |
+| L4 | 32,768 | 7.00 | 6.67 | 5.65 | [6.65](validation/hinge-projection/long/l4/32768/long.csv) |
+
+At equal settings Curvature cost 2.4–4.7% and Projected cost 14.3–21.5%.
+The new 50-step mixed poses for both affected models passed the tight
+checks against archived Steel 0.4.0 tuned poses. We did not time Steel
+again or establish one-second parity with it.
+
+### What changed and what still fails
+
+In `53b3e00` the CPU and CUDA solvers can account for how the anchors
+and axes move along arcs. This changes the velocity bias and therefore
+the impulses. It retains maximal body coordinates, a single rigid
+impulse solve and the same FP64 acceptance check on the new target.
+The tuned and mixed robot benchmarks use Curvature with beta 1 for
+fixed-base hinge trees. The library default, floating models, closed
+loops and contact steps keep the previous behavior.
+
+- At beta 0.2 Curvature delayed the G1 arms angular failure to 475 ms.
+  Beta 1 passed the second. Increasing beta alone failed at 199 ms.
+- Optional Projected closes the poses to roundoff. At one second it
+  needed a tighter 1e-11 mixed velocity tolerance or FP64 to pass the
+  G1 arms CPU agreement check on both GPUs.
+- Closure and trajectory accuracy are separate. Relative to a 0.125 ms
+  CPU reference, the selected update reduced the 250 ms angular velocity
+  difference from 0.162 to 0.074 rad/s. Maximum orientation disagreement
+  increased from 10.61 to 15.49 mrad.
+- FR3 passes through 500 ms. At one second its angular error fell from
+  18.69 to 0.342 mrad, still above 0.1 mrad. It also misses the CPU
+  agreement check. The table excludes FR3.
+
 ## One Jacobian and reuse of the checked velocities, 20 December 2026
 
 **At 32,768 worlds the four larger hinge models gained 11.0% on RTX

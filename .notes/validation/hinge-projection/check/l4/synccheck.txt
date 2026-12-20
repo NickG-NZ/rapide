@@ -1,0 +1,7 @@
+========= COMPUTE-SANITIZER
+Filters: "CUDA grounded hinges*"
+Randomness seeded to: 1964800175
+===============================================================================
+All tests passed (2096 assertions in 1 test case)
+
+========= ERROR SUMMARY: 0 errors

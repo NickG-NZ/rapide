@@ -1,0 +1,8 @@
+--- a/examples/gpu_robot_benchmark.cpp
++++ b/examples/gpu_robot_benchmark.cpp
+@@ -33,4 +33 @@
+-    if (!maximal::grounded_hinges(model).empty()) {
+-      config.hinge_integration = HingeIntegration::Curvature;
+-      config.baumgarte_factor = 1.;
+-    }
++    config.hinge_integration = HingeIntegration::Curvature;
