@@ -8,7 +8,7 @@
 
 Maximal coordinates simplify closed-chain modeling but require a coupled constraint solve at every timestep. We exploit the block sparsity of the constraint matrix to parallelize elimination on GPUs, making maximal-coordinate simulation competitive with specialized articulated solvers.
 
-We present Rapide, a GPU simulator that represents each rigid body by its pose and twist. Rapide derives a parallel elimination schedule from the joint graph and reuses each world's joint factorization across contacts. We evaluate mixed-precision joint elimination with double-precision residuals in systems with and without frictional contact.
+We present Rapide, a GPU simulator that represents each rigid body by its pose and twist. Rapide derives a parallel elimination schedule from the joint graph and reuses each world's joint factorization across contacts. We solve the reduced friction problem with the proximal alternating direction method of multipliers (ADMM). We evaluate mixed-precision joint elimination with double-precision residuals.
 
 Our 13 workloads combine robot families from Steel’s benchmarks with custom closed-chain mechanisms. On NVIDIA H100, Rapide’s geometric mean speedup over Steel 0.4.0 was 1.31× at 4,096 worlds and 1.13× at 32,768. The largest gains at 4,096 worlds were for two arms carrying a shared payload (1.80×) and the Unitree G1 in stance (1.60×). Steel led in aggregate on L4 and RTX PRO 6000.
 
@@ -27,9 +27,10 @@ Our hypothesis is that parallel elimination within a mechanism and reuse of its 
 - [1. Parallel sparse elimination](#1--parallel-sparse-elimination)
 - [2. Mixed-precision iterative refinement](#2--mixed-precision-iterative-refinement)
 - [3. Joint elimination in frictional contact](#3--joint-elimination-in-frictional-contact)
-- [4. Numerical accuracy and joint drift](#4--numerical-accuracy-and-joint-drift)
-- [5. Benchmark results](#5--benchmark-results)
-- [6. Ablation studies and discussion](#6--ablation-studies-and-discussion)
+- [4. Proximal ADMM for Coulomb friction](#4--proximal-admm-for-coulomb-friction)
+- [5. Numerical accuracy and joint drift](#5--numerical-accuracy-and-joint-drift)
+- [6. Benchmark results](#6--benchmark-results)
+- [7. Ablation studies and discussion](#7--ablation-studies-and-discussion)
 - [A. Measurement protocol and evidence](#a--measurement-protocol-and-evidence)
 
 ---
@@ -103,11 +104,17 @@ In the four-bar experiment, we varied the number of mechanisms initialized near 
 
 # 3 | Joint elimination in frictional contact
 
-Each frictional point contributes three rows. Joint elimination leaves 12 rows for four contacts on ANYmal C and 24 for eight contacts on either Unitree humanoid [4].
+An impulse at one foot changes the velocity of the other through the articulated body. Each contact must also satisfy a local friction law.
 
-## Eliminating the bilateral constraints
+## Prior work and formulation
 
-Let $A$ and $C$ denote the scaled joint and contact blocks, $B$ their coupling, and $b$ and $c$ the scaled right-hand sides. For full-rank $A$, one factorization yields both $y = A^{-1} b$ and $X = A^{-1} B$. The Schur complement and reduced right-hand side are
+Kamino [11] simulates closed kinematic chains on GPUs in maximal coordinates. Tsounis et al. use proximal ADMM to solve jointly for bilateral constraints, limits and frictional contacts. We follow Kamino’s implementation in Newton [12] when setting the velocity bias for rigid constraints. Penetration is corrected gradually, while a positive gap permits approach up to the available separation over the timestep.
+
+Rapide eliminates bilateral constraints before ADMM, preserving mechanical coupling in a smaller system. At three rows per contact, the reduced systems have 12 rows for ANYmal C and 24 for each Unitree humanoid [4].
+
+## Reduction and impulse recovery
+
+Let $A$ and $C$ denote the scaled joint and contact blocks, $B$ their coupling, and $b$ and $c$ the scaled right-hand sides. For full-rank $A$, one factorization yields the free response $y = A^{-1} b$ and contact responses $X = A^{-1} B$. The Schur complement and reduced right-hand side are
 
 $$
 \begin{aligned}
@@ -117,30 +124,65 @@ c' &= c - B^{T} y
 \tag{3}
 $$
 
-The alternating direction method of multipliers (ADMM) solves the reduced friction problem. In scaled coordinates, contact impulses $\lambda_c$ determine joint impulses $\lambda_j$ through
+For scaled contact impulses $\lambda_c$, back substitution recovers the scaled joint impulses
 
 $$
 \lambda_{j} = y - X \lambda_{c}
 \tag{4}
 $$
 
-If $A$ is rank deficient or the response exceeds available workspace, ADMM operates on the full system. Each contact retains its own friction cone in both formulations.
+For eligible sparse systems, Rapide forms both products in Eq. (3) from forward substitutions alone. A single reverse sweep then recovers the joint impulses under the combined load. If $A$ is rank deficient or the response exceeds available workspace, ADMM operates on the full system with unrestricted joint impulses.
 
-**Mixed-precision extension.** On RTX PRO 6000, FP32 joint elimination estimates impulse increments. ADMM, joint recovery and residual evaluation use FP64. Rejected worlds repeat the solve in FP64. Only ANYmal C qualified in this suite [9]. Table 3 uses the earlier FP64 baseline.
+**Mixed-precision extension.** Rounding a sustained support impulse at every step introduces fresh error even at rest. We evaluate the residual at the previous impulses in FP64, then use FP32 elimination to estimate the change in impulse. ADMM enforces friction on the total impulse in FP64. Recovery, physical checks and selective retries also use FP64. Only ANYmal C qualified on RTX PRO 6000 [9]. Table 3 uses the earlier FP64 baseline.
+
+## Method references
+
+[11] V. Tsounis et al. [Kamino: GPU-based Simulation of Rigid Multi-Body Physics with Kinematic Loops](https://arxiv.org/abs/2603.16536v2). arXiv:2603.16536v2, 2026.
+
+[12] Newton contributors. Kamino [constraint recovery and velocity bias](https://github.com/newton-physics/newton/blob/4430544f8a334879c1e601f16d57ffceda64bc8b/newton/_src/solvers/kamino/_src/dynamics/dual.py) and [proximal ADMM implementation](https://github.com/newton-physics/newton/blob/31c3d9bbfee3068c5315f74d7f3b11084db5fd22/newton/_src/solvers/kamino/_src/solvers/padmm/solver.py). Source revisions 4430544 and 31c3d9b.
+
+[13] J. Carpentier, Q. Le Lidec and L. Montaut. [From Compliant to Rigid Contact Simulation: a Unified and Efficient Approach](https://roboticsproceedings.org/rss20/p108.pdf). Robotics: Science and Systems, 2024, Algorithm 1.
+
+---
+
+# 4 | Proximal ADMM for Coulomb friction
+
+Following Carpentier et al. [13], we split the scaled impulse into a coupled dynamics iterate $x$ and a locally feasible iterate $z$. The scaled dual variable $d$ accumulates their discrepancy.
+
+## Coupled solve and local projection
+
+Each cone bounds the tangential impulse norm by the friction coefficient $\mu$ times the nonnegative normal impulse. With product cone $K$, penalty $\rho$ and proximal weight $\eta$, the iteration is
+
+$$
+\begin{aligned}
+[C' + (\rho + \eta) I] x^{k+1} &= c' - \Gamma^{k} + \eta x^{k} + \rho (z^{k} - d^{k}) \\
+z^{k+1} &= \Pi_{K} (x^{k+1} + d^{k}) \\
+d^{k+1} &= d^{k} + x^{k+1} - z^{k+1}
+\end{aligned}
+\tag{5}
+$$
+
+The projection $\Pi_K$ acts independently at each point. To recover Coulomb sliding, the de Saxcé correction $\Gamma$ adds $\mu$ times the estimated tangential speed to the normal velocity. Its tangential components vanish.
+
+The proximal term cancels at convergence and adds no compliance. Rapide reuses the shifted factors until a penalty change, then rescales $d$ to preserve the unscaled multiplier.
+
+**Warm start.** We predict sticking at previously loaded points and solve for their impulses using the current contact matrix. A projection test on all points screens the estimate, including any newly loaded contacts.
+
+For a screened prediction, set $x^0 = z^0$ and $\rho d^0 = c' - C' z^0 - \Gamma^0$. Equation (5) then gives $x^1 = z^0$. The first iteration requires only the projection, dual update and convergence tests. Rapide factors the shifted matrix only if another iteration is necessary.
+
+## Acceptance and load transfer
+
+Once consensus and dual residuals meet tolerance, we recover joint impulses via Eq. (4) with $\lambda_c = z$. We test the original equations, feasibility, complementarity and friction in physical units.
 
 ![Per-step peak iterations for H1 landings before and after the contact changes](figures/landing.png)
 
 *Figure 4. Peak ADMM iterations across 4,096 H1 landings from distinct heights [4]. In the first 100 of 200 steps, the two runs share an initial spike but differ during load transfer after impact.*
 
-## Convergence across synchronized worlds
-
-During steps 15 through 70, fewer than 0.2% of world-steps exceeded 200 iterations, yet 46 of 56 batches contained a world exceeding 1,000. We initialize sticking impulses from prior loads and temporarily adjust the ADMM penalty when load redistribution stalls.
-
-Over 200 steps, this strategy reduced the number of batches exceeding 1,000 iterations from 53 to five. The maximum remained at 1,689 iterations.
+During steps 15 through 70, fewer than 0.2% of baseline world-steps exceeded 200 iterations, yet 46 of 56 batches contained a world exceeding 1,000. Predicting sticking from prior loads and adjusting the penalty during stalls cut the number of batches exceeding 1,000 iterations from 53 to five over 200 steps. The maximum remained at 1,689.
 
 ---
 
-# 4 | Numerical accuracy and joint drift
+# 5 | Numerical accuracy and joint drift
 
 A joint can satisfy its velocity equations at every step and still drift apart. We use three tests to distinguish solver error, geometric drift and disagreement with a reference trajectory.
 
@@ -156,10 +198,10 @@ For grounded hinge trees, we augment the stabilization target with a curvature e
 
 $$
 u = -\frac{\beta}{h} \phi - \frac{h}{2} K
-\tag{5}
+\tag{6}
 $$
 
-The translational component of $K$ is the difference in centripetal acceleration between anchors, each of the form ω × (ω × r) for pivot offset r. The angular component accounts for composition of rotations. The modified target requires one rigid impulse solve [5].
+For pivot offset r, each anchor contributes ω × (ω × r) to the relative centripetal acceleration. The angular correction maps $ω_B$ × $ω_A$ through the two hinge alignment rows on body B. This estimates second-order constraint motion with one impulse solve [5].
 
 | G1 arms update | β | First failed step | Peak angular error |
 | --- | ---: | ---: | ---: |
@@ -178,7 +220,7 @@ Over the full second, RMS position error increased to 42.68 mm for Rapide and 15
 
 ---
 
-# 5 | Benchmark results
+# 6 | Benchmark results
 
 **On H100, Rapide led Steel 0.4.0 on 13 of 13 workloads at 4,096 worlds and 9 of 13 at 32,768.** At these two batch sizes, the geometric mean throughput ratios across all 13 cases were 1.31× and 1.13× on H100, 0.80× and 0.57× on RTX PRO 6000, and 0.59× and 0.84× on L4.
 
@@ -217,7 +259,7 @@ G1, H1 and ANYmal C each start in support or land obliquely. The timer includes 
 
 ---
 
-# 6 | Ablation studies and discussion
+# 7 | Ablation studies and discussion
 
 We hypothesize that independent branches permit more concurrent eliminations than a serial chain. We compare two FP64 builds at fixed settings on all seven joint-only models [1].
 
@@ -268,7 +310,7 @@ We select the fastest passing Steel preset, then the fastest compatible Rapide p
 | Inter-engine link displacement | 0.05 mm | 0.50 mm |
 | Inter-engine orientation difference | 0.50 mrad | 5.00 mrad |
 
-*Table A1. We compare every moving link in eight sampled worlds. Landing trials repeat eight heights. These limits apply to the benchmark tables. The longer replays in Section 4 measure errors throughout the trajectory.*
+*Table A1. We compare every moving link in eight sampled worlds. Landing trials repeat eight heights. These limits apply to the benchmark tables. The longer replays in Section 5 measure errors throughout the trajectory.*
 
 ## Experiment records
 
@@ -286,7 +328,7 @@ Paths are relative to `.notes/validation/`. The paired studies use CUDA 12.8.1, 
 
 [6] [**Trajectory.**](../validation/fr3-accuracy/protocol.md) `fr3-accuracy/summary.csv` reports RMS over seven links, eight starts and all elapsed steps. The reference uses FP64 joint coordinates and fourth-order Runge-Kutta at 0.0625 ms.
 
-[7] [**H100 joints.**](../validation/hinge-refinement/protocol.md) `hinge-refinement/tight.csv`, paired run of `1ae2d33`. Table 2 predates the curvature update. The longer rollouts in Section 4 were measured separately.
+[7] [**H100 joints.**](../validation/hinge-refinement/protocol.md) `hinge-refinement/tight.csv`, paired run of `1ae2d33`. Table 2 predates the curvature update. The longer rollouts in Section 5 were measured separately.
 
 [8] [**Foot comparisons.**](../validation/contact-throughput/protocol.md) `contact-throughput/best.csv`, confirmation runs of `c85ec65`. The Steel presets cover the fastest passing settings from an earlier, broader sweep. See `contact-throughput/protocol.md`.
 
