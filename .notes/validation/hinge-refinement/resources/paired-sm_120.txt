@@ -1,0 +1,164 @@
+
+Fatbin ptx code:
+================
+arch = sm_120
+code version = [8,7]
+host = linux
+compile_size = 64bit
+compressed
+ptxasOptions =
+
+Fatbin elf code:
+================
+arch = sm_120
+code version = [1,8]
+host = linux
+compile_size = 64bit
+
+Resource usage:
+ Common:
+  GLOBAL:272 CONSTANT[4]:16
+ Function void rapide::gpu::detail::<unnamed>::eliminate_contacts<(bool)0, (bool)0, (bool)0, (int)0>(int, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::ContactWorkspace):
+  REG:40 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1432 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::<unnamed>::eliminate_contacts<(bool)1, (bool)0, (bool)0, (int)0>(int, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::ContactWorkspace):
+  REG:40 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1432 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::<unnamed>::eliminate_contacts<(bool)0, (bool)0, (bool)1, (int)0>(int, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::ContactWorkspace):
+  REG:64 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1432 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::<unnamed>::eliminate_contacts<(bool)0, (bool)0, (bool)1, (int)20>(int, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::ContactWorkspace):
+  REG:72 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1432 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::<unnamed>::eliminate_contacts<(bool)0, (bool)0, (bool)1, (int)25>(int, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::ContactWorkspace):
+  REG:96 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1432 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::<unnamed>::eliminate_contacts<(bool)0, (bool)1, (bool)0, (int)0>(int, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::ContactWorkspace):
+  REG:40 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1432 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::<unnamed>::eliminate_contacts<(bool)1, (bool)1, (bool)0, (int)0>(int, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::ContactWorkspace):
+  REG:40 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1432 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::<unnamed>::eliminate_contacts<(bool)0, (bool)1, (bool)1, (int)0>(int, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::ContactWorkspace):
+  REG:56 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1432 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::<unnamed>::eliminate_contacts<(bool)0, (bool)1, (bool)1, (int)20>(int, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::ContactWorkspace):
+  REG:56 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1432 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::<unnamed>::eliminate_contacts<(bool)0, (bool)1, (bool)1, (int)25>(int, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::ContactWorkspace):
+  REG:64 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1432 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::<unnamed>::solve_contacts<(int)224>(int, rapide::gpu::DeviceContactBatch, rapide::gpu::ContactSolverOptions, rapide::gpu::detail::ContactWorkspace, int *):
+  REG:84 STACK:0 SHARED:8192 LOCAL:0 CONSTANT[0]:1088 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::<unnamed>::solve_contacts<(int)96>(int, rapide::gpu::DeviceContactBatch, rapide::gpu::ContactSolverOptions, rapide::gpu::detail::ContactWorkspace, int *):
+  REG:82 STACK:0 SHARED:41344 LOCAL:0 CONSTANT[0]:1088 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::<unnamed>::solve_contacts<(int)32>(int, rapide::gpu::DeviceContactBatch, rapide::gpu::ContactSolverOptions, rapide::gpu::detail::ContactWorkspace, int *):
+  REG:126 STACK:0 SHARED:10240 LOCAL:0 CONSTANT[0]:1088 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::<unnamed>::assemble_contacts<(bool)0>(const rapide::gpu::detail::BodyProperties *, int, const rapide::gpu::detail::JointRow *, int, const double *, const double *, unsigned long, rapide::gpu::detail::Vector, double, rapide::gpu::DeviceContactBatch, rapide::gpu::ContactSolverOptions, rapide::gpu::detail::ContactWorkspace, rapide::gpu::detail::JointWorkspace, int *):
+  REG:128 STACK:0 SHARED:2832 LOCAL:0 CONSTANT[0]:1616 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::<unnamed>::assemble_contacts<(bool)1>(const rapide::gpu::detail::BodyProperties *, int, const rapide::gpu::detail::JointRow *, int, const double *, const double *, unsigned long, rapide::gpu::detail::Vector, double, rapide::gpu::DeviceContactBatch, rapide::gpu::ContactSolverOptions, rapide::gpu::detail::ContactWorkspace, rapide::gpu::detail::JointWorkspace, int *):
+  REG:78 STACK:0 SHARED:2848 LOCAL:0 CONSTANT[0]:1616 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function rapide::gpu::detail::<unnamed>::apply_contacts(const rapide::gpu::detail::BodyProperties *, int, int, const double *, const double *, double *, unsigned long, rapide::gpu::detail::Vector, double, rapide::gpu::detail::ContactWorkspace, rapide::gpu::detail::JointWorkspace, bool, int *):
+  REG:128 STACK:1096 SHARED:1024 LOCAL:0 CONSTANT[0]:1520 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function rapide::gpu::detail::<unnamed>::recover_contacts(int, rapide::gpu::DeviceContactBatch, rapide::gpu::ContactSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::ContactWorkspace, int *):
+  REG:56 STACK:0 SHARED:14592 LOCAL:0 CONSTANT[0]:1536 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function rapide::gpu::detail::<unnamed>::factor_contact_joints(int, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::ContactWorkspace, int *):
+  REG:40 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1440 TEXTURE:0 SURFACE:0 SAMPLER:0
+
+Fatbin ptx code:
+================
+arch = sm_120
+code version = [8,7]
+host = linux
+compile_size = 64bit
+compressed
+ptxasOptions =
+
+Fatbin elf code:
+================
+arch = sm_120
+code version = [1,8]
+host = linux
+compile_size = 64bit
+
+Resource usage:
+ Common:
+  GLOBAL:272 CONSTANT[4]:16
+ Function void rapide::gpu::detail::solve_joint_warp<(int)32, (bool)0, double, (bool)0>(int, unsigned long, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:146 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1416 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::solve_joint_warp<(int)24, (bool)0, double, (bool)0>(int, unsigned long, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:126 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1416 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::solve_joint_warp<(int)20, (bool)0, double, (bool)0>(int, unsigned long, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:147 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1416 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::solve_joint_warp<(int)20, (bool)1, double, (bool)0>(int, unsigned long, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:84 STACK:160 SHARED:1024 LOCAL:0 CONSTANT[0]:1416 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::solve_joint_warp<(int)20, (bool)1, double, (bool)1>(int, unsigned long, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:120 STACK:160 SHARED:1024 LOCAL:0 CONSTANT[0]:1416 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::solve_joint_warp<(int)16, (bool)0, double, (bool)0>(int, unsigned long, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:128 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1416 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::solve_joint_warp<(int)32, (bool)0, float, (bool)0>(int, unsigned long, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:128 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1416 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::solve_joint_warp<(int)24, (bool)0, float, (bool)0>(int, unsigned long, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:168 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1416 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::solve_joint_warp<(int)20, (bool)0, float, (bool)0>(int, unsigned long, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:145 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1416 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::solve_joint_warp<(int)20, (bool)1, float, (bool)0>(int, unsigned long, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:92 STACK:80 SHARED:1024 LOCAL:0 CONSTANT[0]:1416 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::solve_joint_warp<(int)20, (bool)1, float, (bool)1>(int, unsigned long, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:168 STACK:80 SHARED:1024 LOCAL:0 CONSTANT[0]:1416 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::solve_joint_warp<(int)16, (bool)0, float, (bool)0>(int, unsigned long, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:80 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1416 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::assemble_packed<(bool)0, (bool)0, (int)1, (bool)0>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, rapide::gpu::detail::JointWorkspace):
+  REG:42 STACK:0 SHARED:3584 LOCAL:0 CONSTANT[0]:1368 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::assemble_packed<(bool)1, (bool)1, (int)1, (bool)0>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, rapide::gpu::detail::JointWorkspace):
+  REG:40 STACK:0 SHARED:19456 LOCAL:0 CONSTANT[0]:1368 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::assemble_packed<(bool)1, (bool)0, (int)1, (bool)0>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, rapide::gpu::detail::JointWorkspace):
+  REG:44 STACK:0 SHARED:16384 LOCAL:0 CONSTANT[0]:1368 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::assemble_packed<(bool)1, (bool)1, (int)2, (bool)0>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, rapide::gpu::detail::JointWorkspace):
+  REG:42 STACK:0 SHARED:33792 LOCAL:0 CONSTANT[0]:1368 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::assemble_packed<(bool)1, (bool)0, (int)2, (bool)0>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, rapide::gpu::detail::JointWorkspace):
+  REG:40 STACK:0 SHARED:27648 LOCAL:0 CONSTANT[0]:1368 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::assemble_packed<(bool)1, (bool)0, (int)2, (bool)1>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, rapide::gpu::detail::JointWorkspace):
+  REG:48 STACK:0 SHARED:15360 LOCAL:0 CONSTANT[0]:1368 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::assemble_joint_rows<(bool)0, (bool)0, (bool)0, (bool)0>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, const double *, unsigned long, unsigned long, double, rapide::gpu::detail::JointWorkspace):
+  REG:160 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1400 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::assemble_joint_rows<(bool)1, (bool)0, (bool)0, (bool)0>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, const double *, unsigned long, unsigned long, double, rapide::gpu::detail::JointWorkspace):
+  REG:162 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1400 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::assemble_joint_rows<(bool)1, (bool)1, (bool)0, (bool)0>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, const double *, unsigned long, unsigned long, double, rapide::gpu::detail::JointWorkspace):
+  REG:132 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1400 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::assemble_joint_rows<(bool)0, (bool)1, (bool)0, (bool)0>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, const double *, unsigned long, unsigned long, double, rapide::gpu::detail::JointWorkspace):
+  REG:154 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1400 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::assemble_joint_rows<(bool)1, (bool)1, (bool)1, (bool)0>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, const double *, unsigned long, unsigned long, double, rapide::gpu::detail::JointWorkspace):
+  REG:132 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1400 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::assemble_joint_rows<(bool)0, (bool)1, (bool)0, (bool)1>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, const double *, unsigned long, unsigned long, double, rapide::gpu::detail::JointWorkspace):
+  REG:150 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1400 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::assemble_joint_rows<(bool)1, (bool)1, (bool)1, (bool)1>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, const double *, unsigned long, unsigned long, double, rapide::gpu::detail::JointWorkspace):
+  REG:128 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1400 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::predict_bodies<(bool)0>(const rapide::gpu::detail::BodyProperties *, const double *, const double *, double *, unsigned long, unsigned long, rapide::gpu::detail::Vector, double, unsigned long):
+  REG:72 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:984 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::predict_bodies<(bool)1>(const rapide::gpu::detail::BodyProperties *, const double *, const double *, double *, unsigned long, unsigned long, rapide::gpu::detail::Vector, double, unsigned long):
+  REG:64 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:984 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::apply_joint_impulses<(bool)0, (bool)0, (bool)0>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, double *, unsigned long, unsigned long, double, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:72 STACK:48 SHARED:1024 LOCAL:0 CONSTANT[0]:1408 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::apply_joint_impulses<(bool)1, (bool)0, (bool)0>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, double *, unsigned long, unsigned long, double, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:78 STACK:48 SHARED:1024 LOCAL:0 CONSTANT[0]:1408 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::apply_joint_impulses<(bool)0, (bool)1, (bool)0>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, double *, unsigned long, unsigned long, double, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:80 STACK:48 SHARED:1024 LOCAL:0 CONSTANT[0]:1408 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::apply_joint_impulses<(bool)1, (bool)1, (bool)0>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, double *, unsigned long, unsigned long, double, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:80 STACK:48 SHARED:1024 LOCAL:0 CONSTANT[0]:1408 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::apply_joint_impulses<(bool)0, (bool)1, (bool)1>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, double *, unsigned long, unsigned long, double, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:94 STACK:48 SHARED:1024 LOCAL:0 CONSTANT[0]:1408 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::apply_joint_impulses<(bool)1, (bool)1, (bool)1>(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, double *, unsigned long, unsigned long, double, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:96 STACK:48 SHARED:1024 LOCAL:0 CONSTANT[0]:1408 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::solve_joint_warp<(int)0, (bool)0, double, (bool)0>(int, unsigned long, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:155 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1416 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::solve_sparse<double, (bool)0>(int, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:72 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1408 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::solve_sparse<double, (bool)1>(int, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:80 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1408 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::solve_sparse<float, (bool)0>(int, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:80 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1408 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::solve_sparse_branches<(bool)0>(int, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:77 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[2]:12 CONSTANT[0]:1408 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function void rapide::gpu::detail::solve_sparse_branches<(bool)1>(int, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, rapide::gpu::detail::StepStatus *):
+  REG:78 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[2]:12 CONSTANT[0]:1408 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function rapide::gpu::detail::solve_joint_impulses_warp(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, unsigned long, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, int *):
+  REG:96 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1432 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function rapide::gpu::detail::solve_joint_impulses(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, unsigned long, rapide::gpu::JointSolverOptions, rapide::gpu::detail::JointWorkspace, int *):
+  REG:126 STACK:1312 SHARED:1024 LOCAL:0 CONSTANT[0]:1432 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function rapide::gpu::detail::assemble_joint_matrix(const rapide::gpu::detail::BodyProperties *, const rapide::gpu::detail::JointRow *, int, unsigned long, rapide::gpu::detail::JointWorkspace):
+  REG:80 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1376 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function rapide::gpu::detail::integrate_batch(const rapide::gpu::detail::BodyProperties *, const double *, const double *, double *, unsigned long, unsigned long, rapide::gpu::detail::Vector, double, int *):
+  REG:72 STACK:48 SHARED:1024 LOCAL:0 CONSTANT[0]:984 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function rapide::gpu::detail::copy_pair_poses(const double *, unsigned long, unsigned long, int, int, double *):
+  REG:40 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:936 TEXTURE:0 SURFACE:0 SAMPLER:0

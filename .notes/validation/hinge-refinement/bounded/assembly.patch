@@ -1,0 +1,14 @@
+--- a/rapide/gpu/kernels.cu
++++ b/rapide/gpu/kernels.cu
+@@ -185,3 +185,8 @@
+-__global__ void assemble_packed(const BodyProperties *bodies,
+-                                const JointRow *joints, int rows,
+-                                JointWorkspace ws) {
++__global__ void
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
++// Allow three 512-thread blocks per SM for two-world assembly.
++// Two extra registers per thread can displace a block on Blackwell.
++__launch_bounds__(512, (group == 2 ? 3 : 1))
++#endif
++assemble_packed(const BodyProperties *bodies, const JointRow *joints, int rows,
++                JointWorkspace ws) {

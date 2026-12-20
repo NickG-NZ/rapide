@@ -1,5 +1,101 @@
 # Maximal-coordinate GPU performance
 
+## FP32 matrix assembly with FP64 physical checks, 20 December 2026
+
+**Rapide reached parity on L4 at 32,768 worlds. RTX PRO 6000 still
+has the largest gap at that size.** In the mixed solver, we now build
+the approximate matrix using FP32 Jacobian coefficients. The solver
+checks the original constraints directly from the FP64 joint geometry
+and body response. Only rejected worlds rebuild a matrix in FP64.
+State, integration and impulse accumulation remain FP64.
+
+[Protocol and experiments](validation/hinge-refinement/protocol.md) ·
+[Before and after](validation/hinge-refinement/summary.csv) ·
+[Matched controls](validation/hinge-refinement/speedup.csv) ·
+[Defaults](validation/hinge-refinement/default.csv) ·
+[Tight pairs](validation/hinge-refinement/tight.csv)
+
+### Rapide throughput as a percentage of Steel 0.4.0
+
+Each entry is the geometric mean of seven homogeneous joint-only
+workloads. A value of 100% means parity. The tight comparison picks
+the fastest Steel preset and then the fastest compatible Rapide preset
+within 0.05 mm for anchor gaps and position differences and 0.5 mrad
+for orientation at 50 ms. The default pairs pass the standard test.
+The default inline-four misses the tight test on every GPU and size.
+The engines use their own solver tolerances.
+
+| GPU | Defaults at 4,096 | 16,384 | 32,768 | Tight at 4,096 | 16,384 | 32,768 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| RTX PRO 6000 Blackwell | 63.4% | 44.2% | 43.6% | 93.3% | 65.0% | 65.4% |
+| L4 | 46.5% | 53.5% | 66.2% | 63.4% | 79.4% | 101.3% |
+| H100 | 136.8% | 112.9% | 125.1% | 126.8% | 98.9% | 114.7% |
+
+At 32,768 worlds the tight selection won five of seven on L4 and
+five on H100. On H100 six of seven selected Rapide presets used FP64.
+The H100 result comes from the previous solver paths. On L4, G1
+reached 3.53 million world-steps/s against Steel's 2.95 million.
+The L4 aggregate is close enough to call parity on this run.
+
+### Tight comparison at 32,768 worlds
+
+Each cell gives Rapide / Steel in millions of world-steps per second.
+
+| Mechanism | RTX PRO 6000 | L4 | H100 |
+| --- | ---: | ---: | ---: |
+| Franka FR3 | 44.04 / 84.00 | 9.90 / 13.39 | 48.40 / 57.96 |
+| ANYmal C | 28.87 / 43.42 | 6.38 / 6.10 | 33.20 / 28.37 |
+| G1 arms | 30.37 / 44.24 | 6.74 / 5.99 | 32.86 / 28.06 |
+| H1 | 19.30 / 27.02 | 4.23 / 3.67 | 22.17 / 17.57 |
+| G1 | 15.25 / 21.95 | 3.53 / 2.95 | 16.99 / 14.49 |
+| Bimanual payload | 19.96 / 22.74 | 4.28 / 3.45 | 24.66 / 15.30 |
+| Inline-four | 19.21 / 39.12 | 4.28 / 5.81 | 25.08 / 26.20 |
+
+### What the change buys
+
+Compare the same mixed preset against the previous binary on each GPU.
+The four larger hinge models are ANYmal C, G1 arms, H1 and G1. FR3
+is below the size threshold. The payload and engine have other joint
+types. Auto still selects FP64.
+
+| GPU | Worlds | Four larger hinge models | G1 | All seven |
+| --- | ---: | ---: | ---: | ---: |
+| RTX PRO 6000 | 4,096 | +13.0% | +28.7% | +7.5% |
+| RTX PRO 6000 | 32,768 | +12.5% | +14.4% | +7.1% |
+| L4 | 4,096 | +17.3% | +24.0% | +9.5% |
+| L4 | 32,768 | +13.8% | +18.1% | +7.3% |
+
+On Blackwell, restricting paired assembly to a register budget that
+permits three resident blocks brought the payload and engine back
+within 1% of their previous rates. The 32,768-world G1 step dropped
+from 2.46 to 2.15 ms. The full-precision physical check now projects
+impulses through bodies, avoiding two reads of the assembled matrix.
+We retain an extra FP64 copy of the angular Jacobian for active groups.
+This adds 86.25 MiB for G1 at that batch size on RTX PRO 6000.
+
+The biggest Blackwell deficits at 32,768 worlds are the engine at 49.1%
+of Steel and FR3 at 52.4%. Applying the experimental body projection
+to the engine slowed it by 16.4% at this size. Keep that path separate.
+For the larger hinge models, the next experiment should eliminate the
+extra Jacobian copy by changing the row layout or fusing row production
+with assembly. Recheck both the unrounded residual and the intermediate
+CPU states before relaxing any correction criterion.
+
+The mixed replays checked 55.9 million world-steps, including 21.3
+million on the new path. None required a retry. The maximum physical
+residual was 4.22e-12 or less at a 1e-8 limit. The maximum final
+state error against the CPU was below 1.52e-12. Skipping the first
+correction when the residual already passed let G1 drift to 1.67e-8
+during a separate RTX rollout. Keep the correction.
+
+These timings exclude contact, rendering and controller work. The
+[5090 attempt](validation/hinge-refinement/5090.txt) was blocked by
+the available GPU types. A [local runner](../docs/development.md#comparing-passing-presets-on-one-gpu)
+is ready for a 5090 host. For future visual workloads, Isaac Lab
+documents [custom Newton solvers](https://isaac-sim.github.io/IsaacLab/main/source/developer-tools/extending_newton_solvers.html)
+and [renderers](https://isaac-sim.github.io/IsaacLab/main/source/concepts/renderers.html)
+separately. Measure rendering and physics together when an adapter exists.
+
 ## Why Steel scales faster on Blackwell, 19 December 2026
 
 **Rapide already has overlapping work on the GPU. Matrix assembly and the

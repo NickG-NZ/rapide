@@ -1,0 +1,242 @@
+--- a/rapide/gpu/kernels.hpp
++++ b/rapide/gpu/kernels.hpp
+@@ -19,0 +20,4 @@
++  int probe = 0, body_count = 0;
++  const BodyProperties *properties = nullptr;
++  const JointRow *descriptors = nullptr;
++  Vector *physical_jacobian = nullptr;
+--- a/rapide/gpu/batch.cpp
++++ b/rapide/gpu/batch.cpp
+@@ -268,0 +269,11 @@
++          // Probe only. Keep the physical Jacobian for the residual and recovery.
++          if (mixed_sparse && ws.sparse.branch_groups && ws.pair_count < 1600 &&
++              model.bodies.size() <= 64 && std::getenv("PROBE")) {
++            ws.sparse.probe = std::atoi(std::getenv("PROBE"));
++            ws.sparse.body_count = int(model.bodies.size());
++            ws.sparse.properties = properties;
++            ws.sparse.descriptors = joints;
++            if (ws.sparse.probe) {
++              allocate(ws.sparse.physical_jacobian, detail::checked_product(entries, 3));
++            }
++          }
+@@ -428,0 +440,3 @@
++    if (local.sparse.physical_jacobian) {
++      local.sparse.physical_jacobian += 3 * offset * rows;
++    }
+@@ -604,0 +619 @@
++    cudaFree(ws.sparse.physical_jacobian);
+--- a/rapide/gpu/kernels.cu
++++ b/rapide/gpu/kernels.cu
+@@ -169,0 +170,74 @@
++  }
++}
++
++// First attempt only. Keep an independent unrounded physical Jacobian.
++template <class T> struct TrialVector {
++  T x, y, z;
++  __device__ TrialVector() = default;
++  __device__ TrialVector(Vector v) : x(T(v.x)), y(T(v.y)), z(T(v.z)) {}
++  __device__ TrialVector(T x, T y, T z) : x(x), y(y), z(z) {}
++  __device__ T inner(TrialVector a) const {
++    return x*a.x + y*a.y + z*a.z;
++  }
++  __device__ TrialVector response(const Matrix &m) const {
++    const double *v = m.values;
++    return {T(v[0])*x + T(v[1])*y + T(v[2])*z,
++            T(v[3])*x + T(v[4])*y + T(v[5])*z,
++            T(v[6])*x + T(v[7])*y + T(v[8])*z};
++  }
++};
++
++template<class T, bool axes>
++__global__ void trial_assembly(const BodyProperties *props, const JointRow *joints,
++                               int rows, JointWorkspace ws) {
++  constexpr int n = max_joint_rows;
++  const int side = threadIdx.x % 2, i = threadIdx.x / 2;
++  const auto w = std::size_t(blockIdx.x) * 2 + side;
++  const bool active = w < ws.jacobian.worlds;
++  __shared__ TrialVector<T> j[4*n], u[4*n], dir[axes ? 2*n : 1];
++  __shared__ T mass[2*n], scale[2*n];
++  if (active && i < rows) {
++    auto *exact = ws.sparse.physical_jacobian + w * rows * 3;
++    T norm = i%5 < 3 ? T(1) : T(0);
++    if constexpr (axes) {
++      const Vector a = ws.jacobian.direction(w, i, rows);
++      exact[2*rows+i] = a;
++      const TrialVector<T> d(a);
++      dir[i*2+side] = d;
++      norm = d.inner(d);
++    }
++    T diagonal = 0;
++#pragma unroll
++    for (int h=0; h<2; ++h) {
++      const int id = h ? joints[i].b : joints[i].a;
++      const int k = i+h*n;
++      const Vector angular = ws.jacobian.load(w, i, h);
++      exact[i+h*rows] = angular;
++      const TrialVector<T> v(angular);
++      const auto b = v.response(props[id].inverse_inertia);
++      j[2*k+side] = v;
++      u[2*k+side] = b;
++      const T m = T(props[id].inverse_mass);
++      if (!side) mass[k] = m;
++      diagonal += v.inner(b) + norm*m;
++    }
++    const T factor = diagonal > 0 ? T(1)/sqrt(diagonal) : T(1);
++    scale[2*i+side] = factor;
++    ws.scale[w*rows+i] = double(factor);
++  }
++  __syncthreads();
++  if (!active) return;
++  for (int slot=i; slot<ws.pair_count; slot+=blockDim.x/2) {
++    const auto pair = ws.sparse.couplings[slot];
++    const int a = pair.p % n, b = pair.q % n;
++    T translation = T(pair.linear), entry = 0;
++    if constexpr (axes) translation *= dir[2*a+side].inner(dir[2*b+side]);
++#pragma unroll
++    for (int h=0; h<2; ++h) {
++      if (h < pair.count) {
++        const int p=pair.p ^ (h*n), q=pair.q ^ (h*n);
++        entry += j[2*p+side].inner(u[2*q+side]) + translation*mass[p];
++      }
++    }
++    reinterpret_cast<float*>(ws.matrix + w*ws.pair_count)[slot] =
++        float(entry*scale[a*2+side]*scale[b*2+side]);
+@@ -836,0 +911,10 @@
++    if (ws.sparse.probe) {
++      if (ws.sparse.probe == 1) {
++        if (ws.revolute_only) trial_assembly<double,false><<<grid,512,0,stream>>>(bodies,joints,rows,ws);
++        else trial_assembly<double,true><<<grid,512,0,stream>>>(bodies,joints,rows,ws);
++      } else {
++        if (ws.revolute_only) trial_assembly<float,false><<<grid,512,0,stream>>>(bodies,joints,rows,ws);
++        else trial_assembly<float,true><<<grid,512,0,stream>>>(bodies,joints,rows,ws);
++      }
++      return cudaSuccess;
++    }
+--- a/rapide/gpu/sparse.cuh
++++ b/rapide/gpu/sparse.cuh
+@@ -78 +78 @@
+-template <class Scalar, bool use_scratch, bool panels>
++template <class Scalar, bool use_scratch, bool panels, bool trial = false>
+@@ -94,0 +95,26 @@
++  const auto *jac = plan.physical_jacobian ? plan.physical_jacobian + world*rows*3 : nullptr;
++  Vector *angular = nullptr;
++  if constexpr (trial) {
++    angular = reinterpret_cast<Vector *>(rhs + rows + ((rows + ws.pair_count) % 2));
++  }
++  if constexpr (!mixed) {
++    // Only the retry queue reaches here. Restore full entries and scaling.
++    if (jac) {
++      for (int i=lane; i<ws.pair_count; i+=32) {
++        const auto pair = plan.couplings[i];
++        const int a = pair.p % max_joint_rows, b = pair.q % max_joint_rows;
++        double translation = pair.linear, value = 0;
++        if (!ws.revolute_only) translation *= dot(jac[2*rows+a],jac[2*rows+b]);
++        for (int h=0; h<pair.count; ++h) {
++          const int p=(pair.p/max_joint_rows)^h, q=(pair.q/max_joint_rows)^h;
++          const int id=p ? plan.descriptors[a].b : plan.descriptors[a].a;
++          const auto &body=plan.properties[id];
++          value += dot(jac[a+p*rows],body.inverse_inertia*jac[b+q*rows]) +
++                   translation*body.inverse_mass;
++        }
++        ws.matrix[base+i]=value;
++        if (a == b) ws.scale[offset+a] = value>0 ? 1/sqrt(value) : 1;
++      }
++      __syncwarp();
++    }
++  }
+@@ -102,3 +128,7 @@
+-    const int pair = ws.pairs[i];
+-    factor[i] = ws.matrix[base + i] * scale[pair % max_joint_rows] *
+-                scale[pair / max_joint_rows];
++    if constexpr (trial) {
++      factor[i] = reinterpret_cast<const float *>(ws.matrix + base)[i];
++    } else {
++      const int pair = ws.pairs[i];
++      factor[i] = ws.matrix[base + i] * scale[pair % max_joint_rows] *
++                  scale[pair / max_joint_rows];
++    }
+@@ -131,0 +162 @@
++  int corrections = 0;
+@@ -134,0 +166 @@
++      corrections = 1;
+@@ -150,0 +183,26 @@
++    if constexpr (trial) {
++      for (int id=lane; id<plan.body_count; id+=32) {
++        Vector torque{}, force{};
++        const auto &body=plan.properties[id];
++        if (body.inverse_mass) {
++          for (int t=plan.body_offsets[id]; t<plan.body_offsets[id+1]; ++t) {
++            const int endpoint=plan.endpoints[t], r=endpoint/2;
++            const bool right=endpoint&1;
++            const auto *v=jac+r+rows*right;
++            if (ws.revolute_only) {
++              const Vector p{impulse[r],impulse[r+1],impulse[r+2]};
++              force=right ? force+p : force-p;
++#pragma unroll
++              for (int h=0;h<5;++h) torque=torque+v[h]*impulse[r+h];
++            } else {
++              const Vector p=jac[2*rows+r]*impulse[r];
++              force=right ? force+p : force-p;
++              torque=torque+v[0]*impulse[r];
++            }
++          }
++        }
++        angular[id]=body.inverse_inertia*torque;
++        angular[id+plan.body_count]=force*body.inverse_mass;
++      }
++      __syncwarp();
++    }
+@@ -156 +214,11 @@
+-      for (int i = row.first; i < row.end; i += residual_stride) {
++      if constexpr (trial) {
++        const auto &joint=plan.descriptors[r];
++        const auto *linear=angular+plan.body_count;
++        const Vector diff=linear[joint.b]-linear[joint.a];
++        residual+=dot(jac[r],angular[joint.a])+dot(jac[r+rows],angular[joint.b]);
++        if (ws.revolute_only) {
++          if (r%5<3) residual+=component(diff,r%5);
++        } else {
++          residual+=dot(jac[r+2*rows],diff);
++        }
++      } else for (int i = row.first; i < row.end; i += residual_stride) {
+@@ -166,0 +235,6 @@
++    if constexpr (trial) {
++      if (pass==0 && (plan.probe==3 || plan.probe==4)) {
++        const double limit=plan.probe==3 ? options.velocity_tolerance : 1e-11;
++        if (__all_sync(0xffffffffu, valid && error<=limit)) break;
++      }
++    }
+@@ -176 +250 @@
+-    report.iterations = 0;
++    report.iterations = corrections;
+@@ -179 +253 @@
+-    if (!accepted || error > options.velocity_tolerance) {
++    if (!accepted || error > options.velocity_tolerance || (trial && plan.probe==5 && world%7==0)) {
+@@ -204,0 +279 @@
++template<bool trial>
+@@ -212 +287 @@
+-  solve_sparse_world<float, false, true>(rows, blockIdx.x, options, ws, failure,
++  solve_sparse_world<float, false, true, trial>(rows, blockIdx.x, options, ws, failure,
+@@ -226,2 +301,6 @@
+-      solve_sparse_branches<<<worlds, 32, bytes, stream>>>(
+-          rows, options, ws, failure);
++      if (ws.sparse.probe) {
++        const int extra = 8 + 2*ws.sparse.body_count*sizeof(Vector);
++        solve_sparse_branches<true><<<worlds,32,bytes+extra,stream>>>(rows,options,ws,failure);
++      } else {
++        solve_sparse_branches<false><<<worlds,32,bytes,stream>>>(rows,options,ws,failure);
++      }
+--- a/examples/gpu_robot_benchmark.cpp
++++ b/examples/gpu_robot_benchmark.cpp
+@@ -56 +56 @@
+-  std::size_t retries = 0;
++  std::size_t retries = 0, corrections = 0;
+@@ -115,0 +116 @@
++          corrections += report.iterations;
+@@ -149 +150 @@
+-    std::cout << ',' << retries;
++    std::cout << ',' << retries << ',' << corrections;
+@@ -169 +170 @@
+-            << (mixed ? ",fallback_world_steps" : "") << '\n';
++            << (mixed ? ",fallback_world_steps,corrected_world_steps" : "") << '\n';

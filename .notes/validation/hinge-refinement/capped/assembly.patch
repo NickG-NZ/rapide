@@ -1,0 +1,14 @@
+--- a/rapide/gpu/kernels.cu
++++ b/rapide/gpu/kernels.cu
+@@ -185,3 +185,8 @@
+-__global__ void assemble_packed(const BodyProperties *bodies,
+-                                const JointRow *joints, int rows,
+-                                JointWorkspace ws) {
++__global__ void
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
++// Keep three 512-thread blocks resident for mixed joint types. Even
++// two extra registers per thread can displace a block on Blackwell.
++__maxnreg__((explicit_axes && group == 2) ? 40 : 255)
++#endif
++assemble_packed(const BodyProperties *bodies, const JointRow *joints, int rows,
++                JointWorkspace ws) {
