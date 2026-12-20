@@ -73,31 +73,40 @@ void launch_integrate(const BodyProperties *bodies, const double *state,
 
 // Store predicted velocities in the uncommitted state. Rollback only needs
 // to discard this buffer. Assembly and integration both reuse the prediction.
+// A group uses local world indices in the workspace. State and force
+// pointers start at its first world, with the original field and body strides.
+template <bool grouped = false>
 __global__ void predict_bodies(const BodyProperties *bodies, const double *state,
                                const double *forces, double *next,
                                std::size_t count, std::size_t worlds,
-                               Vector gravity, double dt) {
-  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-       i < count; i += std::size_t(blockDim.x) * gridDim.x) {
+                               Vector gravity, double dt,
+                               std::size_t active = 0) {
+  for (std::size_t id = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       id < (grouped ? active : count); id += std::size_t(blockDim.x) * gridDim.x) {
+    const auto body = grouped ? blockIdx.y : id / worlds;
+    const auto i = grouped ? body * worlds + id : id;
     store_state(next, count, i,
-                predict(bodies[i / worlds], load_state(state, count, i),
+                predict(bodies[body], load_state(state, count, i),
                         load_force(forces, count, i), gravity, dt));
   }
 }
 
-template <bool revolute, bool compact = false, bool sparse_hinges = false>
+template <bool revolute, bool compact = false, bool sparse_hinges = false,
+          bool grouped = false>
 __global__ void
 assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
                     int rows, const double *predicted, std::size_t count,
                     std::size_t worlds, double bias, JointWorkspace ws) {
   const std::size_t stride = std::size_t(blockDim.x) * gridDim.x;
   for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-       i < worlds * ws.joint_count; i += stride) {
+       i < (grouped ? ws.jacobian.worlds : worlds * ws.joint_count);
+       i += stride) {
     // Compact rows are contiguous across worlds. The general hinge
     // layout instead groups adjacent rows of the same world.
     constexpr bool by_world = revolute && !compact;
-    const auto world = by_world ? i / ws.joint_count : i % worlds;
-    const auto joint = by_world ? i % ws.joint_count : i / worlds;
+    const auto world = grouped ? i : (by_world ? i / ws.joint_count : i % worlds);
+    const auto joint = grouped ? blockIdx.y
+                               : (by_world ? i % ws.joint_count : i / worlds);
     const int first = revolute ? 5 * joint : ws.offsets[joint];
     const int n = revolute ? 5 : ws.offsets[joint + 1] - first;
     const auto &id = joints[first];
@@ -616,7 +625,7 @@ __global__ void solve_joint_warp(int rows, std::size_t worlds,
   }
 }
 
-template <bool compact, bool sparse = false>
+template <bool compact, bool sparse = false, bool grouped = false>
 __global__ void apply_joint_impulses(const BodyProperties *bodies,
                                      const JointRow *joints, int rows,
                                      double *next, std::size_t count,
@@ -629,9 +638,11 @@ __global__ void apply_joint_impulses(const BodyProperties *bodies,
     return;
   }
   const std::size_t stride = std::size_t(blockDim.x) * gridDim.x;
-  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-       i < count; i += stride) {
-    const auto body = i / worlds, world = i % worlds;
+  for (std::size_t id = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       id < (grouped ? ws.jacobian.worlds : count); id += stride) {
+    const auto body = grouped ? blockIdx.y : id / worlds;
+    const auto world = grouped ? id : id % worlds;
+    const auto i = grouped ? body * worlds + world : id;
     auto result = load_state(next, count, i);
     if (bodies[body].inverse_mass > 0) {
       Vector angular{}, linear{};
@@ -743,6 +754,17 @@ void launch_joint_apply(const BodyProperties *bodies, const JointRow *joints,
                         int rows, double *next, std::size_t count,
                         std::size_t worlds, double dt, JointWorkspace ws,
                         StepStatus *failure, cudaStream_t stream) {
+  if (ws.sparse.columns && ws.jacobian.worlds < worlds) {
+    const dim3 grid(blocks_for(ws.jacobian.worlds), count / worlds);
+    if (ws.revolute_only) {
+      apply_joint_impulses<true, true, true><<<grid, 128, 0, stream>>>(
+          bodies, joints, rows, next, count, worlds, dt, ws, failure);
+    } else {
+      apply_joint_impulses<false, true, true><<<grid, 128, 0, stream>>>(
+          bodies, joints, rows, next, count, worlds, dt, ws, failure);
+    }
+    return;
+  }
   const auto blocks = blocks_for(count);
   if (ws.sparse.columns && ws.revolute_only) {
     apply_joint_impulses<true, true><<<blocks, 128, 0, stream>>>(
@@ -766,12 +788,29 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
                                 std::size_t worlds, Vector gravity, double dt,
                                 JointSolverOptions options, JointWorkspace ws,
                                 cudaStream_t stream, cudaEvent_t rows_done) {
-  predict_bodies<<<blocks_for(count), 128, 0, stream>>>(
-      bodies, state, forces, predicted, count, worlds, gravity, dt);
+  const bool grouped = ws.sparse.columns && ws.jacobian.worlds < worlds;
+  if (grouped) {
+    const dim3 grid(blocks_for(ws.jacobian.worlds), count / worlds);
+    predict_bodies<true><<<grid, 128, 0, stream>>>(
+        bodies, state, forces, predicted, count, worlds, gravity, dt,
+        ws.jacobian.worlds);
+  } else {
+    predict_bodies<false><<<blocks_for(count), 128, 0, stream>>>(
+        bodies, state, forces, predicted, count, worlds, gravity, dt);
+  }
   const auto blocks = blocks_for(worlds * ws.joint_count);
   const double bias = options.baumgarte_factor / dt;
   const bool paired = ws.sparse.columns && !ws.sparse.scale_matrix;
-  if (paired && ws.revolute_only) {
+  if (grouped) {
+    const dim3 grid(blocks_for(ws.jacobian.worlds), ws.joint_count);
+    if (ws.revolute_only) {
+      assemble_joint_rows<true, true, true, true><<<grid, 128, 0, stream>>>(
+          bodies, joints, rows, predicted, count, worlds, bias, ws);
+    } else {
+      assemble_joint_rows<false, true, false, true><<<grid, 128, 0, stream>>>(
+          bodies, joints, rows, predicted, count, worlds, bias, ws);
+    }
+  } else if (paired && ws.revolute_only) {
     assemble_joint_rows<true, true, true><<<blocks, 128, 0, stream>>>(
         bodies, joints, rows, predicted, count, worlds, bias, ws);
   } else if (ws.jacobian.data && !ws.revolute_only) {
@@ -794,7 +833,7 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
     }
   }
   if (paired) {
-    const auto grid = (worlds + 1) / 2;
+    const auto grid = (ws.jacobian.worlds + 1) / 2;
     if (ws.revolute_only) {
       assemble_packed<true, false, 2><<<grid, 512, 0, stream>>>(
           bodies, joints, rows, ws);

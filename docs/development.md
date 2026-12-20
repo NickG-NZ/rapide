@@ -171,10 +171,11 @@ Every report retains the impulses, rank, iteration count and maximum
 biased velocity residual from the solver that accepted that world.
 
 Set `direct_fallback = false` for Direct (including Auto) or MixedDirect, or
-`pcg_fallback = false` for PCG, to abort the step on the first failure. All
-worlds integrate once after every system passes. An integration failure
-aborts the step without retrying the solver. In either failure case the
-previous state, time, reports and timings remain available.
+`pcg_fallback = false` for PCG, to abort the step on the first failure.
+Large sparse MixedDirect batches can run independent groups of worlds on
+concurrent CUDA streams. The batch commits only after every group succeeds.
+An integration failure aborts the step without retrying the solver. In either
+failure case the previous state, time, reports and timings remain available.
 
 Direct modes report the number of retained pivots. On redundant constraints,
 they can distribute individual impulses differently from Eigen while producing
@@ -188,8 +189,10 @@ rank `-1` on success.
 `JointSolverOptions::reconstruction` selects thread- or warp-per-world
 impulse reconstruction for Eigen (warp by default).
 `JointSolverOptions::profile` enables per-stage CUDA-event timings through
-`timings()`. The [GPU backend design](design.md#gpu-backend) derives the
-solve.
+`timings()`. For concurrent groups each field sums the group durations,
+including time that overlaps on different streams. Measure throughput with
+wall time around unprofiled `step()` calls. The [GPU backend design](design.md#gpu-backend)
+derives the solve.
 
 ### Contacts
 

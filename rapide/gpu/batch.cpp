@@ -2,6 +2,8 @@
 #include "rapide/gpu/contact_kernels.hpp"
 #include "rapide/gpu/kernels.hpp"
 #include "rapide/gpu/packing.hpp"
+#include <algorithm>
+#include <array>
 #include <climits>
 #include <cusolverDn.h>
 #include <sstream>
@@ -97,6 +99,12 @@ struct BatchSimulator::Impl {
   cusolverDnHandle_t solver = nullptr;
   syevjInfo_t solver_params = nullptr;
   cudaEvent_t events[6] = {};
+  static constexpr int max_streams = 8;
+  int stream_count = 1;
+  std::size_t group_size = 0;
+  cudaStream_t queues[max_streams] = {};
+  cudaEvent_t ready[max_streams] = {};
+  std::vector<std::array<cudaEvent_t, 5>> group_events;
   StepTimings timings;
   detail::ContactWorkspace contact_ws;
   ContactSolveReport *committed_contact_reports = nullptr;
@@ -232,7 +240,10 @@ struct BatchSimulator::Impl {
       allocate(current, count * detail::state_fields);
       allocate(candidate, count * detail::state_fields);
       allocate(forces, count * detail::force_fields);
-      allocate(failure, 1);
+      if (mixed_sparse) {
+        setup_groups();
+      }
+      allocate(failure, stream_count);
       if (rows) {
         const auto entries = detail::checked_product(worlds, rows);
         allocate(joints, rows);
@@ -359,6 +370,150 @@ struct BatchSimulator::Impl {
     allocate(solver_work, solver_work_size);
   }
 
+  // Tune only the mixed sparse path on the architectures we measured.
+  // One stream per group is useful until the solve fills the device.
+  void setup_groups() {
+    if (worlds < 4096 || model.bodies.size() > 65535) {
+      return;
+    }
+    int major, minor;
+    check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device),
+          "Read CUDA architecture");
+    check(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device),
+          "Read CUDA architecture");
+    // One assembly block covers up to 256 matrix entries per world.
+    // Such small systems need more worlds in flight to hide launch costs.
+    if (major == 8 && minor == 9) {
+      group_size = ws.pair_count <= 256 ? 2048 : 1024;
+      stream_count = 2;
+    } else if (major == 12 && minor == 0 &&
+               (worlds >= 16384 || ws.pair_count > 256)) {
+      group_size = 2048;
+      stream_count = std::min<std::size_t>(max_streams, worlds / group_size);
+    } else {
+      return;
+    }
+
+    queues[0] = stream;
+    for (int i = 1; i < stream_count; ++i) {
+      check(cudaStreamCreateWithFlags(&queues[i], cudaStreamNonBlocking),
+            "Create joint stream");
+      check(cudaEventCreateWithFlags(&ready[i], cudaEventDisableTiming),
+            "Create joint completion event");
+    }
+    if (options.profile) {
+      group_events.resize((worlds + group_size - 1) / group_size);
+      for (auto &group : group_events) {
+        for (auto &event : group) {
+          check(cudaEventCreate(&event), "Create group timing event");
+        }
+      }
+    }
+  }
+
+  // Each stream reuses a disjoint slice of the joint buffers. Reports
+  // persist for every world. Contacts can still use the entire workspace.
+  void submit_group(std::size_t start, detail::Vector gravity, double dt) {
+    const auto group = start / group_size;
+    const auto slot = group % stream_count;
+    const auto queue = queues[slot];
+    const auto offset = slot * group_size;
+    const auto size = std::min(group_size, worlds - start);
+    auto local = ws;
+    local.jacobian.worlds = size;
+    local.jacobian.data += offset * rows * (ws.revolute_only ? 6 : 9);
+    local.rhs += offset * rows;
+    local.scale += offset * rows;
+    local.impulses += offset * rows;
+    local.matrix += offset * ws.pair_count;
+    local.reports += start;
+    if (ws.sparse.scratch) {
+      local.sparse.scratch += offset * (ws.pair_count + rows);
+    }
+    auto *status = failure + slot;
+    if (ws.rejected) {
+      local.rejected += offset;
+    }
+    if (group < stream_count) {
+      check(cudaMemsetAsync(status, 0, sizeof(*status), queue), "Clear group status");
+    } else if (ws.rejected) {
+      // Retry indices are local to one group. Keep terminal failures sticky.
+      check(cudaMemsetAsync(&status->mixed, 0, sizeof(int), queue),
+            "Reset mixed retry queue");
+    }
+
+    const auto record = [&](int i) {
+      if (options.profile) {
+        check(cudaEventRecord(group_events[group][i], queue), "Record group time");
+      }
+    };
+    record(0);
+    check(detail::launch_joint_system(
+              properties, joints, rows, current + start, forces + start,
+              candidate + start, count, worlds, gravity, dt, options, local,
+              queue, options.profile ? group_events[group][1] : nullptr),
+          "Assemble group");
+    record(2);
+    check(cudaGetLastError(), "Assemble group");
+    detail::launch_joint_warp(rows, size, options, local, status, queue);
+    check(cudaGetLastError(), "Solve group");
+    record(3);
+    detail::launch_joint_apply(properties, joints, rows, candidate + start,
+                               count, worlds, dt, local, status, queue);
+    check(cudaGetLastError(), "Integrate group");
+    record(4);
+  }
+
+  StepTimings advance_groups(double dt, detail::Vector gravity) {
+    std::array<detail::StepStatus, max_streams> results;
+    try {
+      for (std::size_t start = 0; start < worlds; start += group_size) {
+        submit_group(start, gravity, dt);
+      }
+      for (int i = 1; i < stream_count; ++i) {
+        check(cudaEventRecord(ready[i], queues[i]), "Record group completion");
+        check(cudaStreamWaitEvent(stream, ready[i]), "Join joint streams");
+      }
+      check(cudaMemcpyAsync(results.data(), failure, stream_count * sizeof(*failure),
+                            cudaMemcpyDeviceToHost, stream), "Read group status");
+      check(cudaStreamSynchronize(stream), "Advance joint groups");
+    } catch (...) {
+      // A submission error can occur before the streams join. Don't let
+      // pending work race a subsequent state upload or another attempt.
+      for (int i = 0; i < stream_count; ++i) {
+        cudaStreamSynchronize(queues[i]);
+      }
+      throw;
+    }
+    for (int i = 0; i < stream_count; ++i) {
+      if (results[i].integration || results[i].solve) {
+        throw std::runtime_error("CUDA integration or joint solve failed; "
+                                 "batch step was not committed");
+      }
+    }
+
+    StepTimings result;
+    float *stages[] = {&result.rows_ms, &result.matrix_ms,
+                       &result.decomposition_ms, &result.integration_ms};
+    for (const auto &group : group_events) {
+      for (int i = 0; i < 4; ++i) {
+        float ms;
+        check(cudaEventElapsedTime(&ms, group[i], group[i + 1]), "Read group time");
+        *stages[i] += ms;
+      }
+    }
+    return result;
+  }
+
+  void commit(double dt, StepTimings result) {
+    timings = result;
+    std::swap(current, candidate);
+    if (rows) {
+      std::swap(committed_reports, ws.reports);
+    }
+    time += dt;
+  }
+
   void mark(int index) {
     if (events[index]) {
       check(cudaEventRecord(events[index], stream), "Record profiling event");
@@ -414,6 +569,21 @@ struct BatchSimulator::Impl {
     cudaSetDevice(device);
     if (stream) {
       cudaStreamSynchronize(stream);
+    }
+    for (int i = 1; i < stream_count; ++i) {
+      if (queues[i]) {
+        cudaStreamDestroy(queues[i]);
+      }
+      if (ready[i]) {
+        cudaEventDestroy(ready[i]);
+      }
+    }
+    for (const auto &group : group_events) {
+      for (auto event : group) {
+        if (event) {
+          cudaEventDestroy(event);
+        }
+      }
     }
     for (auto event : events) {
       if (event) {
@@ -692,6 +862,10 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
         "Invalid timestep, gravity, or accumulated time");
   }
   DeviceScope scope(p.device);
+  if (p.group_size) {
+    p.commit(dt, p.advance_groups(dt, detail::pack_vector(gravity)));
+    return;
+  }
   check(cudaMemsetAsync(p.failure, 0, sizeof(*p.failure), p.stream),
         "Clear step status");
   if (p.rows) {
@@ -795,11 +969,6 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
         cudaEventElapsedTime(&timings.integration_ms, p.events[4], p.events[5]),
         "Read integration timing");
   }
-  p.timings = timings;
-  std::swap(p.current, p.candidate);
-  if (p.rows) {
-    std::swap(p.committed_reports, p.ws.reports);
-  }
-  p.time += dt;
+  p.commit(dt, timings);
 }
 } // namespace rapide::gpu

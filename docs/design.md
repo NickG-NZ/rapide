@@ -330,18 +330,28 @@ use the ordinary sparse schedule with four waves of index lookahead.
 Substitution traverses the same panels in forward or reverse order.
 The original FP64 matrix remains available for residual checks and retries.
 
-With retries enabled, each rejected warp appends its original world index
+For large joint-only batches on SM89 and SM120, sparse MixedDirect can
+split the worlds into groups and schedule them round-robin on concurrent
+streams. Each stream reuses a separate slice of the Jacobian, matrix,
+right-hand side, scale and impulse buffers. State and forces keep their
+full-batch strides. Each group writes its own range of candidate states
+and reports, even when the final group has fewer worlds. Contact steps
+still use the full workspace.
+
+With retries enabled, each rejected warp appends its group-local world index
 to a device queue with one atomic increment. MixedDirect queues the
 appropriate FP64 kernel on the same stream. The warps read the rejection
 count on the GPU and solve only the listed systems, using the original
 matrices, scales and right-hand sides. An empty queue skips all FP64
-solves. The sparse path allocates one queue. For small systems the first
+solves. Each sparse stream resets its own queue length between groups
+while retaining any terminal failures. For small systems the first
 queue borrows cuSOLVER’s idle status array. Direct
 and PCG write their rejections to a separate preallocated queue that
 survives the eigendecomposition.
 
-The host reads the outstanding rejection count and integration status
-together. Only a retry through Eigen requires another synchronization.
+The primary stream waits for the other streams' completion events.
+The host reads all outstanding rejection counts and integration statuses
+together. Only a retry through Eigen requires another host synchronization.
 For that retry the host passes the rejection count to cuSOLVER. The GPU
 rebuilds just those dense matrices at the start of the existing buffer.
 Both reconstruction kernels read eigenvectors, eigenvalues and status by
@@ -349,12 +359,13 @@ packed slot, then use the corresponding original world for the Jacobian,
 right-hand side, scales, impulses and report. The host never needs the
 list of world indices.
 
-Impulse application runs on the same stream and returns before changing
-any predicted velocity if an outstanding rejection remains. Once all
-worlds pass, the kernel integrates the full batch exactly once, using each
-world’s accepted impulses. Failed validation after the last permitted
-solver or nonfinite integration leaves the committed state, time and
-diagnostics unchanged. Integration failure never triggers a solve.
+Impulse application runs on the same stream as the solve and returns before
+changing any predicted velocity if the stream has outstanding rejections.
+Each successful group integrates its worlds once using the accepted
+impulses. The host commits all groups together. Failed validation after
+the last permitted solver or nonfinite integration leaves the committed
+state, time and diagnostics unchanged. Integration failure never triggers
+a solve.
 
 Corrected velocities `v_predicted + M^-1 J^T p` drive semi-implicit integration
 and angular-velocity transport. Baumgarte stabilization corrects position drift

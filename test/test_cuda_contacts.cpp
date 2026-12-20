@@ -584,6 +584,48 @@ TEST_CASE("GPU joint elimination handles a dense wave and its empty tail") {
   compare(batch.states()[0], expected);
 }
 
+TEST_CASE("GPU grouped joint steps alternate with full-batch contacts") {
+  ModelBuilder builder;
+  const auto hub = builder.add_body("hub", 2, Mat3::Identity());
+  for (int i = 0; i < 7; ++i) {
+    const auto link = builder.add_body(std::to_string(i), 1, Mat3::Identity());
+    builder.add_joint(JointType::Revolute, hub, link);
+  }
+  const auto model = builder.build();
+  constexpr int worlds = 4099;
+  gpu::JointSolverOptions options;
+  options.solver = gpu::JointSolver::MixedDirect;
+  gpu::BatchSimulator batch(model, worlds, 0, options);
+  Contacts contacts(worlds, 1);
+  const HardContact point{0, hub, Vec3::Zero(), Vec3::UnitZ(), 0., .6};
+  contacts.set(worlds - 1, 0, point);
+  contacts.counts.back() = 1;
+  auto states = std::vector<State>(worlds, model.initial_state);
+  for (int w = 0; w < worlds; ++w) {
+    states[w].bodies[hub].velocity = {.001 * w, 0., -.15};
+  }
+  batch.set_states(states);
+  const auto forces = zero_forces(model);
+  for (int k = 0; k < 3; ++k) {
+    if (k == 1) {
+      batch.step_with_contacts(.001, contacts.upload());
+      REQUIRE(batch.contact_reports().back().eliminated_joints);
+    } else {
+      batch.step(.001);
+    }
+    const auto actual = batch.states();
+    for (int w : {0, 1023, 1024, 2047, 2048, 4095, 4096, worlds - 1}) {
+      CAPTURE(k, w);
+      std::vector<HardContact> active;
+      if (k == 1 && w == worlds - 1) {
+        active.push_back(point);
+      }
+      states[w] = reference(model, states[w], forces, active, .001, {});
+      compare(actual[w], states[w]);
+    }
+  }
+}
+
 TEST_CASE("GPU joint elimination switches between scaled and physical blocks") {
   const auto solver = GENERATE(gpu::JointSolver::Auto, gpu::JointSolver::MixedDirect);
   for (auto first : {JointType::Revolute, JointType::Fixed,

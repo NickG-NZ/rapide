@@ -1236,10 +1236,15 @@ TEST_CASE("CUDA mixed sparse retries only rejected worlds across the grid") {
   gpu::JointSolverOptions config;
   config.solver = gpu::JointSolver::MixedDirect;
   config.direct_fallback = GENERATE(false, true);
-  constexpr int worlds = 1031;
+  // The larger batch reuses stream-local retry buffers and ends with a
+  // three-world group on both Ada and Blackwell.
+  const int worlds = GENERATE(1031, 16387);
+  config.profile = true;
   gpu::BatchSimulator batch(model, worlds, 0, config);
   batch.step(.01, Vec3::Zero());
   const auto before = batch.joint_reports();
+  const auto timing = batch.timings();
+  REQUIRE(timing.decomposition_ms > 0);
   REQUIRE(before.front().rank == 33);
   const auto hard = [](int w) { return w % 3 != 0; };
   std::vector<Forces> loads(worlds, zero_forces(model));
@@ -1262,9 +1267,23 @@ TEST_CASE("CUDA mixed sparse retries only rejected worlds across the grid") {
   } else {
     REQUIRE_THROWS_AS(batch.step(.01, Vec3::Zero()), std::runtime_error);
     REQUIRE(batch.time() == .01);
+    REQUIRE(batch.timings().decomposition_ms == timing.decomposition_ms);
     const auto after = batch.joint_reports();
     for (int w = 0; w < worlds; ++w) {
       check_joint_report(after[w], before[w]);
+    }
+    // An early failure must survive reuse of its stream, and a failure
+    // outside the first stream must also roll back every world.
+    loads.assign(worlds, zero_forces(model));
+    loads[0][id].torque.x() = 1;
+    for (int w : {1, worlds - 4, worlds - 1}) {
+      loads[w][id].torque.y() = 1;
+      batch.set_forces(loads);
+      REQUIRE_THROWS_AS(batch.step(.01, Vec3::Zero()), std::runtime_error);
+      REQUIRE(batch.time() == .01);
+      check_joint_state(batch.states().front(), model.initial_state);
+      check_joint_report(batch.joint_reports()[w], before[w]);
+      loads[w][id].torque.y() = 0;
     }
   }
   batch.set_forces(std::vector<Forces>(worlds, zero_forces(model)));
