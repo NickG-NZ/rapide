@@ -15,8 +15,9 @@ struct StepStatus {
   int mixed; // Queue length for the FP64 Direct or SparseDirect retry.
 };
 
-// Only grouped, hinge-only mixed steps use a float matrix. Angular rows
-// alias the group's Jacobian storage, indexed by world, side and row.
+// Grouped hinge solves can store angular rows by world, side and row
+// in the existing Jacobian allocation. The body and joint descriptors
+// enable FP32 matrix assembly with a matrix-free FP64 residual.
 struct HingeRefinement {
   Vector *angular = nullptr;
   const BodyProperties *bodies = nullptr;
@@ -29,6 +30,7 @@ struct SparseWorkspace {
   int branch_groups = 0;
   BranchPanel *branches = nullptr;
   bool scale_matrix = false; // Set on the contact launch's workspace copy.
+  bool paired_contacts = false; // Interleave two scaled hinge systems.
   SparseIndex serial_rows = 0;
   SparseWave *waves = nullptr;
   SparseColumn *columns = nullptr;

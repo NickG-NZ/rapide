@@ -38,14 +38,16 @@ struct ContactSolverOptions {
   bool sticking_predictor = false;
   // Screen prior impulses against the current problem for systems of up to
   // 32 rows or up to 96 rows after joint elimination. Reduced frictional
-  // systems of up to 32 rows also predict sticking at previously loaded points.
+  // systems of up to 32 rows also predict sticking at previously loaded
+  // points. Grouped SM120 batches try all points if no layout matches.
   bool warm_start = true;
   // For >32 joint rows, eliminate full-rank joints before contact ADMM
   // when at most 96 rows remain and the factor and tile fit shared memory.
   bool eliminate_joints = true;
-  // Allow a warm-started FP32 joint elimination on eligible batches.
-  // ADMM and the original physical checks stay in FP64. Rejected worlds
-  // retry with FP64 elimination and the full iteration budget.
+  // Allow warm-started FP32 joint elimination on eligible batches.
+  // Small hinge systems can also assemble the joint block in FP32.
+  // ADMM and the original physical checks stay in FP64. Cold and
+  // rejected worlds use FP64 elimination and the full iteration budget.
   bool mixed_elimination = true;
 };
 

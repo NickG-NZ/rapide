@@ -11,6 +11,7 @@ namespace rapide::gpu::detail {
 namespace {
 constexpr int lanes = max_contact_solver_rows;
 constexpr int warp_rows = 32;
+constexpr int max_response_bodies = 32;
 // Up to 32 friction cones. A packed 96-row Cholesky factor fits alongside
 // the ADMM vectors within the portable 48 KiB shared memory limit.
 constexpr int reduced_rows = 96;
@@ -261,19 +262,27 @@ __device__ bool matching_history(const ContactWorkspace &ws, std::size_t world,
 __device__ __forceinline__ double contact_residual(
     int lane, int nb, int n, std::size_t base, const double *z,
     const ContactEndpoints *spans, const double *matrix,
-    const JointWorkspace &jw, const ContactWorkspace &ws) {
+    const JointWorkspace &jw, const ContactWorkspace &ws,
+    const Vector *velocity = nullptr) {
   const int m = n - nb;
   const double *h = ws.matrix + base * ws.stride + lane;
   double v = -ws.rhs[base + lane];
   // Verify against the original coefficients. Sparse terms contain
   // both endpoints of every physical pair and exclude all factor fill.
   if (lane < nb) {
-    const auto plan = jw.sparse;
-    const auto row = plan.residual_rows[lane];
-    for (int i = row.first; i < row.end; i += residual_stride) {
-      const auto t = plan.terms[i];
-      const double a = matrix[t.slot];
-      v += a * z[t.other];
+    if (velocity) {
+      // Use the original FP64 axes and physical impulse response.
+      // The FP32 joint matrix must never certify its own solution.
+      const auto &ref = jw.refinement;
+      const auto *jac = ref.angular + 2 * nb * std::size_t(blockIdx.x);
+      v += ws.scale[base + lane] * hinge_velocity(ref, nb, jac, velocity, lane);
+    } else {
+      const auto plan = jw.sparse;
+      const auto row = plan.residual_rows[lane];
+      for (int i = row.first; i < row.end; i += residual_stride) {
+        const auto t = plan.terms[i];
+        v += matrix[t.slot] * z[t.other];
+      }
     }
     for (int j = 0; j < m; ++j) {
       if (lane >= spans[j].first && lane < spans[j].end) {
@@ -550,9 +559,29 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
       c = skip + (index <= first ? index : tail - index);
     }
     double w;
-    if (prepared && c < nb) {
-      const auto axis =
-          jw.jacobian.expand(world, c, jw.revolute_only ? 0 : nb);
+    if (one_body && c < nb && jw.revolute_only && ws.prefer_deferred) {
+      // Apply inverse inertia once per contact direction. A span between
+      // two incident hinges can also contain unrelated rows.
+      const auto &a = moving[r - nb];
+      const auto &joint = joints[c];
+      const bool right = joint.b == a.body;
+      w = 0.;
+      if (right || joint.a == a.body) {
+        const auto *jac = jw.refinement.angular;
+        const auto axis = jac ? jac[2 * nb * world + c + (right ? nb : 0)]
+                              : jw.jacobian.load(world, c, right);
+        const double linear = c % 5 < 3 ? component(a.linear, c % 5) : 0.;
+        w = dot(a.response, axis) + a.inverse_mass * (right ? linear : -linear);
+      }
+    } else if (prepared && c < nb) {
+      RowValues axis;
+      if (jw.refinement.angular) {
+        const auto *jac = jw.refinement.angular + 2 * world * nb;
+        const auto v = basis(c % 5);
+        axis = {jac[c], v * -1., jac[nb + c], v, 0.};
+      } else {
+        axis = jw.jacobian.expand(world, c, jw.revolute_only ? 0 : nb);
+      }
       const auto &joint = joints[c];
       const ContactEndpoints id{joint.a, joint.b, 0, nb};
       w = delassus(ws.ids[base + r], ws.rows[base + r], id, axis, bodies);
@@ -582,6 +611,11 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
       matching_history(ws, world, report)) {
     // Solve H dz = b - H z0. Form z0 with today's scales, reusing shared
     // storage after the last matrix write. Keep the original RHS intact.
+    __shared__ Vector velocity[2 * max_response_bodies];
+    if (jw.refinement.angular) {
+      const auto *jac = jw.refinement.angular + 2 * world * nb;
+      hinge_body_response(jw, nb, jac, ws.previous[world].impulses, velocity);
+    }
     if (thread < n) {
       scale[thread] = ws.previous[world].impulses[thread] / scale[thread];
     }
@@ -589,7 +623,8 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     if (thread < n) {
       ws.impulses[base + thread] = -contact_residual(
           thread, nb, n, base, scale, ws.ids + base + nb,
-          jw.matrix + world * jw.pair_count, jw, ws);
+          jw.matrix + world * jw.pair_count, jw, ws,
+          jw.refinement.angular ? velocity : nullptr);
     }
   }
   if (thread == 0) {
@@ -802,9 +837,15 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
   double x = 0, rho = options.penalty, u = 0;
   bool seeded = false;
   if constexpr (small) {
-    if (n > nb && matching_history(ws, world, report)) {
+    const bool matched = matching_history(ws, world, report);
+    // On first impact there is no usable load pattern. Try all points
+    // once, subject to the same cone screen and ADMM acceptance tests.
+    const bool fresh = ws.prefer_deferred && ws.previous && offset && cones &&
+                       !matched;
+    if (n > nb && (matched || fresh)) {
       const auto &last = ws.previous[world];
-      double guess = lane < n ? last.impulses[offset + lane] / scale : 0.;
+      double guess =
+          matched && lane < n ? last.impulses[offset + lane] / scale : 0.;
       if constexpr (predict_delta) {
         // Project absolute contact impulses, never their differences.
         // The reduced RHS for dz needs S z0 added back for ADMM.
@@ -815,14 +856,14 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
           }
         }
       }
-      if (offset && cones && last.eliminated_joints) {
+      if (fresh || (offset && cones && last.eliminated_joints)) {
         // Carry useful penalty reductions across steps. Avoid inheriting
         // the very small shifts used late in a redundant contact solve.
-        rho = fmin(rho, fmax(1e-4, last.penalty));
-        // Predict sticking on previously loaded contacts only. Use the
-        // current Schur complement, including both tangents of each point.
+        if (matched) {
+          rho = fmin(rho, fmax(1e-4, last.penalty));
+        }
         const bool loaded =
-            lane < n && last.impulses[offset + 3 * (lane / 3)] > 0.;
+            lane < n && (fresh || last.impulses[offset + 3 * (lane / 3)] > 0.);
         guess = predict_sticking(h, l, n, stride, pitch, rhs, normal, mu,
                                   loaded, guess);
       }
@@ -1160,7 +1201,16 @@ __global__ void apply_contacts(const BodyProperties *bodies, int body_count,
       Vector angular{}, linear{};
       if (prepared) {
         const double *p = ws.impulses + base;
-        if (jw.revolute_only) {
+        if (jw.refinement.angular && report.used_mixed_precision) {
+          const auto *loads = reinterpret_cast<const Vector *>(
+              jw.matrix + world * jw.pair_count);
+          angular = loads[body];
+          linear = loads[body + body_count];
+        } else if (jw.refinement.angular) {
+          const auto *jac = jw.refinement.angular + 2 * nb * world;
+          accumulate_joint_impulses<true, true>(jw, world, body, nb, p, angular,
+                                                linear, jac);
+        } else if (jw.revolute_only) {
           accumulate_joint_impulses<true>(jw, world, body, nb, p, angular,
                                           linear);
         } else {
@@ -1295,6 +1345,14 @@ cudaError_t launch_contact_step(
       columns <= 12;
   if (eliminate) {
     jw.sparse.scale_matrix = true;
+    jw.sparse.paired_contacts = ws.prefer_deferred && jw.revolute_only;
+    // FP32 assembly requires a world-major hinge Jacobian. The factor's
+    // scratch must also hold two FP64 load vectors per body after recovery.
+    if (predict_delta && jw.revolute_only && body_count <= max_response_bodies &&
+        jw.pair_count >= 6 * body_count) {
+      jw.refinement = {reinterpret_cast<Vector *>(jw.jacobian.data), bodies,
+                       joints, body_count};
+    }
     JointSolverOptions config;
     config.baumgarte_factor = options.joint_baumgarte;
     status = launch_joint_system(bodies, joints, joint_rows, state, forces,

@@ -69,9 +69,22 @@ __global__ void factor_contact_joints(int nb, JointWorkspace jw,
   // Validate packed entries during the existing load. The full solver
   // checks them during expansion, including when a pivot is rejected.
   bool valid = true;
+  auto *matrix = jw.matrix + world * jw.pair_count;
   for (int i = lane; i < jw.pair_count; i += warp_rows) {
-    const double v = jw.matrix[world * jw.pair_count + i];
-    factor[i] = Scalar(v);
+    if (!jw.refinement.angular) {
+      factor[i] = Scalar(matrix[i]);
+    } else if constexpr (mixed) {
+      factor[i] = reinterpret_cast<const float *>(matrix)[i];
+    } else {
+      // Reconstruct only cold or rejected worlds. Retain the original
+      // row scales shared with the contact border and the physical RHS.
+      const auto pair = jw.sparse.couplings[i];
+      const auto *jac = jw.refinement.angular + 2 * nb * world;
+      const auto *scale = ws.scale + base;
+      const double w = hinge_entry(jw, jac, nb, pair);
+      factor[i] = matrix[i] =
+          scale[pair.p % max_joint_rows] * scale[pair.q % max_joint_rows] * w;
+    }
     valid &= finite(factor[i]);
   }
   const auto *rhs = mixed ? ws.impulses : ws.rhs;
@@ -614,8 +627,14 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
     }
     __syncthreads();
   }
-  for (int i = lane; i < m * (m + 1); i += blockDim.x) {
-    const int row = nb + i / (m + 1), c = i % (m + 1);
+  // The deferred Gram product is symmetric. Compute one triangle
+  // of the compact projection, then its RHS in the last column.
+  constexpr bool triangular = compact && deferred;
+  const int entries = triangular ? m * (m + 3) / 2 : m * (m + 1);
+  for (int i = lane; i < entries; i += blockDim.x) {
+    const int c = triangular ? int((sqrtf(float(8 * i + 1)) - 1.f) * .5f)
+                             : i % (m + 1);
+    const int row = nb + (triangular ? i - c * (c + 1) / 2 : i / (m + 1));
     double v = c == m ? rhs[row] : h[row * stride + nb + c];
     const auto span = ws.ids[base + row];
     if constexpr (compact) {
@@ -635,6 +654,9 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
     // Keep larger blocks in the row layout used by the tiled solver.
     if (m <= warp_rows) {
       response[nb * stride + c * m + (row - nb)] = v;
+      if (triangular && c < m && row != nb + c) {
+        response[nb * stride + (row - nb) * m + c] = v;
+      }
     } else {
       response[row * stride + c] = v;
     }
@@ -753,8 +775,10 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
       reverse_contact_load(jw, coefficients, z);
     }
     __syncthreads();
-    for (int i = lane; i < jw.pair_count; i += threads) {
-      coefficients[i] = matrix[i];
+    if (!(predict_delta && jw.refinement.angular)) {
+      for (int i = lane; i < jw.pair_count; i += threads) {
+        coefficients[i] = matrix[i];
+      }
     }
   }
   if (lane < nb) {
@@ -768,9 +792,20 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
     z[lane] = report.impulses[lane] / scale;
   }
   __syncthreads();
+  const bool matrix_free = predict_delta && jw.refinement.angular;
+  __shared__ Vector velocity[2 * max_response_bodies];
+  if (matrix_free) {
+    // The FP32 matrix is dead. A rejected attempt reconstructs it from
+    // the original axes before retrying, so this space can hold loads.
+    auto *loads = reinterpret_cast<Vector *>(jw.matrix + world * jw.pair_count);
+    const auto *jac = jw.refinement.angular + 2 * world * nb;
+    hinge_body_response(jw, nb, jac, report.impulses, velocity, loads);
+    __syncthreads();
+  }
   if (lane < n) {
-    const double v = contact_residual(lane, nb, n, base, z, spans,
-                                      cached ? coefficients : matrix, jw, ws);
+    const double v = contact_residual(
+        lane, nb, n, base, z, spans, cached ? coefficients : matrix, jw, ws,
+        matrix_free ? velocity : nullptr);
     residual[lane] = v / scale;
   }
   __syncthreads();

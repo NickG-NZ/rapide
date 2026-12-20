@@ -867,6 +867,14 @@ TEST_CASE("GPU mixed elimination retries an impact within a warm contact batch")
                    {0, sphere.body, p, Vec3::UnitZ(), p.z(), .6});
     }
   }
+  // Exercise the general contact border too. This row couples two
+  // moving links and must read both sides of the world-major Jacobian.
+  contacts.counts[2] = 1;
+  const auto &a = feet.spheres.front(), &b = feet.spheres.back();
+  const Vec3 mid = (world_point(model, state, a.body, a.center) +
+                    world_point(model, state, b.body, b.center)) * .5;
+  contacts.set(2, 0, {a.body, b.body, mid, Vec3::UnitZ(), -.0001, .6});
+
   int device, major, minor;
   checked(cudaGetDevice(&device));
   checked(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
@@ -892,7 +900,7 @@ TEST_CASE("GPU mixed elimination retries an impact within a warm contact batch")
     --contacts.counts.back();
     batch.step_with_contacts(.001, contacts.upload(), options);
     const auto reports = batch.contact_reports();
-    for (int w : {0, 1, worlds - 1}) {
+    for (int w : {0, 1, 2, worlds - 1}) {
       REQUIRE(reports[w].status == 0);
       valid(reports[w], options);
     }
@@ -916,9 +924,43 @@ TEST_CASE("GPU mixed elimination retries an impact within a warm contact batch")
   };
   const auto reference = run(false);
   const auto mixed = run(true);
-  for (int w : {0, 1, worlds - 1}) {
+  for (int w : {0, 1, 2, worlds - 1}) {
     compare(mixed[w], reference[w]);
   }
+}
+
+TEST_CASE("GPU first-contact prediction agrees with unseeded H1 support") {
+  const auto model = examples::robot_model("h1");
+  const auto feet = examples::robot_feet("h1");
+  const auto state = examples::foot_start(model, feet, false, 0);
+  constexpr int worlds = 4097;
+  gpu::BatchSimulator batch(model, worlds);
+  const std::vector<State> initial(worlds, state);
+  Contacts contacts(worlds, int(feet.spheres.size()));
+  for (int w = 0; w < worlds; ++w) {
+    for (const auto &sphere : feet.spheres) {
+      Vec3 p = world_point(model, state, sphere.body, sphere.center);
+      p.z() -= sphere.radius;
+      contacts.set(w, contacts.counts[w]++,
+                   {0, sphere.body, p, Vec3::UnitZ(), p.z(), .6});
+    }
+  }
+  gpu::ContactSolverOptions options;
+  options.penalty = .03;
+  const auto run = [&](bool warm) {
+    batch.set_states(initial);
+    options.warm_start = warm;
+    batch.step_with_contacts(.001, contacts.upload(), options);
+    const auto reports = batch.contact_reports();
+    for (int w : {0, worlds - 1}) {
+      REQUIRE(reports[w].contacts == int(feet.spheres.size()));
+      valid(reports[w], options);
+    }
+    return batch.states().back();
+  };
+  const auto reference = run(false);
+  const auto predicted = run(true);
+  compare(reference, predicted, 2e-6);
 }
 
 TEST_CASE("GPU joint elimination preserves every G1 foot impulse") {

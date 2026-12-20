@@ -32,4 +32,56 @@ accumulate_joint_impulses(const JointWorkspace &ws, std::size_t world,
     }
   }
 }
+
+// Recover one entry of J M^-1 J^T from the original FP64 hinge axes.
+__device__ inline double hinge_entry(const JointWorkspace &ws, const Vector *jac,
+                                     int rows, RowCoupling pair) {
+  const int a = pair.p % max_joint_rows, b = pair.q % max_joint_rows;
+  double w = 0;
+  for (int k = 0; k < pair.count; ++k) {
+    const int p = (pair.p / max_joint_rows) ^ k;
+    const int q = (pair.q / max_joint_rows) ^ k;
+    const auto &joint = ws.refinement.joints[a];
+    const auto &body = ws.refinement.bodies[p ? joint.b : joint.a];
+    w += dot(jac[a + p * rows], body.inverse_inertia * jac[b + q * rows]) +
+         pair.linear * body.inverse_mass;
+  }
+  return w;
+}
+
+// One lane per body. Callers synchronize before reading other lanes.
+// A contact solve can retain the raw joint loads to add the contact
+// impulses in the usual order during integration.
+__device__ inline void hinge_body_response(
+    const JointWorkspace &ws, int rows, const Vector *jac, const double *impulse,
+    Vector *velocity, Vector *loads = nullptr) {
+  const int id = threadIdx.x, count = ws.refinement.body_count;
+  if (id < count) {
+    const auto &body = ws.refinement.bodies[id];
+    Vector angular{}, linear{};
+    if (body.inverse_mass) {
+      accumulate_joint_impulses<true, true>(ws, 0, id, rows, impulse, angular,
+                                            linear, jac);
+    }
+    velocity[id] = body.inverse_inertia * angular;
+    velocity[id + count] = linear * body.inverse_mass;
+    if (loads) {
+      loads[id] = angular;
+      loads[id + count] = linear;
+    }
+  }
+}
+
+__device__ inline double hinge_velocity(const HingeRefinement &ref, int rows,
+                                        const Vector *jac, const Vector *velocity,
+                                        int r) {
+  const auto &joint = ref.joints[r];
+  double v = dot(jac[r], velocity[joint.a]) +
+             dot(jac[r + rows], velocity[joint.b]);
+  if (r % 5 < 3) {
+    const auto *linear = velocity + ref.body_count;
+    v += component(linear[joint.b] - linear[joint.a], r % 5);
+  }
+  return v;
+}
 } // namespace rapide::gpu::detail

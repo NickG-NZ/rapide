@@ -199,7 +199,8 @@ __device__ inline float3 float_response(const Matrix &m, float3 v) {
 // Paired lanes process the same row in neighboring worlds.
 // Share only the model's inverse masses between worlds. All pose-dependent
 // values have separate, interleaved slots, including the angular responses.
-template <bool sparse, bool explicit_axes, int group, bool float_matrix>
+template <bool sparse, bool explicit_axes, int group, bool float_matrix,
+          bool paired_contacts = false>
 __device__ __forceinline__ void
 assemble_entries(const BodyProperties *bodies, const JointRow *joints, int rows,
                  const JointWorkspace &ws) {
@@ -214,7 +215,7 @@ assemble_entries(const BodyProperties *bodies, const JointRow *joints, int rows,
   __shared__ Triple angular[2 * capacity * group], response[2 * capacity * group];
   __shared__ Real inverse_mass[2 * capacity];
   __shared__ int body[sparse ? 1 : 2 * capacity];
-  __shared__ Real scale[capacity * (float_matrix ? group : 1)];
+  __shared__ Real scale[capacity * (float_matrix || paired_contacts ? group : 1)];
   __shared__ double3 axes[explicit_axes ? capacity * group : 1];
   const bool active = group == 1 || world < ws.jacobian.worlds;
   if (active && i < rows) {
@@ -251,8 +252,15 @@ assemble_entries(const BodyProperties *bodies, const JointRow *joints, int rows,
       }
       diagonal += (v.x * u.x + v.y * u.y + v.z * u.z) + linear_norm2 * mass;
     }
-    const Real s = diagonal > 0 ? Real(1) / sqrt(diagonal) : Real(1);
-    if constexpr (group == 1 || float_matrix) {
+    Real s = diagonal > 0 ? Real(1) / sqrt(diagonal) : Real(1);
+    if constexpr (float_matrix) {
+      // An overflowing diagonal will reject the float factor. Keep
+      // a usable scale for the double reconstruction in that world.
+      if (!(s > 0) || !finite(s)) {
+        s = 1;
+      }
+    }
+    if constexpr (group == 1 || float_matrix || paired_contacts) {
       scale[i * group + lane] = s;
     }
     ws.scale[o + i] = s;
@@ -289,7 +297,9 @@ assemble_entries(const BodyProperties *bodies, const JointRow *joints, int rows,
         auto *scaled = reinterpret_cast<float *>(ws.matrix + world * entries);
         scaled[slot] = w * scale[a * group + lane] * scale[b * group + lane];
       } else {
-        if constexpr (group == 1) {
+        if constexpr (paired_contacts) {
+          w = scale[a * group + lane] * scale[b * group + lane] * w;
+        } else if constexpr (group == 1) {
           if (ws.sparse.scale_matrix) {
             w = scale[a] * scale[b] * w;
           }
@@ -329,14 +339,16 @@ __global__ void assemble_packed(const BodyProperties *bodies,
 
 // Only the two-world launch has 512 threads. On Blackwell, going from
 // 40 to 42 registers per thread can displace the third block on an SM.
-template <bool explicit_axes, bool float_matrix = false>
+template <bool explicit_axes, bool float_matrix = false,
+          bool paired_contacts = false>
 __global__ void
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
 __launch_bounds__(512, 3)
 #endif
 assemble_paired(const BodyProperties *bodies, const JointRow *joints, int rows,
                 JointWorkspace ws) {
-  assemble_entries<true, explicit_axes, 2, float_matrix>(bodies, joints, rows, ws);
+  assemble_entries<true, explicit_axes, 2, float_matrix, paired_contacts>(
+      bodies, joints, rows, ws);
 }
 
 // Eigen retries reuse the same compact angular coefficients and recover
@@ -945,10 +957,11 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
   const auto *incoming = options.hinge_integration == HingeIntegration::Standard
                              ? nullptr
                              : state;
-  const bool paired = ws.sparse.columns && !ws.sparse.scale_matrix;
+  const bool paired = ws.sparse.columns &&
+                      (!ws.sparse.scale_matrix || ws.sparse.paired_contacts);
   if (grouped) {
     const dim3 grid(blocks_for(ws.jacobian.worlds), ws.joint_count);
-    if (ws.revolute_only && !paired) {
+    if (ws.revolute_only && ws.sparse.scale_matrix && !ws.refinement.angular) {
       assemble_joint_rows<true, true, false, true><<<grid, 128, 0, stream>>>(
           bodies, joints, rows, predicted, count, worlds, bias, ws, incoming, .5 * dt);
     } else if (ws.revolute_only) {
@@ -984,6 +997,9 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
     const auto grid = (ws.jacobian.worlds + 1) / 2;
     if (ws.refinement.angular) {
       assemble_paired<false, true><<<grid, 512, 0, stream>>>(
+          bodies, joints, rows, ws);
+    } else if (ws.sparse.scale_matrix) {
+      assemble_paired<false, false, true><<<grid, 512, 0, stream>>>(
           bodies, joints, rows, ws);
     } else if (ws.revolute_only) {
       assemble_paired<false><<<grid, 512, 0, stream>>>(

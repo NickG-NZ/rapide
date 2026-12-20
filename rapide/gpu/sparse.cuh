@@ -81,15 +81,7 @@ __device__ inline void rebuild_hinge_matrix(const JointWorkspace &ws,
   for (int i = threadIdx.x; i < ws.pair_count; i += 32) {
     const auto pair = ws.sparse.couplings[i];
     const int a = pair.p % max_joint_rows, b = pair.q % max_joint_rows;
-    double w = 0;
-    for (int k = 0; k < pair.count; ++k) {
-      const int p = (pair.p / max_joint_rows) ^ k;
-      const int q = (pair.q / max_joint_rows) ^ k;
-      const auto &joint = ws.refinement.joints[a];
-      const auto &body = ws.refinement.bodies[p ? joint.b : joint.a];
-      w += dot(jac[a + p * rows], body.inverse_inertia * jac[b + q * rows]) +
-           pair.linear * body.inverse_mass;
-    }
+    const double w = hinge_entry(ws, jac, rows, pair);
     matrix[i] = w;
     if (a == b) {
       scale[a] = w > 0 ? 1 / sqrt(w) : 1;
@@ -110,17 +102,7 @@ __device__ inline Vector *hinge_deltas(const JointWorkspace &ws,
 __device__ inline void hinge_response(const JointWorkspace &ws, int rows,
                                       const Vector *jac, const double *impulse,
                                       Vector *velocity) {
-  const int id = threadIdx.x;
-  if (id < ws.refinement.body_count) {
-    const auto &body = ws.refinement.bodies[id];
-    Vector angular{}, linear{};
-    if (body.inverse_mass) {
-      accumulate_joint_impulses<true, true>(ws, 0, id, rows, impulse, angular,
-                                            linear, jac);
-    }
-    velocity[id] = body.inverse_inertia * angular;
-    velocity[id + ws.refinement.body_count] = linear * body.inverse_mass;
-  }
+  hinge_body_response(ws, rows, jac, impulse, velocity);
   __syncwarp();
 }
 
@@ -223,13 +205,7 @@ solve_sparse_world(int rows, std::size_t world, JointSolverOptions options,
     for (int r = lane; r < rows; r += 32) {
       double residual = -ws.rhs[offset + r];
       if constexpr (float_matrix) {
-        const auto &joint = ref.joints[r];
-        residual += dot(jac[r], velocity[joint.a]) +
-                    dot(jac[r + rows], velocity[joint.b]);
-        if (r % 5 < 3) {
-          const auto *linear = velocity + ref.body_count;
-          residual += component(linear[joint.b] - linear[joint.a], r % 5);
-        }
+        residual += hinge_velocity(ref, rows, jac, velocity, r);
       } else {
         const auto row = plan.residual_rows[r];
         for (int i = row.first; i < row.end; i += residual_stride) {
