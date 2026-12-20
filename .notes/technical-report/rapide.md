@@ -6,25 +6,25 @@
 
 ## Abstract
 
-An impulse at either wrist of a humanoid can move its torso. How much work on the two arms can a GPU perform in parallel? We hypothesize that block sparsity lets maximal-coordinate solvers compete with specialized articulated solvers on large batches of mechanisms.
+Maximal coordinates simplify the representation of closed kinematic chains but require a coupled constraint solve at every timestep. We investigate whether block sparsity exposes sufficient GPU parallelism to make this formulation competitive with specialized articulated solvers.
 
-We present Rapide, a GPU simulator that exploits this sparsity to solve rigid joint constraints in parallel. Rapide tracks each body's pose and twist, schedules independent eliminations from the joint graph and reuses each world's joint factorization across contacts. Even when it estimates impulses in single precision, it checks the original equations in double precision.
+We present Rapide, a GPU simulator that represents each rigid body by its pose and twist. Rapide derives a parallel elimination schedule from the joint graph and reuses each world's joint factorization across contacts. For joint-only systems, we evaluate mixed-precision iterative refinement at the same residual tolerance as the double-precision solver.
 
-Parallel elimination raised full-step throughput by 48% for G1 and 6% for a serial arm. On NVIDIA H100, Rapide outperformed Steel 0.4.0 on all 13 workloads at 4,096 worlds and on 9 of 13 at 32,768 worlds. Longer rollouts exposed hinge drift even when the velocity solve passed.
+Parallel elimination increased full-step throughput by 48% for the G1 humanoid and 6% for a serial arm. On NVIDIA H100, Rapide outperformed Steel 0.4.0 on all 13 workloads at 4,096 worlds and on 9 of 13 at 32,768 worlds. Longer rollouts revealed finite-step hinge drift despite small velocity residuals.
 
 ![G1 body graph and the corresponding joint block matrix](figures/structure.png)
 
 *Figure 1. The G1 humanoid. Each edge joins two bodies at a hinge. Each colored square marks a possible coupling between two groups of five rows. Blocks far from the diagonal connect the limbs through the pelvis and torso. The graph stays fixed as the robot moves.*
 
-## Why keep maximal coordinates?
+## Motivation
 
-When two hands grasp one payload, the arms form a closed chain. Rapide adds a body for the payload and equations for each grasp. No joint needs special treatment to close the loop. The cost is solving those equations at every step.
+Two arms grasping a common payload form a closed kinematic chain. In maximal coordinates, each grasp contributes constraints between the hand and the payload. Both grasps enter the same system of equations without requiring a choice of which joint closes the loop.
 
-The joint graph fixes the pattern of possible interactions. Motion changes their strength. If the graph determines how many eliminations can overlap, a branched robot should gain more than a serial arm. Section 6 tests that prediction.
+The joint graph determines the structural sparsity of this system, while the current configuration determines its coefficients. We hypothesize that branched mechanisms admit more concurrent eliminations than serial chains. Section 6 tests this prediction.
 
 ---
 
-# 1 | From a joint graph to parallel work
+# 1 | Parallel sparse elimination
 
 Each of G1’s 23 hinges has five equations. Three match the pivot points and two align the axes, leaving the hinge free to rotate. Of the 529 possible five-by-five blocks in its 115-row system, only 71 can be nonzero before factorization (Figure 1).
 
@@ -38,7 +38,7 @@ Two rows can couple directly only through a moving body they share. The solver r
 
 ## Finding independent pivots
 
-At setup, a minimum-degree ordering limits fill. For every pivot, the planner records all rows it will touch. Pivots can share a wave only if their sets are disjoint, including destination rows. Two limbs may have no direct coupling and still update the same torso diagonal, so scheduling by limb name alone would be unsafe.
+At setup, the solver computes a minimum-degree ordering to limit fill. It schedules pivots in the same wave only if their sets of affected rows are disjoint. This condition includes all destination rows because two otherwise independent limb eliminations can update the same torso diagonal.
 
 ![Serial and parallel elimination depth by mechanism](figures/waves.png)
 
@@ -50,31 +50,31 @@ One warp of 32 GPU threads handles a world on the sparse path. Lanes share the u
 
 ---
 
-# 2 | Mixed precision with a physical check
+# 2 | Mixed-precision iterative refinement
 
-A small residual computed from rounded coefficients can hide an error in the original equations. For large hinge batches, Rapide factors a rounded matrix and evaluates the result directly on the bodies. This checks every joint without storing a second, full-precision matrix [2].
+Rounding the constraint matrix perturbs the linear system. A small residual for the perturbed system does not imply a small residual for the original equations. We therefore evaluate the residual using the original Jacobian and body inertias. For eligible hinge batches, this avoids storing a second matrix in double precision [2].
 
-## One correction, two evaluations
+## Factorization and residual evaluation
 
-**Estimate.** Form the geometry and right-hand side in double precision (FP64). Scale each row and column by the reciprocal square root of its diagonal entry when positive. On eligible hinge batches, assemble, factor and solve the scaled system in single precision (FP32). Accumulate the resulting physical impulses in FP64.
+**Initial solve.** Rapide computes the constraint geometry and right-hand side in double precision (FP64). The diagonal scaling matrix S contains the reciprocal square roots of the positive diagonal entries of W. The mixed solver factors the scaled system and performs triangular substitution in single precision (FP32). Eligible hinge batches also use FP32 for matrix assembly.
 
-**Correct.** Apply the trial impulses to the bodies in FP64. Project those velocity changes back onto the constraint rows to obtain the unscaled residual r. For diagonal scaling S, one refinement step reuses the factors.
+**Refinement.** Projecting the induced body velocity changes onto the constraint rows yields the unscaled residual r in FP64. One correction step reuses the FP32 factors and accumulates the impulse update in FP64.
 
 > r = b − J (M⁻¹ Jᵀ p)       (S W S) x ≈ S r       p ← p + S x
 
-**Verify.** Recompute the residual after correction. Every component must meet the velocity tolerance, including rows whose pivots were skipped. This matters for redundant loops. The inline-four fixture has 65 rows and rank 53. Different impulses can produce the same body motion. Checking the original equations permits redundant rows without adding joint compliance.
+**Acceptance criterion.** The maximum absolute component of the recomputed FP64 residual must be at most 10⁻⁸ in these experiments. The criterion applies to all rows, including those associated with skipped pivots. In the rank-53 inline-four system, for example, all 65 equations constrain acceptance despite the nonuniqueness of the impulse vector.
 
 ![Batch latency against the number of rejected worlds](figures/retries.png)
 
 *Figure 3. A controlled four-bar experiment on L4 [3]. Each group shows the time for one synchronized step of 4,096 worlds. Near-singular starts force a known number of retries. For one rejection, local recovery avoids almost all the cost of repeating the batch.*
 
-## Local recovery, one batch commit
+## Selective FP64 recovery
 
-When a difficult configuration causes a failed check, the affected world appends its index to a GPU queue. Only queued systems repeat the solve in FP64. On the optimized hinge path the retry reconstructs its matrix from the retained geometry. Each group writes candidate states separately. If any world still fails after the permitted retries, the whole batch retains its previous state and time.
+The solver queues the indices of rejected worlds on the GPU and repeats only those solves in FP64. For systems assembled in FP32, the recovery kernel reconstructs the matrix from the retained FP64 geometry. Rapide commits the batch only after every world satisfies the acceptance criteria.
 
 ---
 
-# 3 | Reusing the joint solve for contact
+# 3 | Joint elimination in frictional contact
 
 Each foot contact contributes a normal and two tangents. Eight points bring G1 from 115 to 139 rows. Factoring the joint block once per world and step leaves just 24 contact rows for the iterative solver [4].
 
@@ -84,7 +84,7 @@ Write A for the scaled joint block, B for joint-contact coupling, C for the cont
 
 > A y = b       A X = B       C′ = C − Bᵀ X       c′ = c − Bᵀ y
 
-The alternating direction method of multipliers (ADMM) solves the contact problem with the Schur complement C′ and right-hand side c′. Given contact impulses q, the joint impulses are y − X q in scaled coordinates. Rapide then checks the original coupled equations and friction conditions. A deficient joint factor or an oversized response system selects the full ADMM solve.
+The alternating direction method of multipliers (ADMM) solves the contact problem with the Schur complement C′ and right-hand side c′. Given contact impulses q, the joint impulses are y − X q in scaled coordinates. Acceptance requires convergence of the original coupled equations and friction residuals. If the joint block is rank deficient or the response system exceeds the available workspace, ADMM operates on the full system.
 
 When the contact columns touch only two ankle hinges, ten basis responses span all 24 columns. The solver combines them with each point’s coefficients. Each point retains its own friction cone, so loads can still shift across the sole.
 
@@ -92,23 +92,23 @@ When the contact columns touch only two ankle hinges, ten basis responses span a
 
 *Figure 4. Peak ADMM iterations across 4,096 H1 landings from distinct heights [4]. In the first 100 of 200 steps, the two runs share an initial spike but differ during load transfer after impact.*
 
-## Why the slowest world matters
+## Convergence across synchronized worlds
 
-During steps 15 through 70, fewer than 0.2% of baseline world-steps needed over 200 iterations. Yet 46 of the 56 synchronized batches contained a world needing over 1,000. The solver now uses prior load to predict sticking and briefly adjusts the ADMM penalty when redistribution stalls. A prediction only initializes further iterations. All current points participate in the final checks.
+During steps 15 through 70, fewer than 0.2% of baseline world-steps required over 200 iterations. However, 46 of the 56 synchronized batches contained a world requiring over 1,000. We use the previous load distribution to initialize sticking impulses and temporarily adjust the ADMM penalty when load redistribution stalls. The convergence criteria apply to all active contacts.
 
-Over 200 steps the number of batches exceeding 1,000 iterations fell from 53 to five. The peak stayed at 1,689. Counting slow batches explained the improvement that the single worst case missed.
+Over 200 steps, the number of batches exceeding 1,000 iterations fell from 53 to five. The maximum remained at 1,689 iterations. The reduction in runtime thus coincided with fewer prolonged solves during load transfer, with no reduction in the worst-case iteration count.
 
 ---
 
-# 4 | What a small residual guarantees
+# 4 | Numerical accuracy and joint drift
 
 A joint can satisfy its velocity equations at every step and still drift apart. We use three tests to distinguish solver error, geometric drift and disagreement with a reference trajectory.
 
-## Does the GPU solve the intended equations?
+## Velocity residuals and CPU agreement
 
 Across 37.27 million mixed-precision world-steps [2], the physical residual stayed below 4.51 × 10⁻¹² against a 10⁻⁸ limit. No world needed an FP64 retry. In a 250-step replay of four models, GPU states and impulses agreed with the FP64 CPU solver at every step, even when the hinges drifted apart.
 
-## Do the hinges stay closed?
+## Finite-step hinge closure
 
 A rotating point moves on an arc. Matching its velocity to the other side of a hinge matches the tangent at the start of a step. Over a finite interval the two arcs can separate. The CPU and GPU reproduced the same drift on the fixed-base G1 arms.
 
@@ -123,17 +123,17 @@ For grounded hinge trees we add an estimate of the curvature to the target veloc
 
 *Table 1. One-second CPU sweep at 1 ms. A failure occurs when a constrained component exceeds 0.1 mm or 0.1 mrad. Curvature at β = 1 also passed every step on L4 and RTX PRO 6000. Floating systems, loops and contact steps retain the original update.*
 
-## Does the motion follow a reference?
+## Trajectory error relative to a fine-step reference
 
 In a passive FR3 replay [6], Steel’s peak anchor gap was 0.52 µm over one second, versus 24.14 µm for Rapide mixed. Over the first 500 ms, Rapide had lower root-mean-square link-position error against a fine-step reference (0.89 versus 1.38 mm).
 
-Both trajectories diverged substantially later. The FR3 angular closure error reached 0.342 mrad in Rapide, above the 0.1 mrad limit. The reference measures agreement with a finer simulation of the same ideal model. A tightly closed hinge can still rotate through the wrong angle.
+Over the full second, RMS position error increased to 42.68 mm for Rapide and 155.61 mm for Steel. Rapide’s angular closure error reached 0.342 mrad, exceeding the 0.1 mrad limit. The reversal in ranking between anchor separation and trajectory error illustrates why we report both metrics. The reference is a numerical solution of the same idealized model.
 
 ---
 
 # 5 | Benchmark results
 
-**On H100, Rapide beat Steel 0.4.0 in all 13 cases at 4,096 worlds and 9 of 13 at 32,768 worlds.** At 32,768 worlds, Rapide’s geometric mean throughput lead was 15% for joints and 11% for foot contacts, compared with 27% and 36% at 4,096 worlds.
+**On H100, Rapide achieved higher throughput than Steel 0.4.0 on all 13 workloads at 4,096 worlds and 9 of 13 at 32,768 worlds.** At 32,768 worlds, the geometric mean throughput advantage was 15% for joints and 11% for foot contacts, compared with 27% and 36% at 4,096 worlds.
 
 ## Joint-only stepping
 
@@ -170,11 +170,11 @@ G1, H1 and ANYmal C each start in support or land obliquely. The timer includes 
 
 ---
 
-# 6 | Which changes made the difference?
+# 6 | Ablation studies and discussion
 
-Comparisons with another engine measure an entire implementation. To test the hypothesis about sparse structure, we compare Rapide builds with fixed settings, then look for a mechanism that should gain little from the same change.
+To isolate the effect of parallel elimination, we compare two Rapide builds at fixed solver settings. The serial FR3 provides a control for improvements unrelated to concurrent pivots.
 
-## Branching predicts where parallelism helps
+## Effect of mechanism topology
 
 The strongest contrast is between a single arm and a full humanoid. The FR3 chain has no simultaneous pivots under this ordering. G1 can advance up to four independent branches at once. In a paired FP64 experiment the G1 solve interval nearly halved. The reduction in full-step time was smaller because prediction, assembly and integration still ran [1].
 
@@ -192,9 +192,9 @@ The strongest contrast is between a single arm and a full humanoid. The FR3 chai
 
 On L4 and RTX PRO 6000, large batches can run in groups on concurrent CUDA streams. Each stream recycles temporary storage while each world retains its own state. For 32,768 G1 worlds with eight contacts, the matrix and factor buffers shrink from 9.43 GiB to 1.18 GiB on RTX. H100 was faster using the full batch [8].
 
-In the joint-only solver, assembly and verification share one Jacobian. The last FP64 check computes each body’s velocity change. Integration reads that result from the space previously occupied by the matrix.
+In the joint-only solver, matrix assembly and residual evaluation share one Jacobian. The final FP64 residual evaluation produces the body velocity increments required for integration. Reusing the matrix buffer for these increments eliminates a second evaluation of the body response.
 
-At 32,768 worlds these two joint-only changes increased throughput by 11.0% on RTX PRO 6000 and 7.5% on L4 across four eligible mechanisms [2]. Fusing row and matrix assembly looked promising in isolation. On RTX it shortened those intervals while overlapping solves took longer. Even the best fused variant in the second sweep lost 5.6% on full-step throughput.
+At 32,768 worlds these two joint-only changes increased throughput by 11.0% on RTX PRO 6000 and 7.5% on L4 across four eligible mechanisms [2]. On RTX, fusing row and matrix assembly reduced assembly time but increased the duration of concurrent solves. The fastest fused variant in the second sweep reduced full-step throughput by 5.6%.
 
 ## Conclusion
 
