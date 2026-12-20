@@ -1,9 +1,11 @@
 // A sliding patch over a parallel sheet. Compare the saturated force
 // against an independent finite difference of the normal contact energy.
+#include "refine.hpp"
 #include "sliding.hpp"
 
 int main() {
-  const SelfContact contact({{0, 1, 2}, {3, 4, 5}});
+  const std::vector<std::array<int, 3>> triangles{{0, 1, 2}, {3, 4, 5}};
+  const SelfContact contact(triangles);
   constexpr double gap = .003, h = .002, k = 100, mu = .3, dt = 1. / 120;
   Q x(3, 6);
   x << 0, .1, 0, .02, .075, .04, 0, 0, .1, .03, .045, -.02, 0, 0, 0, h, h, h;
@@ -54,4 +56,22 @@ int main() {
   }
   friction.prepare(contact, x, dt, gap, k, 0);
   check(friction.eval(x, y) == 0);
+
+  // Check grid pruning against exhaustive testing on both a disjoint
+  // pair of faces and a transverse crossing, including after refinement.
+  for (bool intersects : {false, true}) {
+    TriangleMesh test{x, triangles};
+    if (intersects) {
+      test.vertices(2, 3) = -2 * h;
+    }
+    for (int level = 0; level < 2; ++level) {
+      const SelfContact topology(test.triangles);
+      const int exact = count_self_intersections(test.vertices, test.triangles);
+      if ((exact > 0) != intersects ||
+          crossings(test.vertices, topology, test.triangles) != exact) {
+        throw std::runtime_error("Intersection check failed");
+      }
+      test = bisect_edges(test);
+    }
+  }
 }
