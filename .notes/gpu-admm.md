@@ -30,28 +30,30 @@ penetration/joint recovery, without disabling speculative contact.
 
 ## Parallel solve
 
-A 160-thread CUDA block per world clears unused impulse slots and records
-active row counts. For more than 32 joint rows, the default
+One CUDA block per world clears unused impulse slots and records active
+row counts. Prepared assembly uses 96, 160 or 224 threads. For more than 32 joint rows, the default
 `eliminate_joints` mode tries the
 [Schur complement](../docs/design.md#contact-solve). These batches use the
 joint-only prediction and assembly kernels. For hinges they share the
 five-row geometry calculation, the compact angular Jacobian and the
 inverse-inertia products. The contact launch requests scaled entries from
 the sparse matrix kernel. It writes `D[i] * D[j] * W[i,j]` directly for
-both hinge and mixed-joint models. Joint-only steps still store physical
-entries for their residual checks. The contact kernel scales the joint
+both hinge and mixed-joint models. Eligible hinge solves can assemble this
+block in FP32 and verify the original physical equations in FP64. The contact kernel scales the joint
 RHS and adds the contact rows. Impulse application follows the same
 per-body incidence list as the joint-only solver.
 
-For all-hinge sparse models, setup builds a four-byte `HingeCoupling`
+For all-hinge sparse models, setup builds a four-byte `RowCoupling`
 per packed coefficient. The low seven bits of each endpoint select
 the row and the high bit selects its body. The count is zero for
 fill without a moving body, one for a single match and two when
 both bodies match. In the last case, flipping both high bits selects
 the second term in the original accumulation order. The signed linear
 factor is zero unless both rows constrain the same translation axis.
-The 384-thread matrix block reads this table instead of matching body
-IDs separately in every world.
+The matrix block reads this table to avoid matching body IDs separately
+in every world. Grouped SM120 contact batches with hinges interleave two
+worlds in a 512-thread block. One set of model masses serves both worlds.
+The angular rows, inertia responses and scales remain independent.
 
 When prepared assembly has at most 32 active contact rows, the last
 warp owns all of them, independent of the joint row count. It uses
@@ -60,15 +62,15 @@ checks for moving pairs while validating contact IDs. If every contact
 is against a static body, each contact lane saves the moving body's
 signed Jacobian, angular response, inverse mass and ID in shared memory.
 The triangle uses the response of the column, preserving the FP64
-operation order. The joint-contact border still uses the joint's
-response. A moving pair or a wider contact set keeps the general
-matrix calculation. The [assembly benchmarks](performance.md#sparse-hinge-and-contact-assembly-on-2026-12-19)
+operation order. Grouped SM120 hinge systems reuse the moving body's
+response in the joint-contact border too. A moving pair keeps the
+general matrix calculation. The [assembly benchmarks](performance.md#sparse-hinge-and-contact-assembly-on-2026-12-19)
 measure these changes.
 
 For each contact column, the first and last incident joint rows on the
 moving bodies bound the nonzeros. This includes both endpoints and any
-holes in the range. The kernel recomputes both halves of the coupling
-inside those bounds on each step. The reduced path treats missing entries
+holes in the range. The kernel updates the contact-by-joint block inside those bounds.
+Full ADMM materializes the transpose when needed. The reduced path treats missing entries
 as zeros. The full ADMM fallback writes those zeros explicitly, even when
 the previous contact in that slot belonged to a different link.
 
@@ -166,17 +168,25 @@ contact columns, the packed result ends before the reduced matrix at
 `nb * stride`. Recovery reads ten columns for the compact basis or one
 per active contact row for the general case, in the original order.
 
-Recovery verifies every physical equation against the original scaled
-coefficients. Each block copies up to 1,024 packed joint coefficients
+For the [deferred path](validation/deferred-rtx/protocol.md), the compact
+contact projection computes just one triangle and mirrors its entries.
+The [mixed path](validation/assembly-friction-rtx/protocol.md) uses FP32
+joint assembly for eligible small hinge systems. It evaluates the
+original joint block through the per-body FP64 response to the actual
+impulses. Accepted worlds reuse the joint loads during integration.
+Cold or rejected worlds rebuild their joint block in FP64.
+
+With FP64 assembly, recovery checks the original scaled coefficients.
+Each block copies up to 1,024 packed joint coefficients
 into shared memory before loading both endpoints of each off-diagonal
 term. Larger matrices use global memory for the entire check. Each warp
 publishes its maxima for feasibility, complementarity and friction before
-the block checks for nonfinite values. Lane zero combines the five sets
+the block checks for nonfinite values. Lane zero combines the warp sets
 of maxima and applies the same tolerances.
 
 The warp path handles up to 32 rows after any elimination. The warp
 factors the shifted system as L D Lᵀ,
-using 8, 16, 24 or 32 columns of register storage per lane. The unit-lower
+using 8, 12, 16, 24 or 32 columns of register storage per lane. The unit-lower
 factor and inverse diagonal stay in padded shared memory, so each new RHS
 needs only shuffles, multiplies and additions. Larger systems use a full
 block and a global-memory Cholesky factor. The positive ADMM shift allows
@@ -254,14 +264,16 @@ eight iterations of scaled CG on the unconstrained system before ADMM. A
 candidate must meet the linear residual target and satisfy every normal ray
 and friction cone. Incompatible, separating or sliding guesses fall back to
 the zero start. No previous-frame contact IDs are required. This option is
-off by default. The contact benchmark turns it on and includes its cost in
-the timed solve. Iteration counts refer to ADMM alone.
+off by default. The standard foot benchmark leaves it off. Iteration counts refer to ADMM alone.
 
 With `ContactSolverOptions::warm_start` enabled, the warp checks the last
 committed solve for a matching number and layout of rows. For two consecutive
 joint-eliminated frictional systems, the warp predicts sticking at the
 points whose last normal impulse was positive. Include all three rows per
-loaded slot in the set `K`. Use the **current** scaled Schur matrix `H` and
+loaded slot in the set `K`. When the layout differs or there is no
+previous step, grouped SM120 batches with warm starts enabled try
+all current points in the reduced friction warp. No old impulse or
+penalty is read in that case. Use the **current** scaled Schur matrix `H` and
 right-hand side `b` to compute
 
 ```text
@@ -284,7 +296,7 @@ two tangents. This allows another point to provide traction while the
 first still supports weight. Use the first finite, cone-feasible guess.
 If the set empties, the factor fails, a result is nonfinite or the third
 guess still violates a cone, try the previous impulses divided by the
-new scales. The same fallback applies on other warm-start paths.
+new scales. A fresh contact set uses a zero fallback.
 The restriction ends at prediction. The projection screen and ADMM
 include every row, even at a point predicted to lift off.
 
@@ -338,16 +350,17 @@ explicitly download reports and final states.
 ## Scope and follow-up
 
 - The shared model permits up to 128 bilateral rows. The contact solver
-  allows 160 total rows, reserving three rows per contact capacity even when a
-  particular world has zero friction. Counts may vary between worlds.
+  allows 224 total rows, reserving up to three rows per contact slot
+  within that limit. Counts may vary between worlds.
 - The dense buffers scale with the square of the reserved row count.
   Measure larger contact sets and mixed joint/contact scenes separately.
 - Each step recomputes numerical matrix entries and factors. Warm starting
   can reuse earlier impulses. With profiling
-  enabled, the five event intervals cover assembly, reduction, ADMM,
-  recovery with verification, and integration.
-- Newton geometry remains float32 with origin/scale normalization; dynamics and
-  ADMM use doubles. Broad phase, shape-local transforms, persistent feature IDs,
+  enabled, the five stage totals cover assembly, reduction, ADMM,
+  recovery with verification, and integration. They include both passes
+  when mixed elimination runs.
+- Newton geometry remains float32 with origin/scale normalization. State,
+  ADMM and physical checks use doubles. Broad phase, shape-local transforms, persistent feature IDs,
   and cross-triangle manifold reduction remain separate work.
 - Restitution and joint limits are not added by this change.
 

@@ -1,5 +1,77 @@
 # Maximal-coordinate GPU performance
 
+## Joint assembly and first-contact friction on RTX PRO 6000, 20 December 2026
+
+[Method and raw runs](validation/assembly-friction-rtx/protocol.md) ·
+[Fixed penalty](validation/assembly-friction-rtx/speedup.csv) ·
+[Stages](validation/assembly-friction-rtx/stages.csv) ·
+[Contact impulses](validation/assembly-friction-rtx/impulses.csv) ·
+[Steel comparison](validation/assembly-friction-rtx/best.csv)
+
+**All six cases improved at both batch sizes.** Against `c0fcbdd`,
+`0e5febe` raised geometric mean throughput by 7.1% at 4,096 worlds
+and 7.6% at 32,768. A [second allocation](validation/assembly-friction-rtx/repeat.csv)
+measured 7.7% and 9.5%. The first allocation paired old and new builds
+at penalty 0.03, with three timed trials per invocation. Rates below
+are millions of world-steps/s over 50 steps of 1 ms each.
+
+| Case | 4,096 old | New | Gain | 32,768 old | New | Gain |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 3.86 | 3.96 | 2.5% | 4.33 | 4.40 | 1.7% |
+| G1 landing | 3.90 | 4.30 | 10.2% | 4.41 | 4.78 | 8.4% |
+| ANYmal C support | 7.62 | 8.07 | 5.9% | 9.06 | 9.82 | 8.3% |
+| ANYmal C landing | 7.13 | 7.80 | 9.4% | 8.51 | 9.44 | 11.0% |
+| H1 support | 4.06 | 4.44 | 9.2% | 4.55 | 4.98 | 9.4% |
+| H1 landing | 3.82 | 4.04 | 5.7% | 4.32 | 4.61 | 6.8% |
+| Geometric mean | 4.83 | 5.18 | 7.1% | 5.54 | 5.96 | 7.6% |
+
+On eligible hinge systems, Rapide now assembles the scaled joint
+block in FP32 and checks the physical equations directly from FP64
+joint axes and body responses. It reuses the verified loads for
+integration. Cold and rejected worlds rebuild in FP64. Only ANYmal C
+qualified here. Assembly time fell about 18% in both cases at 32,768
+worlds. The contact blocks, body state, ADMM, integration and checks
+stay FP64. Both tolerances remain 1e-8.
+
+All three robots benefit from trying a sticking solution for the
+current contact points on first impact. ADMM still checks every point.
+All three support cases took one ADMM iteration per step. The peak
+on G1 landing fell from 84 to 12 and ANYmal C from 66 to 17. H1
+landing averaged 4.39 iterations, down from 6.20, with a peak of 159.
+In the [distinct-height H1 test](validation/assembly-friction-rtx/paired/heights.csv)
+one solve still reached 1,689 of 2,000 iterations.
+
+All 56 CUDA and 23 local tests passed. Against the prior build, the
+largest sampled final link displacement was 5.54e-10 m. All 14,480
+sampled contact observations matched by step, world, body and slot.
+H1 landing redistributed up to 0.01235 N·s at a single sole point,
+5.1% of that foot's normal impulse on the step. The largest change
+in a foot's net impulse was 1.87e-5 N·s. Per-point load readings can
+therefore differ even when the motion agrees.
+
+### Comparison with Steel v0.4.0
+
+The second allocation ran both Rapide presets and eight Steel
+presets. These are geometric means in millions of world-steps/s for
+the fastest passing Steel and compatible Rapide setting per case.
+The default column includes all six cases. The two engines differed
+by 0.528 mm on H1 landing at defaults, exceeding the 0.5 mm threshold.
+The selected pairs all passed and four of six met the tighter threshold
+at each size. Rapide uses sphere–plane foot detection and Steel uses
+Newton collision detection. The timings exclude rendering and controls.
+
+| Worlds | Rapide | Steel | Rapide / Steel | Both at defaults |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 5.09 | 6.50 | 78.3% | 74.1% |
+| 32,768 | 5.93 | 10.50 | 56.5% | 54.4% |
+
+Steel remained faster in all six cases. At 32,768 worlds the largest
+gap is ANYmal C landing at 42.3% of Steel. Its largest stage is joint
+and contact assembly, closely followed by elimination. G1 spends most
+time in elimination. H1 landing spends most time in friction. Target
+the cost of assembly and elimination for sustained throughput and
+the long tail of H1 friction solves for robustness.
+
 ## Mixed-precision contact elimination on RTX PRO 6000, 20 December 2026
 
 [Method and runs](validation/mixed-contact-rtx/protocol.md) ·
