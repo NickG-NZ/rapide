@@ -9,6 +9,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -17,18 +18,7 @@ using UV = Eigen::Vector2d;
 using Face = std::array<int, 3>;
 using Points = std::vector<V>;
 constexpr int scale = 3, W = 640 * scale, H = 560 * scale, N = 768;
-constexpr double focal = 980. * scale, cy = 304. * scale;
-const V eye{.95, -1.15, .55};
-const V forward = (V{0, 0, -.05} - eye).normalized();
-const V right = forward.cross(V::UnitZ()).normalized(),
-        up = right.cross(forward);
-
-static V screen(V p) {
-  V rel = p - eye;
-  const double z = rel.dot(forward);
-  return {W * .5 + focal * rel.dot(right) / z, cy - focal * rel.dot(up) / z,
-          1 / z};
-}
+constexpr double focal = 980. * scale;
 
 double sat(double t) { return std::clamp(t, 0., 1.); }
 
@@ -156,13 +146,28 @@ struct Pixel {
 };
 
 struct Renderer {
+  const V eye, forward, right, up;
+  const double cy;
+
+  V screen(V p) const {
+    V rel = p - eye;
+    const double z = rel.dot(forward);
+    return {W * .5 + focal * rel.dot(right) / z, cy - focal * rel.dot(up) / z,
+            1 / z};
+  }
+
   std::vector<double> z;
   std::vector<float> shadow;
   std::vector<int> indices;
   std::vector<unsigned char> background, rgb;
   std::vector<Pixel> hits;
 
-  Renderer() : z(W * H), shadow(N * N), indices(W * H), background(W * H * 3) {
+  explicit Renderer(bool high)
+      : eye(high ? V{-.27, -.93, 1.38} : V{.95, -1.15, .55}),
+        forward((V{0, 0, high ? -.025 : -.05} - eye).normalized()),
+        right(forward.cross(V::UnitZ()).normalized()), up(right.cross(forward)),
+        cy((high ? 272. : 304.) * scale), z(W * H), shadow(N * N),
+        indices(W * H), background(W * H * 3) {
     for (int y = 0; y < H; y++) {
       for (int x = 0; x < W; x++) {
         const double rx = (x + .5 - .5 * W) / focal, ry = (cy - y - .5) / focal;
@@ -303,11 +308,12 @@ struct Renderer {
 };
 
 int main(int argc, char **argv) {
-  if (argc != 5 || std::stoi(argv[4]) < 1) {
+  const bool high = argc == 6 && std::string_view(argv[5]) == "--high";
+  if ((argc != 5 && !high) || std::stoi(argv[4]) < 1) {
     return 2;
   }
   Frame mesh(argv[1]);
-  Renderer render;
+  Renderer render(high);
   for (int i = std::stoi(argv[2]); i <= std::stoi(argv[3]);
        i += std::stoi(argv[4])) {
     mesh.read(i);

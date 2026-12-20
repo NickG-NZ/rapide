@@ -24,13 +24,17 @@ H264 = [
 ]
 
 
-def frames(case, start=0, stop=120, fps=60):
+def frames(case, start=0, stop=120, fps=60, *, high=False):
     folder = OUT / case
     with (folder / "scene.txt").open() as f:
         _, _, hz = map(int, f.readline().split())
     assert hz % fps == 0
     step = hz // fps
     render = [OUT / "view", folder, str(step * start), str(step * stop), str(step)]
+    if high:
+        render.append("--high")
+        folder = folder / "high"
+        folder.mkdir(exist_ok=True)
     command = [
         *FF,
         "-f",
@@ -53,15 +57,28 @@ def frames(case, start=0, stop=120, fps=60):
             raise RuntimeError(case)
 
 
-def export(case="sliding", stem="drop", fps=60):
+def export(case="sliding", stem="drop", fps=60, *, seconds=2, destination=SRC):
     source = OUT / case / "%03d.png"
     assert fps % 60 == 0
     rate = [*FF, "-framerate", str(fps), "-i", source]
     movie = f"select='not(mod(n,{fps // 60}))',setpts=N/(60*TB)"
-    sp.run([*rate, "-vf", movie, "-r", "60", *H264, SRC / (stem + ".mp4")], check=True)
-    # The GIF loops at t = 2 s, without repeating the sample at the boundary.
+    sp.run(
+        [
+            *rate,
+            "-frames:v",
+            str(seconds * 60 + 1),
+            "-vf",
+            movie,
+            "-r",
+            "60",
+            *H264,
+            destination / (stem + ".mp4"),
+        ],
+        check=True,
+    )
+    # Do not duplicate the loop boundary in the GIF.
     graph = (
-        f"select='not(mod(n,{fps // 20}))*lt(n,{2 * fps})',setpts=N/(20*TB),"
+        f"select='not(mod(n,{fps // 20}))*lt(n,{seconds * fps})',setpts=N/(20*TB),"
         "scale=480:420:flags=lanczos,split[a][b];"
         "[a]palettegen=stats_mode=full:max_colors=256[p];"
         "[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle"
@@ -75,7 +92,7 @@ def export(case="sliding", stem="drop", fps=60):
             "20",
             "-loop",
             "0",
-            SRC / (stem + ".gif"),
+            destination / (stem + ".gif"),
         ],
         check=True,
     )

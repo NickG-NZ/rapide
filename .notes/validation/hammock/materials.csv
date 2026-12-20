@@ -1,0 +1,3 @@
+case,contact_ms,within_10_pct_below_half_after_contact_ms,near_vertical_pct_below_half_after_contact_ms,within_20_pct_below_half_after_contact_ms,upper_rise_halved_after_contact_ms,upper_rise_200ms_mm,upper_rise_400ms_mm,upper_rise_600ms_mm,sheet_height_600ms_mm,sheet_height_end_mm,peak_sag_mm,end_sag_mm,upright_at_200ms_pct,top_velocity_200ms_m_s,minimum_gap_mm,maximum_residual_N
+Oxford,100.0,141.6666667,141.6666667,150.0,208.3333333,181.7428609,64.044494,12.1310628,93.6967552,49.6572331,107.3350135,75.2055159,71.577381,-1.8002683,2.1478929,7.45e-05
+Satin,100.0,150.0,150.0,150.0,208.3333333,181.7696995,56.7408339,55.3396976,126.5648951,31.912885,89.6519175,60.2798762,74.6837798,-1.555862,2.8017167,8e-06

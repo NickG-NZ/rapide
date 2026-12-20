@@ -1,9 +1,58 @@
 // A sliding patch over a parallel sheet. Compare the saturated force
 // against an independent finite difference of the normal contact energy.
 #include "refine.hpp"
+#include "sheets.hpp"
 #include "sliding.hpp"
 
+// Compare each half of a two-material mesh to a uniform reference under
+// simultaneous bending, stretch, shear and normal motion through air.
+static void check_sheets() {
+  Q rest(3, 8);
+  rest << 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 1,
+      1;
+  TriangleMesh mesh{rest, {{0, 1, 2}, {4, 5, 6}, {1, 3, 2}, {5, 7, 6}}};
+  const Vec3 axis = Vec3::UnitX();
+  const Shell lower(
+      mesh, ShellMaterial{1.2, 1000, 500, 4e-5}.with_shear_modulus(500), axis);
+  const Shell upper(
+      mesh, ShellMaterial{.07, 30, 15, 1e-6}.with_shear_modulus(1), axis);
+  AirDrag a;
+  a.coefficient = 4.8;
+  a.added_mass_ratio = 1;
+  a.normal_damping_rate = 3;
+  AirDrag b = a;
+  b.added_mass_ratio = 6;
+  b.normal_damping_rate = 6;
+  Shell combined = lower;
+  AirDrag air = a;
+  TwoSheets::combine(combined, air, upper, b, 4);
+  Q y = rest;
+  y.col(3) += Vec3{.1, .02, -.09};
+  y.col(7) += Vec3{-.04, -.03, .12};
+  constexpr double dt = 1. / 120;
+  DragPotential pair;
+  pair.prepare(combined, rest, dt, air);
+  for (int start : {0, 4}) {
+    const Shell &ref = start ? upper : lower;
+    DragPotential single;
+    single.prepare(ref, rest, dt, start ? b : a);
+    for (int i = start; i < start + 4; ++i) {
+      const Vec3 point = y.col(i) + Vec3{0, 0, .002};
+      if (combined.masses()(i) != ref.masses()(i) ||
+          !combined.gradient(y).col(i).isApprox(ref.gradient(y).col(i),
+                                                1e-12) ||
+          !pair.gradient(combined, i, point)
+               .isApprox(single.gradient(ref, i, point), 1e-12) ||
+          !pair.hessian(combined, i, point)
+               .isApprox(single.hessian(ref, i, point), 1e-12)) {
+        throw std::runtime_error("Two-sheet material mismatch");
+      }
+    }
+  }
+}
+
 int main() {
+  check_sheets();
   const std::vector<std::array<int, 3>> triangles{{0, 1, 2}, {3, 4, 5}};
   const SelfContact contact(triangles);
   constexpr double gap = .003, h = .002, k = 100, mu = .3, dt = 1. / 120;

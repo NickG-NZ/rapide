@@ -2,6 +2,7 @@
 // fabric and air response. Both sheets share one self-contact solve.
 #include "rapide/deformable/simulator.hpp"
 #include "refine.hpp"
+#include "sheets.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -22,27 +23,28 @@ static TriangleMesh sheet(double side, double spacing) {
 
 int main(int argc, char **argv) {
   try {
-    if (argc != 4 && argc != 5) {
+    if (argc < 4 || argc > 6) {
       throw std::invalid_argument(
-          "drop original|oxford|sliding|soft|light|fine fps output-directory "
-          "[steps]");
+          "drop original|oxford|sliding|soft|light|fine|satin fps "
+          "output-directory [steps [previous-directory]]");
     }
     const std::string mode = argv[1];
     const int hz = std::stoi(argv[2]);
-    const bool study = mode == "soft" || mode == "light" || mode == "fine";
+    const bool fine = mode == "fine" || mode == "satin";
+    const bool study = mode == "soft" || mode == "light" || fine;
     const bool oxford = mode == "oxford" || mode == "sliding" || study;
     if ((!oxford && mode != "original") || hz < 60 || hz % 60 != 0) {
       throw std::invalid_argument(
           "Invalid case or rate. Expected a multiple of 60 Hz");
     }
-    const int steps = argc == 5 ? std::stoi(argv[4]) : 2 * hz;
-    if (steps < 1 || steps > 2 * hz) {
+    const int steps = argc >= 5 ? std::stoi(argv[4]) : 2 * hz;
+    if (steps < 1 || steps > 3 * hz) {
       throw std::invalid_argument("Invalid step count");
     }
     auto mesh = sheet(.60, .03);
     auto top = sheet(.36, .015);
     const int pin_candidates = mesh.vertex_count();
-    if (mode == "fine") {
+    if (fine) {
       mesh = bisect_edges(mesh);
       top = bisect_edges(top);
     }
@@ -86,8 +88,55 @@ int main(int argc, char **argv) {
     } else {
       axes.clear();
     }
-    ShellSimulator sim(Shell(mesh, cloth, axes), mesh.vertices, opt);
+    Shell shell(mesh, cloth, axes);
+    if (mode == "satin") {
+      // Keep the Oxford hammock and change only the falling sheet.
+      constexpr double E = 77.15638, nu = .3;
+      const auto satin = ShellMaterial{.07121, E / (2 * (1 + nu)),
+                                       E * nu / (1 - nu * nu), 1.47498e-6}
+                             .with_shear_modulus(1.00797);
+      auto air = opt.air_drag;
+      air.added_mass_ratio = 6;
+      air.normal_damping_rate = 6;
+      TwoSheets::combine(shell, opt.air_drag, Shell(mesh, satin, axes), air,
+                         base);
+    }
+    // Continue an existing run in a new directory. With the default inertial
+    // prediction, implicit Euler needs only the last two positions. Always
+    // build the elastic rest state and material axes from the release mesh.
     const fs::path path = argv[3];
+    const bool resume = argc == 6;
+    const fs::path previous = resume ? argv[5] : "";
+    int first = 0;
+    Eigen::Matrix3Xd start = mesh.vertices, before = start;
+    if (resume) {
+      if (fs::exists(path) || opt.initial_guess != InitialGuess::Inertial) {
+        throw std::invalid_argument(
+            "Expected new output and inertial prediction");
+      }
+      std::ifstream info(previous / "scene.txt");
+      int nb, nt, rate;
+      if (!(info >> nb >> nt >> rate) || nb != base ||
+          nt != top.vertex_count() || rate != hz) {
+        throw std::invalid_argument("Incompatible previous trajectory");
+      }
+      const auto file = previous / "xyz.bin";
+      const auto bytes = sizeof(double) * start.size();
+      const auto size = fs::file_size(file);
+      if (size % bytes || size / bytes < 2 || size / bytes > size_t(steps)) {
+        throw std::invalid_argument("Invalid previous frame count");
+      }
+      first = static_cast<int>(size / bytes);
+      std::ifstream input(file, std::ios::binary);
+      input.exceptions(std::ios::badbit | std::ios::failbit);
+      input.seekg(size - 2 * bytes);
+      input.read(reinterpret_cast<char *>(before.data()), bytes);
+      input.read(reinterpret_cast<char *>(start.data()), bytes);
+    }
+    ShellSimulator sim(std::move(shell), start, opt);
+    if (resume) {
+      sim.set_velocities((start - before) / (1. / hz));
+    }
     fs::create_directories(path);
     std::ofstream meta(path / "scene.txt"),
         frames(path / "xyz.bin", std::ios::binary), log(path / "steps.csv");
@@ -113,12 +162,20 @@ int main(int argc, char **argv) {
       meta << a << " " << b << " " << c << '\n';
     }
     meta.close();
-    log << std::setprecision(10)
-        << "step,time_s,iterations,update_m_s,residual_N,contacts,min_distance_"
-           "mm,intersections,hammock_low_mm,top_low_mm,top_high_mm,top_speed_"
-           "rms_m_s,elastic_mJ\n";
+    log << std::setprecision(10);
+    if (resume) {
+      std::ifstream old_xyz(previous / "xyz.bin", std::ios::binary);
+      std::ifstream old_log(previous / "steps.csv");
+      frames << old_xyz.rdbuf();
+      log << old_log.rdbuf();
+    } else {
+      log << "step,time_s,iterations,update_m_s,residual_N,contacts,min_"
+             "distance_"
+             "mm,intersections,hammock_low_mm,top_low_mm,top_high_mm,top_speed_"
+             "rms_m_s,elastic_mJ\n";
+    }
     const SelfContact topology(mesh.triangles);
-    for (int i = 0; i <= steps; ++i) {
+    for (int i = first; i <= steps; ++i) {
       if (i) {
         sim.step(1. / hz);
       }
