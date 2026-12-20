@@ -79,6 +79,99 @@ double elapsed(Clock::time_point start) {
       .count();
 }
 
+// Pair the one-step articulated benchmark with Steel, then test the same
+// robot over a trajectory. The latter includes collision on every step.
+void anymal_comparison(std::ostream &samples) {
+  constexpr int worlds = 4096;
+  const auto model = examples::robot_model("anymal_c");
+  std::cout
+      << std::setprecision(12)
+      << "case,solver,trial,steps,ms_per_step,contacts,iterations,min_gap_m\n";
+  samples << std::setprecision(16)
+          << "case,solver,world,body,x,y,z,qx,qy,qz,qw,vx,vy,vz,wx,wy,wz\n";
+  for (std::string_view scenario : {"one", "four", "support", "landing"}) {
+    const bool cold = scenario == "one" || scenario == "four";
+    const int steps = cold ? 1 : 50;
+    auto feet = examples::robot_feet("anymal_c");
+    if (scenario == "one") {
+      feet.spheres.resize(1);
+    }
+    std::vector<State> initial;
+    initial.reserve(worlds);
+    for (int w = 0; w < worlds; ++w) {
+      initial.push_back(
+          examples::foot_start(model, feet, scenario == "landing", w));
+    }
+    Ground ground(model, feet, worlds);
+    for (std::string_view solver : {"auto", "tuned", "aba"}) {
+      gpu::JointSolverOptions joints;
+      gpu::ContactSolverOptions options;
+      if (solver == "aba") {
+        joints.solver = gpu::JointSolver::Articulated;
+      } else if (solver == "tuned") {
+        options.penalty = .03;
+      }
+      gpu::BatchSimulator batch(model, worlds, 0, joints);
+      for (int trial = cold ? -5 : -1; trial < (cold ? 21 : 5); ++trial) {
+        batch.set_states(initial);
+        const auto fixed =
+            cold ? ground.detect(batch) : gpu::DeviceContactBatch{};
+        const auto start = Clock::now();
+        for (int i = 0; i < steps; ++i) {
+          batch.step_with_contacts(dt, cold ? fixed : ground.detect(batch),
+                                   options);
+        }
+        const double ms = elapsed(start) / steps;
+        if (trial < 0) {
+          continue;
+        }
+        long long count = 0, iterations = 0;
+        if (solver == "aba") {
+          for (const auto &report : batch.articulated_reports()) {
+            count += report.solve.contacts;
+            iterations += report.solve.iterations;
+          }
+        } else {
+          for (const auto &report : batch.contact_reports()) {
+            count += report.contacts;
+            iterations += report.iterations;
+          }
+        }
+        if (count != static_cast<long long>(worlds * feet.spheres.size())) {
+          throw std::runtime_error("Unexpected final contact count");
+        }
+        const auto states = batch.states();
+        double gap = 1;
+        for (int w = 0; w < worlds; ++w) {
+          for (const auto &f : feet.spheres) {
+            gap = std::min(gap,
+                           world_point(model, states[w], f.body, f.center).z() -
+                               f.radius);
+          }
+          if (w >= 8 || trial != 0) {
+            continue;
+          }
+          for (std::size_t i = 1; i < model.bodies.size(); ++i) {
+            const auto &s = states[w].bodies[i];
+            const auto p = world_point(model, states[w], i, Vec3::Zero());
+            const auto &q = s.pose.orientation;
+            const auto omega = q * s.omega;
+            samples << scenario << ',' << solver << ',' << w << ',' << i << ','
+                    << p.x() << ',' << p.y() << ',' << p.z() << ',' << q.x()
+                    << ',' << q.y() << ',' << q.z() << ',' << q.w() << ','
+                    << s.velocity.x() << ',' << s.velocity.y() << ','
+                    << s.velocity.z() << ',' << omega.x() << ',' << omega.y()
+                    << ',' << omega.z() << '\n';
+          }
+        }
+        std::cout << scenario << ',' << solver << ',' << trial << ',' << steps
+                  << ',' << ms << ',' << double(count) / worlds << ','
+                  << double(iterations) / worlds << ',' << gap << std::endl;
+      }
+    }
+  }
+}
+
 enum class Run { Standard, Probe, Extended, DistinctHeights };
 
 // Keep both sets of four original G1 corners. Add distinct samples on the
@@ -247,6 +340,13 @@ void run(const std::string &name, bool landing, Run mode,
 } // namespace
 
 int main(int argc, char **argv) try {
+  if (argc == 3 && std::string_view(argv[1]) == "--anymal") {
+    std::ofstream samples;
+    samples.exceptions(std::ios::failbit | std::ios::badbit);
+    samples.open(argv[2]);
+    anymal_comparison(samples);
+    return 0;
+  }
   Run mode = Run::Standard;
   const bool manifold = argc == 5 && std::string_view(argv[1]) == "--manifold";
   const bool paired = argc == 4 && std::string_view(argv[1]) != "--manifold";
@@ -275,7 +375,7 @@ int main(int argc, char **argv) try {
     poses << std::setprecision(16)
           << "model,case,worlds,world,body,x,y,z,qx,qy,qz,qw\n";
   } else if (argc != 1) {
-    std::cerr << "Usage: gpu_foot_benchmark [--probe penalty "
+    std::cerr << "Usage: gpu_foot_benchmark [--anymal samples.csv | --probe penalty "
                  "| --extended [penalty] | --distinct-heights [penalty] "
                  "| poses.csv worlds preset "
                  "| --manifold points every_n_worlds worlds]\n";

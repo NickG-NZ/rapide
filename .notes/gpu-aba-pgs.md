@@ -155,3 +155,12 @@ For oversized forests with small coupled manifolds, test ABA elimination
 followed by the existing reduced ADMM on only the contact rows. For many
 independent contacts, schedule independent components in parallel. These
 are follow-up experiments. This implementation has no automatic retry.
+
+## ANYmal follow-up
+
+The [same-L4 Steel comparison](validation/anymal-steel-l4/measurement.md)
+reproduced the single-point gain against cold Auto. Steel at 12 iterations
+was 1.43× faster than ABA/PGS on that snapshot. Tuned ADMM was the fastest
+Rapide solver on both four-foot trajectories. Steel at 12 iterations
+passed the tight endpoint checks and ran 2.06× faster than tuned ADMM in
+support and 2.31× faster on landing.
