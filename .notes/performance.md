@@ -1,5 +1,81 @@
 # Maximal-coordinate GPU performance
 
+## Compact mixed elimination on RTX PRO 6000, 20 December 2026
+
+[Method and raw data](validation/compact-mixed-rtx/protocol.md) ·
+[Paired timings](validation/compact-mixed-rtx/final/speedup.csv) ·
+[Stages](validation/compact-mixed-rtx/final/stages.csv) ·
+[200-step trials](validation/compact-mixed-rtx/final/stress.csv) ·
+[Steel comparison](validation/compact-mixed-rtx/final/best.csv)
+
+**G1 and H1 gained 15.2% at 4,096 worlds and 16.6% at 32,768** across
+support and landing. Including ANYmal C, the geometric mean rose 9.9%
+and 10.6%. The table compares `0e5febe` with `8fb2c86` in millions of
+world-steps/s at penalty 0.03 over 50 steps of 1 ms each. At each size
+we ran old, new, new, old, averaging each build's two median rates.
+
+| Case | 4,096 old | New | Gain | 32,768 old | New | Gain |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 support | 3.93 | 4.98 | 26.7% | 4.40 | 5.63 | 27.9% |
+| G1 landing | 4.28 | 4.86 | 13.6% | 4.77 | 5.49 | 15.1% |
+| H1 support | 4.45 | 5.45 | 22.5% | 4.97 | 6.15 | 23.6% |
+| H1 landing | 4.05 | 4.04 | −0.1% | 4.56 | 4.63 | 1.5% |
+| ANYmal C support | 8.18 | 8.26 | 1.1% | 9.76 | 9.77 | 0.0% |
+| ANYmal C landing | 7.90 | 7.83 | −0.9% | 9.36 | 9.29 | −0.8% |
+
+The existing solver now handles eligible 25-row serial sections
+with up to 24 reserved contact rows. It checks each world's contact
+layout. G1 and H1 both qualify with their standard feet. The joint
+assembly, factor and forward solves use FP32. Keeping the projection
+back to the foot points in FP64 prevented most retries on G1. For
+H1, stabilizing the initial friction estimate around the last load
+was also necessary. Each robot accepted 98% of support steps in
+mixed precision. G1 and H1 accepted 88% and 83.25% of landing steps.
+Body integration and physical checks stay FP64 at the original 1e-8
+tolerances. Contact capacity and rigid joint equations are unchanged.
+
+The single-history prototype gained more over 50 steps but slowed
+down as the robots fell. Using two recent impulse vectors reduced G1
+support retries from 52.5% to zero over 200 steps. At 4,096 worlds
+the final build gained 26.5% and 23.1% in G1 support and landing
+and 18.9% in H1 support. **H1 landing still regressed** by 3.6% with
+eight heights and 14.5% with 4,096 distinct heights. In the latter
+test ADMM averaged 5.25 iterations versus 2.10 in FP64 and peaked at
+1,689 in both. Use `mixed_elimination = false` for that workload.
+The next target is friction convergence as individual points unload.
+
+On a second RTX allocation, G1 with 4,096 distinct heights gained
+22.1% over 200 steps. H1 with eight heights lost 4.1% on landing.
+The [impulse comparison](validation/compact-mixed-rtx/final/impulses.csv)
+matched all 14,480 point observations from the 50-step runs. H1
+redistributed up to 0.01962 N·s at one foot point on landing, or
+8.3% of the foot's normal impulse on that step. The largest change
+to any foot's net vector impulse was 0.000235 N·s. Per-point sensor
+readings can differ even with a maximum sampled final link displacement
+of 1.51e-10 m. All 56 CUDA and 23 CPU tests passed.
+
+### Steel v0.4.0 comparison
+
+The [second allocation](validation/compact-mixed-rtx/final/summary.csv)
+repeated the fixed-penalty comparison and measured 11.2% and 10.5%
+gains across all six cases. Rates below are geometric means in
+millions of world-steps/s using the fastest passing Steel and
+compatible Rapide settings. The last column includes failed pairs.
+The two humanoids account for four of the six cases.
+
+| Worlds | Rapide | Steel | All six / Steel | Humanoids / Steel | All six at defaults / Steel |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 5.77 | 6.61 | 87.4% | 93.8% | 82.5% |
+| 32,768 | 6.51 | 10.26 | 63.5% | 74.1% | 60.9% |
+
+G1 support at 4,096 worlds reached 5.01 million world-steps/s
+versus Steel's 4.89 million. Steel was faster in the other selected
+pairs. All selected pairs passed the standard pose check. With both
+defaults, H1 landing differed by 0.528 mm at each size, exceeding
+the 0.5 mm threshold. Rapide uses a specialized sphere–plane foot
+detector and Steel uses Newton collision detection. These homogeneous
+tests exclude full-body collision, rendering and controllers.
+
 ## Joint assembly and first-contact friction on RTX PRO 6000, 20 December 2026
 
 [Method and raw runs](validation/assembly-friction-rtx/protocol.md) ·

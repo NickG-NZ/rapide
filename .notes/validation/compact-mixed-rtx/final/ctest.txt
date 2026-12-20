@@ -1,0 +1,51 @@
+Test project /Users/nick/Documents/rapide/build/Release
+      Start  1: robot_models
+ 1/23 Test  #1: robot_models .....................   Passed    0.50 sec
+      Start  2: robot_bike
+ 2/23 Test  #2: robot_bike .......................   Passed    4.29 sec
+      Start  3: se3
+ 3/23 Test  #3: se3 ..............................   Passed    0.02 sec
+      Start  4: spatial
+ 4/23 Test  #4: spatial ..........................   Passed    0.01 sec
+      Start  5: aba
+ 5/23 Test  #5: aba ..............................   Passed    0.02 sec
+      Start  6: tire
+ 6/23 Test  #6: tire .............................   Passed    0.01 sec
+      Start  7: maximal
+ 7/23 Test  #7: maximal ..........................   Passed    0.32 sec
+      Start  8: planar_tire
+ 8/23 Test  #8: planar_tire ......................   Passed    0.03 sec
+      Start  9: loop_tire
+ 9/23 Test  #9: loop_tire ........................   Passed    0.05 sec
+      Start 10: implicit_loop_friction
+10/23 Test #10: implicit_loop_friction ...........   Passed    0.02 sec
+      Start 11: bike
+11/23 Test #11: bike .............................   Passed    0.26 sec
+      Start 12: suspension_bike
+12/23 Test #12: suspension_bike ..................   Passed    0.03 sec
+      Start 13: integration
+13/23 Test #13: integration ......................   Passed    0.02 sec
+      Start 14: backends
+14/23 Test #14: backends .........................   Passed    0.02 sec
+      Start 15: hard_contact
+15/23 Test #15: hard_contact .....................   Passed    0.03 sec
+      Start 16: friction
+16/23 Test #16: friction .........................   Passed    0.04 sec
+      Start 17: baumgarte
+17/23 Test #17: baumgarte ........................   Passed    0.04 sec
+      Start 18: gpu_packing
+18/23 Test #18: gpu_packing ......................   Passed    0.03 sec
+      Start 19: deformable
+19/23 Test #19: deformable .......................   Passed    5.26 sec
+      Start 20: deformable_contact
+20/23 Test #20: deformable_contact ...............   Passed    1.96 sec
+      Start 21: loop_terrain
+21/23 Test #21: loop_terrain .....................   Passed    3.84 sec
+      Start 22: collision
+22/23 Test #22: collision ........................   Passed    0.05 sec
+      Start 23: manifold
+23/23 Test #23: manifold .........................   Passed    0.46 sec
+
+100% tests passed out of 23
+
+Total Test time (real) =  17.34 sec

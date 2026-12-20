@@ -176,6 +176,26 @@ original joint block through the per-body FP64 response to the actual
 impulses. Accepted worlds reuse the joint loads during integration.
 Cold or rejected worlds rebuild their joint block in FP64.
 
+The [compact mixed path](validation/compact-mixed-rtx/protocol.md)
+also accepts verified 25-row serial sections with 11–24 reserved
+contact rows. Each world must be in flight or pass the current hinge
+basis test. The mixed factor and forward solve form the ten-column
+Gram matrix in FP32. Keep both multiplications by the contact border
+in FP64. In particular, the intermediate uses double storage even
+when it replaces a float factor. With multiple points on one body,
+rounding that intermediate can spoil cancellation between columns.
+The reduced system still contains every active contact row.
+
+The compact predictor can use two committed impulse vectors. Before
+the new solve clears the scratch report, it still contains the older
+one. For compatible layouts where both solves took at most four
+iterations, extrapolate one step as `p0 = last + (last − older)`.
+Otherwise use the last impulse. A reset, allocation change or failed
+submission discards the older history. Use the same physical vector
+for the initial residual, the conversion to absolute contact loads and
+the final joint recovery. The last row of factor scratch holds it until
+verification. Neither the reports nor the scratch allocations grow.
+
 With FP64 assembly, recovery checks the original scaled coefficients.
 Each block copies up to 1,024 packed joint coefficients
 into shared memory before loading both endpoints of each off-diagonal
@@ -278,15 +298,19 @@ right-hand side `b` to compute
 
 ```text
 A = H[K,K] + p I
-y = solve(A, b[K])
-z[K] = y + solve(A, p y)
+y = solve(A, b[K] + p c[K])
+z[K] = y + solve(A, p (y - c[K]))
 z[outside K] = 0
 ```
 
-The predictor uses `p = 1e-9` to stabilize redundant points while resolving
-weak load transfers. ADMM retains its own proximal shift of 1e-6.
+Normally `p = 1e-9` and `c = 0`. For a compact mixed prediction
+center the estimate on the last physical impulses divided by today's
+scales. Use `p = 1e-5` when every point was loaded and `1e-9` when only
+some carried weight. The larger shift stabilizes nearly dependent
+directions in the approximate projection. The smaller one resolves
+load transfer during lift-off. ADMM retains its own proximal shift of 1e-6.
 The second solve reuses the factor for one refinement since
-`b[K] − H[K,K] y = p y`. Zero inverse pivots in the omitted columns
+`b[K] − H[K,K] y = p (y − c[K])`. Zero inverse pivots in the omitted columns
 implement the restricted solve without compacting or permuting rows.
 
 The warp can revise `K` twice. If any predicted normal impulses are
