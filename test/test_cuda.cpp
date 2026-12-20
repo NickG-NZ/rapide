@@ -1,6 +1,7 @@
 #include "examples/models/four_bar.hpp"
 #include "examples/models/robots.hpp"
 #include "rapide/gpu/backend.hpp"
+#include "rapide/maximal/constraints.hpp"
 #include "rapide/simulator.hpp"
 #include "test/gpu_fixture.hpp"
 #include <algorithm>
@@ -809,13 +810,18 @@ TEST_CASE("CUDA mixed direct retries dropped independent pivots in double") {
 
 TEST_CASE("CUDA sparse joints match CPU across the warp boundary") {
   const int count = GENERATE(7, 23);
+  const bool sliders = GENERATE(false, true);
   ModelBuilder builder;
   for (int i = 0; i < count; ++i) {
     const auto id = builder.add_body("link" + std::to_string(i), 1 + .02 * i,
                                      Mat3::Identity(), {}, {.01, .02, .03});
     const Pose frame{{.01 * i, .02, -.03},
                      rotation_increment(Vec3{.01 * i, .05, .02})};
-    builder.add_joint(JointType::Revolute, id - 1, id, frame, frame);
+    // Adjacent sliders share a moving body. Their linear axes depend on
+    // the current orientation and can couple even at different axis indices.
+    const auto kind = sliders && i % 3 ? JointType::Prismatic
+                                       : JointType::Revolute;
+    builder.add_joint(kind, id - 1, id, frame, frame);
   }
   const auto model = builder.build();
   gpu::BatchSimulator batch(model, 33);
@@ -1035,7 +1041,7 @@ TEST_CASE("CUDA selective retries preserve each solve level and roll back "
 }
 
 TEST_CASE("CUDA branch elimination matches robot impulses and states") {
-  const auto name = GENERATE("g1", "anymal_c", "g1_arms");
+  const auto name = GENERATE("g1", "anymal_c", "g1_arms", "payload");
   const auto model = examples::robot_model(name);
   const int worlds = 9;
   gpu::JointSolverOptions config;
@@ -1071,6 +1077,44 @@ TEST_CASE("CUDA branch elimination matches robot impulses and states") {
     for (int r = 0; r < cpu.report().constraint_rows; ++r) {
       REQUIRE(std::abs(reports[w].impulses[r] -
                        cpu.report().constraint_impulses[r]) < 1e-8);
+    }
+  }
+}
+
+TEST_CASE("CUDA cranktrain preserves the net impulse of redundant slider loops") {
+  const auto model = examples::inline_four();
+  gpu::JointSolverOptions config;
+  config.baumgarte_factor = .2;
+  gpu::BatchSimulator batch(model, 2, 0, config);
+  const std::vector<Forces> loads{
+      examples::robot_forces(model, "inline_four", 0),
+      examples::robot_forces(model, "inline_four", 7)};
+  batch.set_forces(loads);
+  SolverOptions options;
+  options.stabilization = ConstraintStabilization::Baumgarte;
+  options.baumgarte_joint_factor = config.baumgarte_factor;
+  maximal::MaximalBackend cpu[2];
+  for (auto &reference : cpu) {
+    reference.setup(model, options);
+  }
+  for (int step = 0; step < 20; ++step) {
+    batch.step(.001);
+    const auto actual = batch.states();
+    const auto reports = batch.joint_reports();
+    for (int w = 0; w < 2; ++w) {
+      CAPTURE(step, w);
+      const auto joints = maximal::assemble_constraints(model, cpu[w].state());
+      cpu[w].advance(.001, loads[w], {0, 0, -9.81});
+      check_joint_state(actual[w], cpu[w].state());
+      REQUIRE(joints.jacobian.rows() == 65);
+      REQUIRE(reports[w].rank == 53);
+      REQUIRE(reports[w].stabilization_error <= config.velocity_tolerance);
+      // The 12 redundant equations admit different impulse distributions.
+      // Compare their physical action on every body before integration.
+      const Eigen::Map<const Eigen::VectorXd> p(reports[w].impulses, 65);
+      const auto delta = p - cpu[w].report().constraint_impulses;
+      REQUIRE((joints.jacobian.transpose() * delta).lpNorm<Eigen::Infinity>() <
+              1e-8);
     }
   }
 }

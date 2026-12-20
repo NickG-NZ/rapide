@@ -41,15 +41,22 @@ def benchmark(sizes: list[int], study: str):
                 continue
             if study == "joints" and group == "robot":
                 names[names.index("payload")] = "payload_study"
+            if study == "best":
+                loops = {"four_bar", "payload", "inline_four"}
+                names = [name + "_study" if group == "foot" or name in loops else name
+                         for name in names]
             if worlds > 16384:
                 if group != "robot":
                     continue
                 names = ["g1"]
             prefix = f"{worlds}/{group}/"
             with tempfile.TemporaryDirectory() as tmp:
-                for preset in ("default", "tuned", "relaxed"):
-                    if preset == "relaxed" and group != "foot":
-                        continue
+                presets = ["default", "tuned"]
+                if group == "foot":
+                    presets.append("relaxed")
+                if group == "joint" and study == "best":
+                    presets.append("mixed")
+                for preset in presets:
                     print(prefix, "Rapide", preset, flush=True)
                     args = [f"{REMOTE}/build/Release/gpu_{group}_benchmark"]
                     if group != "joint":
@@ -83,9 +90,10 @@ def main(gpu: str = "L4", worlds: str = "4096,1024,16384,65536",
         raise ValueError("Use multiples of eight from 8 to 65536")
     output = Path(output_dir) / gpu.lower()
     if study:
-        if study not in ("joints", "contacts") or max(sizes) > 16384:
-            raise ValueError("Use --study joints or contacts up to 16384 worlds")
-        output = output.parent / ("repeat" if study == "joints" else "repeat-contact") / output.name
+        folders = {"joints": "repeat", "contacts": "repeat-contact", "best": "best"}
+        if study not in folders or max(sizes) > 16384:
+            raise ValueError("Use --study joints, contacts or best up to 16384 worlds")
+        output = output.parent / folders[study] / output.name
     failures = []
     for name, content in benchmark.with_options(gpu=gpu).remote_gen(sizes, study):
         path = output / name

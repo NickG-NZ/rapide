@@ -28,18 +28,18 @@ struct SparseTerm {
   int slot, other;
 };
 
-// Endpoint indices address the two halves of the hinge kernel's shared
+// Endpoint indices address the two halves of the matrix kernel's shared
 // arrays. The low bits retain the row even for an initially zero fill slot.
-struct alignas(4) HingeCoupling {
+struct alignas(4) RowCoupling {
   std::uint8_t p, q, count;
   std::int8_t linear;
 };
 static_assert(max_joint_rows == 128);
 
-inline HingeCoupling hinge_coupling(int a, int b,
-                                    const std::vector<JointRow> &joints,
-                                    const std::vector<BodyProperties> &bodies) {
-  HingeCoupling pair{std::uint8_t(a), std::uint8_t(b), 0, 0};
+inline RowCoupling row_coupling(int a, int b,
+                                const std::vector<JointRow> &joints,
+                                const std::vector<BodyProperties> &bodies) {
+  RowCoupling pair{std::uint8_t(a), std::uint8_t(b), 0, 0};
   for (int s = 0; s < 2; ++s) {
     const int id = s ? joints[a].b : joints[a].a;
     if (bodies[id].inverse_mass == 0 ||
@@ -52,7 +52,11 @@ inline HingeCoupling hinge_coupling(int a, int b,
       const int t = id == joints[b].b;
       pair.p = a + s * max_joint_rows;
       pair.q = b + t * max_joint_rows;
-      if (a % 5 < 3 && a % 5 == b % 5) {
+      // Prismatic axes rotate with their joint frame. Assembly evaluates
+      // their dot product in the current world.
+      if (!joints[a].angular && !joints[b].angular &&
+          (joints[a].prismatic || joints[b].prismatic ||
+           joints[a].axis == joints[b].axis)) {
         pair.linear = s == t ? 1 : -1;
       }
     }

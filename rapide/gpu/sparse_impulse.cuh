@@ -20,12 +20,12 @@ accumulate_joint_impulses(const JointWorkspace &ws, std::size_t world,
       linear = left ? linear - impulse : linear + impulse;
 #pragma unroll
       for (int t = 0; t < 5; ++t) {
-        angular = angular + ws.hinges.load(world, j + t, !left) * p[t];
+        angular = angular + ws.jacobian.load(world, j + t, !left) * p[t];
       }
     } else {
-      const auto &row = ws.rows[world * rows + j];
-      angular = angular + (left ? row.angular_a : row.angular_b) * p[0];
-      linear = linear + (left ? row.linear_a : row.linear_b) * p[0];
+      angular = angular + ws.jacobian.load(world, j, !left) * p[0];
+      const auto impulse = ws.jacobian.direction(world, j, rows) * p[0];
+      linear = left ? linear - impulse : linear + impulse;
     }
   }
 }

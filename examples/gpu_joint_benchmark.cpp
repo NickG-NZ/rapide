@@ -84,12 +84,14 @@ check_four_bar(const std::vector<State> &states,
 
 int main(int argc, char **argv) try {
   const bool paired = argc == 3;
+  const bool mixed = paired && std::string_view(argv[2]) == "mixed";
   const examples::BenchmarkSweep sweep(paired ? argv[1] : "4096",
-                                       paired ? argv[2] : "tuned");
+                                       paired && !mixed ? argv[2] : "tuned");
   const bool large =
       paired || (argc == 2 && std::string_view(argv[1]) == "--large");
   if (argc != 1 && !large) {
-    throw std::invalid_argument("Usage: gpu_joint_benchmark [--large | worlds preset]");
+    throw std::invalid_argument(
+        "Usage: gpu_joint_benchmark [--large | worlds default|tuned|mixed]");
   }
   if (!gpu::cuda_available()) {
     throw std::runtime_error("CUDA device required");
@@ -107,7 +109,8 @@ int main(int argc, char **argv) try {
          "roundtrip_ms,world_steps_per_second,rows_ms,matrix_ms,decomposition_"
          "ms,reconstruction_ms,integration_ms,max_state_error,"
          "stepping_world_steps_per_second"
-      << (paired ? ",max_gap,max_angle" : "") << '\n';
+      << (paired ? ",max_gap,max_angle" : "")
+      << (mixed ? ",fallback_world_steps,max_residual" : "") << '\n';
   std::vector<int> sizes = large
       ? std::vector<int>{4096, 8192, 16384, 32768, 65536}
       : std::vector<int>{1, 16, 128, 1024, 4096};
@@ -215,8 +218,9 @@ int main(int argc, char **argv) try {
         {"gpu_mixed", Solver::MixedDirect},
         {"gpu_mixed_strict", Solver::MixedDirect, false},
     };
-    const Mode single[] = {sweep.defaults ? Mode{"gpu_auto", Solver::Auto}
-                                          : Mode{"gpu_direct", Solver::Direct}};
+    const Mode single[] = {mixed ? Mode{"gpu_mixed", Solver::MixedDirect}
+                           : sweep.defaults ? Mode{"gpu_auto", Solver::Auto}
+                                            : Mode{"gpu_direct", Solver::Direct}};
     const std::span<const Mode> selected = paired ? std::span<const Mode>(single)
                                                  : std::span<const Mode>(modes);
     for (const auto &mode : selected) {
@@ -280,9 +284,22 @@ int main(int argc, char **argv) try {
       for (const auto &r : reports) {
         if ((r.rank != 17 && !(config.solver == gpu::JointSolver::PCG &&
                                 r.rank == -1)) ||
-            (mode.solver != Solver::PCG && r.used_fallback) ||
+            (!mixed && mode.solver != Solver::PCG && r.used_fallback) ||
             r.stabilization_error > config.velocity_tolerance) {
           throw std::runtime_error("Benchmark joint diagnostics failed");
+        }
+      }
+      // Count every retry without perturbing timed runs or stage timings.
+      std::size_t retries = 0;
+      double residual = 0;
+      if (mixed) {
+        batch.set_states(initial);
+        for (int step = 0; step < steps; ++step) {
+          batch.step(dt);
+          for (const auto &r : batch.joint_reports()) {
+            retries += r.used_fallback;
+            residual = std::max(residual, r.stabilization_error);
+          }
         }
       }
       std::cout << worlds << ',' << mode.name << ',' << steps << ',' << trials
@@ -298,6 +315,9 @@ int main(int argc, char **argv) try {
                 << worlds * steps * 1000. / median(wall);
       if (paired) {
         std::cout << ',' << errors[0] << ',' << errors[1];
+      }
+      if (mixed) {
+        std::cout << ',' << retries << ',' << residual;
       }
       std::cout << std::endl;
     }

@@ -174,17 +174,15 @@ struct BatchSimulator::Impl {
       }
     }
     detail::SparsePlan plan;
-    std::vector<detail::HingeCoupling> couplings;
+    std::vector<detail::RowCoupling> couplings;
     if (sparse && rows) {
       plan = detail::plan_sparse(rows, pairs);
       detail::plan_forward_paths(rows, plan);
       pairs.swap(plan.pairs);
-      if (ws.revolute_only) {
-        couplings.reserve(pairs.size());
-        for (int pair : pairs) {
-          couplings.push_back(detail::hinge_coupling(
-              pair % rows, pair / rows, packed_joints, packed_model));
-        }
+      couplings.reserve(pairs.size());
+      for (int pair : pairs) {
+        couplings.push_back(detail::row_coupling(
+            pair % rows, pair / rows, packed_joints, packed_model));
       }
       // The fixed encoding lets a warp recover both indices without
       // integer division by a runtime row count during elimination.
@@ -268,9 +266,10 @@ struct BatchSimulator::Impl {
                                 stream),
                 "Initialize physical joint matrix");
         }
-        if (ws.compact_hinges || (sparse && ws.revolute_only)) {
-          ws.hinges.worlds = worlds;
-          allocate(ws.hinges.data, detail::checked_product(entries, 6));
+        if (ws.compact_hinges || sparse) {
+          ws.jacobian.worlds = worlds;
+          const int components = ws.revolute_only ? 6 : 9;
+          allocate(ws.jacobian.data, detail::checked_product(entries, components));
         } else {
           allocate(ws.rows, entries);
         }
@@ -438,7 +437,7 @@ struct BatchSimulator::Impl {
     cudaFree(ws.matrix);
     cudaFree(ws.pairs);
     cudaFree(ws.physical);
-    cudaFree(ws.hinges.data);
+    cudaFree(ws.jacobian.data);
     cudaFree(ws.rows);
     cudaFree(joints);
     cudaFree(failure);

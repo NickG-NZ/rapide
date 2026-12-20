@@ -92,7 +92,7 @@ def measure(name, case, worlds, model, control, links, writer, samples, *,
         if name in ("four_bar", "payload", "inline_four"):
             presets["tuned"].update(closure_direct_factor="sparse", closure_direct_eps=1e-4)
 
-    if study and name == "payload":
+    if study and name in ("four_bar", "payload", "inline_four"):
         # Isolate the effects of reuse, iteration count and direct compliance.
         presets["reuse12"] = dict(reuse_kinematics=True)
         presets["reuse1"] = dict(reuse_kinematics=True, iterations=1)
@@ -139,7 +139,7 @@ def run(name, worlds, writer, samples):
     name = name.removesuffix("_study")
     if name == "four_bar":
         model, control = four_bar(worlds)
-        measure(name, "loop", worlds, model, control, None, writer, samples)
+        measure(name, "loop", worlds, model, control, None, writer, samples, study=study)
     elif name.endswith("_feet"):
         name = name.removesuffix("_feet")
         info = DIRECTORY / f"{name}.feet"

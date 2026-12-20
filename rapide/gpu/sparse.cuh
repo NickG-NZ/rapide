@@ -1,22 +1,4 @@
 // Included inside rapide::gpu::detail in kernels.cu.
-// One copy of each joint coefficient. Fill entries start at zero because
-// the two rows have no moving endpoint in common.
-__global__ void assemble_sparse(const BodyProperties *bodies,
-                                const JointRow *joints, int rows,
-                                std::size_t worlds, JointWorkspace ws) {
-  const auto stride = std::size_t(blockDim.x) * gridDim.x;
-  for (auto i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-       i < worlds * ws.pair_count; i += stride) {
-    const int pair = ws.pairs[i % ws.pair_count];
-    const int a = pair % max_joint_rows, b = pair / max_joint_rows;
-    const auto offset = (i / ws.pair_count) * rows;
-    const double w = delassus(joints[a], ws.rows[offset + a], joints[b],
-                              ws.rows[offset + b], bodies);
-    ws.matrix[i] = ws.sparse.scale_matrix
-                       ? ws.scale[offset + a] * ws.scale[offset + b] * w
-                       : w;
-  }
-}
 
 // One warp owns a world. Lanes stride over sparse entries rather than owning
 // rows, so any column may span more than 32 rows. Factors and RHS use the

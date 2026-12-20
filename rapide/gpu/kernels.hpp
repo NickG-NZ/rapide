@@ -22,7 +22,7 @@ struct SparseWorkspace {
   SparseWave *waves = nullptr;
   SparseColumn *columns = nullptr;
   SparseColumn *forward_paths = nullptr;
-  HingeCoupling *couplings = nullptr;
+  RowCoupling *couplings = nullptr;
   SparseUpdate *updates = nullptr;
   int *offsets = nullptr;
   SparseTerm *terms = nullptr;
@@ -44,7 +44,7 @@ struct JointWorkspace {
   std::size_t clear_prefix = 0;
   int *pairs = nullptr;
   RowValues *rows = nullptr;
-  HingeJacobian hinges;
+  PackedJacobian jacobian;
   double *physical = nullptr;
   double *matrix = nullptr, *eigenvalues = nullptr;
   double *rhs = nullptr, *scale = nullptr, *impulses = nullptr;

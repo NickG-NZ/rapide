@@ -267,6 +267,8 @@ TEST_CASE("Sparse hinge couplings preserve endpoint order and axis signs") {
   for (int h = 0; h < int(edges.size()); ++h) {
     for (int j = 0; j < 5; ++j) {
       const int r = (h == 6 ? n - 5 : 5 * h) + j;
+      rows[r].axis = j % 3;
+      rows[r].angular = j >= 3;
       rows[r].a = edges[h].first;
       rows[r].b = edges[h].second;
       active.push_back(r);
@@ -275,7 +277,7 @@ TEST_CASE("Sparse hinge couplings preserve endpoint order and axis signs") {
   for (const int a : active) {
     for (const int b : active) {
       CAPTURE(a, b);
-      const auto entry = packed::hinge_coupling(a, b, rows, bodies);
+      const auto entry = packed::row_coupling(a, b, rows, bodies);
       REQUIRE(entry.p % side == a);
       REQUIRE(entry.q % side == b);
       int count = 0;

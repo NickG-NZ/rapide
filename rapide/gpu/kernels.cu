@@ -116,8 +116,11 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
       }
       const auto row = assemble_row(descriptor, g);
       if constexpr (compact) {
-        ws.hinges.store(world, first + j, 0, row.angular_a);
-        ws.hinges.store(world, first + j, 1, row.angular_b);
+        ws.jacobian.store(world, first + j, 0, row.angular_a);
+        ws.jacobian.store(world, first + j, 1, row.angular_b);
+        if constexpr (!revolute) {
+          ws.jacobian.store_direction(world, first + j, rows, row.linear_b);
+        }
       } else {
         ws.rows[k] = row;
       }
@@ -146,24 +149,31 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
 
 // One block per world. Each endpoint's angular response is shared across
 // all entries involving that row, including the diagonal block.
-template <bool sparse>
-__global__ void assemble_hinges(const BodyProperties *bodies,
-                                const JointRow *joints, JointWorkspace ws) {
+template <bool sparse, bool explicit_axes = false>
+__global__ void assemble_packed(const BodyProperties *bodies,
+                                const JointRow *joints, int rows,
+                                JointWorkspace ws) {
   constexpr int capacity = sparse ? max_joint_rows : HingeBand::rows;
-  const int rows = sparse ? 5 * ws.joint_count : HingeBand::rows;
   const int i = threadIdx.x;
   const auto o = std::size_t(blockIdx.x) * rows;
   __shared__ double3 angular[2 * capacity], response[2 * capacity];
   __shared__ double inverse_mass[2 * capacity];
   __shared__ int body[sparse ? 1 : 2 * capacity];
   __shared__ double scale[capacity];
+  __shared__ double3 axes[explicit_axes ? capacity : 1];
   if (i < rows) {
+    double linear_norm2 = i % 5 < 3 ? 1. : 0.;
+    if constexpr (explicit_axes) {
+      const auto v = ws.jacobian.direction(blockIdx.x, i, rows);
+      axes[i] = make_double3(v.x, v.y, v.z);
+      linear_norm2 = dot(v, v);
+    }
     double diagonal = 0;
 #pragma unroll
     for (int side = 0; side < 2; ++side) {
       const int k = i + side * capacity;
       const int id = side == 0 ? joints[i].a : joints[i].b;
-      const auto v = ws.hinges.load(blockIdx.x, i, side);
+      const auto v = ws.jacobian.load(blockIdx.x, i, side);
       const auto u = bodies[id].inverse_inertia * v;
       angular[k] = make_double3(v.x, v.y, v.z);
       response[k] = make_double3(u.x, u.y, u.z);
@@ -171,7 +181,7 @@ __global__ void assemble_hinges(const BodyProperties *bodies,
       if constexpr (!sparse) {
         body[k] = id;
       }
-      diagonal += dot(v, u) + (i % 5 < 3 ? bodies[id].inverse_mass : 0.);
+      diagonal += dot(v, u) + linear_norm2 * bodies[id].inverse_mass;
     }
     scale[i] = diagonal > 0 ? 1 / sqrt(diagonal) : 1;
     // Dense reconstruction and the warp solve still need the scales.
@@ -186,13 +196,18 @@ __global__ void assemble_hinges(const BodyProperties *bodies,
       // pairs with two common endpoints and fill with no contribution.
       const auto pair = ws.sparse.couplings[slot];
       const int a = pair.p % capacity, b = pair.q % capacity;
+      double translation = pair.linear;
+      if constexpr (explicit_axes) {
+        const auto x = axes[a], y = axes[b];
+        translation *= x.x * y.x + x.y * y.y + x.z * y.z;
+      }
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
         if (j < pair.count) {
           const int p = pair.p ^ (j * capacity), q = pair.q ^ (j * capacity);
           const auto v = angular[p], u = response[q];
           w += (v.x * u.x + v.y * u.y + v.z * u.z) +
-               pair.linear * inverse_mass[p];
+               translation * inverse_mass[p];
         }
       }
       // Scale once while the row factors are still in shared memory.
@@ -228,7 +243,7 @@ __global__ void assemble_hinges(const BodyProperties *bodies,
 __device__ __forceinline__ RowValues read_joint_row(const JointWorkspace &ws,
                                                     std::size_t world,
                                                     int rows, int j) {
-  return ws.compact_hinges ? ws.hinges.expand(world, j)
+  return ws.compact_hinges ? ws.jacobian.expand(world, j)
                            : ws.rows[world * rows + j];
 }
 
@@ -606,7 +621,7 @@ __global__ void apply_joint_impulses(const BodyProperties *bodies,
           linear = left ? linear - impulse : linear + impulse;
 #pragma unroll
           for (int k = 0; k < 5; ++k) {
-            angular = angular + ws.hinges.load(world, j + k, !left) * p[k];
+            angular = angular + ws.jacobian.load(world, j + k, !left) * p[k];
           }
         }
       } else {
@@ -725,7 +740,10 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
       bodies, state, forces, predicted, count, worlds, gravity, dt);
   const auto blocks = blocks_for(worlds * ws.joint_count);
   const double bias = options.baumgarte_factor / dt;
-  if (ws.hinges.data) {
+  if (ws.jacobian.data && !ws.revolute_only) {
+    assemble_joint_rows<false, true><<<blocks, 128, 0, stream>>>(
+        bodies, joints, rows, predicted, count, worlds, bias, ws);
+  } else if (ws.jacobian.data) {
     assemble_joint_rows<true, true><<<blocks, 128, 0, stream>>>(
         bodies, joints, rows, predicted, count, worlds, bias, ws);
   } else if (ws.revolute_only) {
@@ -742,17 +760,19 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
     }
   }
   if (ws.sparse.columns && ws.revolute_only) {
-    assemble_hinges<true><<<worlds, 384, 0, stream>>>(bodies, joints, ws);
+    assemble_packed<true><<<worlds, 384, 0, stream>>>(
+        bodies, joints, rows, ws);
     return cudaSuccess;
   }
   if (ws.sparse.columns) {
-    assemble_sparse<<<blocks_for(worlds * ws.pair_count), 128, 0, stream>>>(
-        bodies, joints, rows, worlds, ws);
+    assemble_packed<true, true><<<worlds, 384, 0, stream>>>(
+        bodies, joints, rows, ws);
     return cudaSuccess;
   }
   if (ws.compact_hinges) {
     constexpr int threads = ((HingeBand::entries + 31) / 32) * 32;
-    assemble_hinges<false><<<worlds, threads, 0, stream>>>(bodies, joints, ws);
+    assemble_packed<false><<<worlds, threads, 0, stream>>>(
+        bodies, joints, rows, ws);
     return cudaSuccess;
   }
   return launch_dense_joint_matrix(bodies, joints, rows, worlds, ws, stream);

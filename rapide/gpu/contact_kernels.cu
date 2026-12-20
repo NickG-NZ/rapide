@@ -446,8 +446,8 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     }
     double w;
     if (prepared && c < nb) {
-      const auto axis = jw.revolute_only ? jw.hinges.expand(world, c)
-                                         : jw.rows[world * nb + c];
+      const auto axis =
+          jw.jacobian.expand(world, c, jw.revolute_only ? 0 : nb);
       const auto &joint = joints[c];
       const ContactEndpoints id{joint.a, joint.b, 0, nb};
       w = delassus(ws.ids[base + r], ws.rows[base + r], id, axis, bodies);

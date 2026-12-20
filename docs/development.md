@@ -300,9 +300,9 @@ In `benchmark.csv`, `stepping_world_steps_per_second` uses the median
 uses `roundtrip_ms`, including one upload of states and forces and one
 final state download. `transfer_ms` measures those transfers. A separate
 profiled pass gives mean per-step times for row assembly, matrix assembly,
-the solve, reconstruction and body updates. The compact four-hinge path
-computes diagonal scaling during matrix assembly. Other paths include it
-in row assembly. For direct modes,
+the solve, reconstruction and body updates. The compact four-hinge and
+sparse paths compute diagonal scaling during matrix assembly. Other paths
+include it in row assembly. For direct modes,
 `decomposition_ms` includes factorization, back substitution, any refinement,
 the residual check and any failed attempts before the final solve.
 The final status transfer and synchronization count toward wall time.
@@ -344,6 +344,31 @@ The pose comparison reports the maximum displacement in metres and angular
 difference in radians over every moving link and eight initial conditions
 for each of the five shared robot trees. The Rapide run separately checks
 every final world against a CPU maximal-coordinate reference.
+
+### Comparing passing presets on one GPU
+
+Run the full preset sweep on the same GPU for both engines. Select
+`--gpu A100` to repeat on a second device. The final two commands use NumPy.
+
+```bash
+uv run --locked --group modal modal run -m tools.modal_homogeneous --gpu L4 --study best --worlds 4096
+uv run --locked --group viewer python tools/compare_homogeneous.py build/homogeneous/best --all-pairs > build/pairs.csv
+uv run --locked --group viewer python tools/compare_homogeneous.py build/homogeneous/best --best > build/best.csv
+```
+
+The sweep adds `gpu_joint_benchmark 4096 mixed` for the four-bar. This
+preset uses MixedDirect with the same stabilization as `tuned`. A separate
+replay counts world-steps that retried in higher precision and records
+the maximum physical residual. The larger mechanisms use FP64 SparseDirect.
+The Steel runs vary loop settings and contact iteration counts.
+
+`--all-pairs` compares the measured presets for each task. `--best`
+excludes Rapide's relaxed tolerances, then picks the fastest Steel preset
+that passes the common endpoint checks with an eligible Rapide preset.
+It selects the fastest compatible Rapide preset for that Steel result.
+The checks cover final poses, joint closure and penetration, with an
+analytic reference for the four-bar. They do not compare individual
+impulses or equivalent solver iteration budgets.
 
 ## GPU foot contact benchmarks
 

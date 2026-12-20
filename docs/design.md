@@ -263,17 +263,21 @@ skip blocks outside a block tridiagonal pattern of four 5×5 blocks.
 
 For four revolute joints with the full block tridiagonal pattern, Direct and
 MixedDirect store just the 135 distinct coefficients of each of `W` and `A`.
-These modes and the all-revolute sparse path share the following assembly
-procedure. One CUDA thread per row applies each body's inverse inertia to
-its angular Jacobian vector. The thread computes the diagonal scale from
-these products and shares both the products and the scale with the block
-assembling the matrix. The three translation rows use signed world axes, so
-their linear contributions reduce to signed inverse masses on matching axes.
-Only the two angular triples per Jacobian row need storage, with adjacent
-worlds contiguous for each component. The first three impulses per hinge
-give the linear impulse directly. The sparse path groups incident hinges by
-body so the impulse update visits only connected joints. The four-hinge
-kernel retains the physical matrix coefficients in the warp for checking the
+These modes and SparseDirect share the following assembly procedure. One
+CUDA thread per row applies each body's inverse inertia to its angular
+Jacobian vector. The thread computes the diagonal scale from these products
+and shares both the products and the scale with the block assembling the
+matrix. The sparse plan records the contributing endpoints for each entry,
+including a sign for the translation term. Fill entries start at zero.
+
+Each row stores the two angular triples with adjacent worlds contiguous
+for each component. For hinge-only models the translation axes follow
+from row order and their dot products are known at setup. For other sparse
+models the endpoints have opposite linear directions, so one additional
+triple suffices. The solver computes dot products with the current directions
+to handle prismatic joints whose frames rotate. The sparse impulse update
+visits only incident rows or hinges for each moving body. The four-hinge
+kernel retains the physical coefficients in the warp for checking the
 solution. An eigen retry recovers the linear axes from row order and
 rebuilds the dense matrix in the same allocation.
 

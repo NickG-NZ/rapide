@@ -92,28 +92,47 @@ RAPIDE_JOINT_HD inline Vector basis(int axis) {
   return {axis == 0 ? 1. : 0., axis == 1 ? 1. : 0., axis == 2 ? 1. : 0.};
 }
 
-// Hinge translation axes are fixed. Store only the two angular triples of
-// each row, with adjacent worlds contiguous in each component.
-struct HingeJacobian {
+// Store each component contiguously across worlds. Endpoints have
+// opposite linear axes, so one direction per row suffices. For hinges
+// the direction follows from row order and needs no storage.
+struct PackedJacobian {
   double *data = nullptr;
   std::size_t worlds = 0;
 
-  RAPIDE_JOINT_HD Vector load(std::size_t world, int row, int side) const {
-    const auto i = (6 * row + 3 * side) * worlds + world;
+  RAPIDE_JOINT_HD Vector read(std::size_t world, int component) const {
+    const auto i = component * worlds + world;
     return {data[i], data[i + worlds], data[i + 2 * worlds]};
   }
 
-  RAPIDE_JOINT_HD void store(std::size_t world, int row, int side, Vector v) {
-    const auto i = (6 * row + 3 * side) * worlds + world;
+  RAPIDE_JOINT_HD void write(std::size_t world, int component, Vector v) {
+    const auto i = component * worlds + world;
     data[i] = v.x;
     data[i + worlds] = v.y;
     data[i + 2 * worlds] = v.z;
   }
 
-  // Reconstruct the full Jacobian for dense eigen retries. The bias from
-  // the pose residual is already included in the saved right-hand side.
-  RAPIDE_JOINT_HD RowValues expand(std::size_t world, int row) const {
-    const auto linear = basis(row % 5);
+  RAPIDE_JOINT_HD Vector load(std::size_t world, int row, int side) const {
+    return read(world, 6 * row + 3 * side);
+  }
+
+  RAPIDE_JOINT_HD void store(std::size_t world, int row, int side, Vector v) {
+    write(world, 6 * row + 3 * side, v);
+  }
+
+  RAPIDE_JOINT_HD Vector direction(std::size_t world, int row, int rows) const {
+    return read(world, 6 * rows + 3 * row);
+  }
+
+  RAPIDE_JOINT_HD void store_direction(std::size_t world, int row, int rows,
+                                        Vector v) {
+    write(world, 6 * rows + 3 * row, v);
+  }
+
+  // The pose bias is already included in the saved right-hand side.
+  RAPIDE_JOINT_HD RowValues expand(std::size_t world, int row,
+                                  int mixed_rows = 0) const {
+    const auto linear = mixed_rows ? direction(world, row, mixed_rows)
+                                   : basis(row % 5);
     return {load(world, row, 0), linear * -1, load(world, row, 1), linear, 0};
   }
 };

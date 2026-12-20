@@ -585,17 +585,18 @@ TEST_CASE("GPU joint elimination handles a dense wave and its empty tail") {
 }
 
 TEST_CASE("GPU joint elimination switches between scaled and physical blocks") {
-  for (bool mixed : {false, true}) {
+  for (auto first : {JointType::Revolute, JointType::Fixed,
+                     JointType::Prismatic, JointType::Ball}) {
     ModelBuilder builder;
     for (int i = 0; i < 7; ++i) {
       const auto a =
           builder.add_body("a" + std::to_string(i), 3., Mat3::Identity());
       const auto b = builder.add_body("b" + std::to_string(i), 2.,
                                       Vec3{.2, .3, .4}.asDiagonal());
-      const Pose anchor{{.07, -.02, .01}};
-      builder.add_joint(mixed && i == 0 ? JointType::Fixed
-                                        : JointType::Revolute,
-                        a, b, anchor, anchor);
+      const Pose anchor{{.07, -.02, .01},
+                        rotation_increment(Vec3{.3, -.4, .2})};
+      builder.add_joint(i == 0 ? first : JointType::Revolute, a, b,
+                        anchor, anchor);
     }
     const auto model = builder.build();
     gpu::JointSolverOptions joints;
@@ -615,7 +616,7 @@ TEST_CASE("GPU joint elimination switches between scaled and physical blocks") {
     // Reuse the same buffers through reduced, joint-only and full ADMM
     // steps. The joint-only solver scales its own copy of the matrix.
     for (int step = 0; step < 5; ++step) {
-      CAPTURE(mixed, step);
+      CAPTURE(first, step);
       std::vector<HardContact> active;
       if (step % 2 == 0) {
         active.push_back(point);

@@ -138,7 +138,7 @@ def timing(rows, worlds, *, aggregate):
     return worlds * 50 * 1000 / ms
 
 
-def compare(directory):
+def compare(directory, *, all_pairs=False):
     gpu, size, group = directory.parts[-3:]
     worlds = int(size)
     steel = list(read(directory / "steel.csv"))
@@ -159,8 +159,20 @@ def compare(directory):
             pairs = [("default", "default")] + [
                 (r, s) for r in ("tuned", "relaxed") for s in counts if s != "default"
             ]
-        extra = [("tuned", s) for s in presets if s not in ("default", "tuned") and name == "payload"]
-        for rp, sp in pairs + extra:
+        if all_pairs:
+            rapide = ["default", "tuned"]
+            if group == "joint":
+                rapide.append("mixed")
+            if group == "foot":
+                rapide.append("relaxed")
+            if not presets:
+                raise ValueError(f"Missing Steel timings for {directory}/{name}/{case}")
+            trials = [(rp, sp) for rp in rapide for sp in presets]
+        else:
+            extra = [("tuned", s) for s in presets
+                     if s not in ("default", "tuned") and name == "payload"]
+            trials = pairs + extra
+        for rp, sp in trials:
             rr = [r for r in read(directory / f"rapide-{rp}.csv")
                   if r.get("model", name) == name and r.get("case", case) == case]
             ss = [s for s in measures if s["preset"] == sp]
@@ -193,9 +205,36 @@ def compare(directory):
                             ok and gap <= 1e-4, tight and gap <= 5e-5]
 
 
+def best_passing(rows):
+    """Use the fastest passing Steel result, then the fastest compatible Rapide run."""
+    best = {}
+    for row in rows:
+        key = tuple(row[:4])
+        preset, _, rapide, steel = row[4:8]
+        passed, _ = row[-2:]
+        best.setdefault(key, None)
+        if not rapide or not steel:
+            raise ValueError(f"Incomplete sweep for {key}, presets {row[4:6]}")
+        # Keep Rapide's 1e-8 physical and impulse tolerances.
+        if preset == "relaxed" or not passed:
+            continue
+        speed = (steel, rapide)
+        if best[key] is None or speed > best[key][0]:
+            best[key] = speed, row
+    for key, result in best.items():
+        if result is None:
+            raise ValueError(f"No passing preset pair for {key}")
+        yield result[1]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--all-pairs", action="store_true",
+                      help="Check all combinations from --study best")
+    mode.add_argument("--best", action="store_true",
+                      help="Select fastest passing Steel then Rapide at 1e-8 from --study best")
     args = parser.parse_args()
     output = csv.writer(sys.stdout, lineterminator="\n")
     output.writerow(["gpu", "worlds", "model", "case", "rapide", "steel", "rapide_steps_s",
@@ -207,7 +246,10 @@ def main():
     if not groups:
         parser.error("No benchmark directories found under GPU/worlds/group")
     for directory in groups:
-        for row in compare(directory):
+        results = compare(directory, all_pairs=args.all_pairs or args.best)
+        if args.best:
+            results = best_passing(results)
+        for row in results:
             output.writerow([f"{v:.9g}" if isinstance(v, float) else v for v in row])
 
 
