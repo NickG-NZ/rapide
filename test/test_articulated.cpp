@@ -221,3 +221,19 @@ TEST_CASE("A moving G1 follows the maximal Baumgarte trajectory") {
     }
   }
 }
+
+TEST_CASE("Off-center sliding solves the coupled point in one sweep") {
+  ModelBuilder b;
+  b.add_body("box", 2, Vec3{.3, .7, 1.}.asDiagonal());
+  auto m = b.build();
+  m.initial_state.bodies[1].velocity = {2, -1, -.25};
+  Trial trial(m, m.initial_state, zero_forces(m));
+  gpu::ContactSolverOptions options;
+  options.max_iterations = 1;
+  REQUIRE(trial.run({{0, 1, {.3, .1, -.2}, {0, 0, 1}, 0, .5}}, options));
+  const auto p = trial.impulses[0];
+  REQUIRE(p.x > 0);
+  REQUIRE(std::abs(std::hypot(p.y, p.z) - .5 * p.x) < 1e-12);
+  REQUIRE(trial.report.friction_error < 1e-11);
+  REQUIRE(trial.report.complementarity_error < 1e-11);
+}

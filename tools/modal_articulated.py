@@ -15,7 +15,7 @@ image = source_image.run_commands(
     "-DCMAKE_BUILD_TYPE=Release -DRAPIDE_WITH_CUDA=ON "
     "'-DCMAKE_CUDA_ARCHITECTURES=89'",
     f"{UV} cmake --build build/Release --parallel 2 "
-    "--target test_articulated gpu_articulated_benchmark test_cuda",
+    "--target test_articulated gpu_articulated_benchmark gpu_foot_benchmark test_cuda",
 )
 
 
@@ -35,6 +35,20 @@ def validate() -> dict[str, str]:
             results[name + ".log"] = result.stderr
         result.check_returncode()
         results[name] = result.stdout
+    for name, args in (
+        ("humanoid", ["--humanoid-pgs"]),
+        ("anymal", ["--anymal", "rapide-state.csv"]),
+        ("anymal-long", ["--anymal", "rapide-long-state.csv", "rapide-trajectory.csv"]),
+    ):
+        run = subprocess.run(["build/Release/gpu_foot_benchmark", *args], cwd=REMOTE,
+                             text=True, capture_output=True)
+        print(name, run.stdout, run.stderr, flush=True)
+        run.check_returncode()
+        results[name + ".csv"] = run.stdout
+        if run.stderr:
+            results[name + ".log"] = run.stderr
+    for name in ("rapide-state.csv", "rapide-long-state.csv", "rapide-trajectory.csv"):
+        results[name] = Path(REMOTE, name).read_text()
     return results
 
 

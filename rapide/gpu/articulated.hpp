@@ -1,10 +1,11 @@
 #pragma once
 #include "rapide/gpu/contacts.hpp"
 #include "rapide/gpu/joints.hpp"
+#include <type_traits>
 
 // Velocity-level ABA for the same predicted COM velocities and Baumgarte
 // targets as the maximal solver. All spatial quantities here are in world
-// axes about each body's COM. No device arrays are sized by the row count.
+// axes about each body's COM. The matrix-free path has no fixed row limit.
 #ifdef __CUDACC__
 #define RAPIDE_ABA_HD __host__ __device__
 #else
@@ -16,10 +17,20 @@ namespace detail::articulated {
 enum class Kind { Static, Floating, Fixed, Hinge, Slider };
 
 // Indexed by authored body ID. order is the body at this index in the
-// parent-first traversal, independent of the remaining fields.
+// parent-first traversal. chain indexes the separate branch schedule.
+// Other fields describe the authored body at this index.
 struct Node {
-  int order = 0, parent = -1, depth = 0;
+  int order = 0, parent = -1, depth = 0, dof = 0;
+  int child = -1, sibling = -1, chain = -1;
+  bool chain_start = false;
   Kind kind = Kind::Static;
+
+  int width() const {
+    return kind == Kind::Floating
+               ? 6
+               : int(kind == Kind::Hinge || kind == Kind::Slider);
+  }
+
   JointRow joint{};
 };
 
@@ -65,27 +76,28 @@ struct Inertia {
   // Only floating roots need a six-dimensional solve. Invert their SPD
   // articulated inertia once for all subsequent contact impulses.
   RAPIDE_ABA_HD bool invert() {
-    Inertia result;
-    for (int i = 0; i < 6; ++i) {
-      result.columns[i] = unit(i);
-    }
+    // In-place Gauss-Jordan. Once a component has been eliminated,
+    // store the corresponding inverse entries in the vacated slots.
+#ifdef __CUDACC__
+#pragma unroll
+#endif
     for (int i = 0; i < 6; ++i) {
       const auto e = unit(i);
       const double pivot = inner(columns[i], e);
       if (!(pivot > 0) || !finite(pivot)) {
         return false;
       }
-      columns[i] = columns[i] * (1 / pivot);
-      result.columns[i] = result.columns[i] * (1 / pivot);
+      columns[i] = (columns[i] - e * pivot + e) * (1 / pivot);
+#ifdef __CUDACC__
+#pragma unroll
+#endif
       for (int j = 0; j < 6; ++j) {
         if (i != j) {
           const double k = inner(columns[j], e);
-          columns[j] = columns[j] - columns[i] * k;
-          result.columns[j] = result.columns[j] - result.columns[i] * k;
+          columns[j] = (columns[j] - e * k) - columns[i] * k;
         }
       }
     }
-    *this = result;
     return true;
   }
 };
@@ -153,6 +165,82 @@ struct Response {
   double velocity = 0, mobility = 0;
 };
 
+// Symmetric diagonal block of the contact mobility, in (n,t,u) order.
+struct Mobility {
+  double nn, nt, nu, tt, tu, uu;
+
+  // Solve one contact with all others held fixed. v includes the current
+  // impulse p and normal bias. For sliding, the slip velocity is -shift*p_t
+  // for a nonnegative scalar shift. Eliminate the normal row, then solve
+  // (S + shift I) p_t = (y,z), with S the tangent Schur complement.
+  RAPIDE_ABA_HD Vector update(Vector p, Vector v, double mu) const {
+    const double normal = nn > 0 ? ::fmax(0., p.x - v.x / nn) : 0;
+    if (mu == 0 || !(nn > 0) || !(tt + uu > 0)) {
+      return {normal, 0, 0};
+    }
+    const Vector a{nn, nt, nu}, b{nt, tt, tu}, d{nu, tu, uu};
+    const Vector rhs = a * p.x + b * p.y + d * p.z - v;
+    if (rhs.x <= 0) {
+      return {};
+    }
+    const double inv = 1 / nn;
+    const double A = tt - nt * nt * inv, B = tu - nt * nu * inv,
+                 D = uu - nu * nu * inv;
+    const double det = A * D - B * B;
+    if (A > 0 && D > 0 && det > 1e-12 * tt * uu) {
+      const double y = rhs.y - nt * inv * rhs.x, z = rhs.z - nu * inv * rhs.x;
+      const double y0 = D * y - B * z, z0 = A * z - B * y;
+      // Multiply ||p_t|| = mu p_n by det(S + shift I). The left
+      // side is the length of an affine vector, the right a quadratic.
+      const double alpha = mu * inv;
+      const double k = alpha * rhs.x,
+                   l = alpha * (rhs.x * (A + D) - nt * y - nu * z);
+      const double m = alpha * (rhs.x * det - nt * y0 - nu * z0);
+      const double norm0 = ::hypot(y0, z0);
+      if (norm0 <= m) {
+        const double t = y0 / det, u = z0 / det;
+        return {(rhs.x - nt * t - nu * u) * inv, t, u};
+      }
+      // The triangle inequality gives an upper bound for the positive
+      // root. Start Newton there, using the stable quadratic formula.
+      const double r = ::hypot(y, z) - l;
+      const double disc = ::sqrt(r * r + 4 * k * (norm0 - m));
+      double shift =
+          r >= 0 ? (disc + r) / (2 * k) : 2 * (norm0 - m) / (disc - r);
+      for (int j = 0; j < 8 && finite(shift) && shift >= 0; ++j) {
+        const double y1 = y0 + shift * y, z1 = z0 + shift * z,
+                     norm = ::hypot(y1, z1);
+        const double error = (k * shift + l) * shift + m - norm;
+        if (!(norm > 0)) {
+          break;
+        }
+        if (::fabs(error) <= 1e-12 * norm) {
+          const double scale = 1 / ((A + shift) * (D + shift) - B * B);
+          const double n = (rhs.x - (nt * y1 + nu * z1) * scale) * inv;
+          if (n > 0 && finite(n)) {
+            const double radius = mu * n / norm;
+            return {n, y1 * radius, z1 * radius};
+          }
+          break;
+        }
+        const double deriv = 2 * k * shift + l - (y * y1 + z * z1) / norm;
+        if (!(deriv > 0)) {
+          break;
+        }
+        shift -= error / deriv;
+      }
+    }
+    // Rank-deficient blocks and ill-conditioned slides retain the bounded
+    // projected tangent step. Only full-sweep residuals decide acceptance.
+    const double dn = normal - p.x;
+    const double t = p.y - (v.y + nt * dn) / (tt + uu);
+    const double u = p.z - (v.z + nu * dn) / (tt + uu);
+    const double norm = ::hypot(t, u);
+    const double scale = norm > mu * normal ? mu * normal / norm : 1.;
+    return {normal, t * scale, u * scale};
+  }
+};
+
 struct Step {
   const Node *nodes;
   const BodyProperties *properties;
@@ -172,14 +260,27 @@ struct Step {
     return load_state(current, bodies * worlds, index(i));
   }
 
-  RAPIDE_ABA_HD bool factor(double beta_dt) const {
-    for (int i = 0; i < bodies; ++i) {
-      auto &b = body(i);
-      b.velocity = {};
-      const auto &p = properties[i];
-      if (nodes[i].kind == Kind::Static) {
-        continue;
+  // A chain starts at a leaf or a branch point and ends immediately
+  // below the next fork. Keep the running spatial inertia local along
+  // the chain. Only forks need to retrieve child subtrees from memory.
+  RAPIDE_ABA_HD bool factor_chain(int start, double beta_dt) const {
+    if (nodes[start].kind == Kind::Static) {
+      body(start).velocity = {};
+      return true;
+    }
+    Inertia inertia{};
+    Spatial momentum{};
+    for (int child = nodes[start].child; child >= 0;
+         child = nodes[child].sibling) {
+      const auto &sub = body(child);
+      momentum = momentum + sub.momentum;
+      for (int col = 0; col < 6; ++col) {
+        inertia.columns[col] = inertia.columns[col] + sub.inertia.columns[col];
       }
+    }
+    for (int i = start;; i = nodes[i].parent) {
+      const auto &node = nodes[i];
+      const auto &p = properties[i];
       const auto s =
           predict(p, state(i), load_force(forces, bodies * worlds, index(i)),
                   gravity, dt);
@@ -187,31 +288,26 @@ struct Step {
       const double mass = 1 / p.inverse_mass;
       for (int j = 0; j < 3; ++j) {
         const auto e = basis(j);
-        b.inertia.columns[j] = {q.rotate(p.inertia * q.conjugate().rotate(e)),
-                                {}};
-        b.inertia.columns[j + 3] = {{}, e * mass};
+        auto &angular = inertia.columns[j].angular;
+        angular = angular + q.rotate(p.inertia * q.conjugate().rotate(e));
+        auto &linear = inertia.columns[j + 3].linear;
+        linear = linear + e * mass;
       }
-      b.momentum = {q.rotate(p.inertia * s.omega), s.velocity * mass};
-    }
-    for (int k = bodies - 1; k >= 0; --k) {
-      const int i = nodes[k].order;
-      const auto &node = nodes[i];
-      if (node.kind == Kind::Static) {
-        continue;
-      }
-      auto &b = body(i);
+      momentum =
+          momentum + Spatial{q.rotate(p.inertia * s.omega), s.velocity * mass};
+      auto &out = body(i);
       if (node.kind == Kind::Floating) {
-        if (!b.inertia.invert()) {
+        if (!inertia.invert()) {
           return false;
         }
-        b.velocity = b.inertia.apply(b.momentum);
-        continue;
+        out.inertia = inertia;
+        out.velocity = inertia.apply(momentum);
+        return true;
       }
       const auto &j = node.joint;
       auto l = geometry(
           node, i, joint_geometry(j, state(j.a), state(j.b), true), beta_dt);
-      const auto p = b.momentum - b.inertia.apply(l.bias);
-      const auto u = b.inertia.apply(l.axis);
+      const auto u = inertia.apply(l.axis);
       if (node.kind != Kind::Fixed) {
         const double d = inner(l.axis, u);
         if (!(d > 0) || !finite(d)) {
@@ -219,20 +315,40 @@ struct Step {
         }
         l.inverse = 1 / d;
         l.gain = u * l.inverse;
-        l.speed = inner(l.axis, b.momentum) * l.inverse;
+        l.speed = inner(l.axis, momentum) * l.inverse;
       }
-      b.link = l;
-      if (nodes[node.parent].kind != Kind::Static) {
-        auto &parent = body(node.parent);
-        parent.momentum = parent.momentum +
-                          transpose(p - l.gain * inner(l.axis, p), l.offset);
-        // IA_parent += X' (IA - U U' / D) X
-        for (int col = 0; col < 6; ++col) {
-          const auto x = motion(unit(col), l.offset);
-          const auto f = b.inertia.apply(x) - u * inner(l.gain, x);
-          auto &dst = parent.inertia.columns[col];
-          dst = dst + transpose(f, l.offset);
-        }
+      out.link = l;
+      const auto &parent = nodes[node.parent];
+      if (parent.kind == Kind::Static) {
+        return true;
+      }
+      const auto h = momentum - inertia.apply(l.bias);
+      momentum = transpose(h - l.gain * inner(l.axis, h), l.offset);
+      // X' (IA - U U' / D) X. First apply X' on the left, then
+      // translate the three angular columns on the right.
+      for (int col = 0; col < 6; ++col) {
+        const auto f = inertia.columns[col] - u * inner(l.gain, unit(col));
+        inertia.columns[col] = transpose(f, l.offset);
+      }
+      for (int col = 0; col < 3; ++col) {
+        const auto arm = basis(col).cross(l.offset);
+        inertia.columns[col] =
+            inertia.columns[col] + inertia.columns[3] * arm.x +
+            inertia.columns[4] * arm.y + inertia.columns[5] * arm.z;
+      }
+      if (nodes[parent.child].sibling >= 0) {
+        out.inertia = inertia;
+        out.momentum = momentum;
+        return true;
+      }
+    }
+  }
+
+  RAPIDE_ABA_HD bool factor(double beta_dt) const {
+    for (int k = bodies - 1; k >= 0; --k) {
+      const int i = nodes[k].order;
+      if (nodes[i].chain_start && !factor_chain(i, beta_dt)) {
+        return false;
       }
     }
     return true;
@@ -242,8 +358,9 @@ struct Step {
   // first and combine wrenches at the common ancestor BEFORE computing
   // mobility. This includes the cross term for self-contact. In the ABA
   // basis the scalar speeds and floating roots have independent inertia.
-  template <bool apply>
-  RAPIDE_ABA_HD Response visit(const DeviceContact &c, Vector direction) const {
+  template <bool apply, class Columns = std::nullptr_t>
+  RAPIDE_ABA_HD Response visit(const DeviceContact &c, Vector direction,
+                               Columns columns = nullptr) const {
     int a = c.a, b = c.b;
     Spatial fa{(state(a).position - c.point).cross(direction), direction * -1};
     Spatial fb{(c.point - state(b).position).cross(direction), direction};
@@ -264,7 +381,13 @@ struct Step {
           w.velocity = w.velocity + dv;
         } else {
           result.velocity += inner(f, w.velocity);
-          result.mobility += inner(f, dv);
+          if constexpr (std::is_same_v<Columns, std::nullptr_t>) {
+            result.mobility += inner(f, dv);
+          } else {
+            for (int j = 0; j < 6; ++j) {
+              columns.set(node.dof + j, inner(f, unit(j)), inner(dv, unit(j)));
+            }
+          }
         }
       } else if (node.kind != Kind::Static) {
         auto &l = w.link;
@@ -274,7 +397,11 @@ struct Step {
           l.speed += s * l.inverse;
         } else {
           result.velocity += s * l.speed + inner(f, l.bias);
-          result.mobility += s * s * l.inverse;
+          if constexpr (std::is_same_v<Columns, std::nullptr_t>) {
+            result.mobility += s * s * l.inverse;
+          } else if (node.kind != Kind::Fixed) {
+            columns.set(node.dof, s, s * l.inverse);
+          }
         }
         f = transpose(f, l.offset);
       }
@@ -305,47 +432,21 @@ struct Step {
     }
     const double vn = normal.velocity + f.bias;
     Vector next{};
-    if (normal.mobility > 0) {
-      next.x = ::fmax(0., p.x - vn / normal.mobility);
-    }
-    if (c.friction > 0 && next.x > 0) {
-      const auto t = visit<false>(c, f.t), u = visit<false>(c, f.u);
-      const double trace = t.mobility + u.mobility;
-      if (trace > 0) {
-        // Polarization gives the three off-diagonals of the point's local
-        // mobility. No global contact matrix or response columns are stored.
-        const double nt = .5 * (visit<false>(c, f.n + f.t).mobility -
-                                normal.mobility - t.mobility);
-        const double nu = .5 * (visit<false>(c, f.n + f.u).mobility -
-                                normal.mobility - u.mobility);
-        const double tu = .5 * (visit<false>(c, f.t + f.u).mobility - trace);
-
-        // Sliding or singular block: update the normal first, then take
-        // a common tangent step bounded by the tangent block trace.
-        const double dn = next.x - p.x;
-        next.y = p.y - (t.velocity + nt * dn) / trace;
-        next.z = p.z - (u.velocity + nu * dn) / trace;
-        const double norm = ::hypot(next.y, next.z),
-                     radius = c.friction * next.x;
-        if (norm > radius) {
-          next.y *= radius / norm;
-          next.z *= radius / norm;
-        }
-
-        // Prefer a full block update when sticking is feasible. The
-        // determinant test only gates the predictor, never acceptance.
-        const Vector a{normal.mobility, nt, nu}, b{nt, t.mobility, tu},
-            d{nu, tu, u.mobility};
-        const double det = dot(a, b.cross(d));
-        if (det > 1e-12 * a.x * b.y * d.z) {
-          const auto stick = p - (b.cross(d) * vn + d.cross(a) * t.velocity +
-                                  a.cross(b) * u.velocity) *
-                                     (1 / det);
-          if (finite(stick) &&
-              ::hypot(stick.y, stick.z) <= c.friction * stick.x) {
-            next = stick;
-          }
-        }
+    if (normal.mobility > 0 && (p.x > 0 || vn < 0)) {
+      if (c.friction == 0) {
+        next.x = ::fmax(0., p.x - vn / normal.mobility);
+      } else {
+        const auto t = visit<false>(c, f.t), u = visit<false>(c, f.u);
+        const Mobility block{normal.mobility,
+                             .5 * (visit<false>(c, f.n + f.t).mobility -
+                                   normal.mobility - t.mobility),
+                             .5 * (visit<false>(c, f.n + f.u).mobility -
+                                   normal.mobility - u.mobility),
+                             t.mobility,
+                             .5 * (visit<false>(c, f.t + f.u).mobility -
+                                   t.mobility - u.mobility),
+                             u.mobility};
+        next = block.update(p, {vn, t.velocity, u.velocity}, c.friction);
       }
     }
     if (!finite(next)) {
@@ -371,18 +472,23 @@ struct Step {
                                    ArticulatedSolveReport &r) const {
     const auto dv = point_velocity(c.b, c.point) - point_velocity(c.a, c.point);
     Vector v{dot(dv, f.n) + f.bias, dot(dv, f.t), dot(dv, f.u)};
+    return residual(p, v, c.friction, r);
+  }
+
+  RAPIDE_ABA_HD static bool residual(Vector p, Vector v, double mu,
+                                     ArticulatedSolveReport &r) {
     if (!finite(v)) {
       return false;
     }
     r.feasibility_error = ::fmax(r.feasibility_error, -v.x);
-    v.x += c.friction * ::hypot(v.y, v.z);
+    v.x += mu * ::hypot(v.y, v.z);
     const double complementarity = ::fabs(dot(p, v));
     if (!finite(complementarity)) {
       return false;
     }
     r.complementarity_error = ::fmax(r.complementarity_error, complementarity);
-    if (c.friction > 0) {
-      const auto e = p - cone(p - v, c.friction);
+    if (mu > 0) {
+      const auto e = p - cone(p - v, mu);
       if (!finite(e)) {
         return false;
       }
@@ -396,46 +502,53 @@ struct Step {
   RAPIDE_ABA_HD bool integrate_checked(double beta_dt, double tolerance,
                                        ArticulatedSolveReport &report) const {
     for (int i = 0; i < bodies; ++i) {
-      const auto &node = nodes[i];
-      if (node.parent >= 0) {
-        auto j = node.joint;
-        const auto a = state(j.a), b = state(j.b);
-        const auto g = joint_geometry(j, a, b, true);
-        const auto va = body(j.a).velocity, vb = body(j.b).velocity;
-        const auto wa = g.a.to_body(va.angular), wb = g.b.to_body(vb.angular);
-        const int linear = j.prismatic ? 2 : 3;
-        const int rows = node.kind == Kind::Fixed ? 6 : 5;
-        for (int k = 0; k < rows; ++k) {
-          j.angular = k >= linear;
-          j.axis = j.angular ? k - linear : k;
-          const auto row = assemble_row(j, g);
-          const double error =
-              ::fabs(dot(wa, row.angular_a) + dot(wb, row.angular_b) +
-                     dot(va.linear, row.linear_a) +
-                     dot(vb.linear, row.linear_b) + beta_dt * row.residual);
-          if (!finite(error) || error > tolerance) {
-            return false;
-          }
-          report.joint_error = ::fmax(report.joint_error, error);
-        }
+      if (!integrate_body(i, beta_dt, tolerance, report.joint_error)) {
+        return false;
       }
-      auto s = state(i);
-      if (node.kind != Kind::Static) {
-        s.omega = s.orientation.conjugate().rotate(body(i).velocity.angular);
-        s.velocity = body(i).velocity.linear;
-        s = retract(s, dt);
-        if (!finite(s)) {
-          return false;
-        }
-      }
-      store_state(candidate, bodies * worlds, index(i), s);
     }
     return true;
   }
 
-  RAPIDE_ABA_HD bool solve(DeviceContactBatch input,
-                           ContactSolverOptions options, Vector *impulses,
-                           ArticulatedSolveReport &r) const {
+  RAPIDE_ABA_HD bool integrate_body(int i, double beta_dt, double tolerance,
+                                    double &joint_error) const {
+    const auto &node = nodes[i];
+    if (node.parent >= 0) {
+      auto j = node.joint;
+      const auto a = state(j.a), b = state(j.b);
+      const auto g = joint_geometry(j, a, b, true);
+      const auto va = body(j.a).velocity, vb = body(j.b).velocity;
+      const auto wa = g.a.to_body(va.angular), wb = g.b.to_body(vb.angular);
+      const int linear = j.prismatic ? 2 : 3;
+      const int rows = node.kind == Kind::Fixed ? 6 : 5;
+      for (int k = 0; k < rows; ++k) {
+        j.angular = k >= linear;
+        j.axis = j.angular ? k - linear : k;
+        const auto row = assemble_row(j, g);
+        const double error =
+            ::fabs(dot(wa, row.angular_a) + dot(wb, row.angular_b) +
+                   dot(va.linear, row.linear_a) + dot(vb.linear, row.linear_b) +
+                   beta_dt * row.residual);
+        if (!finite(error) || error > tolerance) {
+          return false;
+        }
+        joint_error = ::fmax(joint_error, error);
+      }
+    }
+    auto s = state(i);
+    if (node.kind != Kind::Static) {
+      s.omega = s.orientation.conjugate().rotate(body(i).velocity.angular);
+      s.velocity = body(i).velocity.linear;
+      s = retract(s, dt);
+      if (!finite(s)) {
+        return false;
+      }
+    }
+    store_state(candidate, bodies * worlds, index(i), s);
+    return true;
+  }
+
+  RAPIDE_ABA_HD bool validate(DeviceContactBatch input, Vector *impulses,
+                              ArticulatedSolveReport &r) const {
     r = {};
     if (input.counts) {
       r.contacts = input.counts[world];
@@ -459,8 +572,17 @@ struct Step {
       }
       impulses[index(i)] = {};
     }
+    return true;
+  }
+
+  RAPIDE_ABA_HD bool solve(DeviceContactBatch input,
+                           ContactSolverOptions options, Vector *impulses,
+                           ArticulatedSolveReport &r) const {
+    const auto contact = [&](int i) -> const DeviceContact & {
+      return input.contacts[world * input.capacity + i];
+    };
     const double beta_dt = options.joint_baumgarte / dt;
-    if (!factor(beta_dt)) {
+    if (!validate(input, impulses, r) || !factor(beta_dt)) {
       return false;
     }
     if (!r.contacts) {

@@ -1580,3 +1580,67 @@ TEST_CASE("CUDA ABA/PGS rejects unconverged contact without partial updates") {
   batch.step_with_contacts(.001, input);
   REQUIRE(batch.articulated_reports()[1].solve.iterations > 1);
 }
+
+TEST_CASE("CUDA ABA solves redundant foot support with a sticking predictor") {
+  const std::string name = GENERATE("g1", "h1");
+  const auto m = examples::robot_model(name);
+  const auto feet = examples::robot_feet(name);
+  const auto state = examples::foot_start(m, feet, false, 0);
+  gpu::JointSolverOptions config;
+  config.solver = gpu::JointSolver::Articulated;
+  gpu::BatchSimulator batch(m, 1, 0, config);
+  batch.set_states(std::vector<State>{state});
+  Contacts contacts(1, 8);
+  for (const auto &s : feet.spheres) {
+    Vec3 p = world_point(m, state, s.body, s.center);
+    p.z() -= s.radius;
+    contacts.set(0, contacts.counts[0]++,
+                 {0, s.body, p, Vec3::UnitZ(), p.z(), .6});
+  }
+  batch.step_with_contacts(.001, contacts.upload());
+  const auto r = batch.articulated_reports().front();
+  REQUIRE(r.solve.contacts == 8);
+  REQUIRE(r.solve.sticking_iterations > 0);
+  REQUIRE(r.solve.iterations == 0);
+  REQUIRE(r.solve.feasibility_error <= 1e-8);
+  REQUIRE(r.solve.complementarity_error <= 1e-8);
+  REQUIRE(r.solve.friction_error <= 1e-8);
+  for (auto impulse : r.impulses) {
+    REQUIRE(impulse.tail<2>().norm() <= .6 * impulse.x());
+  }
+}
+
+TEST_CASE("CUDA ABA cached sweeps agree with matrix-free impulses after "
+          "contact changes") {
+  ModelBuilder builder;
+  builder.add_body("left", 1, Mat3::Identity());
+  builder.add_body("right", 2, Mat3::Identity());
+  auto model = builder.build();
+  model.initial_state.bodies[1].velocity = {.2, .1, -.25};
+  gpu::JointSolverOptions config;
+  config.solver = gpu::JointSolver::Articulated;
+  gpu::BatchSimulator batch(model, 3, 0, config), direct(model, 3, 0, config);
+  Contacts small(3, 4), large(3, 9);
+  gpu::ContactSolverOptions options;
+  options.warm_start = GENERATE(false, true);
+  for (int k = 0; k < 4; ++k) {
+    for (auto *input : {&small, &large}) {
+      for (int w = 0; w < 3; ++w) {
+        input->counts[w] = w;
+        input->set(w, k % 2, {0, 1, {-.3, 0, -.2}, Vec3::UnitZ(), 0, .5});
+        input->set(w, 1 - k % 2, {1, 2, {.3, 0, -.2}, Vec3::UnitZ(), 0, 0});
+      }
+    }
+    batch.step_with_contacts(.001, small.upload(), options);
+    direct.step_with_contacts(.001, large.upload(), options);
+    const auto a = batch.states(), b = direct.states();
+    for (int w = 0; w < 3; ++w) {
+      compare(a[w], b[w], 2e-6);
+    }
+  }
+  const auto before = batch.articulated_reports();
+  small.host[8].normal = {};
+  REQUIRE_THROWS_AS(batch.step_with_contacts(.001, small.upload()),
+                    std::runtime_error);
+  REQUIRE(batch.articulated_reports()[2].impulses == before[2].impulses);
+}

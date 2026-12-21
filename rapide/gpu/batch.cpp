@@ -99,6 +99,9 @@ struct BatchSimulator::Impl {
   detail::JointRow *joints = nullptr;
   detail::JointWorkspace ws;
   detail::HingeTree tree;
+  double *pgs_matrix = nullptr;
+  int dofs = 0;
+  std::vector<int> chain_levels;
   detail::articulated::Node *nodes = nullptr;
   detail::articulated::BodyWork *body_work = nullptr;
   detail::articulated::Results scratch, committed;
@@ -158,6 +161,8 @@ struct BatchSimulator::Impl {
                                     "and 32-bit world and body counts");
       }
       forest = detail::articulated::plan(model);
+      chain_levels = detail::articulated::chain_levels(forest);
+      dofs = forest.back().dof + forest.back().width();
     } else {
       packed_joints = detail::pack_joints(model);
     }
@@ -665,6 +670,11 @@ struct BatchSimulator::Impl {
     if (config.friction_model != ContactFrictionModel::Coulomb) {
       throw std::invalid_argument("CUDA ABA/PGS requires Coulomb friction");
     }
+    if (!pgs_matrix && input.capacity >= 2 && input.capacity <= 4 &&
+        dofs <= 32 && model.bodies.size() <= 32) {
+      allocate(pgs_matrix,
+               detail::checked_product(worlds, detail::articulated::tile_size));
+    }
     if (scratch.capacity < input.capacity) {
       detail::Vector *next = nullptr;
       allocate(next, detail::checked_product(worlds, input.capacity));
@@ -678,7 +688,8 @@ struct BatchSimulator::Impl {
     detail::articulated::launch(
         {nodes, properties, int(model.bodies.size()), worlds, 0, current,
          forces, candidate, body_work, dt, gravity},
-        input, config, scratch, &failure->solve, stream);
+        input, config, scratch, committed, dofs, chain_levels.data(),
+        int(chain_levels.size()) - 1, pgs_matrix, &failure->solve, stream);
     check(cudaGetLastError(), "Launch ABA/PGS");
     mark(1);
     int failed = 0;
@@ -695,6 +706,7 @@ struct BatchSimulator::Impl {
       message << "CUDA ABA/PGS step was not committed: world=" << failed - 1
               << ", contacts=" << report.contacts
               << ", iterations=" << report.iterations
+              << ", redistribution=" << report.redistribution_iterations
               << ", feasibility=" << report.feasibility_error
               << ", complementarity=" << report.complementarity_error
               << ", friction=" << report.friction_error;
@@ -798,6 +810,7 @@ struct BatchSimulator::Impl {
     }
     cudaFree(nodes);
     cudaFree(body_work);
+    cudaFree(pgs_matrix);
     cudaFree(scratch.reports);
     cudaFree(scratch.impulses);
     cudaFree(committed.reports);

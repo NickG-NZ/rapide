@@ -46,6 +46,8 @@ inline std::vector<Node> plan(const Model &model) {
         }
         auto &node = nodes[child];
         node.parent = parent;
+        node.sibling = nodes[parent].child;
+        nodes[parent].child = child;
         node.depth = nodes[parent].depth + 1;
         node.kind = j->type == JointType::Fixed      ? Kind::Fixed
                     : j->type == JointType::Revolute ? Kind::Hinge
@@ -60,6 +62,43 @@ inline std::vector<Node> plan(const Model &model) {
     throw std::invalid_argument(
         "CUDA ABA requires a forest with at most one mount per component");
   }
+  int dofs = 0;
+  for (auto &node : nodes) {
+    node.dof = dofs;
+    dofs += node.width();
+    node.chain_start = node.kind == Kind::Static || node.child < 0 ||
+                       nodes[node.child].sibling >= 0;
+  }
   return nodes;
+}
+
+// Pack independent chains by the number of forks above them. The GPU
+// can process an entire level at once, working from the leaves inward.
+inline std::vector<int> chain_levels(std::vector<Node> &nodes) {
+  std::vector<int> level(nodes.size());
+  std::vector<std::vector<int>> groups;
+  for (int k = 0; k < int(nodes.size()); ++k) {
+    int i = nodes[k].order;
+    int parent = nodes[i].parent;
+    if (parent >= 0) {
+      level[i] = level[parent] + int(nodes[parent].chain_start &&
+                                     nodes[parent].kind != Kind::Static);
+    }
+    if (nodes[i].chain_start) {
+      if (level[i] >= int(groups.size())) {
+        groups.resize(level[i] + 1);
+      }
+      groups[level[i]].push_back(i);
+    }
+  }
+  std::vector<int> offsets{0};
+  int cursor = 0;
+  for (const auto &group : groups) {
+    for (int i : group) {
+      nodes[cursor++].chain = i;
+    }
+    offsets.push_back(cursor);
+  }
+  return offsets;
 }
 } // namespace rapide::gpu::detail::articulated

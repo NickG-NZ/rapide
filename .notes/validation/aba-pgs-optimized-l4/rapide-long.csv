@@ -1,0 +1,3 @@
+case,solver,trial,steps,ms_per_step,contacts,iterations,min_gap_m
+support,aba,0,2000,1.3211098425,4,6,-0.000359945770263
+landing,aba,0,2000,1.439967256,3.875,5.625,-0.000370093430415

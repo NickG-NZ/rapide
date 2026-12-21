@@ -266,27 +266,47 @@ batch.step_with_contacts(.001, contacts);
 auto reports = batch.articulated_reports();
 ```
 
-ABA eliminates the tree joints at the current pose. PGS processes one point
-at a time in input order and propagates impulses along its ancestor paths.
-One CUDA thread handles each world. Workspace grows linearly with bodies and
-contact buffer capacity, so the maximal solver's fixed row limits do not apply.
+ABA eliminates tree joints at the current pose. For trees with at most 32
+bodies and 32 independent speeds (six per floating root, one per movable
+joint), contact buffers with capacity 2 through 8 use a cached solver.
+It factors independent branches in parallel, assembles the contact
+mobility in FP64, and reuses it during PGS. Other contact buffers use
+matrix-free propagation along ancestor paths. Both modes process PGS
+points in input order and support self-contact. Storage grows linearly
+with bodies and contact capacity. The maximal solver's row limits do
+not apply.
 
 Use `step` for joint-only motion. For `step_with_contacts`, use Coulomb
 friction and set `joint_baumgarte`, `contact_baumgarte`, `position_slop`,
-`max_iterations` and `tolerance` on `ContactSolverOptions`. PGS starts from
-zero impulse on every step. ADMM settings such as penalty, warm starts and
-mixed elimination have no effect. Each sweep checks contact feasibility,
-complementarity and friction using recovered body velocities. The final
-joint check uses the same velocity tolerance as contact. A failed check
-or exhausted iteration budget rolls back the batch.
+`max_iterations` and `tolerance` on `ContactSolverOptions`. The cached
+solver also honors `warm_start`. With the same contact count, it projects
+the last committed impulses onto the current cones in slot order and keeps
+the guess only if it reduces the maximum physical contact residual.
+`set_states` clears the history. The matrix-free path starts from zero.
+ADMM options such as penalty and mixed elimination have no effect.
+
+A cached solve can first try simultaneous sticking with up to 16 conjugate
+gradient iterations. Any accepted sticking solution must satisfy the
+friction cones. Otherwise PGS updates a point's normal impulse and both
+tangents together. After eight unsuccessful sweeps with five to eight
+active points, the cached solver tries up to 200 reduced ADMM iterations
+to redistribute load. These share the `max_iterations` budget with PGS.
+An unsuccessful retry leaves the PGS iterate intact. Each completed sweep
+tests feasibility, complementarity and friction. Before committing a step
+both paths check the reconstructed body velocities against the original
+joint and contact equations. A failed check or exhausted iteration budget
+rolls back the whole batch.
 
 `articulated_reports()` downloads one report per world from the last
-successful step. Its `solve` field contains the point count, sweep count
-and maximum residuals. Its `impulses` vector gives the normal and two
-tangent components at each point. ABA does not recover joint impulses.
-The fixed-size `joint_reports()` and `contact_reports()` accessors reject
-this solver. With profiling enabled, `decomposition_ms` covers the fused
-kernel.
+successful step. Its `solve` field contains the point count, maximum
+residuals, PGS sweep count (`iterations`) and the iteration count of a
+successful sticking solve (`sticking_iterations`, zero otherwise). The
+`redistribution_iterations` field counts any reduced ADMM iterations. A
+successful predictor can complete the step with zero PGS sweeps.
+The `impulses` vector gives the normal and two tangent components at
+each point. ABA does not recover joint impulses. The fixed-size
+`joint_reports()` and `contact_reports()` accessors reject this solver.
+With profiling enabled, `decomposition_ms` covers all articulated kernels.
 
 ### Single-world adapter
 

@@ -79,9 +79,53 @@ double elapsed(Clock::time_point start) {
       .count();
 }
 
+// Stress changing corner loads and impacts on the humanoids separately
+// from the timed ANYmal comparison. Keep a failure local to its case.
+void humanoid_contacts() {
+  constexpr int worlds = 8;
+  std::cout << "robot,case,worlds,completed_steps,peak_sweeps,peak_"
+               "redistribution,status\n";
+  for (std::string name : {"g1", "h1"}) {
+    const auto model = examples::robot_model(name);
+    const auto feet = examples::robot_feet(name);
+    for (bool landing : {false, true}) {
+      gpu::JointSolverOptions options;
+      options.solver = gpu::JointSolver::Articulated;
+      gpu::BatchSimulator batch(model, worlds, 0, options);
+      std::vector<State> initial;
+      for (int w = 0; w < worlds; ++w) {
+        initial.push_back(examples::foot_start(model, feet, landing, w));
+      }
+      batch.set_states(initial);
+      Ground ground(model, feet, worlds);
+      int peak = 0, retries = 0, completed = 0;
+      for (; completed < 200; ++completed) {
+        try {
+          batch.step_with_contacts(dt, ground.detect(batch));
+        } catch (const std::runtime_error &error) {
+          if (std::string_view(error.what()).find("was not committed") ==
+              std::string_view::npos) {
+            throw;
+          }
+          std::cerr << name << ' ' << (landing ? "landing" : "support") << ' '
+                    << error.what() << '\n';
+          break;
+        }
+        for (const auto &r : batch.articulated_reports()) {
+          peak = std::max(peak, r.solve.iterations);
+          retries = std::max(retries, r.solve.redistribution_iterations);
+        }
+      }
+      std::cout << name << ',' << (landing ? "landing" : "support") << ','
+                << worlds << ',' << completed << ',' << peak << ',' << retries
+                << ',' << (completed == 200 ? "ok" : "failed") << std::endl;
+    }
+  }
+}
+
 // Pair the one-step articulated benchmark with Steel, then test the same
 // robot over a trajectory. The latter includes collision on every step.
-void anymal_comparison(std::ostream &samples) {
+void anymal_comparison(std::ostream &samples, std::ostream *trajectory) {
   constexpr int worlds = 4096;
   const auto model = examples::robot_model("anymal_c");
   std::cout
@@ -89,9 +133,16 @@ void anymal_comparison(std::ostream &samples) {
       << "case,solver,trial,steps,ms_per_step,contacts,iterations,min_gap_m\n";
   samples << std::setprecision(16)
           << "case,solver,world,body,x,y,z,qx,qy,qz,qw,vx,vy,vz,wx,wy,wz\n";
+  if (trajectory) {
+    *trajectory
+        << "case,solver,step,ms,contacts,iterations,peak_sweeps,max_residual\n";
+  }
   for (std::string_view scenario : {"one", "four", "support", "landing"}) {
     const bool cold = scenario == "one" || scenario == "four";
-    const int steps = cold ? 1 : 50;
+    if (cold && trajectory) {
+      continue;
+    }
+    const int steps = trajectory ? 2000 : cold ? 1 : 50;
     auto feet = examples::robot_feet("anymal_c");
     if (scenario == "one") {
       feet.spheres.resize(1);
@@ -104,6 +155,9 @@ void anymal_comparison(std::ostream &samples) {
     }
     Ground ground(model, feet, worlds);
     for (std::string_view solver : {"auto", "tuned", "aba"}) {
+      if (trajectory && solver != "aba") {
+        continue;
+      }
       gpu::JointSolverOptions joints;
       gpu::ContactSolverOptions options;
       if (solver == "aba") {
@@ -112,16 +166,44 @@ void anymal_comparison(std::ostream &samples) {
         options.penalty = .03;
       }
       gpu::BatchSimulator batch(model, worlds, 0, joints);
-      for (int trial = cold ? -5 : -1; trial < (cold ? 21 : 5); ++trial) {
+      const int trials = trajectory ? 1 : cold ? 21 : 5;
+      for (int trial = cold ? -5 : -1; trial < trials; ++trial) {
         batch.set_states(initial);
         const auto fixed =
             cold ? ground.detect(batch) : gpu::DeviceContactBatch{};
         const auto start = Clock::now();
-        for (int i = 0; i < steps; ++i) {
+        double total = 0;
+        for (int i = 0; i < (trajectory && trial < 0 ? 50 : steps); ++i) {
+          const auto begin = trajectory ? Clock::now() : start;
           batch.step_with_contacts(dt, cold ? fixed : ground.detect(batch),
                                    options);
+          if (trajectory && trial >= 0) {
+            const double ms = elapsed(begin);
+            total += ms;
+            *trajectory << scenario << ',' << solver << ',' << i + 1 << ','
+                        << ms;
+            if ((i + 1) % 100 == 0 || i == 0) {
+              int contacts = 0, sweeps = 0, peak = 0;
+              double error = 0;
+              for (const auto &world : batch.articulated_reports()) {
+                const auto &r = world.solve;
+                contacts += r.contacts;
+                sweeps += r.iterations;
+                peak = std::max(peak, r.iterations);
+                error =
+                    std::max({error, r.friction_error, r.joint_error,
+                              r.complementarity_error, r.feasibility_error});
+              }
+              *trajectory << ',' << double(contacts) / worlds << ','
+                          << double(sweeps) / worlds << ',' << peak << ','
+                          << error;
+            } else {
+              *trajectory << ",,,,";
+            }
+            *trajectory << '\n';
+          }
         }
-        const double ms = elapsed(start) / steps;
+        const double ms = (trajectory ? total : elapsed(start)) / steps;
         if (trial < 0) {
           continue;
         }
@@ -137,7 +219,8 @@ void anymal_comparison(std::ostream &samples) {
             iterations += report.iterations;
           }
         }
-        if (count != static_cast<long long>(worlds * feet.spheres.size())) {
+        if (!trajectory &&
+            count != static_cast<long long>(worlds * feet.spheres.size())) {
           throw std::runtime_error("Unexpected final contact count");
         }
         const auto states = batch.states();
@@ -340,11 +423,20 @@ void run(const std::string &name, bool landing, Run mode,
 } // namespace
 
 int main(int argc, char **argv) try {
-  if (argc == 3 && std::string_view(argv[1]) == "--anymal") {
+  if (argc == 2 && std::string_view(argv[1]) == "--humanoid-pgs") {
+    humanoid_contacts();
+    return 0;
+  }
+  if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--anymal") {
     std::ofstream samples;
     samples.exceptions(std::ios::failbit | std::ios::badbit);
     samples.open(argv[2]);
-    anymal_comparison(samples);
+    std::ofstream trajectory;
+    if (argc == 4) {
+      trajectory.exceptions(std::ios::failbit | std::ios::badbit);
+      trajectory.open(argv[3]);
+    }
+    anymal_comparison(samples, argc == 4 ? &trajectory : nullptr);
     return 0;
   }
   Run mode = Run::Standard;
@@ -375,7 +467,8 @@ int main(int argc, char **argv) try {
     poses << std::setprecision(16)
           << "model,case,worlds,world,body,x,y,z,qx,qy,qz,qw\n";
   } else if (argc != 1) {
-    std::cerr << "Usage: gpu_foot_benchmark [--anymal samples.csv | --probe penalty "
+    std::cerr << "Usage: gpu_foot_benchmark [--humanoid-pgs | --anymal samples.csv "
+                 "[trajectory.csv] | --probe penalty "
                  "| --extended [penalty] | --distinct-heights [penalty] "
                  "| poses.csv worlds preset "
                  "| --manifold points every_n_worlds worlds]\n";
@@ -386,7 +479,8 @@ int main(int argc, char **argv) try {
       << "model,case,worlds,penalty,trial,steps,wall_ms,world_steps_per_second,"
          "final_contacts,min_gap_m,root_dz_m,root_x_m,normal_Ns,joint_gap_m,"
          "max_residual,mean_iterations,max_iterations,detection_ms,assembly_ms,"
-         "eliminate_ms,admm_ms,recover_ms,integrate_ms,mixed_fraction,retry_fraction\n";
+         "eliminate_ms,admm_ms,recover_ms,integrate_ms,mixed_fraction,retry_"
+         "fraction\n";
   int failures = 0;
   for (auto name : {"g1", "anymal_c", "h1"}) {
     if (manifold && std::string_view(name) != "g1") {

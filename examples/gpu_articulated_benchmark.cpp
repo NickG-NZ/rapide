@@ -71,7 +71,7 @@ void run(const std::string &name, const Model &model, const State &state,
         throw;
       }
       std::cerr << name << ": " << error.what() << '\n';
-      std::cout << "failed,,,\n";
+      std::cout << "failed,,,,\n";
       return;
     }
     if (k >= 0) {
@@ -81,17 +81,19 @@ void run(const std::string &name, const Model &model, const State &state,
   }
   std::sort(times.begin(), times.end());
   const double ms = times[times.size() / 2];
-  const int sweeps = aba ? batch.articulated_reports().front().solve.iterations
+  const auto report = aba ? batch.articulated_reports().front().solve
+                          : gpu::ArticulatedSolveReport{};
+  const int sweeps = aba ? report.iterations
                      : n ? batch.contact_reports().front().iterations
                          : 0;
-  std::cout << "ok," << ms << ',' << 1000 * worlds / ms << ',' << sweeps
-            << '\n';
+  std::cout << "ok," << ms << ',' << 1000 * worlds / ms << ',' << sweeps << ','
+            << report.sticking_iterations << '\n';
 }
 } // namespace
 
 int main() {
   std::cout << "case,worlds,joint_rows,contact_rows,solver,status,median_ms,"
-               "world_steps_s,iterations\n";
+               "world_steps_s,iterations,sticking_iterations\n";
   for (const std::string name : {"anymal_c", "g1", "h1"}) {
     const auto m = examples::robot_model(name);
     const auto feet = examples::robot_feet(name);

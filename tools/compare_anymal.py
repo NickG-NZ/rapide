@@ -118,7 +118,60 @@ def summarize(path, output):
                              depth, gap, pos, angle, speed, spin])
 
 
+def trajectories(path, output):
+    """Check coverage and report step latency separately from sampled states."""
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow("case,solver,steps,mean_ms,p50_ms,p95_ms,p99_ms,max_ms,"
+                    "world_steps_s,mean_sampled_contacts,max_sampled_residual,"
+                    "end_penetration_m,end_closure_m,end_pos_vs_aba_m,"
+                    "end_angle_vs_aba_rad".split(","))
+    baseline = {}
+    for engine, solver in (("rapide", "aba"), ("steel", "steel12")):
+        times = list(read(path / f"{engine}-trajectory.csv"))
+        ends = list(read(path / f"{engine}-long.csv"))
+        states = list(read(path / f"{engine}-long-state.csv"))
+        for case in ("support", "landing"):
+            group = [r for r in times if r["case"] == case and r["solver"] == solver]
+            if [int(r["step"]) for r in group] != list(range(1, 2001)):
+                raise ValueError(f"Incomplete trajectory for {case} {solver}")
+            ms = np.array([float(r["ms"]) for r in group])
+            samples = [r for r in group if r["contacts"]]
+            counts = np.array([float(r["contacts"]) for r in samples])
+            if (not np.all(np.isfinite(ms) & (ms > 0))
+                    or [int(r["step"]) for r in samples] != [1, *range(100, 2001, 100)]
+                    or not np.all((counts >= 0) & (counts <= 4))):
+                raise ValueError(f"Invalid measurements for {case} {solver}")
+            residual = ""
+            if engine == "rapide":
+                residual = np.max([float(r["max_residual"]) for r in samples])
+                if not 0 <= residual <= 1e-8:
+                    raise ValueError(f"Invalid residual for {case}")
+            end, = [r for r in ends if r["case"] == case and r["solver"] == solver]
+            if (int(end["steps"]) != len(ms)
+                    or not np.isclose(ms.mean(), float(end["ms_per_step"]))
+                    or counts[-1] != float(end["contacts"])):
+                raise ValueError(f"Summary mismatch for {case} {solver}")
+            poses = np.full((8, 13, 7), np.nan)
+            for r in states:
+                if r["case"] == case and r["solver"] == solver:
+                    poses[int(r["world"]), int(r["body"]) - 1] = [
+                        float(r[k]) for k in "x y z qx qy qz qw".split()]
+            q = poses[..., 3:]
+            norm = np.linalg.norm(q, axis=-1)
+            if not np.isfinite(poses).all() or abs(norm - 1).max() > 1e-4:
+                raise ValueError(f"Invalid pose for {case} {solver}")
+            q /= norm[..., None]
+            pos, angle = errors(baseline.setdefault(case, poses), poses)
+            writer.writerow([case, solver, len(ms), ms.mean(),
+                             *np.percentile(ms, [50, 95, 99]), ms.max(),
+                             4096000 / ms.mean(), counts.mean(), residual,
+                             max(0., -float(end["min_gap_m"])),
+                             closure("anymal_c", poses), pos, angle])
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    summarize(parser.parse_args().directory, sys.stdout)
+    parser.add_argument("--long", action="store_true", help="Analyze two-second trajectories")
+    args = parser.parse_args()
+    (trajectories if args.long else summarize)(args.directory, sys.stdout)

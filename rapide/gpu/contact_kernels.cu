@@ -3,6 +3,7 @@
 #include "rapide/gpu/sparse_branch.cuh"
 #include "rapide/gpu/sparse_impulse.cuh"
 #include "rapide/gpu/warp_cg.cuh"
+#include "rapide/gpu/warp_ldlt.cuh"
 #include <algorithm>
 #include <cuda_runtime.h>
 #include <type_traits>
@@ -106,43 +107,6 @@ __device__ bool cholesky(const double *h, double *l, int n, int stride,
   return true;
 }
 
-// The positive ADMM shift makes the small system positive definite.
-// Eliminate one column per shuffle sweep, keeping each lane's trailing
-// row in registers. Store the unit-lower factor off diagonal and D^-1
-// on the diagonal so repeated right hand sides need no divisions.
-template <int capacity>
-__device__ __forceinline__ bool warp_ldlt(const double *h, double *l, int n,
-                                          int stride, int pitch, double shift,
-                                          unsigned active) {
-  const int lane = threadIdx.x;
-  double row[capacity];
-#pragma unroll
-  for (int j = 0; j < capacity; ++j) {
-    row[j] = lane < n && j < n ? h[j * stride + lane] : 0.;
-    if (j == lane) {
-      row[j] += lane < n ? shift : 1.;
-    }
-  }
-  bool valid = true;
-#pragma unroll
-  for (int k = 0; k < capacity; ++k) {
-    const double column = row[k];
-    const double pivot = __shfl_sync(full_warp, column, k);
-    // Zero inverse skips the update and forces this variable to zero
-    // in both substitutions, solving the active principal submatrix.
-    const double inverse = (active & (1u << k)) ? 1. / pivot : 0.;
-    const double factor = column * inverse;
-    valid = valid && pivot > 0 && finite(inverse) && finite(factor);
-    l[lane * pitch + k] = lane == k ? inverse : factor;
-#pragma unroll
-    for (int j = k + 1; j < capacity; ++j) {
-      row[j] -= factor * __shfl_sync(full_warp, column, j);
-    }
-  }
-  __syncwarp();
-  return __all_sync(full_warp, valid);
-}
-
 template <int width>
 __device__ bool factor_system(const double *h, double *l, int n, int stride,
                               int pitch, double shift,
@@ -167,29 +131,6 @@ __device__ bool factor_system(const double *h, double *l, int n, int stride,
   } else {
     return cholesky<width>(h, l, n, stride, pitch, shift);
   }
-}
-
-// Solve L D L^T x = v with a scalar per lane.
-__device__ double warp_solve(double v, const double *l, int n, int pitch) {
-  const int lane = threadIdx.x;
-#pragma unroll 4
-  for (int k = 0; k < n; ++k) {
-    const double pivot = __shfl_sync(full_warp, v, k);
-    if (lane > k && lane < n) {
-      v -= l[lane * pitch + k] * pivot;
-    }
-  }
-  if (lane < n) {
-    v *= l[lane * pitch + lane];
-  }
-#pragma unroll 4
-  for (int k = n - 1; k >= 0; --k) {
-    const double pivot = __shfl_sync(full_warp, v, k);
-    if (lane < k) {
-      v -= l[k * pitch + lane] * pivot;
-    }
-  }
-  return v;
 }
 
 // The host groups incident rows in model order. All-hinge plans store

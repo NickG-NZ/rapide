@@ -10,7 +10,7 @@ namespace rapide::gpu {
 /** Optional CUDA-event stage durations for the last successful step, in ms.
  *  For step_with_contacts these are assembly, joint elimination, ADMM,
  *  recovery and residual checks, and integration, in that order.
- *  Articulated records the fused kernel in decomposition_ms.
+ *  Articulated records all solver kernels together in decomposition_ms.
  *  For concurrent groups, stage times sum each group's elapsed time and
  *  include overlap across streams. Use unprofiled wall time for throughput. */
 struct StepTimings {
@@ -79,8 +79,9 @@ public:
   void step_with_contacts(double dt, DeviceContactBatch contacts,
                           ContactSolverOptions options = {},
                           const Vec3 &gravity = Vec3{0, 0, -9.81});
-  /** Articulated uses cold-start Coulomb PGS. Only the two Baumgarte
-   *  factors, position_slop, tolerance and max_iterations tune this path.
+  /** Articulated uses Coulomb PGS. The Baumgarte factors, position_slop,
+   *  tolerance and max_iterations apply. Small cached systems can also
+   *  use warm_start and a simultaneous sticking predictor.
    *  Reports cover the last successful step of either kind. Impulses are
    *  (normal, tangent 1, tangent 2) per active point in input order.
    *  ABA eliminates tree joints without computing their impulses. */

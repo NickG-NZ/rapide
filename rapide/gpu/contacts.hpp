@@ -40,6 +40,7 @@ struct ContactSolverOptions {
   // 32 rows or up to 96 rows after joint elimination. Reduced frictional
   // systems of up to 32 rows also predict sticking at previously loaded
   // points. Grouped SM120 batches try all points if no layout matches.
+  // Cached ABA/PGS screens cone-projected impulses at equal point counts.
   bool warm_start = true;
   // For >32 joint rows, eliminate full-rank joints before contact ADMM
   // when at most 96 rows remain and the factor and tile fit shared memory.
@@ -52,6 +53,11 @@ struct ContactSolverOptions {
 };
 
 struct ArticulatedSolveReport {
+  // Successful simultaneous sticking predictor, otherwise zero. iterations
+  // counts only projected Gauss-Seidel sweeps.
+  int sticking_iterations = 0;
+  // Reduced ADMM steps on stalled manifolds count toward max_iterations.
+  int redistribution_iterations = 0;
   int contacts = 0, iterations = 0;
   double joint_error = 0, feasibility_error = 0;
   double complementarity_error = 0, friction_error = 0;

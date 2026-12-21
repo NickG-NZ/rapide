@@ -1,6 +1,7 @@
 """Paired ANYmal C solver snapshots and collision-inclusive trajectories."""
 
 import csv
+import sys
 from pathlib import Path
 from time import perf_counter
 
@@ -62,9 +63,9 @@ def min_gap(pose, feet):
     return np.min(links[:, :, 2] + offsets[:, :, 2] - feet[:, 4])
 
 
-def measure(model, pipeline, feet, height, case, iterations, timings, samples):
+def measure(model, pipeline, feet, height, case, iterations, timings, samples, trajectory=None):
     cold = case in ("one", "four")
-    steps = 1 if cold else 50
+    steps = 2000 if trajectory else 1 if cold else 50
     solver = SolverSteel(model, iterations=iterations, reuse_kinematics=True,
                          enable_restitution=False, baumgarte=.01)
     control = model.control()
@@ -103,20 +104,32 @@ def measure(model, pipeline, feet, height, case, iterations, timings, samples):
         with wp.ScopedCapture() as capture:
             step(index)
         graphs.append(capture.graph)
-    for trial in range(-5 if cold else -1, 21 if cold else 5):
+    for trial in range(-5 if cold else -1, 1 if trajectory else 21 if cold else 5):
         reset()
         start = perf_counter()
-        for k in range(steps):
+        total = 0.
+        for k in range(50 if trajectory and trial < 0 else steps):
+            begin = perf_counter() if trajectory else start
             wp.capture_launch(graphs[k % 2])
             wp.synchronize()
-        ms = (perf_counter() - start) * 1000 / steps
+            if trajectory and trial >= 0:
+                elapsed = (perf_counter() - begin) * 1000
+                total += elapsed
+                count = ""
+                if k == 0 or (k + 1) % 100 == 0:
+                    count = int(contacts.rigid_contact_count.numpy()[0]) / WORLDS
+                    if solver.constraint_overflow.numpy().any():
+                        raise RuntimeError(f"{case} overflow on step {k + 1}")
+                trajectory.writerow([case, f"steel{iterations}", k+1, elapsed,
+                                     count, iterations, "", ""])
+        ms = (total if trajectory else (perf_counter() - start) * 1000) / steps
         if trial < 0:
             continue
         out = states[steps % 2]
         pose = out.body_q.numpy().reshape(WORLDS, -1, 7)
         twist = out.body_qd.numpy().reshape(WORLDS, -1, 6)
         count = int(contacts.rigid_contact_count.numpy()[0])
-        if (count != len(feet) * WORLDS or solver.constraint_overflow.numpy().any()
+        if ((not trajectory and count != len(feet) * WORLDS) or solver.constraint_overflow.numpy().any()
                 or not np.isfinite(pose).all() or not np.isfinite(twist).all()):
             raise RuntimeError(f"{case} failed validation with {count} contacts")
         label = f"steel{iterations}"
@@ -129,6 +142,7 @@ def measure(model, pipeline, feet, height, case, iterations, timings, samples):
 
 
 def main():
+    long = sys.argv[1:] == ["--long"]
     wp.config.quiet = True
     wp.init()
     wp.set_device("cuda:0")
@@ -139,7 +153,15 @@ def main():
         samples = csv.writer(states, lineterminator="\n")
         timings.writerow("case,solver,trial,steps,ms_per_step,contacts,iterations,min_gap_m".split(","))
         samples.writerow("case,solver,world,body,x,y,z,qx,qy,qz,qw,vx,vy,vz,wx,wy,wz".split(","))
-        for n, cases in [(1, ["one"]), (4, ["four", "support", "landing"])]:
+        if long:
+            trajectory_file = open("steel-trajectory.csv", "w")
+            trajectory = csv.writer(trajectory_file, lineterminator="\n")
+            trajectory.writerow("case,solver,step,ms,contacts,iterations,peak_sweeps,max_residual".split(","))
+        else:
+            trajectory = None
+        workloads = [(4, ["support", "landing"])] if long else [
+            (1, ["one"]), (4, ["four", "support", "landing"])]
+        for n, cases in workloads:
             feet = np.loadtxt(path, skiprows=1)[:n]
             model = anymal(feet)
             pipeline = newton.CollisionPipeline(
@@ -147,9 +169,11 @@ def main():
                 rigid_contact_max=2 * WORLDS * n,
             )
             for case in cases:
-                for budget in [4, 12, 32, 64, 128]:
+                for budget in ([12] if long else [4, 12, 32, 64, 128]):
                     print(case, budget, flush=True)
-                    measure(model, pipeline, feet, height, case, budget, timings, samples)
+                    measure(model, pipeline, feet, height, case, budget, timings, samples, trajectory)
+        if long:
+            trajectory_file.close()
 
 
 if __name__ == "__main__":

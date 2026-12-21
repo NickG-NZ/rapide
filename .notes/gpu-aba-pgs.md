@@ -164,3 +164,39 @@ was 1.43× faster than ABA/PGS on that snapshot. Tuned ADMM was the fastest
 Rapide solver on both four-foot trajectories. Steel at 12 iterations
 passed the tight endpoint checks and ran 2.06× faster than tuned ADMM in
 support and 2.31× faster on landing.
+
+## Optimization follow-up
+
+The [second L4 study](validation/aba-pgs-optimized-l4/measurement.md)
+supersedes the cold-start performance and selection guidance above. It
+keeps the solver opt-in and adds parallel chain factorization, a cached
+contact solve for small robots, screened warm starts, and a simultaneous
+sticking predictor. The unrestricted matrix-free path remains available.
+
+For each contact, let W be the local three-by-three mobility and b = Wp − v
+where v includes the bias and all current impulses. Sticking solves Wp = b.
+On the sliding boundary use a nonnegative scalar s so the two tangential
+velocities are −s times their respective impulses. Eliminate the normal
+equation and solve the shifted two-dimensional Schur complement. After
+multiplication by the determinant, the cone boundary equates the length
+of an affine vector to a quadratic. The triangle inequality supplies
+the initial upper bound. Up to eight Newton steps refine it. A singular
+or poorly conditioned local system falls back to a projected tangent
+step. All modes check the recovered velocities against the original
+equations before committing.
+
+For contact buffers with two to eight slots on small robots, each warp
+forms the Jacobian in independent ABA speeds and its response. Their
+product supplies the contact matrix for the whole step. Earlier updates
+affect subsequent points immediately. Neither contact mobility nor body
+poses are carried between steps. Only an impulse guess survives, and
+only if it lowers the initial physical error on the new problem.
+
+On a broad manifold, eight unsuccessful PGS sweeps trigger a reduced
+ADMM trial of up to 200 iterations. The shifts alternate between 1e-5
+and 0.01 in 25-iteration intervals. The first allows rapid changes in
+the load distribution of nearly redundant points. The second restores
+agreement between the unconstrained solution and the projected impulses.
+These empirical shifts have been tested at the mass and length scales
+of the robot fixtures. An unsuccessful trial restores the PGS iterate.
+The combined count is bounded by the requested iteration limit.
