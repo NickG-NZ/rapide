@@ -1,0 +1,27 @@
+UpdateCTestConfiguration  from :/workspace/rapide/build/Release/DartConfiguration.tcl
+Parse Config file:/workspace/rapide/build/Release/DartConfiguration.tcl
+Test project /workspace/rapide/build/Release
+Constructing a list of tests
+Done constructing a list of tests
+Updating test list for fixtures
+Added 0 tests to meet fixture requirements
+Checking test dependency graph...
+Checking test dependency graph end
+test 21
+    Start 21: cuda
+
+21: Test command: /workspace/rapide/build/Release/test_cuda
+21: Working Directory: /workspace/rapide/build/Release
+21: Test timeout computed to be: 1500
+21: Randomness seeded to: 3560203030
+21: ===============================================================================
+21: All tests passed (3474124 assertions in 65 test cases)
+21: 
+1/1 Test #21: cuda .............................   Passed   77.49 sec
+
+100% tests passed out of 1
+
+Label Time Summary:
+cuda    =  77.49 sec*proc (1 test)
+
+Total Test time (real) =  77.50 sec

@@ -22,11 +22,11 @@ __device__ __forceinline__ double block_sum(double val, double *warp_buf) {
     double total = lane < num_warps ? warp_buf[lane] : 0.;
     total = warp_sum(total);
     if (lane == 0) {
-      warp_buf[0] = total;
+      warp_buf[32] = total;
     }
   }
   __syncthreads();
-  return warp_buf[0];
+  return warp_buf[32];
 }
 
 __device__ __forceinline__ double block_max(double val, double *warp_buf) {
@@ -42,11 +42,11 @@ __device__ __forceinline__ double block_max(double val, double *warp_buf) {
     double best = lane < num_warps ? warp_buf[lane] : 0.;
     best = warp_max(best);
     if (lane == 0) {
-      warp_buf[0] = best;
+      warp_buf[32] = best;
     }
   }
   __syncthreads();
-  return warp_buf[0];
+  return warp_buf[32];
 }
 
 __global__ void mf_predict_bodies(const BodyProperties *bodies,
@@ -266,7 +266,7 @@ __global__ void mf_solve_bilateral(const BodyProperties *bodies,
   const std::size_t body_base = world * static_cast<std::size_t>(B);
 
   double *warp_buf = smem;
-  double *ptr = smem + 32;
+  double *ptr = smem + mf_warp_buf_doubles;
 
   Vector *dv_ang = ws.dv_ang + body_base;
   Vector *dv_lin = ws.dv_lin + body_base;
@@ -640,7 +640,7 @@ void dispatch_bilateral_solve(const BodyProperties *bodies,
     return;
   }
   const std::size_t dv_bytes =
-      32 * sizeof(double) +
+      mf_warp_buf_doubles * sizeof(double) +
       static_cast<std::size_t>(2) * ws.body_count * sizeof(Vector);
   if (dv_bytes <= dv_shared_limit) {
     mf_solve_bilateral<RevoluteOnly, Mode, false, true>
@@ -648,7 +648,7 @@ void dispatch_bilateral_solve(const BodyProperties *bodies,
                                               failure);
   } else {
     mf_solve_bilateral<RevoluteOnly, Mode, false, false>
-        <<<grid, threads, 32 * sizeof(double), stream>>>(
+        <<<grid, threads, mf_warp_buf_doubles * sizeof(double), stream>>>(
             bodies, joint_rows, options, ws, failure);
   }
 }

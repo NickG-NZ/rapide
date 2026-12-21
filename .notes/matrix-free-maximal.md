@@ -46,3 +46,25 @@ Key bottlenecks identified for Step 6 optimization:
 1. **Launch mapping & barrier overhead**: 128 threads/block on 20–115 row systems leaves 70–85% of threads idle during body/joint passes and executes 8+ `__syncthreads()` per PCG iteration. A warp-per-world (32-thread) strided path for `R <= 128, B <= 32` eliminates all block barriers and increases SM world concurrency 4×.
 2. **SM89/SM120 1:64 FP64:FP32 throughput**: Running pure FP64 PCG and FP64 5×5 block inversion on L4 is compute-bound by 1:64 FP64 pipes (notice `BlockJacobi` setup alone took 0.79 ms on G1). FP32 preconditioner setup/application and mixed-precision iterative refinement (FP32 inner PCG + exact FP64 physical certification + selective FP64 matrix-free fallback) directly address this while preserving exact `1e-8` FP64 physical acceptance.
 3. **High-condition-number long chains**: `BlockSSOR` cuts 210-hinge chain iterations by 2.1× (1,642 → 777) but costs more FP64 flops per iteration. FP32 preconditioner/refinement and overlapping/stronger preconditioners will be tested in Step 6.
+
+## Milestone 2: Coupled Matrix-Free Frictional Contact Solver (Unbounded >224 and >1,024 Rows)
+
+### Implementation
+- Added [matrix_free_contact.hpp](../../rapide/gpu/matrix_free_contact.hpp) and [matrix_free_contact_kernels.cu](../../rapide/gpu/matrix_free_contact_kernels.cu), wired into [batch.cpp](../../rapide/gpu/batch.cpp) and [CMakeLists.txt](../../CMakeLists.txt).
+- **Zero constraint-count caps**: `reserve_matrix_free_contacts` allocates strictly linear `O(B + nb + 3 * capacity)` storage per world with no 224-row clamp and rollback-safe capacity growth (`cudaMemcpy2DAsync` preserving committed variable-length impulses).
+- **Dynamic per-world contact CSR**: `mf_assemble_contacts_kernel` rebuilds only the contact body-incidence list per step (`c_body_offsets`, `c_body_endpoints`), leaving the static bilateral topology untouched, and computes unscaled local `W_jj` and 3×3 `W_cc` blocks.
+- **Two matrix-free contact methods** sharing identical exact unshifted FP64 physical residual certification (`primal`, `dual`, `feasibility`, `complementarity`, `friction <= 1e-8`) and full batch rollback:
+  1. `MatrixFreeContactMethod::ADMM`: coupled proximal ADMM for Coulomb (de Saxcé dual shift) and ConvexCone friction, solving `(H + (rho + proximal) I) x = v_rhs` via warm-started matrix-free PCG with exact shifted joint blocks and closed-form 3×3 shifted contact blocks, optional warm-start screening, and standard `iter % 25 == 0` penalty balancing matching `rapide::maximal::solve_contact_admm`.
+  2. `MatrixFreeContactMethod::ProjectedTwistSweep`: non-nested matrix-free projected Gauss-Seidel directly on body twists (`dv = M^{-1} J^T p`) using colored parallel bilateral sweeps and sequential per-world contact cone projections with Gershgorin step bounds and fresh FP64 physical verification.
+- Fixed a shared-memory race on back-to-back block reductions (`warp_buf[0]` overwritten before all warps finished reading) by writing broadcast scalars to dedicated slot `warp_buf[32]` across both [matrix_free_kernels.cu](../../rapide/gpu/matrix_free_kernels.cu) and [matrix_free_contact_kernels.cu](../../rapide/gpu/matrix_free_contact_kernels.cu).
+
+### Validation (NVIDIA L4, SM89, CUDA 12.8.1)
+Command:
+```sh
+modal run tools/modal_matrix_free.py --gpu L4 --tests --output-dir .notes/validation/matrix-free-maximal/m2-l4
+```
+Raw artifacts archived in [validation/matrix-free-maximal/m2-l4/](validation/matrix-free-maximal/m2-l4/).
+
+- `test_gpu_packing`: **23,172 assertions in 19 test cases passed**.
+- `ctest -L cuda`: **1/1 passed (77.49 s, 0 skips)**; direct `test_cuda`: **3,474,124 assertions in 65 test cases passed**.
+- Verified exact CPU ADMM parity across `ADMM` and `ProjectedTwistSweep` × `Coulomb` and `ConvexCone` with redundant fixed joints, closed-loop four-bar + frictional contacts, zero-joint free-body contacts, G1 8-sphere foot support (139 coupled rows, 5 steps matching default Rapide), and a hinged plate on **345 frictional contact points = 1,040 active coupled rows (>224 and >1,024)** covering capacity growth (150 → 345), linear memory scaling, sticking and sliding Coulomb regimes, first/last row verification via `contact_impulses()`, and all 6 rollback failure modes.

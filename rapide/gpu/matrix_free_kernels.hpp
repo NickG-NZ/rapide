@@ -37,14 +37,16 @@ struct MatrixFreeWorkspace {
 
 // Shared-memory budget for the fast fused per-world bilateral solve.
 inline constexpr std::size_t mf_shared_work_limit = 44 * 1024;
+// 32 per-warp scratch slots + dedicated broadcast slot [32] (padded to 36).
+inline constexpr std::size_t mf_warp_buf_doubles = 36;
 
 inline std::size_t mf_bilateral_shared_bytes(int body_count, int row_count,
                                              int block_entries,
                                              bool revolute_only,
                                              MatrixFreePreconditioner precond,
                                              bool include_work) {
-  // Warp reduction scratch (32 doubles, supports up to 1024 threads/block)
-  std::size_t bytes = 32 * sizeof(double);
+  // Warp reduction scratch (36 doubles, supports up to 1024 threads/block)
+  std::size_t bytes = mf_warp_buf_doubles * sizeof(double);
   // Always keep body velocity responses in shared memory when they fit.
   bytes += static_cast<std::size_t>(2) * body_count * sizeof(Vector);
   if (include_work) {

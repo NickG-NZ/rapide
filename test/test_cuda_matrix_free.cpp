@@ -1,12 +1,20 @@
+#include "examples/foot_collision.hpp"
+#include "examples/models/feet.hpp"
 #include "examples/models/four_bar.hpp"
 #include "examples/models/robots.hpp"
 #include "rapide/gpu/batch.hpp"
+#include "rapide/maximal/admm.hpp"
 #include "rapide/maximal/backend.hpp"
 #include "rapide/maximal/constraints.hpp"
+#include "rapide/maximal/contact.hpp"
+#include "rapide/maximal/state.hpp"
 #include <algorithm>
+#include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <cmath>
+#include <cuda_runtime_api.h>
 #include <limits>
 #include <string>
 #include <utility>
@@ -422,5 +430,528 @@ TEST_CASE("CUDA matrix-free handles zero RHS, failures and full rollback") {
   REQUIRE(bad_batch.time() == 0.);
   for (const auto &v : bad_batch.joint_impulses()) {
     REQUIRE(v == 0.);
+  }
+}
+
+namespace {
+template <class T> struct MfDeviceBuf {
+  T *data = nullptr;
+  explicit MfDeviceBuf(std::size_t n) {
+    const auto err =
+        cudaMalloc(reinterpret_cast<void **>(&data), std::max<std::size_t>(1, n) * sizeof(T));
+    if (err != cudaSuccess) {
+      throw std::runtime_error(cudaGetErrorString(err));
+    }
+  }
+  ~MfDeviceBuf() { cudaFree(data); }
+  MfDeviceBuf(const MfDeviceBuf &) = delete;
+  MfDeviceBuf &operator=(const MfDeviceBuf &) = delete;
+  void upload(const std::vector<T> &v) {
+    if (v.empty()) {
+      return;
+    }
+    const auto err = cudaMemcpy(data, v.data(), v.size() * sizeof(T),
+                                cudaMemcpyHostToDevice);
+    if (err != cudaSuccess) {
+      throw std::runtime_error(cudaGetErrorString(err));
+    }
+  }
+};
+
+struct MfContacts {
+  int worlds, capacity;
+  std::vector<gpu::DeviceContact> host;
+  std::vector<int> counts, status;
+  MfDeviceBuf<gpu::DeviceContact> d_contacts;
+  MfDeviceBuf<int> d_counts, d_status;
+
+  MfContacts(int w, int cap)
+      : worlds(w), capacity(cap), host(std::size_t(w) * std::max(1, cap)),
+        counts(w, 0), status(w, 0), d_contacts(std::size_t(w) * std::max(1, cap)),
+        d_counts(w), d_status(w) {}
+
+  void set(int w, int idx, const HardContact &c) {
+    host[std::size_t(w) * capacity + idx] = {
+        c.body_a,
+        c.body_b,
+        {c.point.x(), c.point.y(), c.point.z()},
+        {c.normal.x(), c.normal.y(), c.normal.z()},
+        c.gap,
+        c.friction};
+  }
+
+  gpu::DeviceContactBatch upload() {
+    if (capacity > 0) {
+      d_contacts.upload(host);
+    }
+    d_counts.upload(counts);
+    d_status.upload(status);
+    return {capacity > 0 ? d_contacts.data : nullptr, d_counts.data,
+            d_status.data, capacity};
+  }
+};
+
+State mf_contact_cpu_ref(const Model &model, State state, const Forces &forces,
+                         const std::vector<HardContact> &contacts, double dt,
+                         gpu::ContactSolverOptions config,
+                         Vec3 gravity = {0, 0, -9.81}) {
+  const auto joints = maximal::assemble_constraints(model, state);
+  const auto cs = maximal::assemble_contacts(
+      model, state,
+      [&](const Model &, const State &, double) { return contacts; }, 1e6);
+  bool cones = false;
+  for (const auto &c : contacts) {
+    cones |= c.friction > 0;
+  }
+  const int nb = joints.jacobian.rows(), nc = int(contacts.size()),
+            n = nb + (cones ? 3 : 1) * nc;
+  Eigen::MatrixXd j(n, model.nv),
+      inverse = Eigen::MatrixXd::Zero(model.nv, model.nv);
+  Eigen::VectorXd velocity = maximal::velocities(model, state), rhs(n),
+                  mu(cones ? nc : 0);
+  for (std::size_t i = 0; i < model.bodies.size(); ++i) {
+    const auto &body = model.bodies[i];
+    if (!body.dynamic()) {
+      continue;
+    }
+    const auto &s = state.bodies[i];
+    const int o = body.velocity_offset;
+    velocity.segment<3>(o) +=
+        dt * body.inverse_inertia *
+        (s.pose.orientation.conjugate() * forces[i].torque -
+         s.omega.cross(body.inertia * s.omega));
+    velocity.segment<3>(o + 3) += dt * (gravity + forces[i].force / body.mass);
+    inverse.block<3, 3>(o, o) = body.inverse_inertia;
+    inverse.block<3, 3>(o + 3, o + 3) = Mat3::Identity() / body.mass;
+  }
+  j.topRows(nb) = joints.jacobian;
+  rhs.head(nb) = -joints.jacobian * velocity -
+                 config.joint_baumgarte / dt * joints.residual;
+  for (int i = 0; i < nc; ++i) {
+    const int o = nb + (cones ? 3 : 1) * i;
+    j.row(o) = cs.jacobian.row(i);
+    const double gap = contacts[i].gap;
+    rhs(o) =
+        -(j.row(o) * velocity)(0) -
+        (config.contact_baumgarte * std::min(gap + config.position_slop, 0.) +
+         std::max(gap - config.position_slop, 0.)) /
+            dt;
+    if (cones) {
+      j.middleRows(o + 1, 2) = cs.tangent_jacobian.middleRows(2 * i, 2);
+      rhs.segment<2>(o + 1) = -j.middleRows(o + 1, 2) * velocity;
+      mu(i) = contacts[i].friction;
+    }
+  }
+  if (n) {
+    SolverOptions opts;
+    opts.position_tolerance = opts.orientation_tolerance =
+        opts.velocity_tolerance = 10 * config.tolerance;
+    opts.contact_tolerance = opts.friction_tolerance = config.tolerance;
+    opts.contact_admm_penalty = config.penalty;
+    opts.max_contact_iterations = std::max(config.max_iterations, 10000);
+    opts.friction_model =
+        config.friction_model == gpu::ContactFrictionModel::Coulomb
+            ? FrictionModel::Coulomb
+            : FrictionModel::ConvexCone;
+    const auto sol =
+        maximal::solve_contact_admm(j * inverse * j.transpose(), rhs, nb, opts,
+                                    mu, config.impulse_tolerance);
+    velocity += inverse * j.transpose() * sol.impulses;
+  }
+  maximal::set_velocities(model, state, velocity);
+  maximal::retract(model, state, dt * velocity);
+  return state;
+}
+
+void check_contact_valid(const gpu::ContactSolveReport &r,
+                         gpu::ContactSolverOptions o) {
+  REQUIRE(r.status == 0);
+  REQUIRE(r.iterations > 0);
+  REQUIRE(r.primal_error <= o.impulse_tolerance);
+  REQUIRE(r.dual_error <= o.tolerance);
+  REQUIRE(r.feasibility_error <= o.tolerance);
+  REQUIRE(r.complementarity_error <= o.tolerance);
+  REQUIRE(r.friction_error <= o.tolerance);
+}
+} // namespace
+
+TEST_CASE(
+    "CUDA matrix-free contacts match CPU ADMM across friction models and methods") {
+  ModelBuilder builder;
+  const int mount = builder.add_body("mount", 2., Mat3::Identity());
+  const int box = builder.add_body(
+      "box", 1.5, Vec3{.3, .4, .5}.asDiagonal(), {{0., 0., .5}});
+  builder.add_joint(JointType::Fixed, 0, mount);
+  builder.add_joint(JointType::Fixed, 0, mount); // Redundant bilateral joints
+  const Model model = builder.build();
+
+  constexpr int worlds = 13, capacity = 8;
+  const auto method = GENERATE(gpu::MatrixFreeContactMethod::ADMM,
+                               gpu::MatrixFreeContactMethod::ProjectedTwistSweep);
+  const auto friction_mode = GENERATE(gpu::ContactFrictionModel::Coulomb,
+                                      gpu::ContactFrictionModel::ConvexCone);
+  gpu::JointSolverOptions j_opts;
+  j_opts.solver = gpu::JointSolver::MatrixFree;
+  j_opts.profile = true;
+  gpu::BatchSimulator batch(model, worlds, 0, j_opts);
+
+  MfContacts contacts(worlds, capacity);
+  std::vector<State> initial(worlds, model.initial_state);
+  std::vector<Forces> forces(worlds, zero_forces(model));
+  std::vector<State> expected;
+  gpu::ContactSolverOptions c_opts;
+  c_opts.friction_model = friction_mode;
+  c_opts.matrix_free_method = method;
+  c_opts.matrix_free_contact_blocks = true;
+  c_opts.contact_baumgarte = .2;
+  c_opts.max_iterations = 8000;
+  for (int w = 0; w < worlds; ++w) {
+    initial[w].bodies[box].velocity = {w % 2 ? 2. : .001, .01, -.3};
+    forces[w][mount].force = {.1, .2, -1.};
+    forces[w][box].torque = {.01, -.02, .03};
+    std::vector<HardContact> cs;
+    const int nc = (w == 0) ? 0 : (w % 4 == 0 ? 4 : capacity);
+    for (int i = 0; i < nc; ++i) {
+      const double mu = w % 3 == 0 ? 0. : .4;
+      cs.push_back({mount,
+                    box,
+                    {i % 2 ? .25 : -.25, i % 4 < 2 ? .25 : -.25, 0.},
+                    Vec3::UnitZ(),
+                    -.01,
+                    mu});
+      contacts.set(w, i, cs.back());
+    }
+    contacts.counts[w] = nc;
+    expected.push_back(
+        mf_contact_cpu_ref(model, initial[w], forces[w], cs, .005, c_opts));
+  }
+  batch.set_states(initial);
+  batch.set_forces(forces);
+  batch.step_with_contacts(.005, contacts.upload(), c_opts);
+
+  const auto actual = batch.states();
+  const auto reports = batch.contact_reports();
+  const auto c_impulses = batch.contact_impulses();
+  const auto j_impulses = batch.joint_impulses();
+  REQUIRE(c_impulses.world_count() == std::size_t(worlds));
+  for (int w = 0; w < worlds; ++w) {
+    CAPTURE(int(method), int(friction_mode), w, reports[w].iterations,
+            reports[w].inner_iterations);
+    check_mf_state(actual[w], expected[w], 5e-7, 5e-7);
+    check_contact_valid(reports[w], c_opts);
+    if (method == gpu::MatrixFreeContactMethod::ADMM && reports[w].rows > 0) {
+      REQUIRE(reports[w].inner_iterations > 0);
+    }
+    REQUIRE(c_impulses[w].size() == std::size_t(reports[w].rows));
+    // First nb contact impulses match joint_impulses() in model order.
+    for (int r = 0; r < 12; ++r) {
+      REQUIRE(c_impulses[w][r] == j_impulses[w * 12 + r]);
+    }
+  }
+}
+
+TEST_CASE("CUDA matrix-free couples closed loops with frictional contact") {
+  // Spatial four-bar (20 rows, rank 17) whose coupler hits a frictional plane.
+  const auto fb = examples::build_four_bar(.6);
+  const Model &model = fb.model;
+  constexpr int worlds = 9;
+  gpu::JointSolverOptions j_opts;
+  j_opts.solver = gpu::JointSolver::MatrixFree;
+  gpu::BatchSimulator batch(model, worlds, 0, j_opts);
+
+  std::vector<State> initial(worlds, model.initial_state);
+  std::vector<Forces> loads(worlds, zero_forces(model));
+  MfContacts contacts(worlds, 2);
+  gpu::ContactSolverOptions c_opts;
+  c_opts.joint_baumgarte = .2;
+  c_opts.contact_baumgarte = .2;
+  c_opts.max_iterations = 4000;
+  std::vector<State> expected;
+  for (int w = 0; w < worlds; ++w) {
+    loads[w][fb.crank].torque = {0., 0., -2. - .2 * w};
+    const Vec3 p = initial[w].bodies[fb.coupler].pose.position;
+    std::vector<HardContact> cs = {
+        {0, fb.coupler, p + Vec3{-.5, 0., 0.}, Vec3::UnitY(), -.002, .5},
+        {0, fb.coupler, p + Vec3{.5, 0., 0.}, Vec3::UnitY(), -.001, .5},
+    };
+    contacts.counts[w] = 2;
+    contacts.set(w, 0, cs[0]);
+    contacts.set(w, 1, cs[1]);
+    expected.push_back(
+        mf_contact_cpu_ref(model, initial[w], loads[w], cs, .001, c_opts));
+  }
+  batch.set_states(initial);
+  batch.set_forces(loads);
+  batch.step_with_contacts(.001, contacts.upload(), c_opts);
+
+  const auto actual = batch.states();
+  const auto reports = batch.contact_reports();
+  for (int w = 0; w < worlds; ++w) {
+    CAPTURE(w, reports[w].iterations, reports[w].inner_iterations);
+    check_contact_valid(reports[w], c_opts);
+    check_mf_state(actual[w], expected[w], 5e-7, 5e-7);
+    REQUIRE(reports[w].rows == 26); // 20 joint rows + 6 frictional contact rows
+  }
+}
+
+TEST_CASE("CUDA matrix-free removes 224-row contact cap beyond 1024 active rows") {
+  // Hinged foot/plate (5 joint rows) resting on a dense patch of 345 frictional
+  // contact points = 1,035 contact rows -> 1,040 active coupled rows (>1,024!).
+  ModelBuilder builder;
+  const int arm = builder.add_body(
+      "arm", 2., Vec3{.2, .2, .2}.asDiagonal(), {{0., 0., .5}});
+  const int plate = builder.add_body(
+      "plate", 5., Vec3{1., 1., 1.}.asDiagonal(), {{0., 0., 0.}});
+  builder.add_joint(JointType::Revolute, arm, plate, {{0., 0., -.5}}, {});
+  const Model model = builder.build();
+
+  constexpr int worlds = 7;
+  constexpr int dense_points = 345; // 345 * 3 = 1,035 contact rows + 5 joint = 1,040 rows!
+  gpu::JointSolverOptions j_opts;
+  j_opts.solver = gpu::JointSolver::MatrixFree;
+  gpu::BatchSimulator batch(model, worlds, 0, j_opts);
+
+  // First step with smaller capacity (150 points) to exercise reserve growth
+  // and measure linear workspace memory scaling!
+  gpu::ContactSolverOptions c_opts;
+  c_opts.joint_baumgarte = .2;
+  c_opts.contact_baumgarte = .2;
+  c_opts.penalty = 1.;
+  c_opts.max_iterations = 8000;
+  c_opts.warm_start = false;
+
+  std::vector<State> initial(worlds, model.initial_state);
+  for (int w = 0; w < worlds; ++w) {
+    initial[w].bodies[plate].velocity = {.05 * (w % 3 + 1), 0., -.1};
+    initial[w].bodies[arm].velocity = {.05 * (w % 3 + 1), 0., -.1};
+  }
+  batch.set_states(initial);
+
+  MfContacts small_c(worlds, 150);
+  for (int w = 0; w < worlds; ++w) {
+    small_c.counts[w] = (w == 0) ? 0 : 150;
+    for (int i = 0; i < small_c.counts[w]; ++i) {
+      const double x = -.3 + .6 * (i % 15) / 14.;
+      const double y = -.2 + .4 * (i / 15) / 9.;
+      small_c.set(w, i, {0, plate, {x, y, 0.}, Vec3::UnitZ(), 0., .6});
+    }
+  }
+  batch.step_with_contacts(.001, small_c.upload(), c_opts);
+  const std::size_t bytes_150 = batch.workspace_bytes();
+
+  // Grow contact capacity to 345 points (1,040 active coupled rows!).
+  // Mix varying counts across worlds: 0, 1, 75, 100, 345, 345, 345.
+  batch.set_states(initial);
+  MfContacts dense_c(worlds, dense_points);
+  const std::array<int, worlds> counts{0, 1, 75, 100, dense_points, dense_points,
+                                       dense_points};
+  for (int w = 0; w < worlds; ++w) {
+    dense_c.counts[w] = counts[w];
+    for (int i = 0; i < counts[w]; ++i) {
+      // 23 x 15 grid = 345 distinct contact points across the sole patch.
+      const double x = -.3 + .6 * (i % 23) / 22.;
+      const double y = -.2 + .4 * (i / 23) / 14.;
+      dense_c.set(w, i, {0, plate, {x, y, 0.}, Vec3::UnitZ(), 0., .6});
+    }
+  }
+  batch.step_with_contacts(.001, dense_c.upload(), c_opts);
+  const std::size_t bytes_345 = batch.workspace_bytes();
+  // Verify linear contact memory growth (345/150 = 2.3x -> ratio must be < 2.6, nowhere near 5.29x!).
+  const double mem_ratio = double(bytes_345) / double(bytes_150);
+  CAPTURE(bytes_150, bytes_345, mem_ratio);
+  REQUIRE(mem_ratio < 2.6);
+
+  const auto reports = batch.contact_reports();
+  const auto impulses = batch.contact_impulses();
+  const auto states = batch.states();
+  REQUIRE(impulses.world_count() == std::size_t(worlds));
+  for (int w = 0; w < worlds; ++w) {
+    const int expected_rows = 5 + 3 * counts[w];
+    CAPTURE(w, counts[w], expected_rows, reports[w].iterations,
+            reports[w].inner_iterations);
+    check_contact_valid(reports[w], c_opts);
+    REQUIRE(reports[w].rows == expected_rows);
+    REQUIRE(impulses[w].size() == std::size_t(expected_rows));
+    if (counts[w] == dense_points) {
+      // Explicitly verify first and last contact rows beyond old 224 and 1024 limits!
+      const auto span = impulses[w];
+      REQUIRE(span.size() == 1040);
+      double total_normal = 0., total_tx = 0.;
+      for (int i = 0; i < dense_points; ++i) {
+        const double pn = span[5 + 3 * i];
+        REQUIRE(pn >= -1e-12);
+        total_normal += pn;
+        total_tx += span[5 + 3 * i + 1];
+      }
+      // First contact point (index 5) and last contact point (index 1037) carry load!
+      REQUIRE(span[5] > 0.);
+      REQUIRE(span[5 + 3 * (dense_points - 1)] > 0.);
+      // Total normal impulse stops downward velocity + gravity of coupled bodies.
+      REQUIRE(total_normal > .5);
+      // Plate vertical motion is stopped by the 345-point patch; tangential
+      // motion sticks on low-speed worlds (w%3==0) and decelerates via
+      // Coulomb sliding on higher-speed worlds (w%3!=0).
+      REQUIRE(std::abs(states[w].bodies[plate].velocity.z()) < 1e-6);
+      const double vx0 = initial[w].bodies[plate].velocity.x();
+      const double vx1 = states[w].bodies[plate].velocity.x();
+      if (w % 3 == 0) {
+        REQUIRE(std::abs(vx1) < 1e-6);
+      } else {
+        REQUIRE(vx1 > 0.);
+        REQUIRE(vx1 < vx0 - .05);
+      }
+    }
+  }
+
+  // Test full rollback on >224-row contact batch (verifying committed
+  // variable-length contact_impulses survive every failure mode!).
+  const auto saved_states = states;
+  const auto saved_reports = reports;
+  const auto saved_impulses = impulses;
+  const double saved_time = batch.time();
+  for (int kind = 0; kind < 6; ++kind) {
+    auto saved_contact = dense_c.host[std::size_t(5) * dense_points];
+    dense_c.status[5] = (kind == 0) ? 1 : 0;
+    dense_c.counts[5] = (kind == 1) ? dense_points + 1 : dense_points;
+    if (kind == 2) {
+      dense_c.host[std::size_t(5) * dense_points].normal.z =
+          std::numeric_limits<double>::quiet_NaN();
+    }
+    if (kind == 3) {
+      dense_c.host[std::size_t(5) * dense_points].b = 99;
+    }
+    if (kind == 4) {
+      dense_c.host[std::size_t(5) * dense_points].b = 0; // static-static
+    }
+    auto fail_opts = c_opts;
+    if (kind == 5) {
+      fail_opts.max_iterations = 1;
+      dense_c.host[std::size_t(5) * dense_points].gap = -.2;
+    }
+    REQUIRE_THROWS_AS(
+        batch.step_with_contacts(.001, dense_c.upload(), fail_opts),
+        std::runtime_error);
+    REQUIRE(batch.time() == saved_time);
+    const auto after_states = batch.states();
+    const auto after_impulses = batch.contact_impulses();
+    REQUIRE(after_impulses.values == saved_impulses.values);
+    REQUIRE(after_impulses.offsets == saved_impulses.offsets);
+    for (int w = 0; w < worlds; ++w) {
+      check_mf_state(after_states[w], saved_states[w], 1e-15, 1e-15);
+      REQUIRE(batch.contact_reports()[w].iterations ==
+              saved_reports[w].iterations);
+    }
+    dense_c.host[std::size_t(5) * dense_points] = saved_contact;
+    dense_c.status[5] = 0;
+    dense_c.counts[5] = dense_points;
+  }
+  // Subsequent valid step succeeds cleanly.
+  REQUIRE_NOTHROW(batch.step_with_contacts(.001, dense_c.upload(), c_opts));
+  REQUIRE(batch.time() > saved_time);
+}
+
+TEST_CASE(
+    "CUDA matrix-free contacts support zero-joint models and G1 foot support") {
+  // 1. Zero-joint free body with frictional contacts (exercises owns_dv path).
+  {
+    ModelBuilder builder;
+    const int box = builder.add_body(
+        "box", 2., Vec3{.3, .3, .3}.asDiagonal(), {{0., 0., .02}});
+    const Model model = builder.build();
+    gpu::JointSolverOptions j_opts;
+    j_opts.solver = gpu::JointSolver::MatrixFree;
+    gpu::BatchSimulator batch(model, 5, 0, j_opts);
+    std::vector<State> initial(5, model.initial_state);
+    for (int w = 0; w < 5; ++w) {
+      initial[w].bodies[box].velocity = {.2 * (w + 1), 0., -.1};
+    }
+    batch.set_states(initial);
+    MfContacts contacts(5, 4);
+    gpu::ContactSolverOptions c_opts;
+    c_opts.contact_baumgarte = .2;
+    for (int w = 0; w < 5; ++w) {
+      contacts.counts[w] = w == 0 ? 0 : 4;
+      for (int i = 0; i < contacts.counts[w]; ++i) {
+        contacts.set(w, i,
+                     {0,
+                      box,
+                      {i % 2 ? .1 : -.1, i < 2 ? .1 : -.1, 0.},
+                      Vec3::UnitZ(),
+                      0.,
+                      .5});
+      }
+    }
+    batch.step_with_contacts(.005, contacts.upload(), c_opts);
+    const auto states = batch.states();
+    const auto reports = batch.contact_reports();
+    for (int w = 0; w < 5; ++w) {
+      check_contact_valid(reports[w], c_opts);
+      if (w > 0) {
+        REQUIRE(std::abs(states[w].bodies[box].velocity.z()) < 1e-6);
+      }
+    }
+  }
+
+  // 2. G1 humanoid standing on 8 frictional foot spheres vs default Rapide ADMM.
+  {
+    const Model model = examples::robot_model("g1");
+    const auto feet = examples::robot_feet("g1");
+    constexpr int worlds = 8;
+    std::vector<State> initial;
+    for (int w = 0; w < worlds; ++w) {
+      initial.push_back(examples::foot_start(model, feet, false, w));
+    }
+    examples::FootLayout layout{};
+    std::vector<int> links;
+    for (const auto &s : feet.spheres) {
+      if (std::find(links.begin(), links.end(), s.body) == links.end()) {
+        links.push_back(s.body);
+      }
+      const int slot =
+          int(std::find(links.begin(), links.end(), s.body) - links.begin());
+      const Vec3 d = s.center - model.bodies[s.body].com;
+      layout.spheres[layout.count++] = {s.body, slot, {d.x(), d.y(), d.z()},
+                                        s.radius};
+    }
+    if (links.size() % 2) {
+      links.push_back(0);
+    }
+    MfDeviceBuf<double> poses(28 * worlds);
+    MfDeviceBuf<gpu::DeviceContact> d_contacts(worlds * feet.spheres.size());
+    MfDeviceBuf<int> d_counts(worlds), d_status(worlds);
+    auto detect = [&](gpu::BatchSimulator &sim) -> gpu::DeviceContactBatch {
+      for (std::size_t i = 0; i < links.size(); i += 2) {
+        sim.copy_pair_poses_to_device(links[i], links[i + 1],
+                                      poses.data + 7 * i * worlds, 14 * worlds);
+      }
+      examples::detect_feet(layout, poses.data, worlds, d_contacts.data,
+                            d_counts.data, d_status.data);
+      return {d_contacts.data, d_counts.data, d_status.data, layout.count};
+    };
+
+    gpu::BatchSimulator ref(model, worlds);
+    gpu::JointSolverOptions mf_j;
+    mf_j.solver = gpu::JointSolver::MatrixFree;
+    gpu::BatchSimulator mf(model, worlds, 0, mf_j);
+    ref.set_states(initial);
+    mf.set_states(initial);
+
+    gpu::ContactSolverOptions c_opts;
+    c_opts.penalty = .03;
+    c_opts.warm_start = true;
+    c_opts.max_iterations = 4000;
+    for (int step = 0; step < 5; ++step) {
+      ref.step_with_contacts(.001, detect(ref), c_opts);
+      mf.step_with_contacts(.001, detect(mf), c_opts);
+    }
+    const auto s_ref = ref.states();
+    const auto s_mf = mf.states();
+    const auto r_mf = mf.contact_reports();
+    for (int w = 0; w < worlds; ++w) {
+      CAPTURE(w, r_mf[w].iterations, r_mf[w].inner_iterations);
+      check_contact_valid(r_mf[w], c_opts);
+      REQUIRE(r_mf[w].rows == 139); // 115 joints + 8*3 contacts
+      check_mf_state(s_mf[w], s_ref[w], 2e-6, 2e-5);
+    }
   }
 }
