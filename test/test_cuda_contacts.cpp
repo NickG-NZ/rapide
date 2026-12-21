@@ -1492,7 +1492,10 @@ TEST_CASE(
     "GPU ADMM sustains oblique H1 landings with redundant foot contacts") {
   // The toe and heel impulses can keep redistributing after the consensus
   // error has become small. This used to exhaust 2,000 iterations near 134 ms.
-  constexpr int worlds = 13;
+  // These grazing impacts exceeded 2,000 iterations on the 32,768-height
+  // grid at penalty 0.03. Preserve the grid's exact height arithmetic.
+  constexpr std::array grazing{5768, 5776, 31641, 31649, 26355, 26363, 20599};
+  constexpr int worlds = 13 + grazing.size();
   const auto model = examples::robot_model("h1");
   const auto feet = examples::robot_feet("h1");
   gpu::BatchSimulator batch(model, worlds);
@@ -1519,6 +1522,9 @@ TEST_CASE(
   // can prevent convergence. The next case stalls on the follow-up step.
   add_landing(0, 0., -.4);
   add_landing(7, .000125, -20.5 * .01);
+  for (int w : grazing) {
+    add_landing(w, .0002 * (w / 8) / 4096);
+  }
   // World 4001 of the distinct-height sweep used to take over 1,300
   // iterations while transferring load well after the initial impact.
   add_landing(1, .0002 * 500 / 512);

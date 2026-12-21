@@ -835,6 +835,106 @@ struct ContactHistory {
   }
 };
 
+// Try a semismooth Newton step on the reduced Coulomb equations only
+// when a grazing solve stalls. Work in the same scaled triplets as ADMM.
+// Keep the iterate private until it solves the local equations. The
+// caller refactors after every attempt and checks all physical rows.
+__device__ __noinline__ bool
+refine_grazing(const double *h, double *work, int n, int pitch, double rhs,
+               double mu, double rho, double &x, double *z, double *dual) {
+  const int lane = threadIdx.x;
+  const int first = lane < n ? lane / 3 * 3 : 0;
+  const bool normal = lane == first;
+  const double friction = __shfl_sync(full_warp, mu, first);
+  double p = z[lane];
+  constexpr double sigma = .01;
+  constexpr double shift = 1e-9;
+  for (int attempt = 0; attempt < 12; ++attempt) {
+    double g = -rhs;
+    for (int j = 0; j < n; ++j) {
+      const double pj = __shfl_sync(full_warp, p, j);
+      if (lane < n) {
+        g += h[j * n + lane] * pj;
+      }
+    }
+    // Enforce zero impulse for separation and zero normal velocity
+    // for contact. For sticking require zero tangent velocity. During
+    // slip the tangent impulse lies on the friction disk boundary.
+    const double pn = __shfl_sync(full_warp, p, first);
+    const double gn = __shfl_sync(full_warp, g, first);
+    const double v = p - g / sigma;
+    const double b = __shfl_sync(full_warp, v, first + 1);
+    const double c = __shfl_sync(full_warp, v, first + 2);
+    const double mag = hypot(b, c);
+    const bool active = pn > gn / sigma;
+    const bool slip = mag > friction * pn && mag > 0.;
+    const double u1 = mag > 0. ? b / mag : 0.;
+    const double u2 = mag > 0. ? c / mag : 0.;
+    const double t = lane == first + 1 ? u1 : u2;
+    const double error =
+        !active ? p : (normal || !slip ? g : p - friction * pn * t);
+    if (!__all_sync(full_warp, finite(error) && finite(p) && finite(g))) {
+      return false;
+    }
+    if (__all_sync(full_warp, lane >= n || fabs(error) < 1e-11)) {
+      const double gt1 = __shfl_sync(full_warp, g, first + 1);
+      const double gt2 = __shfl_sync(full_warp, g, first + 2);
+      const double u = -(g + (normal ? mu * hypot(gt1, gt2) : 0.)) / rho;
+      if (!__all_sync(full_warp, finite(u))) {
+        return false;
+      }
+      x = z[lane] = p;
+      dual[lane] = u;
+      __syncwarp();
+      return true;
+    }
+    // Differentiate the disk projection using du = (I - u u') dv / |v|.
+    // A small diagonal shift stabilizes redundant rows in this guess.
+    for (int j = 0; j < n; ++j) {
+      const double w = lane < n ? h[j * n + lane] : 0.;
+      const double id = lane == j ? 1. : 0.;
+      const double dv = id - w / sigma;
+      const double dotv = u1 * __shfl_sync(full_warp, dv, first + 1) +
+                          u2 * __shfl_sync(full_warp, dv, first + 2);
+      double value = active ? w : id;
+      if (active && !normal && slip) {
+        value = id - friction *
+                         ((j == first ? t : 0.) + pn * (dv - t * dotv) / mag);
+      }
+      work[j * pitch + lane] = value + id * shift;
+    }
+    // The slip derivative is nonsymmetric. Use Gauss-Jordan on the
+    // retired warp factor, abandoning a singular or nonfinite update.
+    double delta = -error;
+    for (int j = 0; j < n; ++j) {
+      const double col = work[j * pitch + lane];
+      const double inv = 1. / __shfl_sync(full_warp, col, j);
+      if (!finite(inv)) {
+        return false;
+      }
+      if (lane == j) {
+        delta *= inv;
+      }
+      const double pivot = __shfl_sync(full_warp, delta, j);
+      if (lane != j) {
+        delta -= col * pivot;
+      }
+      for (int k = j + 1; k < n; ++k) {
+        double val = work[k * pitch + lane];
+        if (lane == j) {
+          val *= inv;
+        }
+        const double upper = __shfl_sync(full_warp, val, j);
+        work[k * pitch + lane] = lane == j ? val : val - col * upper;
+      }
+    }
+    if (lane < n) {
+      p += delta;
+    }
+  }
+  return false;
+}
+
 // Route by active rows on the device. A world reserving 96 rows may only
 // need a handful this step. Each specialization owns disjoint worlds.
 template <int width, bool predict_delta = false>
@@ -1189,6 +1289,17 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
         grazing =
             shallow || (ws.previous && ws.previous[world].eliminated_joints &&
                         ws.previous[world].iterations >= restart);
+      }
+      if constexpr (small && !predict_delta) {
+        // After 600 iterations try a correction every two penalty cycles.
+        // Leave at least one ADMM iteration to verify the new guess.
+        if (grazing && iteration >= 600 && iteration % 100 == 0 &&
+            iteration < options.max_iterations) {
+          need_factor = true;
+          if (refine_grazing(h, l, n, pitch, rhs, mu, rho, x, z, dual)) {
+            continue;
+          }
+        }
       }
       if (grazing) {
         if ((iteration - restart) % 50 == 0) {

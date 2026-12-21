@@ -248,22 +248,21 @@ void run(const std::string &name, bool landing, Run mode,
 
 int main(int argc, char **argv) try {
   Run mode = Run::Standard;
-  const bool manifold = argc == 5 && std::string_view(argv[1]) == "--manifold";
-  const bool paired = argc == 4 && std::string_view(argv[1]) != "--manifold";
+  const std::string_view arg = argc > 1 ? argv[1] : "";
+  const bool manifold = argc == 5 && arg == "--manifold";
+  const bool extended = arg == "--extended" || arg == "--distinct-heights";
+  const bool paired = argc == 4 && !extended && arg != "--manifold";
   const int points = manifold ? std::stoi(argv[2]) : 0;
   const int dense_every = manifold ? std::stoi(argv[3]) : 1;
+  const char *size = extended && argc == 4 ? argv[3] : "4096";
   const examples::BenchmarkSweep sweep(
-      manifold ? argv[4] : (paired ? argv[2] : "4096"),
+      manifold ? argv[4] : (paired ? argv[2] : size),
       manifold ? "default" : (paired ? argv[3] : "tuned"));
   std::ofstream poses;
-  if (argc == 3 && std::string(argv[1]) == "--probe") {
+  if (argc == 3 && arg == "--probe") {
     mode = Run::Probe;
-  } else if ((argc == 2 || argc == 3) &&
-             std::string_view(argv[1]) == "--extended") {
-    mode = Run::Extended;
-  } else if ((argc == 2 || argc == 3) &&
-             std::string_view(argv[1]) == "--distinct-heights") {
-    mode = Run::DistinctHeights;
+  } else if (extended && argc <= 4) {
+    mode = arg == "--extended" ? Run::Extended : Run::DistinctHeights;
   } else if (manifold) {
     if (dense_every < 1 || points < 8 || points > examples::FootLayout::limit) {
       throw std::invalid_argument(
@@ -276,11 +275,14 @@ int main(int argc, char **argv) try {
           << "model,case,worlds,world,body,x,y,z,qx,qy,qz,qw\n";
   } else if (argc != 1) {
     std::cerr << "Usage: gpu_foot_benchmark [--probe penalty "
-                 "| --extended [penalty] | --distinct-heights [penalty] "
+                 "| --extended [penalty [worlds]] "
+                 "| --distinct-heights [penalty [worlds]] "
                  "| poses.csv worlds preset "
                  "| --manifold points every_n_worlds worlds]\n";
     return 2;
   }
+  const double penalty =
+      (extended || mode == Run::Probe) && argc >= 3 ? std::stod(argv[2]) : .03;
   std::cout
       << std::setprecision(12)
       << "model,case,worlds,penalty,trial,steps,wall_ms,world_steps_per_second,"
@@ -298,8 +300,7 @@ int main(int argc, char **argv) try {
         continue;
       }
       try {
-        run(name, landing, mode, sweep,
-            argc == 3 ? std::stod(argv[2]) : .03,
+        run(name, landing, mode, sweep, penalty,
             paired ? &poses : nullptr, points, dense_every);
       } catch (const std::exception &e) {
         std::cerr << name << ' ' << landing << ' ' << e.what() << std::endl;

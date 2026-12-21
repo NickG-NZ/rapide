@@ -271,6 +271,31 @@ reference to the extrapolated impulse, project and stop cycling.
 Use 1e-4 for the next 25 iterations, then resume ordinary balancing.
 This changes only the path to convergence.
 
+### Local correction for grazing impacts
+
+Starting at iteration 600 and every 100 iterations thereafter, try a
+semismooth Newton correction if the regular reduced Coulomb warp is
+still in the grazing cycle and has another ADMM iteration left.
+Let `p` be the current scaled impulse
+and `g = H p − b` the scaled uncorrected velocity residual. Use
+`v = p − g / 0.01` to classify each point. Reclassify on every update.
+
+* If `v_n ≤ 0`, solve `p = 0` for the whole triplet.
+* Otherwise solve `g_n = 0`. If `‖v_t‖ ≤ μ p_n`, also solve `g_t = 0`.
+* For slip, solve `p_t − μ p_n u = 0` with `u = v_t / ‖v_t‖`.
+  The derivative uses `du = (I − u uᵀ) dv_t / ‖v_t‖`.
+
+The derivative of the slip equation is nonsymmetric. Use Gauss–Jordan
+elimination without pivoting on the old shared factor storage, with
+a 1e-9 diagonal shift for the correction only. Rebuild the ADMM factor
+after the attempt. The warp keeps its previous impulse and dual if
+the correction breaks down or the equations do not reach 1e-11
+componentwise in 12 evaluations. Otherwise initialize both primal
+variables from the corrected impulse and reconstruct the dual from
+the Coulomb stationarity equation. ADMM still projects and verifies
+the candidate. These evaluations are extra work outside the reported
+ADMM iteration count and are included in the measured wall time.
+
 For other reduced friction systems that reach iteration 1,200, two
 checks in each 100-iteration cycle override ordinary balancing. At each
 multiple of 100 set the penalty to 1e-5. After 25 iterations reset it
