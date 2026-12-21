@@ -5,6 +5,10 @@
 It changes both the joint-only and contact step for a batch. Existing
 `Auto`, sparse and mixed solves retain their selection and failure behavior.
 
+See [GPU solver hypotheses and experiments](gpu-solver-hypotheses.md) for
+the follow-up on loop closure, solver selection and matrix-free maximal
+coordinates.
+
 ## Why the row limit depends on the solver
 
 At this revision the maximal joint plan and report have space for 128
