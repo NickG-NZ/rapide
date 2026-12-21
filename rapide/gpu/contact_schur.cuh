@@ -489,7 +489,8 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
 
 // Recover joint impulses, then verify the uncondensed physical equations,
 // including cone feasibility, complementarity and Coulomb stationarity.
-__global__ void recover_contacts(int nb, DeviceContactBatch input,
+__global__ void RAPIDE_WIDE_KERNEL
+recover_contacts(int nb, DeviceContactBatch input,
                                  ContactSolverOptions options,
                                  JointWorkspace jw, ContactWorkspace ws,
                                  int *failure) {

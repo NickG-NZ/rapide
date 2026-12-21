@@ -13,6 +13,18 @@ constexpr int warp_rows = 32;
 // the ADMM vectors within the portable 48 KiB shared memory limit.
 constexpr int reduced_rows = 96;
 static_assert(max_joint_rows + reduced_rows <= lanes);
+// A block has 65536 registers to share among its threads, and a thread at
+// most 255. Kernels launched with one thread per row must cap their registers
+// once the block is wider than the default. The default build leaves the
+// choice to the compiler.
+#if RAPIDE_GPU_CONTACT_ROWS > 224
+#define RAPIDE_WIDE_KERNEL                                                     \
+  __maxnreg__(65536 / RAPIDE_GPU_CONTACT_ROWS > 255                            \
+                  ? 255                                                        \
+                  : 65536 / RAPIDE_GPU_CONTACT_ROWS)
+#else
+#define RAPIDE_WIDE_KERNEL
+#endif
 constexpr unsigned full_warp = 0xffffffffu;
 
 __device__ Vector cone(Vector value, double mu) {
@@ -209,7 +221,7 @@ struct ContactResponse {
 // sparse matrix as a joint-only step. Each contact adds only its incident
 // joint coefficients and the contact-contact triangle.
 template <bool prepared>
-__global__ void
+__global__ void RAPIDE_WIDE_KERNEL
 assemble_contacts(const BodyProperties *bodies, int body_count,
                   const JointRow *joints, int nb, const double *state,
                   const double *forces, std::size_t worlds, Vector gravity,
@@ -232,11 +244,18 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     nc = input.counts[world];
     cones = 0;
     longest = 0;
-    if (nc < 0 || nc > input.capacity || nc > ws.stride - nb) {
+    const bool counted = nc >= 0 && nc <= input.capacity;
+    if (!counted || nc > ws.stride - nb) {
       invalid = 1;
     }
     report.status = 1;
     report.rows = report.contacts = report.iterations = 0;
+    // Let the host say how many rows a world with too many contacts needs.
+    // Friction is unknown until the contacts are read: count one row each.
+    if (counted && invalid && !input.status[world]) {
+      report.contacts = nc;
+      report.rows = nb + nc;
+    }
     report.cones = report.eliminated_joints = false;
     report.primal_error = report.dual_error = report.feasibility_error = 0;
     report.complementarity_error = report.friction_error = report.penalty = 0;
@@ -634,10 +653,19 @@ struct ContactHistory {
 
 // Route by active rows on the device. A world reserving 96 rows may only
 // need a handful this step. Each specialization owns disjoint worlds.
+// In a wider build only the full-width launch is capped, so the warp and
+// reduced specializations keep their registers.
 template <int width>
+#if RAPIDE_GPU_CONTACT_ROWS > 224
+__device__ __forceinline__ void
+solve_contact_rows(int nb, DeviceContactBatch input,
+                   ContactSolverOptions options, ContactWorkspace ws,
+                   int *failure) {
+#else
 __global__ void solve_contacts(int nb, DeviceContactBatch input,
                                ContactSolverOptions options,
                                ContactWorkspace ws, int *failure) {
+#endif
   const std::size_t world = blockIdx.x;
   const int lane = threadIdx.x;
   auto &report = ws.reports[world];
@@ -999,6 +1027,22 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
   }
 }
 
+#if RAPIDE_GPU_CONTACT_ROWS > 224
+template <int width>
+__global__ void solve_contacts(int nb, DeviceContactBatch input,
+                               ContactSolverOptions options,
+                               ContactWorkspace ws, int *failure) {
+  solve_contact_rows<width>(nb, input, options, ws, failure);
+}
+
+__global__ void RAPIDE_WIDE_KERNEL
+solve_wide_contacts(int nb, DeviceContactBatch input,
+                    ContactSolverOptions options, ContactWorkspace ws,
+                    int *failure) {
+  solve_contact_rows<lanes>(nb, input, options, ws, failure);
+}
+#endif
+
 __global__ void apply_contacts(const BodyProperties *bodies, int body_count,
                                int nb, const double *state,
                                const double *forces, double *next,
@@ -1162,8 +1206,13 @@ cudaError_t launch_contact_step(
         joint_rows, contacts, options, ws, failure);
   }
   if (ws.stride > warp_rows) {
+#if RAPIDE_GPU_CONTACT_ROWS > 224
+    solve_wide_contacts<<<count, lanes, 0, stream>>>(joint_rows, contacts,
+                                                     options, ws, failure);
+#else
     solve_contacts<lanes><<<count, lanes, 0, stream>>>(joint_rows, contacts,
                                                        options, ws, failure);
+#endif
   }
   if ((status = mark(3)) != cudaSuccess) {
     return status;

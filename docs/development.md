@@ -84,6 +84,30 @@ CMake uses its detected CUDA compiler and default target architecture. Override
 installation or GPU. Enabling CUDA without a compiler is an explicit configuration
 error. Disable it again with `-DRAPIDE_WITH_CUDA=OFF`.
 
+### Contact row limit
+
+`step_with_contacts` solves each world's joints and contacts together. A world
+uses its joint rows, plus one row per frictionless contact or three per
+frictional contact. The limit on that total is fixed at compile time by the
+CMake variable `RAPIDE_GPU_CONTACT_ROWS`: a multiple of 32 from 224 (the
+default) to 1024. The solve gives each row one thread of a CUDA block, so a
+larger limit slows scenes that would fit a smaller one. Use the smallest that
+fits.
+
+`tools/contact_rows.py` works out the value for a scene, estimates the device
+memory of the contact workspace, and can configure and build with it:
+
+```sh
+uv run --locked python tools/contact_rows.py --robot anymal_c --contacts 100
+uv run --locked python tools/contact_rows.py --hinges 12 --contacts 100 --build
+```
+
+A step whose world needs more rows than the build allows is rejected, and the
+error names the row count it needs. On Modal, set the environment variable
+`RAPIDE_GPU_CONTACT_ROWS` before `modal run tools/modal_cuda.py`; add
+`--capacity` to run `gpu_contact_capacity`, which steps stacked boxes up to the
+limit of the build.
+
 Link applications against `rapide_cuda`, which also supplies the normal `rapide`
 headers and dependencies. `gpu_batch_rollout` runs 1,024 independent free-body
 worlds and prints their final positions. It is a functional example, not a

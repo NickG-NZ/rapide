@@ -2,9 +2,23 @@
 #include "rapide/gpu/math.hpp"
 
 namespace rapide::gpu {
-// Space for 128 joint rows and 32 frictional contacts, or any combination
-// of joint and active contact rows within this total.
-inline constexpr int max_contact_solver_rows = 224;
+// Rows per world in the coupled contact solve: joint rows, plus one row per
+// frictionless contact or three per frictional contact. The solve gives each
+// row one thread of a block, so this is also the block width, and a larger
+// value slows scenes that would fit a smaller one. The default leaves room for
+// 128 joint rows and 32 frictional contacts. Set it for the whole build with
+// the CMake variable RAPIDE_GPU_CONTACT_ROWS; tools/contact_rows.py picks the
+// value for a scene. Every translation unit must see the same value.
+#ifndef RAPIDE_GPU_CONTACT_ROWS
+#define RAPIDE_GPU_CONTACT_ROWS 224
+#endif
+inline constexpr int max_contact_solver_rows = RAPIDE_GPU_CONTACT_ROWS;
+// A CUDA block has at most 1024 threads. The first 224 lanes hold the joint
+// rows and the reduced contact system.
+static_assert(max_contact_solver_rows % 32 == 0 &&
+              max_contact_solver_rows >= 224 &&
+              max_contact_solver_rows <= 1024,
+              "RAPIDE_GPU_CONTACT_ROWS must be a multiple of 32 from 224 to 1024");
 
 // Plain device data. Point is world-space, normal is A to B, gap < 0
 // penetrates. A and B are body indices within the same world; tangential
