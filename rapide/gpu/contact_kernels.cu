@@ -349,10 +349,12 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     }
     report.status = 1;
     report.rows = report.contacts = report.iterations = 0;
+    report.inner_iterations = 0;
     report.cones = report.eliminated_joints = false;
     report.used_mixed_precision = report.used_fallback = false;
     report.primal_error = report.dual_error = report.feasibility_error = 0;
     report.complementarity_error = report.friction_error = report.penalty = 0;
+    report.inner_residual = 0;
   }
   if (compact_prediction) {
     __syncthreads();

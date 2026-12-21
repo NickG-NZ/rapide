@@ -1,5 +1,7 @@
 #pragma once
 #include "rapide/gpu/math.hpp"
+#include <span>
+#include <vector>
 
 namespace rapide::gpu {
 // Space for 128 joint rows and 32 frictional contacts, or any combination
@@ -23,6 +25,7 @@ struct DeviceContactBatch {
 };
 
 enum class ContactFrictionModel { Coulomb, ConvexCone };
+enum class MatrixFreeContactMethod { ADMM, ProjectedTwistSweep };
 
 struct ContactSolverOptions {
   double joint_baumgarte = .01;
@@ -50,6 +53,12 @@ struct ContactSolverOptions {
   // ADMM and the original physical checks stay in FP64. Cold and
   // rejected worlds use FP64 elimination and the full iteration budget.
   bool mixed_elimination = true;
+  // Matrix-free contact solver options (active when BatchSimulator uses
+  // JointSolver::MatrixFree).
+  MatrixFreeContactMethod matrix_free_method = MatrixFreeContactMethod::ADMM;
+  bool matrix_free_contact_blocks = true; // Use 3x3 contact preconditioner blocks
+  int matrix_free_inner_max_iterations = 256;
+  double matrix_free_inner_tolerance = 1e-10;
 };
 
 struct ContactSolveReport {
@@ -57,13 +66,35 @@ struct ContactSolveReport {
   // integration.
   int status = 0;
   int rows = 0, contacts = 0, iterations = 0;
+  // Total inner PCG iterations across outer ADMM iterations (matrix-free path).
+  int inner_iterations = 0;
   bool cones = false, eliminated_joints = false;
   // The accepted elimination used FP32, or a rejected FP32 attempt was
   // retried in FP64. Iterations describe the accepted ADMM solve only.
   bool used_mixed_precision = false, used_fallback = false;
   double primal_error = 0, dual_error = 0, feasibility_error = 0;
   double complementarity_error = 0, friction_error = 0, penalty = 0;
+  double inner_residual = 0;
   // Joint rows first, then normal-only rows if all mu=0, otherwise n,t1,t2.
+  // Truncated to max_contact_solver_rows; use BatchSimulator::contact_impulses()
+  // for complete variable-length downloads beyond 224 rows.
   double impulses[max_contact_solver_rows] = {};
+};
+
+/** Complete variable-length impulse download in model order (joint rows first,
+ *  then contact rows). Supports arbitrary active row counts beyond 224. */
+struct ContactImpulseBatch {
+  std::vector<std::size_t> offsets;
+  std::vector<double> values;
+
+  std::size_t world_count() const {
+    return offsets.empty() ? 0 : offsets.size() - 1;
+  }
+
+  std::span<const double> operator[](std::size_t world) const {
+    const auto begin = offsets.at(world);
+    const auto end = offsets.at(world + 1);
+    return std::span<const double>(values.data() + begin, end - begin);
+  }
 };
 } // namespace rapide::gpu

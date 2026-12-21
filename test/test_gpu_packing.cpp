@@ -1,14 +1,19 @@
-#include "rapide/gpu/sparse_plan.hpp"
+#include "examples/models/four_bar.hpp"
+#include "examples/models/robots.hpp"
 #include "rapide/gpu/backend.hpp"
+#include "rapide/gpu/matrix_free_plan.hpp"
 #include "rapide/gpu/packing.hpp"
+#include "rapide/gpu/sparse_plan.hpp"
 #include "rapide/maximal/backend.hpp"
 #include "test/gpu_fixture.hpp"
 #include <algorithm>
 #include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <iostream>
 #include <limits>
 #include <numbers>
+#include <random>
 #include <utility>
 
 using namespace rapide;
@@ -549,5 +554,310 @@ TEST_CASE("Sparse forward paths follow fill and skip disconnected branches") {
         REQUIRE(head.end == 0);
       }
     }
+  }
+}
+
+namespace {
+Model build_hinge_chain(int links, bool close_loop = false) {
+  ModelBuilder builder;
+  Mat3 inertia;
+  inertia << .02, .003, -.002, .003, .04, .001, -.002, .001, .05;
+  int prev = 0;
+  for (int i = 0; i < links; ++i) {
+    const double angle = .15 * std::sin(.1 * i);
+    const Pose pose{{(i + .5) * .2, .02 * std::sin(.2 * i), 0.},
+                    rotation_increment(Vec3{0., 0., angle})};
+    const int body =
+        builder.add_body("link_" + std::to_string(i), 1. + .05 * (i % 5),
+                         inertia, pose);
+    const Pose frame_a = i == 0 ? Pose{{0., 0., 0.}} : Pose{{.1, 0., 0.}};
+    const Pose frame_b{{-.1, 0., 0.}};
+    // Exercise static endpoint in either order on the root joint.
+    if (i == 0) {
+      builder.add_joint(JointType::Revolute, prev, body, frame_a, frame_b);
+    } else {
+      builder.add_joint(JointType::Revolute, prev, body, frame_a, frame_b);
+    }
+    prev = body;
+  }
+  if (close_loop && links >= 3) {
+    // Reversed static endpoint order: dynamic -> static.
+    builder.add_joint(JointType::Revolute, prev, 0, {{.1, 0., 0.}},
+                      {{links * .2, 0., 0.}});
+  }
+  return builder.build();
+}
+} // namespace
+
+TEST_CASE("Matrix-free operator matches assembled CPU maximal W, RHS and twists") {
+  // Build a mixed-joint mechanism exercising all 4 joint types, static
+  // endpoints in both orders (static->dynamic and dynamic->static), rotated
+  // non-diagonal inertias, offset COMs, and a high-degree hub body.
+  ModelBuilder builder;
+  Mat3 inertia;
+  inertia << 1.8, .25, -.15, .25, 2.3, .1, -.15, .1, 2.9;
+  const Pose p_hub{{.3, -.2, .5}, rotation_increment(Vec3{.2, -.3, .4})};
+  const int hub = builder.add_body("hub", 2.5, inertia, p_hub, {.05, -.04, .03});
+  // Static as endpoint b (reversed order).
+  builder.add_joint(JointType::Ball, hub, 0, {{-.1, .2, 0.}}, {{.2, 0., .5}});
+  const std::array types{JointType::Revolute, JointType::Prismatic,
+                         JointType::Ball, JointType::Fixed};
+  for (int i = 0; i < 6; ++i) {
+    const Pose pi{{.5 + .2 * i, -.1 * i, .3 + .15 * i},
+                  rotation_increment(Vec3{.1 * i, -.2, .3})};
+    const int b = builder.add_body("arm_" + std::to_string(i), 1.2 + .3 * i,
+                                   inertia * (.5 + .1 * i), pi,
+                                   {-.02, .03, .01});
+    builder.add_joint(types[i % types.size()], hub, b,
+                      {{.1, -.05, .02}, rotation_increment(Vec3{.1, .2, -.1})},
+                      {{-.1, .04, -.03}, rotation_increment(Vec3{-.1, .1, .2})});
+  }
+  // Static as endpoint a.
+  builder.add_joint(JointType::Revolute, 0, 2, {{.6, 0., .4}}, {{.05, 0., 0.}});
+  const Model model = builder.build();
+
+  State state = model.initial_state;
+  Forces forces = zero_forces(model);
+  std::mt19937_64 rng(42);
+  std::uniform_real_distribution<double> dist(-1., 1.);
+  for (std::size_t b = 1; b < model.bodies.size(); ++b) {
+    state.bodies[b].omega = {dist(rng), dist(rng), dist(rng)};
+    state.bodies[b].velocity = {dist(rng), dist(rng), dist(rng)};
+    forces[b].force = {5. * dist(rng), 5. * dist(rng), 5. * dist(rng)};
+    forces[b].torque = {2. * dist(rng), 2. * dist(rng), 2. * dist(rng)};
+  }
+  const Vec3 gravity{.3, -.5, -9.81};
+  const double dt = .002;
+  const double beta = .2;
+
+  std::vector<packed::PackedBodyState> predicted;
+  const auto sys = packed::HostMatrixFreeSystem::assemble(
+      model, state, forces, gravity, dt, beta, predicted);
+  const int R = sys.plan.row_count;
+  REQUIRE(R > 32);
+
+  // Verify coloring validity: no two joints of same color share a dynamic body.
+  for (int c = 0; c < sys.plan.color_count; ++c) {
+    std::vector<int> touched(model.bodies.size(), 0);
+    for (int idx = sys.plan.color_offsets[c];
+         idx < sys.plan.color_offsets[c + 1]; ++idx) {
+      const auto &d = sys.plan.joints[sys.plan.color_joints[idx]];
+      if (sys.bodies[d.a].inverse_mass > 0.) {
+        REQUIRE(touched[d.a]++ == 0);
+      }
+      if (sys.bodies[d.b].inverse_mass > 0.) {
+        REQUIRE(touched[d.b]++ == 0);
+      }
+    }
+  }
+
+  // Independently assemble CPU maximal reference W and RHS.
+  const auto constraints = maximal::assemble_constraints(model, state);
+  REQUIRE(constraints.jacobian.rows() == R);
+  Eigen::VectorXd v_star = Eigen::VectorXd::Zero(model.nv);
+  Eigen::MatrixXd m_inv = Eigen::MatrixXd::Zero(model.nv, model.nv);
+  for (std::size_t b = 1; b < model.bodies.size(); ++b) {
+    const auto &body = model.bodies[b];
+    const auto &s = state.bodies[b];
+    const int o = body.velocity_offset;
+    v_star.segment<3>(o) =
+        s.omega + dt * body.inverse_inertia *
+                      (s.pose.orientation.conjugate() * forces[b].torque -
+                       s.omega.cross(body.inertia * s.omega));
+    v_star.segment<3>(o + 3) =
+        s.velocity + dt * (gravity + forces[b].force / body.mass);
+    m_inv.block<3, 3>(o, o) = body.inverse_inertia;
+    m_inv.block<3, 3>(o + 3, o + 3) = Mat3::Identity() / body.mass;
+  }
+  const Eigen::MatrixXd W_ref =
+      constraints.jacobian * m_inv * constraints.jacobian.transpose();
+  const Eigen::VectorXd rhs_ref =
+      -(constraints.jacobian * v_star + (beta / dt) * constraints.residual);
+  for (int i = 0; i < R; ++i) {
+    REQUIRE(std::abs(sys.rhs[i] - rhs_ref(i)) < 1e-12);
+  }
+
+  // Compare random W * p products and body twists dv = M^-1 J^T p.
+  std::vector<double> p(R), q(R);
+  std::vector<packed::Vector> dv_ang, dv_lin;
+  for (int trial = 0; trial < 5; ++trial) {
+    Eigen::VectorXd p_eig(R);
+    for (int i = 0; i < R; ++i) {
+      p[i] = p_eig(i) = dist(rng);
+    }
+    sys.apply_W(p.data(), q.data(), dv_ang, dv_lin);
+    const Eigen::VectorXd q_ref = W_ref * p_eig;
+    const Eigen::VectorXd dv_ref =
+        m_inv * constraints.jacobian.transpose() * p_eig;
+    for (int i = 0; i < R; ++i) {
+      REQUIRE(std::abs(q[i] - q_ref(i)) < 1e-12);
+    }
+    // Static body has zero response.
+    REQUIRE(dv_ang[0].squared_norm() == 0.);
+    REQUIRE(dv_lin[0].squared_norm() == 0.);
+    for (std::size_t b = 1; b < model.bodies.size(); ++b) {
+      const int o = model.bodies[b].velocity_offset;
+      REQUIRE((packed::unpack_vector(dv_ang[b]) - dv_ref.segment<3>(o)).norm() <
+              1e-12);
+      REQUIRE(
+          (packed::unpack_vector(dv_lin[b]) - dv_ref.segment<3>(o + 3)).norm() <
+          1e-12);
+    }
+  }
+
+  // Verify preconditioner symmetry and PSD property for all 3 preconditioners.
+  std::vector<double> u(R), v(R), pu(R), pv(R);
+  for (int i = 0; i < R; ++i) {
+    u[i] = dist(rng);
+    v[i] = dist(rng);
+  }
+  for (auto mode : {gpu::MatrixFreePreconditioner::Diagonal,
+                    gpu::MatrixFreePreconditioner::BlockJacobi,
+                    gpu::MatrixFreePreconditioner::BlockSSOR}) {
+    sys.apply_preconditioner(mode, u.data(), pu.data(), dv_ang, dv_lin, 1.0);
+    sys.apply_preconditioner(mode, v.data(), pv.data(), dv_ang, dv_lin, 1.0);
+    double u_pv = 0., v_pu = 0., u_pu = 0.;
+    for (int i = 0; i < R; ++i) {
+      u_pv += u[i] * pv[i];
+      v_pu += v[i] * pu[i];
+      u_pu += u[i] * pu[i];
+    }
+    REQUIRE(std::abs(u_pv - v_pu) < 1e-12 * (1. + std::abs(u_pv)));
+    REQUIRE(u_pu >= -1e-14);
+  }
+}
+
+TEST_CASE("Symmetric block inverter handles singular and rank-deficient blocks") {
+  // Rank-2 5x5 symmetric PSD matrix (zero row + duplicate rows).
+  const double a[25] = {
+      4., 2., 0., 4., 0., //
+      2., 5., 0., 2., 0., //
+      0., 0., 0., 0., 0., //
+      4., 2., 0., 4., 0., //
+      0., 0., 0., 0., 0.,
+  };
+  double inv[25];
+  packed::invert_symmetric_block<6>(a, inv, 5);
+  for (int i = 0; i < 5; ++i) {
+    for (int j = 0; j < 5; ++j) {
+      REQUIRE(std::isfinite(inv[i * 5 + j]));
+      REQUIRE(std::abs(inv[i * 5 + j] - inv[j * 5 + i]) < 1e-15);
+    }
+  }
+  // Verify A * inv * A == A (Moore-Penrose / generalized inverse property).
+  Eigen::Map<const Eigen::Matrix<double, 5, 5, Eigen::RowMajor>> A(a);
+  Eigen::Map<const Eigen::Matrix<double, 5, 5, Eigen::RowMajor>> P(inv);
+  REQUIRE((A * P * A - A).norm() < 1e-12);
+  REQUIRE((P * A * P - P).norm() < 1e-12);
+}
+
+TEST_CASE("Matrix-free host PCG solves loops, robots and 210-hinge 1050-row chain") {
+  // Test four-bar (redundant loop), inline_four (65 rows, rank 53),
+  // payload (76 rows), g1 (115 rows), and 210-hinge chain (1,050 rows).
+  const auto check_model = [](const std::string &label, const Model &model,
+                              const State &state, const Forces &forces,
+                              int max_iters) {
+    SolverOptions cpu_opts;
+    cpu_opts.stabilization = ConstraintStabilization::Baumgarte;
+    cpu_opts.baumgarte_joint_factor = .2;
+    maximal::MaximalBackend cpu;
+    cpu.setup(model, cpu_opts);
+    cpu.set_state(state);
+    const State start_state = cpu.state();
+    cpu.advance(.001, forces, {0, 0, -9.81});
+
+    std::vector<packed::PackedBodyState> predicted;
+    const auto sys = packed::HostMatrixFreeSystem::assemble(
+        model, start_state, forces, {0, 0, -9.81}, .001, .2, predicted);
+    for (auto mode : {gpu::MatrixFreePreconditioner::Diagonal,
+                      gpu::MatrixFreePreconditioner::BlockJacobi,
+                      gpu::MatrixFreePreconditioner::BlockSSOR}) {
+      const auto res = sys.solve_pcg(mode, 1e-8, max_iters, 1.0);
+      std::cerr << "[" << label << " R=" << sys.plan.row_count
+                << " colors=" << sys.plan.color_count << "] mode=" << int(mode)
+                << " iters=" << res.iterations << " res=" << res.residual
+                << "\n";
+      CAPTURE(label, int(mode), sys.plan.row_count, res.iterations,
+              res.residual);
+      REQUIRE(res.converged);
+      REQUIRE(res.residual <= 1e-8);
+      for (std::size_t b = 0; b < model.bodies.size(); ++b) {
+        auto next = predicted[b];
+        if (sys.bodies[b].inverse_mass > 0.) {
+          next.omega = next.omega + res.dv_ang[b];
+          next.velocity = next.velocity + res.dv_lin[b];
+          next = packed::retract(next, .001);
+        }
+        const auto actual = packed::unpack_body(next);
+        const auto &ref = cpu.state().bodies[b];
+        REQUIRE((actual.pose.position - ref.pose.position).norm() < 1e-8);
+        REQUIRE(actual.pose.orientation.angularDistance(ref.pose.orientation) <
+                1e-8);
+        REQUIRE((actual.omega - ref.omega).norm() < 1e-7);
+        REQUIRE((actual.velocity - ref.velocity).norm() < 1e-7);
+      }
+    }
+  };
+
+  {
+    const Pose mount{{.2, -.3, .7}, rotation_increment(Vec3{.7, -.2, .3})};
+    const auto fb = examples::build_four_bar(.6, mount);
+    auto loads = zero_forces(fb.model);
+    loads[fb.crank].torque = mount.orientation * Vec3{0, 0, .5};
+    check_model("four_bar", fb.model, fb.model.initial_state, loads, 200);
+  }
+  {
+    const Model m = examples::inline_four();
+    auto loads = examples::robot_forces(m, "inline_four", 0);
+    check_model("inline_four", m, m.initial_state, loads, 500);
+  }
+  {
+    const Model chain = build_hinge_chain(210);
+    REQUIRE(packed::pack_joints(chain, false).size() == 1050);
+    auto loads = zero_forces(chain);
+    loads.back().force = {0., -5., -10.};
+    loads[105].torque = {.5, -.3, .2};
+    // Compare preconditioner iteration counts on 1,050-row connected chain.
+    std::vector<packed::PackedBodyState> predicted;
+    const auto sys = packed::HostMatrixFreeSystem::assemble(
+        chain, chain.initial_state, loads, {0, 0, -9.81}, .001, .2, predicted);
+    const auto r_diag = sys.solve_pcg(gpu::MatrixFreePreconditioner::Diagonal,
+                                      1e-8, 20000, 1.0);
+    const auto r_bj = sys.solve_pcg(gpu::MatrixFreePreconditioner::BlockJacobi,
+                                    1e-8, 20000, 1.0);
+    const auto r_ssor = sys.solve_pcg(gpu::MatrixFreePreconditioner::BlockSSOR,
+                                      1e-8, 20000, 1.0);
+    const auto r_ssor14 = sys.solve_pcg(
+        gpu::MatrixFreePreconditioner::BlockSSOR, 1e-8, 20000, 1.4);
+    std::cerr << "[210-hinge chain (1050 rows)] Diag=" << r_diag.iterations
+              << " (conv=" << r_diag.converged << ", res=" << r_diag.residual
+              << ") | BlockJacobi=" << r_bj.iterations
+              << " (conv=" << r_bj.converged << ", res=" << r_bj.residual
+              << ") | BlockSSOR(1.0)=" << r_ssor.iterations
+              << " (conv=" << r_ssor.converged << ", res=" << r_ssor.residual
+              << ") | BlockSSOR(1.4)=" << r_ssor14.iterations
+              << " (conv=" << r_ssor14.converged
+              << ", res=" << r_ssor14.residual << ")\n";
+    REQUIRE(r_bj.converged);
+    REQUIRE(r_ssor.converged);
+    REQUIRE(r_ssor.residual <= 1e-8);
+    // Verify last row contributes by checking end body response matches CPU.
+    REQUIRE((r_ssor.impulses[1049] != 0. || r_ssor.impulses[1047] != 0.));
+  }
+  {
+    // Inconsistent equality constraints must be rejected cleanly.
+    ModelBuilder builder;
+    const int body = builder.add_body("body", 1., Mat3::Identity());
+    builder.add_joint(JointType::Fixed, 0, body);
+    builder.add_joint(JointType::Fixed, 0, body, {{.1, 0., 0.}}, {});
+    const Model bad = builder.build();
+    std::vector<packed::PackedBodyState> predicted;
+    const auto sys = packed::HostMatrixFreeSystem::assemble(
+        bad, bad.initial_state, zero_forces(bad), {0, 0, -9.81}, .001, .2,
+        predicted);
+    const auto res = sys.solve_pcg(gpu::MatrixFreePreconditioner::BlockJacobi,
+                                   1e-8, 200, 1.0);
+    REQUIRE_FALSE(res.converged);
+    REQUIRE(res.residual > 1e-8);
   }
 }

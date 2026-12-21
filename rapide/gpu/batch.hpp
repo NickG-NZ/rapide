@@ -39,11 +39,20 @@ public:
 
   const Model &model() const;
   std::size_t world_count() const;
+  std::size_t joint_row_count() const;
+  /** Total device workspace bytes allocated by this simulator (including
+   *  states, forces, joint/contact workspaces, retry buffers and reports). */
+  std::size_t workspace_bytes() const;
   double time() const;
   StepTimings timings() const;
   /** Explicit download of the last committed solve diagnostics, one per world.
    *  Zero before the first step and after state replacement. */
   std::vector<JointSolveReport> joint_reports() const;
+  /** Explicit download of all committed joint impulses in world-major,
+   *  model row order (world_count() * joint_row_count() entries). Works for
+   *  arbitrary row counts beyond max_joint_rows. Zero before first step and
+   *  after state replacement. */
+  std::vector<double> joint_impulses() const;
   /** Upload a full batch. Does not change time or applied forces. */
   void set_states(std::span<const State> states);
   /** Download a full batch; step() does not download body states. */
@@ -79,6 +88,10 @@ public:
    *  construction/set_states; ordinary step() does not overwrite this history.
    */
   std::vector<ContactSolveReport> contact_reports() const;
+  /** Complete variable-length impulse download of the last successful contact
+   *  step in model order (joint rows first, then contact rows). Supports
+   *  arbitrary active row counts beyond max_contact_solver_rows. */
+  ContactImpulseBatch contact_impulses() const;
 
 private:
   struct Impl;

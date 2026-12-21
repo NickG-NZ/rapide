@@ -30,7 +30,8 @@ if(RAPIDE_WITH_CUDA)
         rapide/gpu/batch.cpp
         rapide/gpu/backend.cpp
         rapide/gpu/contact_kernels.cu
-        rapide/gpu/kernels.cu)
+        rapide/gpu/kernels.cu
+        rapide/gpu/matrix_free_kernels.cu)
     target_link_libraries(rapide_cuda PUBLIC rapide PRIVATE CUDA::cudart CUDA::cusolver)
     set_target_properties(rapide_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
     add_executable(gpu_batch_rollout examples/gpu_batch_rollout.cpp)
@@ -43,6 +44,8 @@ if(RAPIDE_WITH_CUDA)
     set_target_properties(gpu_foot_benchmark PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
     add_executable(gpu_joint_benchmark examples/gpu_joint_benchmark.cpp)
     target_link_libraries(gpu_joint_benchmark PRIVATE rapide_cuda Threads::Threads)
+    add_executable(gpu_matrix_free_benchmark examples/gpu_matrix_free_benchmark.cpp)
+    target_link_libraries(gpu_matrix_free_benchmark PRIVATE rapide_cuda)
     if(RAPIDE_WITH_NEWTON_CONTACTS)
         add_subdirectory(examples/newton_contacts)
     endif()
@@ -139,6 +142,7 @@ if(BUILD_TESTING)
             set_tests_properties(newton_admm PROPERTIES LABELS "cuda;newton")
         endif()
         add_executable(test_cuda test/test_cuda.cpp test/test_cuda_contacts.cpp
+                       test/test_cuda_matrix_free.cpp
                        examples/foot_collision.cu)
         set_target_properties(test_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
         target_link_libraries(test_cuda PRIVATE rapide_cuda Catch2::Catch2 CUDA::cudart)
