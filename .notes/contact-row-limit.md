@@ -51,9 +51,31 @@ The stacks of 4 were still moving at step 100 (up to 0.12 m/s, 1.2 mm from
 rest). The host contact generator treats the box beneath as level, which may
 make tall stacks rock. Those rows show solver cost, not a settled stack.
 
-1024-row build: all 50 CUDA test cases pass, including a world with 1,024
-active rows. The capacity run at 1024 rows had not finished when this was
-written.
+1024-row build: [validation/contact-rows/l4-1024](validation/contact-rows/l4-1024).
+All 50 CUDA test cases pass, including a world with 1,024 active rows. Every
+capacity case completed its 40 steps with no rejected step, up to 340 contacts
+per world. Iteration counts match the default build at the same scene.
+
+| Scene | Contacts | Mean ADMM iterations | ms per step, 1 world | ms per step, 64 worlds |
+|---|---|---|---|---|
+| 16 boxes | 64 | 23 | 6.7 | 12.9 |
+| 32 boxes | 128 | 23 | 19.1 | 37.5 |
+| 64 boxes | 256 | 23 | 78.6 | 394 |
+| 85 boxes | 340 | 23 | 120 | 1,077 |
+| 84 boxes in stacks of 2 | 336 | 82 | 434 | 2,659 |
+| 84 boxes in stacks of 4 | 336 | 453 | 2,231 | 13,308 |
+
+So the full solve is correct at 340 contacts but slow: about a second per step
+for 64 worlds of flat boxes, and 13 seconds for stacks of 4. Cost rises steeply
+with rows, and stacking multiplies the iterations as it does at 224.
+
+The wider build also slows small scenes. For 64 worlds of 16 flat boxes the
+default build takes 6.4 ms per step and the 1024-row build 12.9 ms; for 16
+boxes in stacks of 2, 17.2 ms against 42.7 ms. The 1024-row run used 40 steps
+and the default run 100, so mean iterations differ slightly between them.
+
+A first 1024-row run of 100 steps with 256 worlds did not finish in 55 minutes.
+The Modal runner now streams capacity rows and keeps those that finish.
 
 ## Reproduce
 
@@ -61,3 +83,6 @@ written.
 uv run --locked --group modal modal run tools/modal_cuda.py --capacity --output-dir build/modal-rows-224
 RAPIDE_GPU_CONTACT_ROWS=1024 uv run --locked --group modal modal run tools/modal_cuda.py --capacity --output-dir build/modal-rows-1024
 ```
+
+The runner now steps 40 times with 1 and 64 worlds. The 224-row table above
+came from 100 steps with 1, 64 and 256 worlds.

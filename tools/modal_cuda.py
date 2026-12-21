@@ -159,8 +159,6 @@ def validate(benchmark: bool = False, robots: bool = False, large: bool = False,
         commands["feet-distinct.csv"] = [
             f"{REMOTE}/build/Release/gpu_foot_benchmark", "--distinct-heights"
         ]
-    if capacity:
-        commands["capacity.csv"] = [f"{REMOTE}/build/Release/gpu_contact_capacity", "100"]
     for name, command in commands.items():
         result = subprocess.run(
             command,
@@ -179,6 +177,25 @@ def validate(benchmark: bool = False, robots: bool = False, large: bool = False,
         artifacts[name] = result.stdout
     if robots:
         artifacts["poses.csv"] = Path(REMOTE, "poses.csv").read_text()
+    if capacity:
+        # Wide builds can be slow. Stream the rows and keep those that finish.
+        import threading
+
+        process = subprocess.Popen(
+            [f"{REMOTE}/build/Release/gpu_contact_capacity", "40", "64"],
+            cwd=REMOTE, stdout=subprocess.PIPE, text=True,
+        )
+        timer = threading.Timer(2700, process.kill)
+        timer.start()
+        rows = []
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            rows.append(line)
+        code = process.wait()
+        timer.cancel()
+        if code:
+            rows.append(f"# stopped with exit status {code}; later cases did not run\n")
+        artifacts["capacity.csv"] = "".join(rows)
     return artifacts
 
 

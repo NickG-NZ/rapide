@@ -145,7 +145,9 @@ void run(int boxes, int height, int worlds, int steps) {
 
 int main(int argc, char **argv) {
   try {
+    // Usage: gpu_contact_capacity [steps [most_worlds]]
     const int steps = argc > 1 ? std::stoi(argv[1]) : 200;
+    const int most_worlds = argc > 2 ? std::stoi(argv[2]) : 256;
     std::cout << std::setprecision(6)
               << "row_limit,boxes,stack_height,rows,worlds,steps_done,steps,"
                  "max_contacts,ms_per_step,mean_iterations,max_iterations,"
@@ -160,7 +162,9 @@ int main(int argc, char **argv) {
       }
       for (int boxes : sizes) {
         for (int worlds : {1, 64, 256}) {
-          run(boxes, height, worlds, steps);
+          if (worlds <= most_worlds) {
+            run(boxes, height, worlds, steps);
+          }
         }
       }
     }
