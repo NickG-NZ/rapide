@@ -713,8 +713,13 @@ __device__ double predict_sticking(const double *h, double *l, int n,
   const double shift = full_support ? 1e-5 : 1e-9;
   const double center = compact_prediction ? fallback : 0.;
   unsigned active = __ballot_sync(full_warp, loaded);
-  // Allow two changes of support before falling back to the last impulse.
-  for (int attempt = 0; attempt < 3 && active; ++attempt) {
+  // Speculative points can be present for several steps before impact.
+  // If none carried load and a normal is closing, try the full set.
+  if (!active && __any_sync(full_warp, normal && rhs > 0.)) {
+    active = __ballot_sync(full_warp, threadIdx.x < n);
+  }
+  // Bound the cost of changing support before returning the last impulse.
+  for (int attempt = 0; attempt < 8 && active; ++attempt) {
     if (!factor_system<warp_rows>(h, l, n, stride, pitch, shift, active)) {
       break;
     }
@@ -726,16 +731,21 @@ __device__ double predict_sticking(const double *h, double *l, int n,
     }
     const double t1 = __shfl_down_sync(full_warp, y, 1);
     const double t2 = __shfl_down_sync(full_warp, y, 2);
-    const unsigned open = __ballot_sync(full_warp, normal && y < 0.);
+    unsigned open = __ballot_sync(full_warp, normal && y < 0.);
     const unsigned outside =
         __ballot_sync(full_warp, normal && hypot(t1, t2) > mu * y);
     if (!(open | outside)) {
       return y;
     }
-    // Each normal is followed by its two tangents. Drop a point that
-    // would need tension first. Otherwise keep the normal load and let
-    // the other points carry the excess tangential load. All rows are
-    // checked against the full problem after prediction.
+    // Releasing one point can put the others back in compression.
+    // Remove only the most tensile scaled normal, breaking ties by slot.
+    if (open) {
+      const double peak = warp_max(normal ? -y : 0.);
+      const unsigned worst = __ballot_sync(full_warp, normal && -y == peak);
+      open = worst & -worst;
+    }
+    // Each normal is followed by its two tangents. If all points are
+    // in compression, release just the tangents outside their cones.
     const unsigned points = open ? open : outside;
     active &= ~(open | (points << 1) | (points << 2));
     // Finish every lane's backward reads before overwriting the factor.
@@ -880,6 +890,7 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
                        !matched;
     if (n > nb && (matched || fresh)) {
       const auto &last = ws.previous[world];
+      bool unloaded = false;
       double guess =
           matched && lane < n ? last.impulses[offset + lane] / scale : 0.;
       if constexpr (predict_delta) {
@@ -903,6 +914,7 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
         }
         const bool loaded =
             lane < n && (fresh || last.impulses[offset + 3 * (lane / 3)] > 0.);
+        unloaded = !__any_sync(full_warp, loaded);
         guess = predict_sticking(h, l, n, stride, pitch, rhs, normal, mu, loaded,
                                   guess, predict_delta && compact_prediction);
       }
@@ -935,7 +947,13 @@ __global__ void solve_contacts(int nb, DeviceContactBatch input,
       }
       // This relative bound only selects an initializer. Every step must
       // still satisfy all of the original physical stopping tests below.
-      const double limit = .01 * warp_max(fabs(guess));
+      // Without a prior load a plausible sticking estimate can send
+      // a sliding impact down a slow path. Only seed if the projection
+      // already meets the consensus and dual-change tolerances.
+      const double limit = unloaded
+                               ? fmin(options.impulse_tolerance / scale,
+                                      options.tolerance * scale / rho)
+                               : .01 * warp_max(fabs(guess));
       seeded = __all_sync(full_warp, finite(candidate) && error <= limit);
       if (seeded) {
         x = guess;

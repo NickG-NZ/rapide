@@ -42,9 +42,9 @@ image = image.add_local_dir(
     f"{UV} conan install . -pr:h=conan/profiles/release -pr:b=default "
     "-o '&:with_coal=False' -o '&:with_tests=True' --build=missing",
 )
-image = image.add_local_file(
-    ROOT / "CMakeLists.txt", f"{REMOTE}/CMakeLists.txt", copy=True
-)
+# CMake checks the sources of all declared targets during configuration.
+for name in ("CMakeLists.txt", "tools/gauge/replay.cpp"):
+    image = image.add_local_file(ROOT / name, f"{REMOTE}/{name}", copy=True)
 for directory in ("rapide", "examples", "test"):
     image = image.add_local_dir(
         ROOT / directory,

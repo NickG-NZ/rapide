@@ -1,3 +1,4 @@
+#include "examples/foot_collision.hpp"
 #include "examples/models/feet.hpp"
 #include "rapide/gpu/batch.hpp"
 #include "rapide/maximal/admm.hpp"
@@ -990,6 +991,64 @@ TEST_CASE("GPU first-contact prediction agrees with unseeded H1 support") {
   const auto reference = run(false);
   const auto predicted = run(true);
   compare(reference, predicted, 2e-6);
+}
+
+TEST_CASE("GPU friction transfers load between redundant H1 sole points") {
+  const auto model = examples::robot_model("h1");
+  const auto feet = examples::robot_feet("h1");
+  const int left = feet.spheres.front().body, right = feet.spheres.back().body;
+  examples::FootLayout layout{};
+  for (const auto &s : feet.spheres) {
+    REQUIRE((s.body == left || s.body == right));
+    const Vec3 d = s.center - model.bodies[s.body].com;
+    layout.spheres[layout.count++] = {
+        s.body, int(s.body == right), {d.x(), d.y(), d.z()}, s.radius};
+  }
+  constexpr int worlds = 4096;
+  gpu::BatchSimulator batch(model, worlds);
+  Device<double> poses(14 * worlds);
+  Device<gpu::DeviceContact> contacts(worlds * layout.count);
+  Device<int> counts(worlds), status(worlds);
+  const std::vector<State> initial(
+      worlds, examples::foot_start(model, feet, true, 0));
+  const auto run = [&](bool mixed) {
+    batch.set_states(initial);
+    gpu::ContactSolverOptions options;
+    options.penalty = .03;
+    options.joint_baumgarte = .2;
+    options.mixed_elimination = mixed;
+    // This landing includes unloaded speculative contacts, impact, then a
+    // change of support around step 120 that used to need 428 iterations.
+    options.max_iterations = 256;
+    for (int k = 0; k < 128; ++k) {
+      batch.copy_pair_poses_to_device(left, right, poses.data, 14 * worlds);
+      examples::detect_feet(layout, poses.data, worlds, contacts.data,
+                            counts.data, status.data);
+      batch.step_with_contacts(
+          .001, {contacts.data, counts.data, status.data, layout.count}, options);
+    }
+    const auto report = batch.contact_reports().front();
+    valid(report, options);
+    REQUIRE(report.contacts == layout.count);
+    int loaded = 0;
+    for (int j = report.rows - 3 * report.contacts; j < report.rows; j += 3) {
+      loaded += report.impulses[j] > 0.;
+    }
+    REQUIRE(loaded > 0);
+    REQUIRE(loaded < layout.count);
+    return batch.states().front();
+  };
+  const auto reference = run(false);
+  const auto mixed = run(true);
+  // Bound accumulated drift over 128 steps in each quantity's own units.
+  for (std::size_t i = 1; i < reference.bodies.size(); ++i) {
+    CAPTURE(i);
+    const auto &a = reference.bodies[i], &b = mixed.bodies[i];
+    REQUIRE((a.pose.position - b.pose.position).norm() < 1e-7);
+    REQUIRE(a.pose.orientation.angularDistance(b.pose.orientation) < 1e-6);
+    REQUIRE((a.velocity - b.velocity).norm() < 5e-6);
+    REQUIRE((a.omega - b.omega).norm() < 5e-5);
+  }
 }
 
 TEST_CASE("GPU joint elimination preserves every G1 foot impulse") {

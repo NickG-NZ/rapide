@@ -293,7 +293,11 @@ points whose last normal impulse was positive. Include all three rows per
 loaded slot in the set `K`. When the layout differs or there is no
 previous step, grouped SM120 batches with warm starts enabled try
 all current points in the reduced friction warp. No old impulse or
-penalty is read in that case. Use the **current** scaled Schur matrix `H` and
+penalty is read in that case. A matching layout can still have zero
+prior load on every point. If any current reduced normal RHS is positive,
+start with all points in that case too. This catches impact after
+speculative detection. Otherwise keep the zero guess.
+Use the **current** scaled Schur matrix `H` and
 right-hand side `b` to compute
 
 ```text
@@ -313,12 +317,14 @@ The second solve reuses the factor for one refinement since
 `b[K] − H[K,K] y = p (y − c[K])`. Zero inverse pivots in the omitted columns
 implement the restricted solve without compacting or permuting rows.
 
-The warp can revise `K` twice. If any predicted normal impulses are
-negative, remove all three rows of those points and solve again.
+The warp tries up to eight sets. When any predicted normal is negative,
+remove all three rows of the point with the most negative scaled normal
+and solve again. Break ties by slot. The next solve can put other points
+back in compression, particularly on a rigid sole with redundant contacts.
 Otherwise, for points outside their friction cones, remove only their
 two tangents. This allows another point to provide traction while the
 first still supports weight. Use the first finite, cone-feasible guess.
-If the set empties, the factor fails, a result is nonfinite or the third
+If the set empties, the factor fails, a result is nonfinite or the eighth
 guess still violates a cone, try the previous impulses divided by the
 new scales. A fresh contact set uses a zero fallback.
 The restriction ends at prediction. The projection screen and ADMM
@@ -333,10 +339,15 @@ the penalty even if the projection rejects the seed.
 
 For either guess, compute `g = H z − b` on **every row**, including
 previously unloaded points, and apply the Coulomb normal correction.
-The initial scaled dual is `−g / ρ`. Reject the guess if projecting
+The initial scaled dual is `−g / ρ`. Normally reject the guess if projecting
 `z − g / ρ` changes any component of `z` by more than 1% of its largest
-absolute component. In that case the standard sticking predictor or zero
-start applies. This threshold only selects the initial guess. The usual
+absolute component. When a matching reduced friction system previously
+carried no load, use the first iteration's consensus and dual-change
+bounds instead. For a triplet with scale `s`, its largest absolute
+projection change must be at most
+`min(impulse_tolerance / s, tolerance × s / ρ)`. This avoids seeding
+a sliding impact from an approximate sticking solution. If rejected,
+the standard sticking predictor or zero start applies. The usual
 physical tolerances govern acceptance. A new contact order can make a slot
 a poor predictor even when the number of rows matches.
 
