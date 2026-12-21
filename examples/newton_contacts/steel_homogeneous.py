@@ -75,11 +75,13 @@ def anchor_gap(model, poses):
 
 
 def measure(name, case, worlds, model, control, links, writer, samples, *,
-            pipeline=None, feet=None, height=None, forces=None, study=False):
+            pipeline=None, feet=None, height=None, forces=None, study=False, sweep=False):
     presets = {"default": {}}
     if feet is not None:
         presets["reuse12"] = dict(iterations=12, reuse_kinematics=True, enable_restitution=False)
-        counts = (12, 32, 64, 128)
+        # The large-batch friction study covers the transition to passing
+        # endpoints without the long tail of the exhaustive contact study.
+        counts = (4, 8, 12, 16, 24, 32) if sweep else (12, 32, 64, 128)
         if study:
             counts = (1, 2, 4, 8, 12, 16, 20, 24, 32, 64, 128)
             if name == "h1":
@@ -136,7 +138,8 @@ def measure(name, case, worlds, model, control, links, writer, samples, *,
 
 def run(name, worlds, writer, samples):
     study = name.endswith("_study")
-    name = name.removesuffix("_study")
+    sweep = name.endswith("_sweep")
+    name = name.removesuffix("_study").removesuffix("_sweep")
     if name == "four_bar":
         model, control = four_bar(worlds)
         measure(name, "loop", worlds, model, control, None, writer, samples, study=study)
@@ -158,7 +161,7 @@ def run(name, worlds, writer, samples):
             model.joint_q.assign(q.ravel())
             model.joint_qd.assign(v.ravel())
             measure(name, case, worlds, model, model.control(), links, writer, samples,
-                    pipeline=pipeline, feet=feet, height=height, study=study)
+                    pipeline=pipeline, feet=feet, height=height, study=study, sweep=sweep)
     else:
         if name == "inline_four":
             model, links = inline_four(worlds)

@@ -171,7 +171,8 @@ def compare(directory, *, all_pairs=False):
                 group == "robot" and (directory / "rapide-mixed.csv").exists()
             ):
                 rapide.append("mixed")
-            if group == "foot":
+            # The friction sweep keeps the 1e-8 tolerance for both presets.
+            if group == "foot" and any(directory.glob("rapide-relaxed.csv*")):
                 rapide.append("relaxed")
             if not presets:
                 raise ValueError(f"Missing Steel timings for {directory}/{name}/{case}")
