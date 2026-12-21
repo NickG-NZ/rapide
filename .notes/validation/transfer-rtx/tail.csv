@@ -1,0 +1,9 @@
+build,phase,peak,over20,over100,over500,over1000
+fixedref/fp64,impact,1689,234,217,36,6
+fixedref/fp64,later,313,236,229,0,0
+fixedref/mixed,impact,1689,234,217,36,6
+fixedref/mixed,later,313,237,230,0,0
+flow/double,impact,1689,4212,4195,36,6
+flow/double,later,313,500,489,0,0
+flow/trial,impact,1689,4212,4195,36,6
+flow/trial,later,555,8355,8348,34,0

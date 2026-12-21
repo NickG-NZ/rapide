@@ -1,0 +1,74 @@
+Filters: "*oblique H1*","*redundant H1*"
+Randomness seeded to: 3263434911
+delta 1 1.69717e-08 7.0254e-07 5.60516e-07 2.11641e-05
+delta 2 6.16335e-08 9.3728e-08 1.85055e-06 4.31091e-06
+delta 3 6.15806e-08 5.51048e-09 1.85028e-06 4.36106e-09
+delta 4 5.14313e-08 1.2432e-07 1.65309e-06 2.39392e-06
+delta 5 7.89353e-09 2.98726e-08 5.84276e-07 2.23343e-06
+delta 6 2.88864e-10 5.50414e-09 2.16267e-11 6.24823e-10
+delta 7 6.17859e-08 9.37279e-08 1.85385e-06 4.31084e-06
+delta 8 6.17303e-08 5.56268e-09 1.85343e-06 5.28669e-09
+delta 9 5.15525e-08 1.24587e-07 1.6566e-06 2.38972e-06
+delta 10 7.92735e-09 3.00369e-08 5.87442e-07 2.24558e-06
+delta 11 1.3149e-10 5.55532e-09 1.39422e-11 3.44603e-09
+delta 12 4.02702e-08 9.37408e-08 1.63388e-06 4.30747e-06
+delta 13 6.53079e-08 9.40475e-08 2.79522e-06 4.32615e-06
+delta 14 4.53969e-08 2.30109e-07 1.96035e-06 9.75975e-06
+delta 15 2.14064e-08 3.45441e-07 9.81522e-07 1.72387e-05
+delta 16 1.1139e-08 3.56949e-07 5.99612e-07 1.77182e-05
+delta 17 6.52115e-08 9.40496e-08 2.79553e-06 4.32872e-06
+delta 18 4.52509e-08 2.30103e-07 1.96056e-06 9.75964e-06
+delta 19 2.1061e-08 3.46701e-07 9.8157e-07 1.73314e-05
+delta 20 1.10432e-08 3.57757e-07 6.01914e-07 1.78063e-05
+step 0 1 1 1
+step 1 1 1 1
+step 2 1 1 1
+step 3 1 1 1
+step 4 1 1 1
+step 5 1 1 1
+step 6 1 1 1
+step 7 1 19 4 0 0 0 0 0 0 0 0
+step 8 1 1 1 0 0 0 0 0 0 0 0
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+test_cuda is a Catch2 v3.8.1 host application.
+Run with -? for options
+
+-------------------------------------------------------------------------------
+GPU ADMM sustains oblique H1 landings with redundant foot contacts
+-------------------------------------------------------------------------------
+/workspace/rapide/test/test_cuda_contacts.cpp:1487
+...............................................................................
+
+/workspace/rapide/test/test_cuda_contacts.cpp:1524: FAILED:
+  {Unknown expression after the reported line}
+due to unexpected exception with message:
+  CUDA contact step was not committed: world=10, status=3, iterations=2000,
+  primal=9.10006e-06, dual=0.000139653, feasibility=0.000143757,
+  complementarity=0.000216295, friction=0.000153108
+
+step 0 0.03 1 0.03
+step 1 0.03 1 0.03
+step 2 0.03 1 0.03
+step 3 0.03 1 0.03
+step 4 0.03 1 0.03
+step 5 0.03 1 0.03
+step 6 0.03 1 0.03
+step 7 0.03 91 0.96 0 0 0 0 0 0 0 0
+step 8 0.03 1 0.03 0 0 0 0 0 0 0 0
+-------------------------------------------------------------------------------
+GPU ADMM sustains oblique H1 landings with redundant foot contacts
+-------------------------------------------------------------------------------
+/workspace/rapide/test/test_cuda_contacts.cpp:1487
+...............................................................................
+
+/workspace/rapide/test/test_cuda_contacts.cpp:1524: FAILED:
+  {Unknown expression after the reported line}
+due to unexpected exception with message:
+  CUDA contact step was not committed: world=10, status=3, iterations=2000,
+  primal=9.11223e-06, dual=0.000139852, feasibility=0.000143914,
+  complementarity=0.000216604, friction=0.000153326
+
+===============================================================================
+test cases:    2 |    1 passed | 1 failed
+assertions: 1668 | 1666 passed | 2 failed

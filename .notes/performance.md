@@ -1,5 +1,112 @@
 # Maximal-coordinate GPU performance
 
+## H1 impact and load transfer on RTX PRO 6000, 20 December 2026
+
+[Method and raw results](validation/transfer-rtx/protocol.md) ·
+[Paired rates](validation/transfer-rtx/speedup.csv) ·
+[200-step trials](validation/transfer-rtx/stress.csv) ·
+[Final Steel pairs](validation/transfer-rtx/final/best.csv)
+
+**Rapide reached 90.3% of Steel at 4,096 worlds and 66.4% at
+32,768** across six homogeneous support and landing cases on one
+RTX PRO 6000 Blackwell Server Edition. The [final sweep](validation/transfer-rtx/final/summary.csv)
+compares `920d108` with Steel v0.4.0 in millions of world-steps/s.
+The comparison uses the fastest passing Steel preset and the
+fastest compatible Rapide preset per case.
+
+| Case | 4,096 Rapide | Steel | Ratio | 32,768 Rapide | Steel | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| H1 landing | 5.17 | 4.66 | 110.8% | 5.97 | 6.62 | 90.2% |
+| H1 support | 5.42 | 5.53 | 98.0% | 6.21 | 8.04 | 77.2% |
+| G1 landing | 4.77 | 5.50 | 86.7% | 5.52 | 8.31 | 66.5% |
+| G1 support | 4.96 | 4.84 | 102.4% | 5.71 | 7.02 | 81.3% |
+| ANYmal C landing | 7.85 | 10.95 | 71.7% | 9.90 | 21.91 | 45.2% |
+| ANYmal C support | 8.05 | 10.29 | 78.3% | 9.99 | 19.91 | 50.2% |
+| Humanoid geometric mean | 5.07 | 5.12 | 99.1% | 5.85 | 7.46 | 78.3% |
+| Six-case geometric mean | 5.89 | 6.53 | 90.3% | 6.98 | 10.52 | 66.4% |
+
+All selected pairs passed the pose check. At defaults the ratios
+were 88.4% and 65.7%, including H1 landing, which missed the 0.5 mm
+threshold at both sizes (0.528 mm). Rapide uses specialized
+sphere–plane detection and Steel uses Newton collision detection.
+The 50-step timings include friction and synchronization and exclude
+controllers, rendering and full-body collision.
+
+ANYmal C landing remains the largest gap. In its [32,768-world profile](validation/transfer-rtx/final/reference/rtx-pro-6000/32768/foot/rapide-default.csv)
+the accepted ADMM solves took one iteration. Assembly and elimination
+were the two largest stages at 6.78 and 6.97 ms per step summed over
+streams. The streams overlap, so these times do not add up to wall
+time. Those two stages are the next optimization targets.
+
+### Predicting contact loads
+
+**H1 landing gained 26.8% at 4,096 worlds and 27.0% at 32,768.**
+The predictor in `d0a97e8` distinguishes a detected point from one
+that is already carrying weight. It tries a sticking solution on first
+load and screens it against both ADMM change tolerances. If several
+points seem to lift, it releases the most tensile point first and
+recomputes the others. All points remain in the actual friction solve.
+The physical tolerances remain 1e-8.
+
+The paired 50-step runs at penalty 0.03 compare `8fb2c86` with
+`d0a97e8` in millions of world-steps/s. The six-case geometric mean
+improved 4.0% and 3.9%. The repeat gained 4.2% and 4.4%.
+
+| Case | 4,096 prior | New | 32,768 prior | New |
+| --- | ---: | ---: | ---: | ---: |
+| H1 landing | 4.08 | 5.17 | 4.61 | 5.86 |
+| H1 support | 5.41 | 5.41 | 6.11 | 6.10 |
+| G1 landing | 4.88 | 4.79 | 5.47 | 5.37 |
+| G1 support | 5.00 | 4.98 | 5.62 | 5.60 |
+| ANYmal C landing | 7.82 | 7.90 | 9.24 | 9.41 |
+| ANYmal C support | 8.09 | 8.14 | 9.70 | 9.71 |
+
+On H1 landing, the 32,768-world [ADMM stage](validation/transfer-rtx/stages.csv)
+took 47% less time. G1 landing lost about 1.8% despite fewer iterations.
+At 4,096 worlds and 200 steps H1 landing improved from 4.06 to 5.21
+million with eight heights and from 2.31 to 2.88 million with 4,096
+distinct heights. The latter now beats FP64 on the same build by 3.5%
+in the repeat, reversing the earlier regression. After the first 20
+steps, [solves exceeding 100 iterations](validation/transfer-rtx/tail.csv)
+fell from 8,348 to 230. The worst initial impact still took 1,689.
+
+The [first Steel sweep](validation/transfer-rtx/summary.csv) on
+`d0a97e8` measured 90.6% and 64.4% across all six. Separate RTX
+allocations vary. In a [paired comparison](validation/transfer-rtx/final/speedup.csv)
+the two subsequent changes together moved the six-case geometric
+mean by −0.1% and +0.6% versus `d0a97e8`.
+
+The [sensor comparison](validation/transfer-rtx/impulses.csv)
+against `0e5febe` found an H1 point impulse difference of 0.01886 N·s
+and a maximum net foot difference of 0.000973 N·s. Small final pose
+differences still do not establish matching sensor readings.
+
+### Grazing impacts and larger groups
+
+The 50-step benchmark repeats eight heights. At 32,768 **distinct**
+heights, seven H1 impacts exceeded 2,000 iterations at penalty 0.03
+in both `8fb2c86` and `d0a97e8`. Forcing FP64 also failed. In
+`768b866`, stalled grazing contacts get a local FP64 Newton correction
+starting at iteration 600. ADMM verifies the result under the same
+1e-8 tolerances and 2,000-iteration cap. The extra correction work
+counts toward wall time and is separate from the ADMM count.
+
+All [200-step H1 trials](validation/transfer-rtx/heights.csv)
+finished. At 32,768 heights, mixed precision reached 4.74 million
+world-steps/s versus 4.25 million in FP64 (+11.5%) at penalty 0.03.
+Both peaked at 1,501 iterations. At penalty 1 the mixed run reached
+4.79 million and peaked at 1,401. The 4,096-height mixed run at 0.03
+reached 3.00 million with an 801 peak. These are Rapide-only tests.
+
+Graph replay and smaller factors failed to help ANYmal C at 32,768
+worlds. In `920d108`, [larger groups](validation/transfer-rtx/schedule.csv)
+improved landing by 4.1% (9.59 to 9.99 million) and support by 0.9%.
+The small-system path uses about 182 MiB more scratch at 72 rows.
+Growing the contact buffer returns it to the previous group size.
+Sampled poses matched exactly. All 57 CUDA cases and 23 CPU tests
+passed. NVIDIA Compute Sanitizer rejected the RTX device with
+versions 12.8 and 13.1, leaving those checks inconclusive.
+
 ## Compact mixed elimination on RTX PRO 6000, 20 December 2026
 
 [Method and raw data](validation/compact-mixed-rtx/protocol.md) ·

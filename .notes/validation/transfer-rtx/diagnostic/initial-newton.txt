@@ -1,0 +1,22 @@
+Randomness seeded to: 1258780754
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+test_cuda is a Catch2 v3.8.1 host application.
+Run with -? for options
+
+-------------------------------------------------------------------------------
+GPU ADMM sustains oblique H1 landings with redundant foot contacts
+-------------------------------------------------------------------------------
+/workspace/rapide/test/test_cuda_contacts.cpp:1491
+...............................................................................
+
+/workspace/rapide/test/test_cuda_contacts.cpp:1534: FAILED:
+  {Unknown expression after the reported line}
+due to unexpected exception with message:
+  CUDA contact step was not committed: world=13, status=3, iterations=2000,
+  primal=3.72669e-06, dual=3.54397e-06, feasibility=4.72465e-05,
+  complementarity=2.23239e-06, friction=3.47401e-05
+
+===============================================================================
+test cases:      57 |      56 passed | 1 failed
+assertions: 3427879 | 3427878 passed | 1 failed

@@ -1,0 +1,46 @@
+Randomness seeded to: 1238620310
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+test_cuda is a Catch2 v3.8.1 host application.
+Run with -? for options
+
+-------------------------------------------------------------------------------
+GPU friction transfers load between redundant H1 sole points
+-------------------------------------------------------------------------------
+/workspace/rapide/test/test_cuda_contacts.cpp:996
+...............................................................................
+
+/workspace/rapide/test/test_cuda_contacts.cpp:152: FAILED:
+  REQUIRE( (a.bodies[i].omega - b.bodies[i].omega).norm() < tolerance )
+with expansion:
+  0.00002116414052463 < 0.000002
+
+-------------------------------------------------------------------------------
+GPU ADMM sustains oblique H1 landings with redundant foot contacts
+-------------------------------------------------------------------------------
+/workspace/rapide/test/test_cuda_contacts.cpp:1482
+...............................................................................
+
+/workspace/rapide/test/test_cuda_contacts.cpp:1519: FAILED:
+  {Unknown expression after the reported line}
+due to unexpected exception with message:
+  CUDA contact step was not committed: world=10, status=3, iterations=2000,
+  primal=9.10006e-06, dual=0.000139653, feasibility=0.000143757,
+  complementarity=0.000216295, friction=0.000153108
+
+-------------------------------------------------------------------------------
+GPU ADMM sustains oblique H1 landings with redundant foot contacts
+-------------------------------------------------------------------------------
+/workspace/rapide/test/test_cuda_contacts.cpp:1482
+...............................................................................
+
+/workspace/rapide/test/test_cuda_contacts.cpp:1519: FAILED:
+  {Unknown expression after the reported line}
+due to unexpected exception with message:
+  CUDA contact step was not committed: world=10, status=3, iterations=2000,
+  primal=9.11223e-06, dual=0.000139852, feasibility=0.000143914,
+  complementarity=0.000216604, friction=0.000153326
+
+===============================================================================
+test cases:      57 |      55 passed | 2 failed
+assertions: 3400090 | 3400087 passed | 3 failed
