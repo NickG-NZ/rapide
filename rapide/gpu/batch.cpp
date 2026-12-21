@@ -410,8 +410,8 @@ struct BatchSimulator::Impl {
         stream_count = 2;
       }
     } else if (major == 12 && minor == 0) {
-      // Keep the same 4,096 scratch slots but overlap more independent
-      // groups for the reduced contact kernels.
+      // Start with 4,096 scratch slots. Size the small-system exception
+      // in reserve_contacts once the contact capacity is known.
       contact_group_size = worlds >= 8192 ? 512 : 1024;
       contact_streams = worlds >= 8192 ? 8 : 4;
       prefer_deferred = true;
@@ -635,9 +635,16 @@ struct BatchSimulator::Impl {
     detail::ContactWorkspace next;
     next.stride = stride;
     next.prefer_deferred = prefer_deferred;
+    auto next_group_size = contact_group_size;
+    if (prefer_deferred && worlds >= 32768 && ws.sparse.serial_rows == 20) {
+      // On SM 12.0, larger groups amortize launches for the small
+      // direct-column solve. Limit extra scratch to 2,048 slots and revert
+      // to 512 if a larger contact reservation outgrows this path.
+      next_group_size = stride <= 72 && stride - rows <= 12 ? 768 : 512;
+    }
     try {
       const auto slots =
-          contact_group_size ? contact_group_size * contact_streams : worlds;
+          next_group_size ? next_group_size * contact_streams : worlds;
       const auto entries = detail::checked_product(slots, stride);
       const auto matrix_entries = detail::checked_product(entries, stride);
       if (ws.sparse.wave_count && rows > warp_joint_rows) {
@@ -677,6 +684,7 @@ struct BatchSimulator::Impl {
     }
     release_contacts(contact_ws);
     contact_ws = next;
+    contact_group_size = next_group_size;
   }
 
   ~Impl() { release(); }
