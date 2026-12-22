@@ -84,6 +84,30 @@ CMake uses its detected CUDA compiler and default target architecture. Override
 installation or GPU. Enabling CUDA without a compiler is an explicit configuration
 error. Disable it again with `-DRAPIDE_WITH_CUDA=OFF`.
 
+### Contact row limit
+
+`step_with_contacts` solves each world's joints and contacts together. Add
+one row per point to the joint rows if all points in the world are
+frictionless. If any point has friction, add three rows per point instead.
+The CMake variable `RAPIDE_GPU_CONTACT_ROWS` limits the total at compile time.
+Choose a multiple of 32 from 224 (the default) to 1024. The joint block
+still has a separate limit of 128 rows. A larger block can slow smaller
+scenes, so use the smallest limit that fits.
+
+`tools/contact_rows.py` works out the value for a scene, estimates the device
+memory of the contact workspace, and can configure and build with it:
+
+```sh
+uv run --locked python tools/contact_rows.py --robot anymal_c --contacts 100
+uv run --locked python tools/contact_rows.py --hinges 12 --contacts 100 --build
+```
+
+A step whose world needs more rows than the build allows is rejected, and the
+error names the row count it needs. On Modal, set the environment variable
+`RAPIDE_GPU_CONTACT_ROWS` before `modal run tools/modal_cuda.py`; add
+`--capacity` to run `gpu_contact_capacity`, which steps stacked boxes up to the
+limit of the build.
+
 Link applications against `rapide_cuda`, which also supplies the normal `rapide`
 headers and dependencies. `gpu_batch_rollout` runs 1,024 independent free-body
 worlds and prints their final positions. It is a functional example, not a
@@ -229,12 +253,12 @@ contacts in a velocity solve with Coulomb friction and Baumgarte
 correction, then integrates. `DeviceContactBatch` points to world-major contact
 records on the device (body pair, world point, A-to-B normal, signed gap,
 friction), per-world counts and a status flag; nonzero status rejects the step.
-Each world can have up to 224 active rows including joints. Each point takes
-one row if all points are frictionless, three otherwise. A G1 with 115 joint
-rows uses 139 rows for eight frictional foot points and can fit up to 36
-such points. A larger collision buffer is allowed. Excess active rows reject
-the entire step. The two dense work matrices grow quadratically with the
-reserved row count, capped at 224 rows.
+The [contact row limit](#contact-row-limit) includes joints. A G1 with 115
+joint rows uses 139 rows for eight frictional foot points. It can fit 36
+such points in the default build or 303 in a 1024-row build. A larger
+collision buffer is allowed. Excess active rows reject the entire step.
+The two dense work matrices grow quadratically with the reserved row count,
+up to the compiled limit.
 
 `ContactSolverOptions::eliminate_joints` defaults to true. For more than
 32 joint rows the solver tries sparse elimination when the workspace fits

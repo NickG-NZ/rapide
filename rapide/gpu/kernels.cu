@@ -41,6 +41,37 @@ void launch_copy_pair_poses(const double *state, std::size_t count,
                                                   destination);
 }
 
+__global__ void copy_poses(const double *state, std::size_t count,
+                           std::size_t worlds, std::size_t bodies,
+                           double *destination) {
+  const std::size_t stride = static_cast<std::size_t>(blockDim.x) * gridDim.x;
+  for (std::size_t i =
+           static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < worlds * bodies; i += stride) {
+    const std::size_t world = i / bodies, body = i % bodies;
+    const auto pose = load_state(state, count, body * worlds + world);
+    double *out = destination + i * 7;
+    out[0] = pose.position.x;
+    out[1] = pose.position.y;
+    out[2] = pose.position.z;
+    out[3] = pose.orientation.x;
+    out[4] = pose.orientation.y;
+    out[5] = pose.orientation.z;
+    out[6] = pose.orientation.w;
+  }
+}
+
+void launch_copy_poses(const double *state, std::size_t count,
+                       std::size_t worlds, std::size_t bodies,
+                       double *destination, cudaStream_t stream) {
+  constexpr unsigned threads = 256;
+  const auto needed = (worlds * bodies + threads - 1) / threads;
+  const auto blocks =
+      static_cast<unsigned>(std::min(needed, std::size_t{65535}));
+  copy_poses<<<blocks, threads, 0, stream>>>(state, count, worlds, bodies,
+                                             destination);
+}
+
 __global__ void integrate_batch(const BodyProperties *bodies,
                                 const double *state, const double *forces,
                                 double *next, std::size_t count,

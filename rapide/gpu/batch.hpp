@@ -58,6 +58,12 @@ public:
    */
   void copy_pair_poses_to_device(BodyId a, BodyId b, double *destination,
                                  std::size_t destination_entries) const;
+  /** Copy every body pose into caller-owned CUDA memory, world-major:
+   *  entry (world * body_count + body) * 7 holds position xyz then quaternion
+   *  xyzw. destination_entries must equal 7 * body_count * world_count().
+   *  Otherwise as copy_pair_poses_to_device. */
+  void copy_poses_to_device(double *destination,
+                            std::size_t destination_entries) const;
   /** Persistent world forces and COM torques; initially zero. */
   void set_forces(std::span<const Forces> forces);
   /** Advance all worlds with a shared timestep and world gravity.

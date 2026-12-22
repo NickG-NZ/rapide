@@ -6,6 +6,9 @@ namespace rapide::gpu::detail {
 void launch_copy_pair_poses(const double *state, std::size_t count,
                             std::size_t worlds, int a, int b,
                             double *destination, cudaStream_t stream);
+void launch_copy_poses(const double *state, std::size_t count,
+                       std::size_t worlds, std::size_t bodies,
+                       double *destination, cudaStream_t stream);
 
 // Only outstanding solves prevent integration. The mixed count is consumed
 // on device before impulse application, without a separate status transfer.

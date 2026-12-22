@@ -1060,7 +1060,9 @@ TEST_CASE("GPU joint elimination preserves every G1 foot impulse") {
   batch.set_states(std::array{state, state});
   // Reserve more collision slots than fit in a solve. Only active rows
   // count, including when a tangent pair straddles a tile boundary.
-  Contacts contacts(2, 64);
+  // One more contact than fits beside the 115 joint rows: 37 by default.
+  const int overflow = (gpu::max_contact_solver_rows - 115) / 3 + 1;
+  Contacts contacts(2, std::max(64, overflow));
   for (int i = 0; i < points; ++i) {
     const auto &s = feet.spheres[i % 8];
     Vec3 p = world_point(model, state, s.body, s.center);
@@ -1099,10 +1101,10 @@ TEST_CASE("GPU joint elimination preserves every G1 foot impulse") {
                 .lpNorm<Eigen::Infinity>() < 1e-8);
   }
   // One overflowing world rolls back the whole batch, including history.
-  for (int i = 0; i < 37; ++i) {
+  for (int i = 0; i < overflow; ++i) {
     contacts.host[contacts.capacity + i] = contacts.host[i % points];
   }
-  contacts.counts[1] = 37;
+  contacts.counts[1] = overflow;
   REQUIRE_THROWS_WITH(batch.step_with_contacts(.001, contacts.upload()),
                       Catch::Matchers::ContainsSubstring("world=1, status=1"));
   REQUIRE(batch.time() == .001);

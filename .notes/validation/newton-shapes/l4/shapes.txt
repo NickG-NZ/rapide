@@ -1,0 +1,27 @@
+plane-sphere: 1 contacts
+plane-box: 4 contacts
+plane-capsule: 1 contacts
+plane-lying capsule: 2 contacts
+plane-cylinder: 3 contacts
+plane-ellipsoid: 1 contacts
+plane-cone: 4 contacts
+plane-hull: 4 contacts
+sphere-sphere: 1 contacts
+sphere-box: 1 contacts
+sphere-capsule: 1 contacts
+sphere-cylinder: 1 contacts
+capsule-capsule: 1 contacts
+capsule-box: 2 contacts
+capsule-cylinder: 2 contacts
+ellipsoid-box: 1 contacts
+cylinder-box: 2 contacts
+box-box: 4 contacts
+box-cone: 4 contacts
+box-hull: 4 contacts
+hull-hull: 4 contacts
+box-sphere: 1 contacts
+deep ellipsoid overlap: 34 of 64 worlds flagged
+PASS: Newton shape-pair geometry.
+mu=0,worlds=17,steps=400,max_contacts=19,max_height_error=1.99322e-05,max_normal_speed=1.6475e-07,max_slide_error=1.61646e-05,max_admm_iterations=44
+mu=0.6,worlds=17,steps=400,max_contacts=19,max_height_error=1.98676e-05,max_normal_speed=1.35807e-06,max_slide_error=3.75156e-06,max_admm_iterations=452
+PASS: Newton shape contacts -> coupled GPU ADMM/Baumgarte -> resting shapes and a two-box stack.

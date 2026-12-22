@@ -1,0 +1,22 @@
+{
+  "status": "passed",
+  "gpu": "L4",
+  "contact_rows": 1024,
+  "capacity": true,
+  "newton": false,
+  "benchmark": false,
+  "robots": false,
+  "large": false,
+  "feet": false,
+  "extended_feet": false,
+  "distinct_heights": false,
+  "warm_start": false,
+  "artifacts": [
+    "gpu.txt",
+    "models.txt",
+    "packing.txt",
+    "cuda.txt",
+    "rollout.csv",
+    "capacity.csv"
+  ]
+}

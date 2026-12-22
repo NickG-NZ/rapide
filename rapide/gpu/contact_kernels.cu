@@ -16,6 +16,13 @@ constexpr int max_response_bodies = 32;
 // the ADMM vectors within the portable 48 KiB shared memory limit.
 constexpr int reduced_rows = 96;
 static_assert(max_joint_rows + reduced_rows <= lanes);
+// Only wide builds need a launch bound. Use each specialization's actual
+// block width so warp and compact solves keep their own register budget.
+#if RAPIDE_GPU_CONTACT_ROWS > 224
+#define RAPIDE_CONTACT_BOUND(width) __launch_bounds__(width)
+#else
+#define RAPIDE_CONTACT_BOUND(width)
+#endif
 constexpr unsigned full_warp = 0xffffffffu;
 
 __device__ Vector cone(Vector value, double mu) {
@@ -313,7 +320,7 @@ __device__ double *predicted_load(const ContactWorkspace &ws, std::size_t world)
 // sparse matrix as a joint-only step. Each contact adds only its incident
 // joint coefficients and the contact-contact triangle.
 template <bool prepared, int threads = lanes, bool predict_delta = false>
-__global__ void
+__global__ void RAPIDE_CONTACT_BOUND(threads)
 assemble_contacts(const BodyProperties *bodies, int body_count,
                   const JointRow *joints, int nb, const double *state,
                   const double *forces, std::size_t worlds, Vector gravity,
@@ -344,11 +351,18 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     nc = input.counts[world];
     cones = 0;
     longest = 0;
-    if (nc < 0 || nc > input.capacity || nc > ws.stride - nb) {
+    const bool counted = nc >= 0 && nc <= input.capacity;
+    if (!counted || nc > ws.stride - nb) {
       invalid = 1;
     }
     report.status = 1;
     report.rows = report.contacts = report.iterations = 0;
+    // Let the host say how many rows a world with too many contacts needs.
+    // Friction is unknown until the contacts are read: count one row each.
+    if (counted && invalid && !input.status[world]) {
+      report.contacts = nc;
+      report.rows = nb + nc;
+    }
     report.cones = report.eliminated_joints = false;
     report.used_mixed_precision = report.used_fallback = false;
     report.primal_error = report.dual_error = report.feasibility_error = 0;
@@ -938,10 +952,9 @@ refine_grazing(const double *h, double *work, int n, int pitch, double rhs,
 // Route by active rows on the device. A world reserving 96 rows may only
 // need a handful this step. Each specialization owns disjoint worlds.
 template <int width, bool predict_delta = false>
-__global__ void solve_contacts(int nb, DeviceContactBatch input,
-                               ContactSolverOptions options,
-                               ContactWorkspace ws, int *failure,
-                               bool compact_prediction = false) {
+__global__ void RAPIDE_CONTACT_BOUND(width)
+solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
+               ContactWorkspace ws, int *failure, bool compact_prediction = false) {
   const std::size_t world = blockIdx.x;
   const int lane = threadIdx.x;
   auto &report = ws.reports[world];

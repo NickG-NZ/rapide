@@ -712,10 +712,9 @@ __device__ void reverse_contact_load(const JointWorkspace &jw,
 // Recover joint impulses, then verify the uncondensed physical equations,
 // including cone feasibility, complementarity and Coulomb stationarity.
 template <int threads, bool deferred, bool predict_delta = false>
-__global__ void recover_contacts(int nb, DeviceContactBatch input,
-                                 ContactSolverOptions options,
-                                 JointWorkspace jw, ContactWorkspace ws,
-                                 int *failure) {
+__global__ void RAPIDE_CONTACT_BOUND(threads)
+recover_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
+                 JointWorkspace jw, ContactWorkspace ws, int *failure) {
   const auto world = std::size_t(blockIdx.x), base = world * ws.stride;
   auto &report = ws.reports[world];
   if (report.status || !report.eliminated_joints || report.used_mixed_precision) {
