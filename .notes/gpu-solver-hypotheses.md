@@ -5,6 +5,13 @@
 [Driven hinge experiment and paired H100 plan](validation/aba-drives/protocol.md)
 cover implicit PD targets, the six-row reference and the G1 joint limit.
 
+**23 December update.** [Paired H100 results](validation/driven-h100/protocol.md)
+at 4K, 16K and 32K favor ABA/PGS on driven FR3, ANYmal C and G1.
+On H1 the faster Rapide path changes from ABA in passive stance to
+maximal under drives. Across 400 driven observations per robot, H1
+needed 297 reduced ADMM solves and G1 needed zero, both with eight
+points. Track fallback frequency in the next solver selection experiment.
+
 **Goal.** Beat Steel on most realistic robot workloads at comparable accuracy,
 including large worlds and closed loops. Preserve the existing maximal solver
 where it wins. The open question is which solver minimizes *whole-step time*

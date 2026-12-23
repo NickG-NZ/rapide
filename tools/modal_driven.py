@@ -10,6 +10,11 @@ from tools.modal_steel import revision
 from tools.driven.prepare import prepare as maximal_source
 
 app = modal.App("rapide-driven")
+maximal_dir = ROOT / "build/driven-maximal/rapide"
+if modal.is_local():
+    # Only the submitting checkout has Git metadata. The remote image
+    # already contains the verified sources and compiled libraries.
+    maximal_source(maximal_dir)
 configure = (
     f"{UV} cmake -S driven -B build/Release -G Ninja "
     f"-DCMAKE_TOOLCHAIN_FILE={REMOTE}/build/Release/generators/conan_toolchain.cmake "
@@ -24,8 +29,7 @@ maximal = (
         "warp-lang==1.20.0 numpy==2.5.5",
     )
     .add_local_file(ROOT / "tools/driven/CMakeLists.txt", f"{REMOTE}/driven/CMakeLists.txt", copy=True)
-    .add_local_dir(maximal_source(ROOT / "build/driven-maximal/rapide"),
-                   f"{REMOTE}/maximal/rapide", copy=True)
+    .add_local_dir(maximal_dir, f"{REMOTE}/maximal/rapide", copy=True)
     .run_commands(configure, f"{build} maximal")
 )
 

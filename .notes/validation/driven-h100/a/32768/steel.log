@@ -1,0 +1,101 @@
+Warp 1.20.0 initialized:
+   CUDA Toolkit 13.4, Driver 13.5
+   Devices:
+     "cpu"      : "x86_64"
+     "cuda:0"   : "NVIDIA H100 80GB HBM3" (79 GiB, sm_90, mempool enabled)
+   Kernel cache:
+     /root/.cache/warp/1.20.0
+Module validate_and_correct_inertia_kernel_2b7d4fc4 2b7d4fc load on device 'cuda:0' took 5.25 ms  (cached)
+Module compute_body_inverses_kernel_965d2aff 965d2af load on device 'cuda:0' took 1.33 ms  (cached)
+Module newton._src.solvers.steel.kernels 40a4598 load on device 'cuda:0' took 26.39 ms  (cached)
+Module newton._src.solvers.steel.kernels.kinematics b1d0177 load on device 'cuda:0' took 10.77 ms  (cached)
+Module newton._src.sim.articulation 09f35e8 load on device 'cuda:0' took 17.05 ms  (cached)
+Module newton._src.solvers.steel.solver_steel 3fbdad6 load on device 'cuda:0' took 1.39 ms  (cached)
+Module newton._src.solvers.steel.friction_patches 48b7fff load on device 'cuda:0' took 4.85 ms  (cached)
+Module newton._src.solvers.steel.kernels.kinematics cf3ec25 load on device 'cuda:0' took 10.10 ms  (cached)
+Module newton._src.solvers.steel.kernels.inverse_dynamics fd601fc load on device 'cuda:0' took 1.31 ms  (cached)
+Module compute_composite_inertia_warp4_ed41e4ac 031d0f4 load on device 'cuda:0' took 0.81 ms  (cached)
+Module newton._src.solvers.steel.kernels.mass_dynamics 1e6b42a load on device 'cuda:0' took 1.25 ms  (cached)
+Module pgs_solve_mf_gs_32_1_1_vlim0_drive0_fvl0_paircache_momentum_4179b57b f62136b load on device 'cuda:0' took 1.69 ms  (cached)
+Module newton._src.sim.articulation d600fae load on device 'cuda:0' took 13.32 ms  (cached)
+Module newton._src.solvers.steel.kernels.kinematics 34ae03d load on device 'cuda:0' took 7854.51 ms  (compiled)
+Module newton._src.solvers.steel.kernels.inverse_dynamics 1e975fc load on device 'cuda:0' took 740.29 ms  (compiled)
+Module cholesky_loop_393f5fe7 e020c9e load on device 'cuda:0' took 266.37 ms  (compiled)
+Module trisolve_loop_a4177c09 4ef3c47 load on device 'cuda:0' took 223.83 ms  (compiled)
+Module pgs_solve_mf_gs_32_1_7_vlim0_drive0_fvl0_momentum_g8_ab737246 fe7587a load on device 'cuda:0' took 1679.63 ms  (compiled)
+Module newton._src.geometry.bvh e37e921 load on device 'cuda:0' took 2.26 ms  (cached)
+Module create_eval_articulation_fk_tile__locals__eval_articulation_fk_tile_24ccb5f6 fd9b90c load on device 'cuda:0' took 1.98 ms  (cached)
+Module compute_shape_aabbs_False 52b1f16 load on device 'cuda:0' took 1.40 ms  (cached)
+Module newton._src.geometry.broad_phase_nxn 5c0f27a load on device 'cuda:0' took 1.14 ms  (cached)
+Module narrow_phase_primitive_write_contact_False_False_False 729dc64 load on device 'cuda:0' took 2.77 ms  (cached)
+Module newton._src.geometry.narrow_phase f932b52 load on device 'cuda:0' took 1.37 ms  (cached)
+Module crba_sparse_factor_18_117_4_d1a072fc d6cfc3d load on device 'cuda:0' took 1.01 ms  (cached)
+Module newton._src.solvers.steel.sparse_mass_matrix 78957f3 load on device 'cuda:0' took 0.86 ms  (cached)
+Module newton._src.solvers.steel.friction_patches db681dc load on device 'cuda:0' took 3.64 ms  (cached)
+Module populate_sparse_contact_response_n18_mw1_mt0_l8_w4_i16_a940f43f 0bc5ad3 load on device 'cuda:0' took 1.28 ms  (cached)
+Module pgs_solve_sparse_60_18_12_0_0_i16_w4_mom_2ef1798c f9b2407 load on device 'cuda:0' took 1.17 ms  (cached)
+Module newton._src.solvers.steel.sparse_contact 9df6cf4 load on device 'cuda:0' took 0.99 ms  (cached)
+Module crba_sparse_factor_25_194_4_4a7390ef 5ff2e47 load on device 'cuda:0' took 1.41 ms  (cached)
+Module populate_sparse_contact_response_n25_mw1_mt0_l8_w4_i16_1462c9c0 2429568 load on device 'cuda:0' took 1.27 ms  (cached)
+Module pgs_solve_sparse_120_25_16_0_0_i16_w4_mom_d9583114 593a0a4 load on device 'cuda:0' took 1.09 ms  (cached)
+Module crba_sparse_factor_29_242_4_13016542 cc0700e load on device 'cuda:0' took 1.32 ms  (cached)
+Module populate_sparse_contact_response_n29_mw1_mt0_l8_w4_i16_df508724 e991c93 load on device 'cuda:0' took 1.37 ms  (cached)
+Module pgs_solve_sparse_120_29_18_0_0_i16_w4_mom_45377e63 3fc5989 load on device 'cuda:0' took 1.10 ms  (cached)
+rotor armature=0.0 error=np.float64(1.625581222408634e-08)
+rotor armature=0.005 error=np.float64(1.6330039681600184e-08)
+fr3 32768 0 1 58.358 M/s
+fr3 32768 1 1 57.503 M/s
+anymal_c 32768 0 1 17.185 M/s
+anymal_c 32768 0 2 16.508 M/s
+anymal_c 32768 0 4 15.232 M/s
+anymal_c 32768 0 8 13.188 M/s
+anymal_c 32768 0 12 11.65 M/s
+anymal_c 32768 0 16 10.406 M/s
+anymal_c 32768 0 24 8.562 M/s
+anymal_c 32768 0 32 7.276 M/s
+anymal_c 32768 0 64 5.538 M/s
+anymal_c 32768 1 1 16.869 M/s
+anymal_c 32768 1 2 16.24 M/s
+anymal_c 32768 1 4 15.039 M/s
+anymal_c 32768 1 8 13.039 M/s
+anymal_c 32768 1 12 11.524 M/s
+anymal_c 32768 1 16 10.29 M/s
+anymal_c 32768 1 24 8.485 M/s
+anymal_c 32768 1 32 7.219 M/s
+anymal_c 32768 1 64 4.978 M/s
+h1 32768 0 1 9.368 M/s
+h1 32768 0 2 8.812 M/s
+h1 32768 0 4 7.877 M/s
+h1 32768 0 8 6.519 M/s
+h1 32768 0 12 5.546 M/s
+h1 32768 0 16 4.846 M/s
+h1 32768 0 24 3.929 M/s
+h1 32768 0 32 3.286 M/s
+h1 32768 0 64 2.027 M/s
+h1 32768 1 1 9.004 M/s
+h1 32768 1 2 8.516 M/s
+h1 32768 1 4 7.644 M/s
+h1 32768 1 8 6.373 M/s
+h1 32768 1 12 5.486 M/s
+h1 32768 1 16 4.846 M/s
+h1 32768 1 24 3.931 M/s
+h1 32768 1 32 3.322 M/s
+h1 32768 1 64 2.049 M/s
+g1 32768 0 1 8.085 M/s
+g1 32768 0 2 7.594 M/s
+g1 32768 0 4 6.801 M/s
+g1 32768 0 8 5.577 M/s
+g1 32768 0 12 4.746 M/s
+g1 32768 0 16 4.261 M/s
+g1 32768 0 24 3.601 M/s
+g1 32768 0 32 3.124 M/s
+g1 32768 0 64 2.035 M/s
+g1 32768 1 1 7.784 M/s
+g1 32768 1 2 7.394 M/s
+g1 32768 1 4 6.711 M/s
+g1 32768 1 8 5.779 M/s
+g1 32768 1 12 5.102 M/s
+g1 32768 1 16 4.558 M/s
+g1 32768 1 24 3.804 M/s
+g1 32768 1 32 3.252 M/s
+g1 32768 1 64 2.058 M/s

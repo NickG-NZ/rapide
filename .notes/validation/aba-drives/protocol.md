@@ -2,6 +2,12 @@
 
 23 December 2026 · `codex/hybrid-aba-pgs` · based on `bac1654`
 
+**Follow-up.** The [paired H100 experiment](../driven-h100/protocol.md)
+exposes the implicit hinge drives through `BatchSimulator` and compares
+static targets at three batch sizes. The internal interface and plan
+below describe the initial prototype. Impulse histories, slip, changing
+commands and end-to-end control remain outside the timing study.
+
 ## Which benchmark includes drives?
 
 Skild's [Steel launch measurements](https://www.skild.ai/blogs/steel)
