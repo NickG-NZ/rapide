@@ -42,6 +42,7 @@ image = image.add_local_dir(
     f"{UV} conan install . -pr:h=conan/profiles/release -pr:b=default "
     "-o '&:with_coal=False' -o '&:with_tests=True' --build=missing",
 )
+dependency_image = image
 image = image.add_local_file(
     ROOT / "CMakeLists.txt", f"{REMOTE}/CMakeLists.txt", copy=True
 )

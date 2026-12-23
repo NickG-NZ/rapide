@@ -1,5 +1,4 @@
 #include "examples/models/feet.hpp"
-#include "rapide/gpu/articulated_kernels.hpp"
 #include "rapide/gpu/articulated_plan.hpp"
 #include "rapide/gpu/batch.hpp"
 #include "rapide/maximal/admm.hpp"
@@ -1492,11 +1491,6 @@ TEST_CASE("CUDA driven G1 agrees with host ABA for distinct world targets") {
   const auto m = examples::robot_model("g1");
   const int bodies = int(m.bodies.size());
   auto nodes = tree::plan(m);
-  auto levels = tree::chain_levels(nodes);
-  int dofs = 0;
-  for (const auto &node : nodes) {
-    dofs += node.width();
-  }
   const auto properties = packed::pack_model(m);
   std::vector<State> states(worlds, m.initial_state);
   std::vector<double> targets(m.joints.size() * worlds);
@@ -1515,16 +1509,14 @@ TEST_CASE("CUDA driven G1 agrees with host ABA for distinct world targets") {
   const auto input = packed::pack_states(m, states);
   const auto loads = packed::pack_forces(
       m, std::vector<Forces>(worlds, zero_forces(m)));
-  auto drive_table = [&](const double *values) {
-    std::vector<tree::HingeDrive> drives(bodies);
-    for (std::size_t j = 0; j < m.joints.size(); ++j) {
-      drives[m.joints[j].b] = {values + j * worlds, 200., 4., .005};
-    }
-    return drives;
-  };
+  std::vector<tree::HingeDrive> drives(bodies);
+  std::vector<JointDrive> commands;
+  for (int j = 0; j < int(m.joints.size()); ++j) {
+    drives[m.joints[j].b] = {targets.data() + j * worlds, 200., 4., .005};
+    commands.push_back({j, 200., 4., 0, 0, .005});
+  }
   gpu::ContactSolverOptions options;
   options.warm_start = false;
-  const auto drives = drive_table(targets.data());
   std::vector<tree::BodyWork> work(bodies * worlds);
   std::vector<packed::Vector> impulses(capacity * worlds);
   std::vector<double> expected(input.size());
@@ -1542,38 +1534,30 @@ TEST_CASE("CUDA driven G1 agrees with host ABA for distinct world targets") {
     }
   }
 
-  Device<tree::Node> d_nodes(bodies);
-  Device<packed::BodyProperties> d_properties(bodies);
-  Device<tree::HingeDrive> d_drives(bodies);
-  Device<tree::BodyWork> d_work(work.size());
-  Device<gpu::ArticulatedSolveReport> reports(worlds);
-  Device<packed::Vector> d_impulses(impulses.size());
-  Device<double> d_input(input.size()), d_output(input.size()),
-      d_loads(loads.size()), d_targets(targets.size()),
-      matrix(worlds * tree::tile_size);
-  Device<int> failed(1);
-  failed.upload({0});
-  d_nodes.upload(nodes);
-  d_properties.upload(properties);
-  d_input.upload(input);
-  d_loads.upload(loads);
-  d_targets.upload(targets);
-  d_drives.upload(drive_table(d_targets.data));
-  tree::launch({d_nodes.data, d_properties.data, bodies, worlds, 0,
-                d_input.data, d_loads.data, d_output.data, d_work.data,
-                step.dt, step.gravity, d_drives.data},
-               contacts.upload(), options, {reports.data, d_impulses.data, capacity},
-               {}, dofs, levels.data(), int(levels.size()) - 1, matrix.data,
-               failed.data, nullptr);
-  checked(cudaGetLastError());
-  int failure = -1;
-  checked(cudaMemcpy(&failure, failed.data, sizeof(int), cudaMemcpyDeviceToHost));
-  REQUIRE(failure == 0);
-  std::vector<double> actual(expected.size());
-  checked(cudaMemcpy(actual.data(), d_output.data, actual.size() * sizeof(double),
-                     cudaMemcpyDeviceToHost));
+  gpu::JointSolverOptions config;
+  config.solver = gpu::JointSolver::Articulated;
+  gpu::BatchSimulator batch(m, worlds, 0, config);
+  batch.set_states(states);
+  batch.set_joint_drives(commands);
+  std::vector<double> angles(targets.size());
+  for (int w = 0; w < worlds; ++w) {
+    for (std::size_t j = 0; j < commands.size(); ++j) {
+      angles[w * commands.size() + j] = targets[j * worlds + w];
+    }
+  }
+  batch.set_joint_targets(angles);
+  // Bad replacements must leave the previously uploaded drives intact.
+  REQUIRE_THROWS_AS(batch.set_joint_targets({}), std::invalid_argument);
+  angles.back() = std::numeric_limits<double>::quiet_NaN();
+  REQUIRE_THROWS_AS(batch.set_joint_targets(angles), std::invalid_argument);
+  commands.back().effort_limit = 42;
+  REQUIRE_THROWS_AS(batch.set_joint_drives(commands), std::invalid_argument);
+  commands.back() = commands.front();
+  REQUIRE_THROWS_AS(batch.set_joint_drives(commands), std::invalid_argument);
+  batch.step_with_contacts(step.dt, contacts.upload(), options);
+  const auto actual = packed::pack_states(m, batch.states());
   const auto n = static_cast<Eigen::Index>(actual.size());
-  REQUIRE((Eigen::Map<Eigen::VectorXd>(actual.data(), n) -
+  REQUIRE((Eigen::Map<const Eigen::VectorXd>(actual.data(), n) -
            Eigen::Map<Eigen::VectorXd>(expected.data(), n))
               .lpNorm<Eigen::Infinity>() < 1e-9);
 }

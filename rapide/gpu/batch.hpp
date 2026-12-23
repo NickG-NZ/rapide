@@ -64,6 +64,12 @@ public:
                                  std::size_t destination_entries) const;
   /** Persistent world forces and COM torques; initially zero. */
   void set_forces(std::span<const Forces> forces);
+  /** Articulated only. Replace all unbounded implicit revolute drives.
+   * Zero target velocity is required. An empty span restores passive joints.
+   * Both step variants use the resident targets. */
+  void set_joint_drives(std::span<const JointDrive> drives);
+  /** One angle per world and drive, world-major in set_joint_drives order. */
+  void set_joint_targets(std::span<const double> targets);
   /** Advance all worlds with a shared timestep and world gravity.
    *  Numerical failure in any world leaves the entire batch and time unchanged.
    */

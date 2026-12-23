@@ -12,7 +12,7 @@ from newton.solvers import SolverSteel
 from steel_benchmark import trials
 
 
-def build(path, worlds, *, feet=None, payload=False):
+def build(path, worlds, *, feet=None, payload=False, gains=None, at_rest=False):
     scene = newton.ModelBuilder()
     links, tree, speeds = [], [], []
     origins = [wp.transform(wp.vec3(), wp.quat_identity())]
@@ -40,6 +40,7 @@ def build(path, worlds, *, feet=None, payload=False):
             speeds.append((len(scene.joint_qd), index))
             tree.append(scene.add_joint_revolute(
                 links[parent - 1] if parent else base, link, axis=newton.Axis.Z, armature=0,
+                **({} if gains is None else dict(target_ke=gains[0], target_kd=gains[1])),
                 parent_xform=wp.transform(wp.vec3(*v[10:13]), wp.quat(*v[13:17])),
                 child_xform=wp.transform(wp.vec3(), wp.quat(*v[17:21])),
             ))
@@ -74,7 +75,7 @@ def build(path, worlds, *, feet=None, payload=False):
             shapes.append(shape)
     builder = newton.ModelBuilder()
     builder.replicate(scene, worlds)
-    if feet is None and not payload:
+    if feet is None and not payload and not at_rest:
         for w in range(worlds):
             for offset, index in speeds:
                 builder.joint_qd[w * len(scene.joint_qd) + offset] = 0.12 * ((index * 3 + w % 8) % 9 - 4)

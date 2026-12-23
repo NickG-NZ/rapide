@@ -104,6 +104,9 @@ struct BatchSimulator::Impl {
   std::vector<int> chain_levels;
   detail::articulated::Node *nodes = nullptr;
   detail::articulated::BodyWork *body_work = nullptr;
+  detail::articulated::HingeDrive *drives = nullptr;
+  double *targets = nullptr;
+  std::size_t drive_count = 0;
   detail::articulated::Results scratch, committed;
   JointSolveReport *committed_reports = nullptr;
   double *solver_work = nullptr;
@@ -687,7 +690,7 @@ struct BatchSimulator::Impl {
     mark(0);
     detail::articulated::launch(
         {nodes, properties, int(model.bodies.size()), worlds, 0, current,
-         forces, candidate, body_work, dt, gravity},
+         forces, candidate, body_work, dt, gravity, drives},
         input, config, scratch, committed, dofs, chain_levels.data(),
         int(chain_levels.size()) - 1, pgs_matrix, &failure->solve, stream);
     check(cudaGetLastError(), "Launch ABA/PGS");
@@ -809,6 +812,8 @@ struct BatchSimulator::Impl {
       cusolverDnDestroySyevjInfo(solver_params);
     }
     cudaFree(nodes);
+    cudaFree(drives);
+    cudaFree(targets);
     cudaFree(body_work);
     cudaFree(pgs_matrix);
     cudaFree(scratch.reports);
@@ -1115,6 +1120,80 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
   }
   p.time += dt;
   p.timings = timings;
+}
+
+void BatchSimulator::set_joint_drives(std::span<const JointDrive> drives) {
+  auto &p = *impl_;
+  if (!p.nodes) {
+    throw std::logic_error("This build requires Articulated for joint drives");
+  }
+  const auto forest = detail::articulated::plan(p.model);
+  std::vector<detail::articulated::HingeDrive> table(forest.size());
+  std::vector<double> values(detail::checked_product(drives.size(), p.worlds));
+  std::vector<int> children;
+  for (const auto &d : drives) {
+    validate_drive(p.model, d);
+    const auto &j = p.model.joints[d.joint];
+    if (j.type != JointType::Revolute || d.target_velocity != 0 ||
+        std::isfinite(d.effort_limit)) {
+      throw std::invalid_argument(
+          "ABA needs unbounded hinge drives with zero target velocity");
+    }
+    const int child = forest[j.a].parent == j.b ? j.a : j.b;
+    if (std::find(children.begin(), children.end(), child) != children.end()) {
+      throw std::invalid_argument("Duplicate ABA hinge drive");
+    }
+    std::fill_n(values.begin() + children.size() * p.worlds, p.worlds, d.target);
+    children.push_back(child);
+    table[child] = {nullptr, d.stiffness, d.damping, d.armature};
+  }
+  DeviceScope scope(p.device);
+  detail::articulated::HingeDrive *next = nullptr;
+  double *targets = nullptr;
+  try {
+    if (!drives.empty()) {
+      allocate(targets, values.size());
+      allocate(next, table.size());
+      for (std::size_t i = 0; i < children.size(); ++i) {
+        table[children[i]].targets = targets + i * p.worlds;
+      }
+      check(cudaMemcpyAsync(targets, values.data(), values.size() * sizeof(double),
+                            cudaMemcpyHostToDevice, p.stream), "Upload ABA targets");
+      check(cudaMemcpyAsync(next, table.data(), table.size() * sizeof(*next),
+                            cudaMemcpyHostToDevice, p.stream), "Upload ABA drives");
+      check(cudaStreamSynchronize(p.stream), "Finish ABA drive upload");
+    }
+  } catch (...) {
+    cudaFree(targets);
+    cudaFree(next);
+    throw;
+  }
+  cudaFree(p.targets);
+  cudaFree(p.drives);
+  p.targets = targets;
+  p.drives = next;
+  p.drive_count = drives.size();
+}
+
+void BatchSimulator::set_joint_targets(std::span<const double> targets) {
+  auto &p = *impl_;
+  if (!p.drive_count || targets.size() != p.drive_count * p.worlds) {
+    throw std::invalid_argument("Expected one target per world and drive");
+  }
+  std::vector<double> packed(targets.size());
+  for (std::size_t w = 0; w < p.worlds; ++w) {
+    for (std::size_t j = 0; j < p.drive_count; ++j) {
+      const double q = targets[w * p.drive_count + j];
+      if (!std::isfinite(q)) {
+        throw std::invalid_argument("Nonfinite drive target");
+      }
+      packed[j * p.worlds + w] = q;
+    }
+  }
+  DeviceScope scope(p.device);
+  check(cudaMemcpyAsync(p.targets, packed.data(), packed.size() * sizeof(double),
+                        cudaMemcpyHostToDevice, p.stream), "Upload ABA targets");
+  check(cudaStreamSynchronize(p.stream), "Finish ABA target upload");
 }
 
 void BatchSimulator::set_forces(std::span<const Forces> forces) {
