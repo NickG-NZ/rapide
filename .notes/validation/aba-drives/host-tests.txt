@@ -1,0 +1,17 @@
+Test project build/Release
+    Start  1: robot_models
+    Start  5: aba
+    Start  7: maximal
+    Start 15: hard_contact
+    Start 18: articulated
+    Start 19: gpu_packing
+1/6 Test #18: articulated ......................   Passed    0.17 sec
+2/6 Test  #5: aba ..............................   Passed    0.53 sec
+3/6 Test  #1: robot_models .....................   Passed    1.09 sec
+4/6 Test #15: hard_contact .....................   Passed    1.09 sec
+5/6 Test  #7: maximal ..........................   Passed    1.31 sec
+6/6 Test #19: gpu_packing ......................   Passed    1.34 sec
+
+100% tests passed out of 6
+
+Total Test time (real) =   1.36 sec

@@ -2,6 +2,9 @@
 
 2026-12-21 · `codex/hybrid-aba-pgs` · implementation baseline `9fb3714`
 
+[Driven hinge experiment and paired H100 plan](validation/aba-drives/protocol.md)
+cover implicit PD targets, the six-row reference and the G1 joint limit.
+
 **Goal.** Beat Steel on most realistic robot workloads at comparable accuracy,
 including large worlds and closed loops. Preserve the existing maximal solver
 where it wins. The open question is which solver minimizes *whole-step time*

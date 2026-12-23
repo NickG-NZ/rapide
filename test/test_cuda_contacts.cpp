@@ -1,4 +1,6 @@
 #include "examples/models/feet.hpp"
+#include "rapide/gpu/articulated_kernels.hpp"
+#include "rapide/gpu/articulated_plan.hpp"
 #include "rapide/gpu/batch.hpp"
 #include "rapide/maximal/admm.hpp"
 #include "rapide/maximal/constraints.hpp"
@@ -1480,6 +1482,100 @@ TEST_CASE(
     const auto joints = maximal::assemble_constraints(model, states[w]);
     REQUIRE(joints.position_error() < 1e-4);
   }
+}
+
+TEST_CASE("CUDA driven G1 agrees with host ABA for distinct world targets") {
+  namespace packed = gpu::detail;
+  namespace tree = packed::articulated;
+  constexpr int worlds = 65;
+  const int capacity = GENERATE(1, 4); // matrix-free and cached contact paths
+  const auto m = examples::robot_model("g1");
+  const int bodies = int(m.bodies.size());
+  auto nodes = tree::plan(m);
+  auto levels = tree::chain_levels(nodes);
+  int dofs = 0;
+  for (const auto &node : nodes) {
+    dofs += node.width();
+  }
+  const auto properties = packed::pack_model(m);
+  std::vector<State> states(worlds, m.initial_state);
+  std::vector<double> targets(m.joints.size() * worlds);
+  Contacts contacts(worlds, capacity);
+  for (int w = 0; w < worlds; ++w) {
+    for (int i = 1; i < bodies; ++i) {
+      states[w].bodies[i].velocity = {.2, .1, -1};
+    }
+    for (std::size_t j = 0; j < m.joints.size(); ++j) {
+      targets[j * worlds + w] = .02 * std::sin(.13 * w + j);
+    }
+    contacts.counts[w] = w % 3 != 0;
+    contacts.set(w, 0, {0, bodies - 1, states[w].bodies.back().pose.position,
+                        Vec3::UnitZ(), 0, .4});
+  }
+  const auto input = packed::pack_states(m, states);
+  const auto loads = packed::pack_forces(
+      m, std::vector<Forces>(worlds, zero_forces(m)));
+  auto drive_table = [&](const double *values) {
+    std::vector<tree::HingeDrive> drives(bodies);
+    for (std::size_t j = 0; j < m.joints.size(); ++j) {
+      drives[m.joints[j].b] = {values + j * worlds, 200., 4., .005};
+    }
+    return drives;
+  };
+  gpu::ContactSolverOptions options;
+  options.warm_start = false;
+  const auto drives = drive_table(targets.data());
+  std::vector<tree::BodyWork> work(bodies * worlds);
+  std::vector<packed::Vector> impulses(capacity * worlds);
+  std::vector<double> expected(input.size());
+  tree::Step step{nodes.data(), properties.data(), bodies, worlds, 0,
+                  input.data(), loads.data(), expected.data(), work.data(),
+                  .001, {0, 0, -9.81}, drives.data()};
+  for (int w = 0; w < worlds; ++w) {
+    step.world = w;
+    gpu::ArticulatedSolveReport report;
+    REQUIRE(step.solve({contacts.host.data(), contacts.counts.data(),
+                        contacts.status.data(), capacity},
+                       options, impulses.data(), report));
+    if (contacts.counts[w]) {
+      REQUIRE(impulses[w].x > 0);
+    }
+  }
+
+  Device<tree::Node> d_nodes(bodies);
+  Device<packed::BodyProperties> d_properties(bodies);
+  Device<tree::HingeDrive> d_drives(bodies);
+  Device<tree::BodyWork> d_work(work.size());
+  Device<gpu::ArticulatedSolveReport> reports(worlds);
+  Device<packed::Vector> d_impulses(impulses.size());
+  Device<double> d_input(input.size()), d_output(input.size()),
+      d_loads(loads.size()), d_targets(targets.size()),
+      matrix(worlds * tree::tile_size);
+  Device<int> failed(1);
+  failed.upload({0});
+  d_nodes.upload(nodes);
+  d_properties.upload(properties);
+  d_input.upload(input);
+  d_loads.upload(loads);
+  d_targets.upload(targets);
+  d_drives.upload(drive_table(d_targets.data));
+  tree::launch({d_nodes.data, d_properties.data, bodies, worlds, 0,
+                d_input.data, d_loads.data, d_output.data, d_work.data,
+                step.dt, step.gravity, d_drives.data},
+               contacts.upload(), options, {reports.data, d_impulses.data, capacity},
+               {}, dofs, levels.data(), int(levels.size()) - 1, matrix.data,
+               failed.data, nullptr);
+  checked(cudaGetLastError());
+  int failure = -1;
+  checked(cudaMemcpy(&failure, failed.data, sizeof(int), cudaMemcpyDeviceToHost));
+  REQUIRE(failure == 0);
+  std::vector<double> actual(expected.size());
+  checked(cudaMemcpy(actual.data(), d_output.data, actual.size() * sizeof(double),
+                     cudaMemcpyDeviceToHost));
+  const auto n = static_cast<Eigen::Index>(actual.size());
+  REQUIRE((Eigen::Map<Eigen::VectorXd>(actual.data(), n) -
+           Eigen::Map<Eigen::VectorXd>(expected.data(), n))
+              .lpNorm<Eigen::Infinity>() < 1e-9);
 }
 
 TEST_CASE("CUDA ABA matches maximal on a floating robot with contact") {

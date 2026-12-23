@@ -105,7 +105,7 @@ struct Inertia {
 struct Link {
   Vector offset;
   Spatial axis, bias;
-  Spatial gain; // U / D, with U = IA S and D = S' U
+  Spatial gain; // U / D, including any implicit drive in D
   double inverse = 0, speed = 0;
 };
 
@@ -241,6 +241,14 @@ struct Mobility {
   }
 };
 
+// Internal experiment. One entry per child, with a contiguous target angle
+// per world. A null target leaves the joint passive. Only unsaturated PD
+// drives with zero target speed are represented here.
+struct HingeDrive {
+  const double *targets = nullptr;
+  double stiffness = 0, damping = 0, armature = 0;
+};
+
 struct Step {
   const Node *nodes;
   const BodyProperties *properties;
@@ -251,6 +259,7 @@ struct Step {
   BodyWork *work;
   double dt;
   Vector gravity;
+  const HingeDrive *drives = nullptr;
 
   RAPIDE_ABA_HD std::size_t index(int i) const { return i * worlds + world; }
 
@@ -258,6 +267,35 @@ struct Step {
 
   RAPIDE_ABA_HD PackedBodyState state(int i) const {
     return load_state(current, bodies * worlds, index(i));
+  }
+
+  // Express the authored angular row as Jv = a*qdot + b in the tree's
+  // hinge coordinate. This also handles a reversed edge, angular drift
+  // and the particular velocity chosen by geometry() for stabilization.
+  RAPIDE_ABA_HD bool drive_terms(int child, const JointGeometry &g,
+                                 const Link &link, double &d,
+                                 double &load) const {
+    const auto &drive = drives[child];
+    if (nodes[child].kind != Kind::Hinge || !(drive.stiffness >= 0) ||
+        !(drive.damping >= 0) || !(drive.armature >= 0)) {
+      return false;
+    }
+    auto j = nodes[child].joint;
+    j.angular = true;
+    j.axis = 2;
+    const auto row = assemble_row(j, g);
+    const auto axis = g.b.to_world(row.angular_b) * (child == j.b ? 1. : -1.);
+    const double a = dot(axis, link.axis.angular);
+    const double b = dot(axis, link.bias.angular);
+    const double rate = dot(row.angular_a, state(j.a).omega) +
+                        dot(row.angular_b, state(j.b).omega);
+    const double angle = ::remainder(row.residual - drive.targets[world],
+                                     6.283185307179586);
+    const double k =
+        dt * (dt * drive.stiffness + drive.damping) + drive.armature;
+    d += a * a * k;
+    load = a * (drive.armature * rate - dt * drive.stiffness * angle - k * b);
+    return k > 0 && finite(load);
   }
 
   // A chain starts at a leaf or a branch point and ends immediately
@@ -305,17 +343,21 @@ struct Step {
         return true;
       }
       const auto &j = node.joint;
-      auto l = geometry(
-          node, i, joint_geometry(j, state(j.a), state(j.b), true), beta_dt);
+      const auto g = joint_geometry(j, state(j.a), state(j.b), true);
+      auto l = geometry(node, i, g, beta_dt);
       const auto u = inertia.apply(l.axis);
+      double load = 0;
+      double d = inner(l.axis, u);
+      if (drives && drives[i].targets && !drive_terms(i, g, l, d, load)) {
+        return false;
+      }
       if (node.kind != Kind::Fixed) {
-        const double d = inner(l.axis, u);
         if (!(d > 0) || !finite(d)) {
           return false;
         }
         l.inverse = 1 / d;
         l.gain = u * l.inverse;
-        l.speed = inner(l.axis, momentum) * l.inverse;
+        l.speed = (inner(l.axis, momentum) + load) * l.inverse;
       }
       out.link = l;
       const auto &parent = nodes[node.parent];
@@ -323,7 +365,8 @@ struct Step {
         return true;
       }
       const auto h = momentum - inertia.apply(l.bias);
-      momentum = transpose(h - l.gain * inner(l.axis, h), l.offset);
+      // The drive acts on both bodies. Carry its reaction into the parent.
+      momentum = transpose(h - l.gain * (inner(l.axis, h) + load), l.offset);
       // X' (IA - U U' / D) X. First apply X' on the left, then
       // translate the three angular columns on the right.
       for (int col = 0; col < 6; ++col) {

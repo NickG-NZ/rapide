@@ -20,14 +20,16 @@ image = source_image.run_commands(
 
 
 @app.function(image=image, gpu="L4", cpu=2, memory=8192, timeout=1200)
-def validate() -> dict[str, str]:
+def validate(tests_only: bool = False) -> dict[str, str]:
     results = {}
-    for name, command in {
+    commands = {
         "gpu.txt": "nvidia-smi",
         "articulated.txt": f"{REMOTE}/build/Release/test_articulated",
         "cuda.txt": f"{REMOTE}/build/Release/test_cuda",
-        "articulated.csv": f"{REMOTE}/build/Release/gpu_articulated_benchmark",
-    }.items():
+    }
+    if not tests_only:
+        commands["articulated.csv"] = f"{REMOTE}/build/Release/gpu_articulated_benchmark"
+    for name, command in commands.items():
         result = subprocess.run([command], cwd=REMOTE, capture_output=True, text=True)
         print(result.stdout, end="", flush=True)
         if result.stderr:
@@ -35,6 +37,8 @@ def validate() -> dict[str, str]:
             results[name + ".log"] = result.stderr
         result.check_returncode()
         results[name] = result.stdout
+    if tests_only:
+        return results
     for name, args in (
         ("humanoid", ["--humanoid-pgs"]),
         ("anymal", ["--anymal", "rapide-state.csv"]),
@@ -53,8 +57,8 @@ def validate() -> dict[str, str]:
 
 
 @app.local_entrypoint()
-def main(output_dir: str = "build/modal-articulated"):
+def main(output_dir: str = "build/modal-articulated", tests_only: bool = False):
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
-    for name, data in validate.remote().items():
+    for name, data in validate.remote(tests_only).items():
         (destination / name).write_text(data)

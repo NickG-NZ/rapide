@@ -27,17 +27,35 @@ struct Trial {
         output(input.size()), loads(packed::pack_forces(m, {&f, 1})) {}
 
   bool run(const std::vector<gpu::DeviceContact> &contacts = {},
-           gpu::ContactSolverOptions options = {}) {
+           gpu::ContactSolverOptions options = {},
+           const tree::HingeDrive *drives = nullptr) {
     int count = static_cast<int>(contacts.size()), status = 0;
     impulses.resize(count);
     tree::Step step{
         nodes.data(), properties.data(), int(nodes.size()), 1,           0,
         input.data(), loads.data(),      output.data(),     work.data(), dt,
-        gravity};
+        gravity, drives};
     return step.solve({contacts.data(), &count, &status, count}, options,
                       impulses.data(), report);
   }
 };
+
+Eigen::VectorXd predict_free(const Model &m, const State &s, const Trial &trial,
+                             Eigen::MatrixXd &inv) {
+  auto prediction = s;
+  inv = Eigen::MatrixXd::Zero(m.nv, m.nv);
+  for (std::size_t i = 1; i < m.bodies.size(); ++i) {
+    const auto &body = m.bodies[i];
+    const int o = body.velocity_offset;
+    inv.block<3, 3>(o, o) = body.inverse_inertia;
+    inv.block<3, 3>(o + 3, o + 3) = Mat3::Identity() / body.mass;
+    prediction.bodies[i] = packed::unpack_body(packed::predict(
+        trial.properties[i], packed::pack_body(s.bodies[i]),
+        packed::load_force(trial.loads.data(), m.bodies.size(), i),
+        trial.gravity, Trial::dt));
+  }
+  return maximal::velocities(m, prediction);
+}
 
 Model mechanism(bool grounded) {
   ModelBuilder b;
@@ -65,18 +83,8 @@ TEST_CASE("Velocity ABA agrees with dense constrained projection") {
   Trial trial(m, state, forces);
   REQUIRE(trial.run());
   auto prediction = state;
-  Eigen::MatrixXd inv = Eigen::MatrixXd::Zero(m.nv, m.nv);
-  for (std::size_t i = 1; i < m.bodies.size(); ++i) {
-    const auto &body = m.bodies[i];
-    const int o = body.velocity_offset;
-    inv.block<3, 3>(o, o) = body.inverse_inertia;
-    inv.block<3, 3>(o + 3, o + 3) = Mat3::Identity() / body.mass;
-    prediction.bodies[i] = packed::unpack_body(packed::predict(
-        trial.properties[i], packed::pack_body(state.bodies[i]),
-        packed::load_force(trial.loads.data(), m.bodies.size(), i),
-        trial.gravity, Trial::dt));
-  }
-  auto v = maximal::velocities(m, prediction);
+  Eigen::MatrixXd inv;
+  auto v = predict_free(m, state, trial, inv);
   const auto constraints = maximal::assemble_constraints(m, state);
   const auto &j = constraints.jacobian;
   const Eigen::VectorXd impulse =
@@ -90,6 +98,85 @@ TEST_CASE("Velocity ABA agrees with dense constrained projection") {
   REQUIRE((maximal::velocities(m, actual) - maximal::velocities(m, prediction))
               .norm() < 1e-11);
   REQUIRE(trial.report.joint_error < 1e-11);
+}
+
+TEST_CASE("Implicit ABA drives match an explicit compliant sixth row") {
+  const std::string name = GENERATE("fr3", "anymal_c", "h1", "g1");
+  const bool contact = name != "fr3";
+  const auto m = examples::robot_model(name);
+  auto s = test_gpu::states(m, 4).back();
+  if (contact) {
+    for (std::size_t i = 1; i < s.bodies.size(); ++i) {
+      s.bodies[i].velocity.z() -= 4; // force an active normal impulse
+    }
+  }
+  auto model = m;
+  // Exercise both orientations of the tree edge with the same physical
+  // attachments. The sign of the drive target follows the authored axis.
+  for (std::size_t i = 1; i < model.joints.size(); i += 2) {
+    auto &j = model.joints[i];
+    std::swap(j.a, j.b);
+    std::swap(j.frame_a, j.frame_b);
+  }
+  Trial trial(model, s, test_gpu::forces(model, 4).back());
+  std::vector<tree::HingeDrive> drives(m.bodies.size());
+  std::vector<double> targets(m.joints.size());
+  auto six = model;
+  for (std::size_t i = 0; i < m.joints.size(); ++i) {
+    targets[i] = .03 * std::sin(double(i)) + (i == 0 ? 2 * std::numbers::pi : 0.);
+    drives[m.joints[i].b] = {&targets[i], 200. + i, 4., i % 3 ? .005 : 0.};
+    // The fixed-joint Jacobian includes the third angular row. Only
+    // this row gets the PD right-hand side and diagonal compliance.
+    six.joints[i].type = JointType::Fixed;
+  }
+
+  constexpr double dt = Trial::dt;
+  Eigen::MatrixXd inv;
+  auto v = predict_free(m, s, trial, inv);
+  auto rows = maximal::assemble_constraints(six, s);
+  auto &j = rows.jacobian;
+  const Eigen::VectorXd before = maximal::velocities(m, s);
+  Eigen::VectorXd rhs = -.01 / dt * rows.residual;
+  Eigen::VectorXd compliance = Eigen::VectorXd::Zero(j.rows() + int(contact));
+  for (std::size_t i = 0; i < m.joints.size(); ++i) {
+    const auto &d = drives[m.joints[i].b];
+    const int r = 6 * i + 5;
+    const double err = std::remainder(rows.residual[r] - targets[i],
+                                      2 * std::numbers::pi);
+    compliance[r] = 1 / (dt * (dt * d.stiffness + d.damping) + d.armature);
+    rhs[r] = (d.armature * j.row(r).dot(before) - dt * d.stiffness * err) *
+             compliance[r];
+  }
+  std::vector<gpu::DeviceContact> points;
+  if (contact) {
+    const int tip = int(m.bodies.size()) - 1;
+    const auto point = packed::pack_body(s.bodies[tip]).position;
+    points.push_back({0, tip, point, {0, 0, 1}, 0, 0});
+    const int r = int(j.rows());
+    j.conservativeResize(r + 1, Eigen::NoChange);
+    j.row(r).setZero();
+    j(r, m.bodies[tip].velocity_offset + 5) = 1.;
+    rhs.conservativeResize(r + 1);
+    rhs[r] = 0;
+  }
+  Eigen::MatrixXd w = j * inv * j.transpose();
+  w.diagonal() += compliance;
+  const Eigen::VectorXd impulse = w.ldlt().solve(rhs - j * v);
+  v += inv * j.transpose() * impulse;
+  CAPTURE(name);
+  REQUIRE(trial.run(points, {}, drives.data()));
+  if (contact) {
+    const double normal = impulse[impulse.size() - 1];
+    REQUIRE(normal > 0);
+    REQUIRE(std::abs(trial.impulses[0].x - normal) < 1e-9);
+  }
+  auto predicted = s;
+  maximal::set_velocities(m, predicted, v);
+  maximal::retract(m, predicted, dt * v);
+  const auto actual = packed::unpack_states(m, 1, trial.output).front();
+  REQUIRE((maximal::velocities(m, actual) - maximal::velocities(m, predicted))
+              .lpNorm<Eigen::Infinity>() < 1e-9);
+  REQUIRE(trial.report.joint_error < 1e-10);
 }
 
 TEST_CASE("Self-contact impulse uses the shared ancestor response") {
