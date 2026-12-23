@@ -25,9 +25,9 @@ __global__ void sphere_plane(FootLayout layout, const double *poses, int worlds,
     const auto point = Vector{p[0], p[1], p[2] - s.radius} + q.rotate(s.offset);
     if (!finite(point)) {
       status[w] = 1;
-    } else if (point.z <= .001) {
+    } else if (point.z <= layout.margin) {
       contacts[w * layout.count + n++] = {0,         s.body,  point,
-                                          {0, 0, 1}, point.z, .6};
+                                          {0, 0, 1}, point.z, layout.friction};
     }
   }
   counts[w] = n;

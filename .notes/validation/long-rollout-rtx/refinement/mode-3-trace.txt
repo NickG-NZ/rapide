@@ -1,0 +1,15 @@
+g1 support stalled at step 959: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=1.72298e-08, dual=8.40313e-08, feasibility=3.27597e-09, complementarity=7.20071e-09, friction=1.39818e-07, penalty=0.1
+g1 0 step 959 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=1.72298e-08, dual=8.40313e-08, feasibility=3.27597e-09, complementarity=7.20071e-09, friction=1.39818e-07, penalty=0.1
+g1 landing stalled at step 1207: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=6.34091e-07, dual=5.61167e-06, feasibility=1.91597e-06, complementarity=1.26535e-07, friction=6.49927e-06, penalty=0.1
+g1 1 step 1207 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=6.34091e-07, dual=5.61167e-06, feasibility=1.91597e-06, complementarity=1.26535e-07, friction=6.49927e-06, penalty=0.1
+anymal_c 0 Invalid final contact state
+anymal_c 1 Invalid final contact state
+h1 0 Invalid final contact state
+h1 landing stalled at step 819: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=9.95366e-07, dual=0.000315942, feasibility=6.51513e-06, complementarity=0.000743417, friction=0.000316526, penalty=0.1
+h1 1 step 819 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=9.95366e-07, dual=0.000315942, feasibility=6.51513e-06, complementarity=0.000743417, friction=0.000316526, penalty=0.1
+g1 support: steps=959 mean_iterations=12.0
+g1 landing: steps=1207 mean_iterations=7.0
+anymal_c support: steps=2000 mean_iterations=33.4
+anymal_c landing: steps=2000 mean_iterations=34.3
+h1 support: steps=2000 mean_iterations=31.0
+h1 landing: steps=819 mean_iterations=12.5

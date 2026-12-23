@@ -1,6 +1,7 @@
 #pragma once
 #include "rapide/math/rotation.hpp"
 #include "rapide/model/model.hpp"
+#include <limits>
 
 namespace rapide {
 
@@ -137,6 +138,38 @@ inline void add_joint_spring(const Model &model, const State &state,
   add_joint_effort(model, state, forces, id,
                    -stiffness * (joint_position(model, state, id) - rest) -
                        damping * joint_velocity(model, state, id));
+}
+
+/** Implicit PD servo on a revolute or prismatic coordinate. The maximal
+ *  solver evaluates effort = stiffness * (target - q) + damping *
+ *  (target_velocity - qdot) at the end-of-step velocity, with q advanced by
+ *  dt * qdot, so stiff gains stay stable. Revolute errors wrap to [-pi,pi].
+ *  Armature is the rotor inertia reflected to the coordinate. It resists
+ *  changes of qdot and adds no gyroscopic torque. A finite effort limit
+ *  bounds the magnitude of the servo effort, not the armature's reaction. */
+struct JointDrive {
+  JointId joint;
+  double stiffness, damping;
+  double target = 0, target_velocity = 0;
+  double armature = 0;
+  double effort_limit = std::numeric_limits<double>::infinity();
+};
+
+inline void validate_drive(const Model &model, const JointDrive &drive) {
+  const auto type = model.joints.at(drive.joint).type;
+  if (type != JointType::Revolute && type != JointType::Prismatic) {
+    throw std::invalid_argument("Joint has no scalar coordinate to drive");
+  }
+  if (!std::isfinite(drive.stiffness) || !std::isfinite(drive.damping) ||
+      !std::isfinite(drive.target) || !std::isfinite(drive.target_velocity) ||
+      !std::isfinite(drive.armature) || drive.stiffness < 0 ||
+      drive.damping < 0 || drive.armature < 0 ||
+      drive.stiffness + drive.damping + drive.armature == 0 ||
+      !(drive.effort_limit > 0) ||
+      (std::isfinite(drive.effort_limit) &&
+       drive.stiffness + drive.damping == 0)) {
+    throw std::invalid_argument("Invalid joint drive");
+  }
 }
 
 } // namespace rapide

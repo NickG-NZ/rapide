@@ -21,11 +21,12 @@ image = image.run_commands(
 
 
 @app.function(image=image, gpu="L4", cpu=4, memory=49152, timeout=3600)
-def benchmark(sizes: list[int], study: str):
-    yield from run_benchmarks(sizes, study, Path(REMOTE), Path("/opt/steel/bin/python"))
+def benchmark(sizes: list[int], study: str, steps: int = 50):
+    yield from run_benchmarks(sizes, study, Path(REMOTE), Path("/opt/steel/bin/python"), steps)
 
 
-def run_benchmarks(sizes: list[int], study: str, root: Path, steel_python: Path):
+def run_benchmarks(sizes: list[int], study: str, root: Path, steel_python: Path,
+                   steps: int = 50):
     """Return completed measurements incrementally, even if a later case runs out of memory."""
     import tempfile
 
@@ -72,7 +73,9 @@ def run_benchmarks(sizes: list[int], study: str, root: Path, steel_python: Path)
                     args = [str(root / "build/Release" / f"gpu_{group}_benchmark")]
                     if group != "joint":
                         args.append(f"rapide-{preset}-poses.csv")
-                    proc = subprocess.run(args + [str(worlds), preset], cwd=tmp,
+                    # Only the foot benchmark takes a rollout length.
+                    length = [str(steps)] if steps != 50 else []
+                    proc = subprocess.run(args + [str(worlds), preset] + length, cwd=tmp,
                                           text=True, capture_output=True)
                     yield prefix + f"rapide-{preset}.csv", proc.stdout
                     if proc.returncode or proc.stderr:
@@ -80,7 +83,7 @@ def run_benchmarks(sizes: list[int], study: str, root: Path, steel_python: Path)
                         yield prefix + f"rapide-{preset}.log", f"exit={proc.returncode}\n" + proc.stderr
                 print(prefix, "Steel", flush=True)
                 args = [str(steel_python), str(root / "examples/newton_contacts/steel_homogeneous.py"),
-                        str(worlds), *names]
+                        str(worlds), f"--steps={steps}", *names]
                 with subprocess.Popen(args, cwd=tmp, text=True, stdout=subprocess.PIPE,
                                       stderr=subprocess.STDOUT) as proc:
                     log = []
@@ -93,10 +96,70 @@ def run_benchmarks(sizes: list[int], study: str, root: Path, steel_python: Path)
                     yield prefix + path.name, path.read_text()
 
 
+@app.function(image=image, gpu="L4", cpu=4, memory=49152, timeout=3600)
+def diagnose(sizes: list[int], steps: int):
+    """Trace each foot rollout step and retry the first refused step."""
+    yield "device.txt", subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=name,compute_cap,driver_version", "--format=csv"],
+        text=True)
+    for worlds in sizes:
+        for preset in ("default", "tuned"):
+            print(worlds, preset, flush=True)
+            proc = subprocess.run(
+                [f"{REMOTE}/build/Release/gpu_foot_benchmark", "--diagnose", str(steps),
+                 str(worlds), preset], text=True, capture_output=True)
+            yield f"{worlds}/{preset}.csv", proc.stdout
+            yield f"{worlds}/{preset}-trace.txt", proc.stderr
+
+
+@app.function(image=image, gpu="L4", cpu=4, memory=49152, timeout=3600)
+def replay(states: dict[str, str]):
+    """Repeat saved steps with increasing iteration limits."""
+    import tempfile
+
+    for preset, text in states.items():
+        with tempfile.NamedTemporaryFile("w", suffix=".txt") as file:
+            file.write(text)
+            file.flush()
+            proc = subprocess.run(
+                [f"{REMOTE}/build/Release/gpu_foot_benchmark", "--replay", file.name, preset],
+                text=True, capture_output=True)
+        yield f"{preset}.csv", proc.stdout + proc.stderr
+
+
+@app.function(image=image, gpu="L4", cpu=4, memory=49152, timeout=3600)
+def walk(seconds: float, sizes: list[int], limits: list[str]):
+    """ANYmal C walking under a pretrained policy, per servo torque limit."""
+    for worlds in sizes:
+        for limit in limits:
+            proc = subprocess.run(
+                [f"{REMOTE}/build/Release/gpu_foot_benchmark", "--walk", str(seconds),
+                 str(worlds), *limit.split(":")], text=True, capture_output=True)
+            yield f"walk-{worlds}-{limit}.csv", proc.stdout
+            yield f"walk-{worlds}-{limit}.log", f"exit={proc.returncode}\n" + proc.stderr
+
+
 @app.local_entrypoint()
 def main(gpu: str = "L4", worlds: str = "4096,1024,16384,65536",
-         output_dir: str = "build/homogeneous", study: str = ""):
+         output_dir: str = "build/homogeneous", study: str = "", steps: int = 50,
+         trace: bool = False, replay_dir: str = "", walk_seconds: float = 0,
+         walk_limits: str = "inf"):
     sizes = [int(n) for n in worlds.split(",")]
+    if walk_seconds:
+        save_results(Path(output_dir) / "walk" / gpu.lower(),
+                     walk.with_options(gpu=gpu).remote_gen(walk_seconds, sizes,
+                                                           walk_limits.split(",")))
+        return
+    if replay_dir:
+        # Saved pre-step states, one file per preset: default.txt, tuned.txt.
+        states = {p.stem: p.read_text() for p in Path(replay_dir).glob("*.txt")}
+        save_results(Path(replay_dir) / "sweep",
+                     replay.with_options(gpu=gpu).remote_gen(states))
+        return
+    if trace:
+        output = Path(output_dir) / f"diagnose-{steps}" / gpu.lower()
+        save_results(output, diagnose.with_options(gpu=gpu).remote_gen(sizes, steps))
+        return
     if any(n < 8 or n % 8 or n > 65536 for n in sizes):
         raise ValueError("Use multiples of eight from 8 to 65536")
     output = Path(output_dir) / gpu.lower()
@@ -109,9 +172,15 @@ def main(gpu: str = "L4", worlds: str = "4096,1024,16384,65536",
         if max(sizes) > limit:
             raise ValueError(f"Use --study {study} up to {limit} worlds")
         output = output.parent / folders[study] / output.name
+    if steps != 50:
+        # Longer rollouts compare contact solvers once the first impact has passed.
+        if study != "friction" or steps < 50 or steps % 2:
+            raise ValueError("Use an even --steps above 50 with --study friction")
+        output = output.parent.with_name(f"friction-{steps}") / output.name
     # Pin the exact GPU. Modal can otherwise upgrade H100 requests to H200.
     request = "H100!" if gpu.upper() == "H100" else gpu
-    save_results(output, benchmark.with_options(gpu=request).remote_gen(sizes, study))
+    save_results(output, benchmark.with_options(gpu=request, timeout=3600 * max(1, steps // 500))
+                 .remote_gen(sizes, study, steps))
 
 
 def save_results(output: Path, results):

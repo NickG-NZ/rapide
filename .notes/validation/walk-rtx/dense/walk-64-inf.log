@@ -1,0 +1,2 @@
+exit=1
+step 1420 CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=7.24488e-09, dual=2.82059e-06, feasibility=2.82061e-06, complementarity=2.22892e-08, friction=2.48344e-07, penalty=0.125

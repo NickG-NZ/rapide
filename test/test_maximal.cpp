@@ -316,3 +316,256 @@ TEST_CASE("Pose correction preserves linear and total angular momentum") {
               .norm() < 1e-12);
   REQUIRE(s.pose.orientation.norm() == Approx(1));
 }
+
+namespace {
+// A bar hinged to the world about z at one end, with its COM offset along x.
+struct DrivenBar {
+  Model model;
+  JointId hinge;
+  double inertia;
+};
+
+DrivenBar driven_bar(double mass, double moment, double offset) {
+  ModelBuilder b;
+  const auto bar = b.add_body("bar", mass, Vec3{moment, moment, moment}.asDiagonal(),
+                              {}, Vec3{offset, 0, 0});
+  const auto hinge = b.add_joint(JointType::Revolute, 0, bar);
+  return {b.build(), hinge, moment + mass * offset * offset};
+}
+} // namespace
+
+TEST_CASE("Joint drive matches the implicit servo update of one hinge") {
+  for (auto mode : {ConstraintStabilization::Projection,
+                    ConstraintStabilization::Baumgarte}) {
+    const auto bar = driven_bar(2, .03, .4);
+    SolverOptions options;
+    options.stabilization = mode;
+    Simulator sim(bar.model, options);
+    sim.gravity.setZero();
+    const double ke = 70, kd = 3, target = .5, rate = -.2, dt = .004;
+    sim.set_joint_drive(bar.hinge, ke, kd, target, rate);
+    for (int i = 0; i < 200; ++i) {
+      // Start each check from the committed state: integrating the offset
+      // COM changes the angle at second order in dt.
+      const double q = joint_position(sim.model(), sim.state(), bar.hinge);
+      const double w = joint_velocity(sim.model(), sim.state(), bar.hinge);
+      const auto report = sim.step(dt);
+      const double next = (bar.inertia * w + dt * (ke * (target - q) + kd * rate)) /
+                          (bar.inertia + dt * dt * ke + dt * kd);
+      REQUIRE(report.drive_impulses.size() == 1);
+      // Baumgarte tolerates a small anchor gap, which shifts the lever arm.
+      REQUIRE(report.drive_impulses(0) ==
+              Approx(bar.inertia * (next - w))
+                  .margin(mode == ConstraintStabilization::Projection ? 1e-10 : 1e-5));
+      REQUIRE(report.rank == 5);
+      // The impulse above is the exact check. The committed rate also
+      // reflects the pose update of the offset COM.
+      REQUIRE(joint_velocity(sim.model(), sim.state(), bar.hinge) ==
+              Approx(next).margin(1e-3));
+      REQUIRE(joint_position(sim.model(), sim.state(), bar.hinge) ==
+              Approx(q + dt * next).margin(1e-6));
+    }
+  }
+}
+
+TEST_CASE("Joint drive armature adds rotor inertia to one hinge") {
+  const auto bar = driven_bar(2, .03, .4);
+  Simulator sim(bar.model);
+  sim.gravity.setZero();
+  const double ke = 70, kd = 3, target = .5, armature = .06, dt = .004;
+  sim.set_joint_drive(bar.hinge, ke, kd, target, 0, armature);
+  for (int i = 0; i < 200; ++i) {
+    const double q = joint_position(sim.model(), sim.state(), bar.hinge);
+    const double w = joint_velocity(sim.model(), sim.state(), bar.hinge);
+    const auto report = sim.step(dt);
+    const double inertia = bar.inertia + armature;
+    const double next = (inertia * w + dt * ke * (target - q)) /
+                        (inertia + dt * dt * ke + dt * kd);
+    // The row impulse is everything the rotor and servo apply to the link.
+    REQUIRE(report.drive_impulses(0) ==
+            Approx(bar.inertia * (next - w)).margin(1e-10));
+  }
+  // Armature alone leaves a spinning hinge at constant speed.
+  Simulator free(bar.model);
+  free.gravity.setZero();
+  free.set_joint_drive(bar.hinge, 0, 0, 0, 0, armature);
+  REQUIRE(free.step(dt).drive_impulses(0) == Approx(0).margin(1e-12));
+  REQUIRE_THROWS_AS(free.set_joint_drive(bar.hinge, 1, 0, 0, 0, -1.),
+                    std::invalid_argument);
+}
+
+TEST_CASE("Joint drive effort limit saturates the servo torque") {
+  for (double armature : {0., .06}) {
+    const auto bar = driven_bar(2, .03, .4);
+    Simulator sim(bar.model);
+    sim.gravity.setZero();
+    const double ke = 400, kd = 60, target = 1.2, limit = 3, dt = .002;
+    sim.set_joint_drive(bar.hinge, ke, kd, target, 0, armature, limit);
+    const double inertia = bar.inertia + armature;
+    int saturated = 0, free = 0;
+    for (int i = 0; i < 1500; ++i) {
+      const double q = joint_position(sim.model(), sim.state(), bar.hinge);
+      const double w = joint_velocity(sim.model(), sim.state(), bar.hinge);
+      const auto report = sim.step(dt);
+      // The implicit servo update, clamped to the limit, gives the new rate.
+      const double wanted =
+          (inertia * w + dt * ke * (target - q)) /
+          (inertia + dt * dt * ke + dt * kd);
+      const double torque = inertia * (wanted - w) / dt;
+      const double next =
+          w + dt * std::clamp(torque, -limit, limit) / inertia;
+      saturated += std::abs(torque) > limit;
+      free += std::abs(torque) < limit;
+      REQUIRE(report.drive_impulses(0) ==
+              Approx(bar.inertia * (next - w)).margin(1e-8));
+    }
+    // The far target saturates first, then the servo settles freely.
+    REQUIRE(saturated > 50);
+    REQUIRE(free > 50);
+    REQUIRE(joint_position(sim.model(), sim.state(), bar.hinge) ==
+            Approx(target).margin(1e-3));
+  }
+  const auto bar = driven_bar(2, .03, .4);
+  Simulator sim(bar.model);
+  REQUIRE_THROWS_AS(sim.set_joint_drive(bar.hinge, 1, 0, 0, 0, 0, 0.),
+                    std::invalid_argument);
+  // A limit needs a servo to bound.
+  REQUIRE_THROWS_AS(sim.set_joint_drive(bar.hinge, 0, 0, 0, 0, .1, 5.),
+                    std::invalid_argument);
+}
+
+TEST_CASE("Stiff joint drives hold a light chain against gravity") {
+  // Explicit servo torques diverge here: dt * damping / inertia exceeds 1000.
+  ModelBuilder b;
+  int parent = 0;
+  std::vector<JointId> hinges;
+  const auto side = rotation_increment(Vec3{std::numbers::pi / 2, 0, 0});
+  for (int i = 0; i < 4; ++i) {
+    const Pose pose{{.1 * i, 0, 0}};
+    const auto link = b.add_body("link" + std::to_string(i), .05,
+                                 Vec3{2e-6, 2e-5, 2e-5}.asDiagonal(), pose,
+                                 Vec3{.05, 0, 0});
+    hinges.push_back(b.add_joint(JointType::Revolute, parent, link,
+                                 {{i ? .1 : 0, 0, 0}, side}, {Vec3::Zero(), side}));
+    parent = link;
+  }
+  SolverOptions options;
+  options.stabilization = ConstraintStabilization::Baumgarte;
+  options.baumgarte_joint_factor = .2;
+  Simulator sim(b.build(), options);
+  for (std::size_t i = 0; i < hinges.size(); ++i) {
+    sim.set_joint_drive(hinges[i], 400, 20, i == 1 ? .3 : 0);
+  }
+  for (int i = 0; i < 3000; ++i) {
+    const auto report = sim.step(.001);
+    REQUIRE(report.position_error < 1e-4);
+  }
+  double effort = 0;
+  for (std::size_t i = 0; i < hinges.size(); ++i) {
+    const double q = joint_position(sim.model(), sim.state(), hinges[i]);
+    REQUIRE(std::abs(q - (i == 1 ? .3 : 0)) < 5e-3);
+    REQUIRE(std::abs(joint_velocity(sim.model(), sim.state(), hinges[i])) < 1e-6);
+    // At rest the proportional term alone carries the gravity moment.
+    if (i == 0) {
+      effort = 400 * -q;
+    }
+  }
+  REQUIRE(std::abs(sim.report().drive_impulses(0) / .001 - effort) < 1e-6);
+  REQUIRE(std::abs(effort) > .05);
+}
+
+TEST_CASE("Prismatic drives damp sliding and conserve momentum") {
+  const auto tilt = rotation_increment(Vec3{.4, -.3, .2});
+  const double kd = 50, dt = .002;
+  {
+    // On a world-fixed rail the update is scalar.
+    ModelBuilder b;
+    const auto slider = b.add_body("slider", 1.5, Vec3{.01, .02, .03}.asDiagonal(),
+                                   {}, Vec3{.02, .03, -.01});
+    const auto rail = b.add_joint(JointType::Prismatic, 0, slider,
+                                  {Vec3::Zero(), tilt}, {Vec3::Zero(), tilt});
+    Simulator sim(b.build());
+    sim.gravity.setZero();
+    sim.set_joint_drive(rail, 30, kd, .1);
+    auto f = zero_forces(sim.model());
+    f[slider].force = tilt * Vec3{0, 0, 4};
+    for (int i = 0; i < 100; ++i) {
+      const double q = joint_position(sim.model(), sim.state(), rail);
+      const double v = joint_velocity(sim.model(), sim.state(), rail);
+      const auto report = sim.step(dt, f);
+      const double next = (1.5 * v + dt * (4 + 30 * (.1 - q))) /
+                          (1.5 + dt * dt * 30 + dt * kd);
+      REQUIRE(joint_velocity(sim.model(), sim.state(), rail) ==
+              Approx(next).margin(1e-10));
+      REQUIRE(report.drive_impulses(0) ==
+              Approx(1.5 * (next - v) - dt * 4).margin(1e-10));
+    }
+  }
+  ModelBuilder b;
+  const auto start = rotation_increment(Vec3{.1, .2, .3});
+  const Mat3 base_inertia = Vec3{.2, .3, .4}.asDiagonal();
+  const Mat3 slider_inertia = Vec3{.01, .02, .03}.asDiagonal();
+  const auto base = b.add_body("base", 3, base_inertia, {{0, 0, 1}, start},
+                               Vec3{.05, -.02, .01});
+  const auto slider = b.add_body("slider", 1, slider_inertia,
+                                 {start * Vec3{.3, .1, .2} + Vec3{0, 0, 1}, start},
+                                 Vec3{.02, .03, -.01});
+  const auto rail = b.add_joint(JointType::Prismatic, base, slider,
+                                {{.3, .1, .2}, tilt}, {Vec3::Zero(), tilt});
+  const auto ball = b.add_joint(JointType::Ball, 0, base, {{0, 0, 1}}, {});
+  {
+    Simulator sim(b.build());
+    REQUIRE_THROWS(sim.set_joint_drive(ball, 10, 1, 0));
+    REQUIRE_THROWS(sim.set_joint_drive(rail, -1, 1, 0));
+    REQUIRE_THROWS(sim.set_joint_drive(
+        rail, 1, 1, std::numeric_limits<double>::quiet_NaN()));
+    REQUIRE_THROWS(Simulator(b.build(), Backend::ABA).set_joint_drive(rail, 1, 1, 0));
+  }
+  // Without the ball the pair floats, so the damper is an internal wrench.
+  ModelBuilder pair;
+  pair.add_body("base", 3, base_inertia, {{0, 0, 1}, start}, Vec3{.05, -.02, .01});
+  pair.add_body("slider", 1, slider_inertia,
+                {start * Vec3{.3, .1, .2} + Vec3{0, 0, 1}, start},
+                Vec3{.02, .03, -.01});
+  pair.add_joint(JointType::Prismatic, base, slider, {{.3, .1, .2}, tilt},
+                 {Vec3::Zero(), tilt});
+  SolverOptions options;
+  options.stabilization = ConstraintStabilization::Baumgarte;
+  Simulator sim(pair.build(), options);
+  sim.gravity.setZero();
+  auto state = sim.state();
+  const Vec3 axis = state.bodies[base].pose.orientation * tilt * Vec3::UnitZ();
+  state.bodies[slider].velocity = .8 * axis;
+  sim.set_state(state);
+  // Evaluate new velocities at the poses of the impulse solve. Advancing
+  // the orientation at constant body rate turns the spin by itself.
+  const auto momentum = [&](const State &poses) {
+    Eigen::Matrix<double, 6, 1> total = Eigen::Matrix<double, 6, 1>::Zero();
+    const double mass[] = {3, 1};
+    const Mat3 inertia[] = {base_inertia, slider_inertia};
+    for (int i = 0; i < 2; ++i) {
+      const auto &body = sim.state().bodies[i + 1];
+      const auto &pose = poses.bodies[i + 1].pose;
+      total.head<3>() += mass[i] * body.velocity;
+      total.tail<3>() += pose.orientation * (inertia[i] * body.omega) +
+                         mass[i] * pose.position.cross(body.velocity);
+    }
+    return total;
+  };
+  const auto before = momentum(state);
+  const double initial = joint_velocity(sim.model(), sim.state(), rail);
+  REQUIRE(std::abs(initial) > .3);
+  sim.set_joint_drive(rail, 0, kd, 0);
+  // The rail is offset from both COMs, so the damper also turns the pair.
+  REQUIRE(sim.step(dt).drive_impulses.size() == 1);
+  REQUIRE((momentum(state) - before).norm() < 1e-12);
+  REQUIRE(sim.state().bodies[base].omega.norm() > 1e-3);
+  for (int i = 0; i < 100; ++i) {
+    sim.step(dt);
+  }
+  REQUIRE((momentum(sim.state()) - before).head<3>().norm() < 1e-10);
+  REQUIRE(std::abs(joint_velocity(sim.model(), sim.state(), rail)) <
+          .05 * std::abs(initial));
+  sim.set_joint_drive(rail, 0, 0, 0);
+  REQUIRE(sim.step(dt).drive_impulses.size() == 0);
+}

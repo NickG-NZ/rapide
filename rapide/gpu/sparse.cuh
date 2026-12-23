@@ -206,6 +206,9 @@ solve_sparse_world(int rows, std::size_t world, JointSolverOptions options,
       double residual = -ws.rhs[offset + r];
       if constexpr (float_matrix) {
         residual += hinge_velocity(ref, rows, jac, velocity, r);
+        if constexpr (hinge_rows == 6) {
+          residual += row_compliance(ws, r) * impulse[r];
+        }
       } else {
         const auto row = plan.residual_rows[r];
         for (int i = row.first; i < row.end; i += residual_stride) {

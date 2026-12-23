@@ -1,0 +1,5 @@
+exit=1
+g1 1 Invalid final contact state
+anymal_c 0 Invalid final contact state
+anymal_c 1 Invalid final contact state
+h1 0 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=7.19715e-07, dual=1.22e-06, feasibility=6.89463e-06, complementarity=1.13819e-07, friction=8.7287e-06

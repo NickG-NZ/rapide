@@ -1,3 +1,4 @@
+#include "rapide/gpu/hinge_layout.hpp"
 #include "rapide/gpu/contact_kernels.hpp"
 #include "rapide/gpu/sparse_factor.cuh"
 #include "rapide/gpu/sparse_branch.cuh"
@@ -7,7 +8,7 @@
 #include <cuda_runtime.h>
 #include <type_traits>
 
-namespace rapide::gpu::detail {
+namespace rapide::gpu::detail::RAPIDE_HINGE_NAMESPACE {
 namespace {
 constexpr int lanes = max_contact_solver_rows;
 constexpr int warp_rows = 32;
@@ -282,7 +283,12 @@ __device__ __forceinline__ double contact_residual(
       // The FP32 joint matrix must never certify its own solution.
       const auto &ref = jw.refinement;
       const auto *jac = ref.angular + 2 * nb * std::size_t(blockIdx.x);
-      v += ws.scale[base + lane] * hinge_velocity(ref, nb, jac, velocity, lane);
+      const double s = ws.scale[base + lane];
+      v += s * hinge_velocity(ref, nb, jac, velocity, lane);
+      if constexpr (hinge_rows == 6) {
+        // z holds scaled impulses.
+        v += s * row_compliance(jw, lane) * (s * z[lane]);
+      }
     } else {
       const auto plan = jw.sparse;
       const auto row = plan.residual_rows[lane];
@@ -328,6 +334,7 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
                   ContactSolverOptions options, ContactWorkspace ws,
                   JointWorkspace jw, int *failure) {
   const bool sparse = prepared || jw.sparse.wave_count != 0;
+  const auto &drives = jw.drives;
   // Prepared assembly already produced the scaled, packed joint block.
   const int pair_count = sparse && !prepared ? jw.pair_count : 0;
   const std::size_t world = blockIdx.x, base = world * ws.stride;
@@ -338,7 +345,8 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
   extern __shared__ ContactResponse moving[];
 
   auto &report = ws.reports[world];
-  const bool compact_prediction = predict_delta && jw.sparse.serial_rows == 25;
+  const bool compact_prediction =
+      predict_delta && jw.sparse.serial_rows == serial_long;
   __shared__ bool extrapolate;
   if (thread == 0) {
     if (compact_prediction) {
@@ -491,7 +499,7 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     ContactEndpoints endpoints{id.a, id.b, 0, nb};
     if constexpr (prepared) {
       endpoints = contact_span(id.a, id.b, nb, bodies, jw.sparse,
-                               jw.revolute_only ? 5 : 1);
+                               jw.revolute_only ? hinge_rows : 1);
       atomicMax(&longest, endpoints.end - endpoints.first);
     }
     ws.ids[base + lane] = endpoints;
@@ -499,6 +507,8 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     const auto ia = id.a * worlds + world, ib = id.b * worlds + world;
     auto a = load_state(state, state_count, ia);
     auto b = load_state(state, state_count, ib);
+    // Armature resists the change from the rate before this step's forces.
+    const double rate = dot(row.angular_a, a.omega) + dot(row.angular_b, b.omega);
     if constexpr (!prepared) {
       a = predict(bodies[id.a], a, load_force(forces, state_count, ia), gravity,
                   dt);
@@ -507,7 +517,12 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     }
     rhs = -dot(row.angular_a, a.omega) - dot(row.linear_a, a.velocity) -
           dot(row.angular_b, b.omega) - dot(row.linear_b, b.velocity);
-    if (lane < nb) {
+    double compliance = 0.;
+    const int drive = lane < nb ? drives.find(lane) : -1;
+    if (drive >= 0) {
+      compliance = 1 / drives.stiffness(drive);
+      rhs += drives.bias(drive, row.residual, rate, world, worlds);
+    } else if (lane < nb) {
       rhs -= options.joint_baumgarte * row.residual / dt;
     } else if (!cones || (lane - nb) % 3 == 0) {
       rhs -= (options.contact_baumgarte *
@@ -525,7 +540,7 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
       moving[lane - nb] = {w, v, u, inv, body};
       diagonal = dot(w, u) + inv * dot(v, v);
     } else {
-      diagonal = delassus(id, row, id, row, bodies);
+      diagonal = delassus(id, row, id, row, bodies) + compliance;
     }
     if (!finite(rhs) || !finite(diagonal) || diagonal < 0) {
       atomicExch(&invalid, 1);
@@ -609,17 +624,19 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
         const auto *jac = jw.refinement.angular;
         const auto axis = jac ? jac[2 * nb * world + c + (right ? nb : 0)]
                               : jw.jacobian.load(world, c, right);
-        const double linear = c % 5 < 3 ? component(a.linear, c % 5) : 0.;
+        const int local = c % hinge_rows;
+        const double linear = local < 3 ? component(a.linear, local) : 0.;
         w = dot(a.response, axis) + a.inverse_mass * (right ? linear : -linear);
       }
     } else if (prepared && c < nb) {
       RowValues axis;
       if (jw.refinement.angular) {
         const auto *jac = jw.refinement.angular + 2 * world * nb;
-        const auto v = basis(c % 5);
+        const auto v = basis(c % hinge_rows);
         axis = {jac[c], v * -1., jac[nb + c], v, 0.};
       } else {
-        axis = jw.jacobian.expand(world, c, jw.revolute_only ? 0 : nb);
+        axis = jw.jacobian.expand(world, c, jw.revolute_only ? 0 : nb,
+                                  hinge_rows);
       }
       const auto &joint = joints[c];
       const ContactEndpoints id{joint.a, joint.b, 0, nb};
@@ -633,6 +650,9 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     } else {
       w = delassus(ws.ids[base + r], ws.rows[base + r], ws.ids[base + c],
                    ws.rows[base + c], bodies);
+      if (r == c && r < nb && drives.find(r) >= 0) {
+        w += 1 / drives.stiffness(drives.find(r));
+      }
     }
     const double value = scale[r] * scale[c] * w;
     h[r * ws.stride + c] = value;
@@ -849,20 +869,23 @@ struct ContactHistory {
   }
 };
 
-// Try a semismooth Newton step on the reduced Coulomb equations only
-// when a grazing solve stalls. Work in the same scaled triplets as ADMM.
-// Keep the iterate private until it solves the local equations. The
-// caller refactors after every attempt and checks all physical rows.
+// Try a semismooth Newton step on the reduced Coulomb equations when
+// ADMM stalls. Work in the same scaled triplets as ADMM. Keep the
+// iterate private until it solves the local equations. The caller
+// refactors after every attempt and checks all physical rows. The
+// diagonal shift regularizes redundant rows. Sliding supports need a
+// larger shift than grazing impacts, since the slip derivative is
+// nonsymmetric and a tiny shift then amplifies the null directions.
 __device__ __noinline__ bool
 refine_grazing(const double *h, double *work, int n, int pitch, double rhs,
-               double mu, double rho, double &x, double *z, double *dual) {
+               double mu, double rho, double shift, double &x, double *z,
+               double *dual) {
   const int lane = threadIdx.x;
   const int first = lane < n ? lane / 3 * 3 : 0;
   const bool normal = lane == first;
   const double friction = __shfl_sync(full_warp, mu, first);
   double p = z[lane];
   constexpr double sigma = .01;
-  constexpr double shift = 1e-9;
   for (int attempt = 0; attempt < 12; ++attempt) {
     double g = -rhs;
     for (int j = 0; j < n; ++j) {
@@ -954,7 +977,8 @@ refine_grazing(const double *h, double *work, int n, int pitch, double rhs,
 template <int width, bool predict_delta = false>
 __global__ void RAPIDE_CONTACT_BOUND(width)
 solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
-               ContactWorkspace ws, int *failure, bool compact_prediction = false) {
+               ContactWorkspace ws, int *failure, bool compact_prediction = false,
+               DriveInput drives = {}) {
   const std::size_t world = blockIdx.x;
   const int lane = threadIdx.x;
   auto &report = ws.reports[world];
@@ -993,6 +1017,12 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
   const double mu =
       normal ? input.contacts[world * input.capacity + (lane - nb) / 3].friction
              : 0.;
+  // Scaled impulse bound of an effort-limited drive row. Such a row
+  // holds only while its impulse is inside the bound.
+  double bound = HUGE_VAL;
+  if (!offset && lane < nb && drives.find(lane) >= 0) {
+    bound = drives.dt * drives.gains[drives.find(lane)].limit / scale;
+  }
   double x = 0, rho = options.penalty, u = 0;
   bool seeded = false;
   if constexpr (small) {
@@ -1194,7 +1224,7 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
         }
       }
     }
-    z[lane] = x + dual[lane];
+    z[lane] = fmin(fmax(x + dual[lane], -bound), bound);
     __syncthreads();
     if (lane >= nb && lane < n) {
       if (!cones) {
@@ -1229,8 +1259,17 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
         bad_residual = !finite(r) || !finite(residual[lane]);
       }
       __syncthreads();
-      const auto [feasibility, complementarity, friction] = physical_errors(
-          nb, n, cones, mu, options.friction_model, residual, z, scale);
+      const auto errors = physical_errors(nb, n, cones, mu,
+                                          options.friction_model, residual, z,
+                                          scale);
+      const double complementarity = errors.complementarity;
+      const double friction = errors.friction;
+      double feasibility = errors.feasibility;
+      if (bound < HUGE_VAL) {
+        // A saturated row may leave a residual that pushes into its bound.
+        const double step = z[lane] - residual[lane] * scale;
+        feasibility = fabs(z[lane] - fmin(fmax(step, -bound), bound)) / scale;
+      }
       const bool failed =
           __syncthreads_or(invalid || bad_residual || !finite(feasibility) ||
                            !finite(complementarity) || !finite(friction));
@@ -1306,10 +1345,24 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
       if constexpr (small && !predict_delta) {
         // After 600 iterations try a correction every two penalty cycles.
         // Leave at least one ADMM iteration to verify the new guess.
-        if (grazing && iteration >= 600 && iteration % 100 == 0 &&
+        const bool late = grazing && iteration >= 600;
+        // A sliding support couples the light feet to the whole robot.
+        // The reduced system is then too ill-conditioned for ADMM, which
+        // can need 1e5 iterations. Try the correction after ADMM has had
+        // 25 iterations to find the sliding set, then every 100 from 200.
+        // An attempt at 100 disturbs the load transfer of grazing landings.
+        const bool sliding =
+            !grazing && offset && cones &&
+            (iteration == 25 || (iteration >= 200 && iteration % 100 == 0)) &&
+            options.friction_model == ContactFrictionModel::Coulomb;
+        if ((sliding || (late && iteration % 100 == 0)) &&
             iteration < options.max_iterations) {
           need_factor = true;
-          if (refine_grazing(h, l, n, pitch, rhs, mu, rho, x, z, dual)) {
+          // Neither larger shift suits every support, so try both.
+          if ((late && refine_grazing(h, l, n, pitch, rhs, mu, rho, 1e-9, x, z,
+                                      dual)) ||
+              refine_grazing(h, l, n, pitch, rhs, mu, rho, 1e-7, x, z, dual) ||
+              refine_grazing(h, l, n, pitch, rhs, mu, rho, 1e-6, x, z, dual)) {
             continue;
           }
         }
@@ -1462,11 +1515,11 @@ void launch_responses(unsigned count, int rows, JointWorkspace jw,
   constexpr int threads = warp_rows * max_branches;
   const auto cached = bytes + jw.pair_count * sizeof(unsigned char);
   if (defer_substitution(rows, jw, ws)) {
-    if (jw.sparse.serial_rows == 25) {
-      eliminate_contacts<false, compact, true, 25, true>
+    if (jw.sparse.serial_rows == serial_long) {
+      eliminate_contacts<false, compact, true, serial_long, true>
           <<<count, threads, bytes, stream>>>(rows, jw, ws);
     } else {
-      eliminate_contacts<false, compact, true, 20, true>
+      eliminate_contacts<false, compact, true, serial_short, true>
           <<<count, threads, bytes, stream>>>(rows, jw, ws);
     }
   } else if (jw.sparse.forward_paths) {
@@ -1475,11 +1528,11 @@ void launch_responses(unsigned count, int rows, JointWorkspace jw,
     static_assert(HingeBasis::columns < warp_rows / 2);
     const int width =
         compact || ws.stride - rows < warp_rows / 2 ? warp_rows / 2 : warp_rows;
-    if (jw.sparse.serial_rows == 25) {
-      eliminate_contacts<false, compact, true, 25>
+    if (jw.sparse.serial_rows == serial_long) {
+      eliminate_contacts<false, compact, true, serial_long>
           <<<count, width * max_branches, bytes, stream>>>(rows, jw, ws);
-    } else if (jw.sparse.serial_rows == 20) {
-      eliminate_contacts<false, compact, true, 20>
+    } else if (jw.sparse.serial_rows == serial_short) {
+      eliminate_contacts<false, compact, true, serial_short>
           <<<count, width * max_branches, bytes, stream>>>(rows, jw, ws);
     } else {
       eliminate_contacts<false, compact, true>
@@ -1502,6 +1555,11 @@ cudaError_t launch_contact_step(
     ContactSolverOptions options, ContactWorkspace ws, JointWorkspace jw,
     int *failure, cudaStream_t stream, cudaEvent_t *events, int &event_count) {
   event_count = 0;
+  const auto &drives = jw.drives;
+  if (drives.bounded) {
+    // A bounded row cannot be eliminated with the hard joint rows.
+    options.eliminate_joints = false;
+  }
   const auto mark = [&]() {
     return events ? cudaEventRecord(events[event_count++], stream) : cudaSuccess;
   };
@@ -1521,12 +1579,15 @@ cudaError_t launch_contact_step(
   // Use direct columns for small systems. With a 25-row tail the
   // factor kernel checks for a compact contact basis in each world.
   const bool compact_prediction =
-      jw.sparse.serial_rows == 25 && jw.revolute_only &&
+      jw.sparse.serial_rows == serial_long && jw.revolute_only &&
       columns > HingeBasis::columns && columns <= 24;
+  // Walking with drives accepted the FP32 prediction in 12 to 25% of
+  // worlds, so the six-row layout always eliminates in FP64.
   const bool predict_delta =
-      eliminate && options.mixed_elimination && ws.previous &&
+      hinge_rows == 5 && eliminate && options.mixed_elimination && ws.previous &&
       defer_substitution(joint_rows, jw, ws) &&
-      ((jw.sparse.serial_rows == 20 && columns <= 12) || compact_prediction);
+      ((jw.sparse.serial_rows == serial_short && columns <= 12) ||
+       compact_prediction);
   if (eliminate) {
     jw.sparse.scale_matrix = true;
     jw.sparse.paired_contacts = ws.prefer_deferred && jw.revolute_only;
@@ -1559,9 +1620,14 @@ cudaError_t launch_contact_step(
       }
     });
   } else {
+    // The packed joint pairs omit couplings with appended drive rows.
+    auto dense = jw;
+    if (drives.bounded) {
+      dense.sparse.wave_count = 0;
+    }
     assemble_contacts<false><<<count, lanes, 0, stream>>>(
         bodies, body_count, joints, joint_rows, state, forces, worlds, gravity,
-        dt, contacts, options, ws, jw, failure);
+        dt, contacts, options, ws, dense, failure);
   }
   if ((status = mark()) != cudaSuccess) {
     return status;
@@ -1580,10 +1646,10 @@ cudaError_t launch_contact_step(
       if (compact_prediction) {
         const auto basis_bytes =
             float_bytes + joint_rows * HingeBasis::columns * sizeof(float);
-        eliminate_contacts<false, true, true, 25, true, float>
+        eliminate_contacts<false, true, true, serial_long, true, float>
             <<<count, workers, basis_bytes, stream>>>(joint_rows, jw, ws);
       } else {
-        eliminate_contacts<false, false, true, 20, true, float>
+        eliminate_contacts<false, false, true, serial_short, true, float>
             <<<count, workers, entries * sizeof(float), stream>>>(
                 joint_rows, jw, ws);
       }
@@ -1618,14 +1684,14 @@ cudaError_t launch_contact_step(
     return status;
   }
   solve_contacts<warp_rows><<<count, warp_rows, 0, stream>>>(
-      joint_rows, contacts, options, ws, failure);
+      joint_rows, contacts, options, ws, failure, false, drives);
   if (eliminate && ws.stride - joint_rows > warp_rows) {
     solve_contacts<reduced_rows><<<count, reduced_rows, 0, stream>>>(
         joint_rows, contacts, options, ws, failure);
   }
   if (ws.stride > warp_rows) {
-    solve_contacts<lanes><<<count, lanes, 0, stream>>>(joint_rows, contacts,
-                                                       options, ws, failure);
+    solve_contacts<lanes><<<count, lanes, 0, stream>>>(
+        joint_rows, contacts, options, ws, failure, false, drives);
   }
   if ((status = mark()) != cudaSuccess) {
     return status;
@@ -1658,4 +1724,4 @@ cudaError_t launch_contact_step(
       ws, jw, eliminate, failure);
   return mark();
 }
-} // namespace rapide::gpu::detail
+} // namespace rapide::gpu::detail::RAPIDE_HINGE_NAMESPACE

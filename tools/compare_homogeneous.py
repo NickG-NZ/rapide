@@ -129,13 +129,14 @@ def timing(rows, worlds, *, aggregate):
             raise ValueError("Expected one median over three trials")
     elif sorted(int(r["trial"]) for r in rows) != [0, 1, 2]:
         raise ValueError("Incomplete timing triplet")
-    if any(int(r["steps"]) != 50 or int(r["worlds"]) != worlds for r in rows):
+    steps = int(rows[0]["steps"])
+    if any(int(r["steps"]) != steps or int(r["worlds"]) != worlds for r in rows):
         raise ValueError("Inconsistent rollout length or batch")
     # Four-bar's world_steps_per_second includes transfers. Use stepping wall time everywhere.
     ms = median(float(r["wall_ms"]) for r in rows)
     if not 0 < ms < math.inf:
         raise ValueError("Invalid timing")
-    return worlds * 50 * 1000 / ms
+    return worlds * steps * 1000 / ms
 
 
 def compare(directory, *, all_pairs=False):
@@ -187,6 +188,8 @@ def compare(directory, *, all_pairs=False):
             ss = [s for s in measures if s["preset"] == sp]
             r = timing(rr, worlds, aggregate=group != "foot")
             s = timing(ss, worlds, aggregate=False)
+            if r and s and rr[0]["steps"] != ss[0]["steps"]:
+                raise ValueError("Rapide and Steel ran different rollout lengths")
             prefix = [gpu, worlds, name, case, rp, sp, r, s]
             if not r or not s:
                 yield prefix + [None] * 7 + [False, False]

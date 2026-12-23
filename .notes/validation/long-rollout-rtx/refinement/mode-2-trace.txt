@@ -1,0 +1,16 @@
+g1 support stalled at step 957: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=6.00372e-09, dual=5.95962e-08, feasibility=2.81553e-08, complementarity=3.13736e-09, friction=6.88447e-08, penalty=0.1
+g1 0 step 957 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=6.00372e-09, dual=5.95962e-08, feasibility=2.81553e-08, complementarity=3.13736e-09, friction=6.88447e-08, penalty=0.1
+g1 landing stalled at step 1205: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=6.62183e-07, dual=6.24844e-06, feasibility=1.93784e-06, complementarity=1.09307e-07, friction=7.18673e-06, penalty=0.1
+g1 1 step 1205 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=6.62183e-07, dual=6.24844e-06, feasibility=1.93784e-06, complementarity=1.09307e-07, friction=7.18673e-06, penalty=0.1
+anymal_c 0 Invalid final contact state
+anymal_c 1 Invalid final contact state
+h1 support stalled at step 1965: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=2.09273e-12, dual=2.66608e-08, feasibility=5.40802e-12, complementarity=4.34075e-07, friction=2.93288e-08, penalty=1e-05
+h1 0 step 1965 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=2.09273e-12, dual=2.66608e-08, feasibility=5.40802e-12, complementarity=4.34075e-07, friction=2.93288e-08, penalty=1e-05
+h1 landing stalled at step 819: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=9.94654e-07, dual=0.000316033, feasibility=6.51736e-06, complementarity=0.000743503, friction=0.000316617, penalty=0.1
+h1 1 step 819 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=9.94654e-07, dual=0.000316033, feasibility=6.51736e-06, complementarity=0.000743503, friction=0.000316617, penalty=0.1
+g1 support: steps=957 mean_iterations=23.8
+g1 landing: steps=1205 mean_iterations=14.5
+anymal_c support: steps=2000 mean_iterations=64.3
+anymal_c landing: steps=2000 mean_iterations=72.9
+h1 support: steps=1965 mean_iterations=73.5
+h1 landing: steps=819 mean_iterations=30.1

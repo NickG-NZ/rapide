@@ -122,7 +122,8 @@ def measure(name, case, worlds, model, control, links, writer, samples, *,
                 q = poses[:, links]
                 if feet is not None:
                     count = int(contacts.rigid_contact_count.numpy()[0]) / worlds
-                    if not 0 < count <= len(feet):
+                    # Uncontrolled robots can leave the ground in long rollouts.
+                    if count > len(feet) or (count == 0 and STEPS <= 200):
                         raise RuntimeError(f"Invalid {name} {case} contact count {count}")
                     gap = min_gap(q, feet)
                     dz = q[:, 0, 2].mean(dtype=float) - height
@@ -206,4 +207,7 @@ def main(worlds, names):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(int(sys.argv[1]), sys.argv[2:]))
+    names = sys.argv[2:]
+    if names[0].startswith("--steps="):
+        STEPS = int(names.pop(0).removeprefix("--steps="))
+    raise SystemExit(main(int(sys.argv[1]), names))

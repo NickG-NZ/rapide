@@ -1,0 +1,69 @@
+exit=1
+Warp 1.20.0 initialized:
+   CUDA Toolkit 13.4, Driver 13.5
+   Devices:
+     "cpu"      : "x86_64"
+     "cuda:0"   : "NVIDIA RTX PRO 6000 Blackwell Server Edition" (95 GiB, sm_120, mempool enabled)
+   Kernel cache:
+     /root/.cache/warp/1.20.0
+Module validate_and_correct_inertia_kernel_2b7d4fc4 2b7d4fc load on device 'cuda:0' took 668.03 ms  (compiled)
+Module compute_body_inverses_kernel_965d2aff 965d2af load on device 'cuda:0' took 251.54 ms  (compiled)
+Module newton._src.geometry.bvh e37e921 load on device 'cuda:0' took 984.19 ms  (compiled)
+g1 support 4096 default
+Traceback (most recent call last):
+  File "/workspace/rapide/examples/newton_contacts/steel_homogeneous.py", line 200, in main
+    run(name, worlds, writer, samples)
+  File "/workspace/rapide/examples/newton_contacts/steel_homogeneous.py", line 164, in run
+    measure(name, case, worlds, model, model.control(), links, writer, samples,
+  File "/workspace/rapide/examples/newton_contacts/steel_homogeneous.py", line 116, in measure
+    raise RuntimeError(f"Invalid state or constraint overflow for {name} {case} {preset}")
+RuntimeError: Invalid state or constraint overflow for g1 support default
+Module newton._src.solvers.steel.kernels 40a4598 load on device 'cuda:0' took 18893.22 ms  (compiled)
+Module newton._src.solvers.steel.friction_patches 48b7fff load on device 'cuda:0' took 3403.04 ms  (compiled)
+Module newton._src.solvers.steel.kernels.kinematics b1d0177 load on device 'cuda:0' took 6047.63 ms  (compiled)
+Module create_eval_articulation_fk_tile__locals__eval_articulation_fk_tile_24ccb5f6 fd9b90c load on device 'cuda:0' took 1087.24 ms  (compiled)
+Module newton._src.solvers.steel.solver_steel 3fbdad6 load on device 'cuda:0' took 642.78 ms  (compiled)
+Module compute_shape_aabbs_False 52b1f16 load on device 'cuda:0' took 629.34 ms  (compiled)
+Module newton._src.geometry.broad_phase_nxn 5c0f27a load on device 'cuda:0' took 371.43 ms  (compiled)
+Module narrow_phase_primitive_write_contact_False_False_False 729dc64 load on device 'cuda:0' took 2054.88 ms  (compiled)
+Module newton._src.geometry.narrow_phase f932b52 load on device 'cuda:0' took 480.25 ms  (compiled)
+Module newton._src.solvers.steel.kernels.kinematics cf3ec25 load on device 'cuda:0' took 6220.26 ms  (compiled)
+Module newton._src.solvers.steel.kernels.inverse_dynamics fd601fc load on device 'cuda:0' took 725.41 ms  (compiled)
+Module compute_composite_inertia_warp4_ed41e4ac 031d0f4 load on device 'cuda:0' took 132.14 ms  (compiled)
+Module crba_sparse_factor_29_242_4_13016542 cc0700e load on device 'cuda:0' took 274.10 ms  (compiled)
+Module newton._src.solvers.steel.sparse_mass_matrix 78957f3 load on device 'cuda:0' took 190.73 ms  (compiled)
+Module newton._src.solvers.steel.friction_patches db681dc load on device 'cuda:0' took 3424.04 ms  (compiled)
+Module populate_sparse_contact_response_n29_mw1_mt0_l8_w4_i16_df508724 e991c93 load on device 'cuda:0' took 505.02 ms  (compiled)
+Module pgs_solve_sparse_120_29_18_0_0_i16_w4_mom_45377e63 3fc5989 load on device 'cuda:0' took 305.29 ms  (compiled)
+Module newton._src.solvers.steel.sparse_contact 9df6cf4 load on device 'cuda:0' took 228.40 ms  (compiled)
+anymal_c support 4096 default
+Module crba_sparse_factor_18_117_4_d1a072fc d6cfc3d load on device 'cuda:0' took 256.12 ms  (compiled)
+Module populate_sparse_contact_response_n18_mw1_mt0_l8_w4_i16_a940f43f 0bc5ad3 load on device 'cuda:0' took 494.87 ms  (compiled)
+Module pgs_solve_sparse_60_18_12_0_0_i16_w4_mom_2ef1798c f9b2407 load on device 'cuda:0' took 300.88 ms  (compiled)
+anymal_c support 4096 reuse12
+anymal_c support 4096 i4
+anymal_c support 4096 i8
+anymal_c support 4096 i12
+anymal_c support 4096 i16
+anymal_c support 4096 i24
+anymal_c support 4096 i32
+anymal_c landing 4096 default
+anymal_c landing 4096 reuse12
+anymal_c landing 4096 i4
+anymal_c landing 4096 i8
+anymal_c landing 4096 i12
+anymal_c landing 4096 i16
+anymal_c landing 4096 i24
+anymal_c landing 4096 i32
+h1 support 4096 default
+Traceback (most recent call last):
+  File "/workspace/rapide/examples/newton_contacts/steel_homogeneous.py", line 200, in main
+    run(name, worlds, writer, samples)
+  File "/workspace/rapide/examples/newton_contacts/steel_homogeneous.py", line 164, in run
+    measure(name, case, worlds, model, model.control(), links, writer, samples,
+  File "/workspace/rapide/examples/newton_contacts/steel_homogeneous.py", line 116, in measure
+    raise RuntimeError(f"Invalid state or constraint overflow for {name} {case} {preset}")
+RuntimeError: Invalid state or constraint overflow for h1 support default
+Module crba_sparse_factor_25_194_4_4a7390ef 5ff2e47 load on device 'cuda:0' took 259.85 ms  (compiled)
+Module populate_sparse_contact_response_n25_mw1_mt0_l8_w4_i16_1462c9c0 2429568 load on device 'cuda:0' took 502.13 ms  (compiled)
+Module pgs_solve_sparse_120_25_16_0_0_i16_w4_mom_d9583114 593a0a4 load on device 'cuda:0' took 306.98 ms  (compiled)

@@ -1,0 +1,7 @@
+exit=1
+g1 0 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=2.24904e-06, dual=5.28518e-06, feasibility=3.36692e-06, complementarity=2.06123e-06, friction=1.50702e-05
+g1 1 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=1.1075e-06, dual=7.25442e-06, feasibility=3.65432e-06, complementarity=4.74771e-06, friction=7.20672e-06
+anymal_c 0 Invalid final contact state
+anymal_c 1 CUDA contact step was not committed: world=7, status=3, iterations=2000, primal=0.000318406, dual=0.000626412, feasibility=1.20111e-06, complementarity=0.0116512, friction=0.00130412
+h1 0 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=7.19715e-07, dual=1.22e-06, feasibility=6.89463e-06, complementarity=1.13819e-07, friction=8.7287e-06
+h1 1 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=1.68443e-06, dual=0.000222173, feasibility=4.24139e-06, complementarity=0.000653377, friction=0.000223245

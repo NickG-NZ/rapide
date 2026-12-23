@@ -1,0 +1,2 @@
+time,mean_x,mean_speed_error,min_up,fallen,mean_iterations,max_iterations,step_ms,policy_ms,world_steps_per_second
+0.1,0.0128432,-0.293592,0.999087,0,480.5,809,54.0696,0.0163902,1183.66

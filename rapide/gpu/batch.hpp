@@ -66,6 +66,16 @@ public:
                             std::size_t destination_entries) const;
   /** Persistent world forces and COM torques; initially zero. */
   void set_forces(std::span<const Forces> forces);
+  /** Implicit PD servos on revolute joints, with the same gains and
+   *  armature in every world; see JointDrive. Each world starts at the
+   *  drive's target and target velocities are zero. Replaces all drives.
+   *  Only step_with_contacts applies them. Hard joint rows plus drive
+   *  rows must fit 128. A servo with both an effort limit and armature
+   *  uses two rows. Any effort limit keeps every joint row in the ADMM
+   *  solve. This call rebuilds the device plan and resets solve reports. */
+  void set_joint_drives(std::span<const JointDrive> drives);
+  /** One position target per world and drive: targets[world * drives + i]. */
+  void set_joint_targets(std::span<const double> targets);
   /** Advance all worlds with a shared timestep and world gravity.
    *  Numerical failure in any world leaves the entire batch and time unchanged.
    */

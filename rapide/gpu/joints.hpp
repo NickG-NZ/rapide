@@ -84,6 +84,43 @@ struct JointRow {
   Quaternion frame_a, frame_b;
 };
 
+// One drive row, shared by all worlds; see JointDrive. A servo with both
+// an effort limit and armature uses an unbounded armature row and a
+// bounded servo row. The limit is infinite for unbounded rows.
+struct DriveGain {
+  double stiffness, damping, armature, limit;
+  int drive;
+};
+
+// rows maps each bilateral row to its entry of gains, or -1 for a hard
+// row. Targets are stored by drive, then world, with the same world
+// pitch as the body state. A drive row solves
+// J v + impulse / k = bias with k = dt (dt stiffness + damping) + armature.
+struct DriveInput {
+  const DriveGain *gains = nullptr;
+  const int *rows = nullptr;
+  const double *targets = nullptr;
+  double dt = 0;
+  // Some row has an effort limit. Every bilateral row then stays in ADMM.
+  bool bounded = false;
+
+  RAPIDE_JOINT_HD int find(int row) const { return rows ? rows[row] : -1; }
+
+  RAPIDE_JOINT_HD double stiffness(int entry) const {
+    const auto &g = gains[entry];
+    return dt * (dt * g.stiffness + g.damping) + g.armature;
+  }
+
+  // Bias of a drive row at hinge angle error and rate before this step.
+  RAPIDE_JOINT_HD double bias(int entry, double angle, double rate,
+                              std::size_t world, std::size_t worlds) const {
+    const auto &g = gains[entry];
+    const double error =
+        ::remainder(angle - targets[g.drive * worlds + world], 6.283185307179586);
+    return (g.armature * rate - dt * g.stiffness * error) / stiffness(entry);
+  }
+};
+
 struct RowValues {
   Vector angular_a, linear_a, angular_b, linear_b;
   double residual;
@@ -134,10 +171,11 @@ struct PackedJacobian {
   }
 
   // The pose bias is already included in the saved right-hand side.
+  // Without stored directions the rows are hinges of hinge_rows each.
   RAPIDE_JOINT_HD RowValues expand(std::size_t world, int row,
-                                  int mixed_rows = 0) const {
+                                  int mixed_rows = 0, int hinge_rows = 5) const {
     const auto linear = mixed_rows ? direction(world, row, mixed_rows)
-                                   : basis(row % 5);
+                                   : basis(row % hinge_rows);
     return {load(world, row, 0), linear * -1, load(world, row, 1), linear, 0};
   }
 };
@@ -231,9 +269,12 @@ assemble_row(const JointRow &row, const JointGeometry &g) {
   if (row.angular) {
     out.residual = hinge ? component(g.error, row.axis) : dot(axis, g.error);
     // Apply the transpose inverse left Jacobian once to this row's axis.
-    const auto cross = hinge ? (row.axis == 0 ? Vector{0, g.error.z, -g.error.y}
-                                              : Vector{-g.error.z, 0, g.error.x})
-                             : g.error.cross(axis);
+    // error x axis for the frame axis x, y, or z of a drive row.
+    const auto cross =
+        hinge ? (row.axis == 0   ? Vector{0, g.error.z, -g.error.y}
+                 : row.axis == 1 ? Vector{-g.error.z, 0, g.error.x}
+                                 : Vector{g.error.y, -g.error.x, 0})
+              : g.error.cross(axis);
     const auto t = g.qa.rotate(axis + cross * .5 +
                                g.error.cross(cross) * g.coefficient);
     out.angular_a = g.a.to_body(t) * -1;

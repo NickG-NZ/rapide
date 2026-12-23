@@ -1,0 +1,2 @@
+exit=1
+step 175 CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=1.30023e-09, dual=4.89713e-08, feasibility=4.23414e-08, complementarity=5.64133e-09, friction=2.2892e-08, penalty=0.25

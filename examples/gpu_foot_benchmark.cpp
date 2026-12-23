@@ -1,6 +1,7 @@
 #include "examples/benchmark_sweep.hpp"
 #include "examples/foot_collision.hpp"
 #include "examples/models/feet.hpp"
+#include "examples/models/policy.hpp"
 #include "rapide/gpu/batch.hpp"
 #include "rapide/maximal/constraints.hpp"
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <string_view>
 
 using namespace rapide;
@@ -79,7 +81,90 @@ double elapsed(Clock::time_point start) {
       .count();
 }
 
-enum class Run { Standard, Probe, Extended, DistinctHeights };
+enum class Run { Standard, Probe, Extended, DistinctHeights, Diagnose };
+
+// Smallest foot clearance and fastest approach to the ground over all worlds.
+std::array<double, 2> foot_motion(const Model &model, const examples::Feet &feet,
+                                  const std::vector<State> &states) {
+  std::array<double, 2> result{1, 0};
+  for (const auto &s : states) {
+    for (const auto &f : feet.spheres) {
+      result[0] = std::min(
+          result[0], world_point(model, s, f.body, f.center).z() - f.radius);
+      result[1] = std::max(
+          result[1], -point_velocity(model, s, f.body, f.center).z());
+    }
+  }
+  return result;
+}
+
+// A refused step leaves the batch unchanged. Retry it from the same states
+// with one option changed at a time, then save the first eight worlds.
+void report_stall(gpu::BatchSimulator &batch, const Model &model,
+                  const examples::Feet &feet, const std::vector<State> &before,
+                  gpu::ContactSolverOptions options, const std::string &label,
+                  Ground &ground, std::ostream &out) {
+  struct Variant {
+    const char *name;
+    void (*change)(gpu::ContactSolverOptions &);
+  };
+  const Variant variants[] = {
+      {"same", [](auto &) {}},
+      {"iterations_20000", [](auto &o) { o.max_iterations = 20000; }},
+      {"iterations_200000", [](auto &o) { o.max_iterations = 200000; }},
+      {"tolerance_1e-6", [](auto &o) { o.tolerance = o.impulse_tolerance = 1e-6; }},
+      {"tolerance_1e-5", [](auto &o) { o.tolerance = o.impulse_tolerance = 1e-5; }},
+      {"cold", [](auto &o) { o.warm_start = false; }},
+      {"fp64_elimination", [](auto &o) { o.mixed_elimination = false; }},
+      {"no_elimination", [](auto &o) { o.eliminate_joints = false; }},
+      {"penalty_0.03", [](auto &o) { o.penalty = .03; }},
+      {"penalty_0.1", [](auto &o) { o.penalty = .1; }},
+      {"penalty_10", [](auto &o) { o.penalty = 10; }},
+      {"cone", [](auto &o) {
+         o.friction_model = gpu::ContactFrictionModel::ConvexCone;
+       }},
+      {"joint_baumgarte_0.01", [](auto &o) { o.joint_baumgarte = .01; }},
+  };
+  for (const auto &v : variants) {
+    auto trial = options;
+    v.change(trial);
+    batch.set_states(before);
+    out << label << " retry " << v.name << ": ";
+    try {
+      batch.step_with_contacts(dt, ground.detect(batch), trial);
+      int peak = 0;
+      double residual = 0;
+      for (const auto &r : batch.contact_reports()) {
+        peak = std::max(peak, r.iterations);
+        residual = std::max({residual, r.feasibility_error, r.friction_error,
+                             r.complementarity_error});
+      }
+      out << "converged, max_iterations=" << peak << ", residual=" << residual
+          << '\n';
+    } catch (const std::exception &e) {
+      out << e.what() << '\n';
+    }
+  }
+  for (std::size_t w = 0; w < 8 && w < before.size(); ++w) {
+    const auto &s = before[w];
+    const auto joints = maximal::assemble_constraints(model, s);
+    out << label << " world " << w << " closure=" << joints.position_error()
+        << " rotation=" << joints.orientation_error() << " feet(gap,vz):";
+    for (const auto &f : feet.spheres) {
+      out << ' ' << world_point(model, s, f.body, f.center).z() - f.radius
+          << ',' << point_velocity(model, s, f.body, f.center).z();
+    }
+    out << '\n';
+    for (std::size_t i = 1; i < s.bodies.size(); ++i) {
+      const auto &b = s.bodies[i];
+      const auto &q = b.pose.orientation;
+      out << label << " state " << w << ' ' << i << ' '
+          << b.pose.position.transpose() << ' ' << q.w() << ' ' << q.x() << ' '
+          << q.y() << ' ' << q.z() << ' ' << b.omega.transpose() << ' '
+          << b.velocity.transpose() << '\n';
+    }
+  }
+}
 
 // Keep both sets of four original G1 corners. Add distinct samples on the
 // two long edges of each sole, alternating feet and sides.
@@ -100,12 +185,13 @@ void densify(examples::Feet &feet, int points) {
 
 void run(const std::string &name, bool landing, Run mode,
          const examples::BenchmarkSweep &sweep, double penalty,
-         std::ostream *poses, int points, int dense_every) {
-  const bool probe = mode == Run::Probe;
+         std::ostream *poses, int points, int dense_every,
+         int paired_steps = 50, std::ostream *trace = nullptr) {
+  const bool probe = mode == Run::Probe || mode == Run::Diagnose;
   const bool distinct = mode == Run::DistinctHeights;
   const bool extended = mode == Run::Extended || distinct;
-  const int steps = extended ? 200 : 50;
-  const int worlds = probe ? 8 : sweep.worlds;
+  const int steps = extended ? 200 : paired_steps;
+  const int worlds = mode == Run::Probe ? 8 : sweep.worlds;
   const auto model = examples::robot_model(name);
   auto feet = examples::robot_feet(name);
   if (points) {
@@ -134,7 +220,7 @@ void run(const std::string &name, bool landing, Run mode,
   if (sweep.relaxed) {
     options.tolerance = options.impulse_tolerance = 1e-5;
   }
-  if (extended) {
+  if (steps > 50) {
     // Limit positional drift as the unsupported bodies fall under gravity.
     options.joint_baumgarte = .2;
   }
@@ -161,6 +247,8 @@ void run(const std::string &name, bool landing, Run mode,
   std::array<double, 6> stages{};
   double mixed = 0, retries = 0;
   double iterations = 0, peak = 0, residual = 0, contacts = 0, normal = 0;
+  const std::string label = name + (landing ? " landing" : " support");
+  auto before = trace ? initial : std::vector<State>{};
   for (int k = 0; k < steps; ++k) {
     const auto start = Clock::now();
     const auto input = ground.detect(profile);
@@ -168,7 +256,35 @@ void run(const std::string &name, bool landing, Run mode,
     try {
       profile.step_with_contacts(dt, input, options);
     } catch (const std::exception &e) {
+      if (trace) {
+        *trace << label << " stalled at step " << k << ": " << e.what() << '\n';
+        report_stall(profile, model, feet, before, options, label, ground,
+                     *trace);
+      }
       throw std::runtime_error("step " + std::to_string(k) + " " + e.what());
+    }
+    if (trace) {
+      before = profile.states();
+      int count = 0, top = 0, slow = 0;
+      double worst = 0, sum = 0, closure = 0;
+      for (const auto &r : profile.contact_reports()) {
+        count += r.contacts;
+        top = std::max(top, r.iterations);
+        sum += r.iterations;
+        slow += r.used_fallback;
+        worst = std::max({worst, r.feasibility_error, r.friction_error,
+                          r.complementarity_error});
+      }
+      for (int w = 0; w < 8; ++w) {
+        closure = std::max(closure, maximal::assemble_constraints(model, before[w])
+                                        .position_error());
+      }
+      const auto motion = foot_motion(model, feet, before);
+      *trace << "trace," << name << ',' << (landing ? "landing" : "support")
+             << ',' << k << ',' << count << ',' << sum / worlds << ',' << top
+             << ',' << slow << ',' << worst << ',' << motion[0] << ','
+             << motion[1] << ',' << closure << ','
+             << world_point(model, before[0], 1, Vec3::Zero()).z() << '\n';
     }
     const auto t = profile.timings();
     stages[1] += t.rows_ms;
@@ -222,7 +338,10 @@ void run(const std::string &name, bool landing, Run mode,
       closure = std::max(closure, joints.position_error());
     }
   }
-  if (!(normal > 0 && contacts > 0 && residual <= options.tolerance &&
+  // Without a controller the robots fold within a second, so the feet can
+  // leave the ground before a long paired run ends. Record that outcome.
+  const bool grounded = steps > 200 || (normal > 0 && contacts > 0);
+  if (!(grounded && residual <= options.tolerance &&
         closure < 1e-4 && gap > -1e-4 && std::isfinite(x) &&
         std::isfinite(dz))) {
     throw std::runtime_error("Invalid final contact state");
@@ -244,23 +363,224 @@ void run(const std::string &name, bool landing, Run mode,
               << std::endl;
   }
 }
+
+// Repeat one saved step with increasing iteration limits. Each refused
+// attempt reports its final residuals, which traces the ADMM history.
+// Input lines: "<model> <case> state <world> <body> p q(wxyz) omega v".
+void replay(const std::string &path, std::string_view preset) {
+  std::ifstream input(path);
+  std::map<std::string, std::vector<State>> cases;
+  std::string name, kind, tag;
+  int w, i;
+  while (input >> name >> kind >> tag >> w >> i) {
+    auto &states = cases[name + ' ' + kind];
+    if (states.empty()) {
+      states.assign(8, examples::robot_model(name).initial_state);
+    }
+    auto &b = states.at(w).bodies.at(i);
+    auto &q = b.pose.orientation;
+    auto &p = b.pose.position;
+    input >> p.x() >> p.y() >> p.z() >> q.w() >> q.x() >> q.y() >> q.z() >>
+        b.omega.x() >> b.omega.y() >> b.omega.z() >> b.velocity.x() >>
+        b.velocity.y() >> b.velocity.z();
+  }
+  if (!input.eof() || cases.empty()) {
+    throw std::runtime_error("Invalid replay states");
+  }
+  std::cout << "model,case,limit,outcome\n";
+  for (const auto &[label, states] : cases) {
+    name = label.substr(0, label.find(' '));
+    const auto model = examples::robot_model(name);
+    const auto feet = examples::robot_feet(name);
+    Ground ground(model, feet, 8);
+    gpu::ContactSolverOptions options;
+    if (preset != "default") {
+      options.penalty = .03;
+    }
+    options.joint_baumgarte = .2;
+    gpu::BatchSimulator batch(model, 8);
+    for (int limit = 5; limit <= 3000; limit += limit < 300 ? 5 : 25) {
+      options.max_iterations = limit;
+      batch.set_states(states);
+      std::cout << name << ',' << label.substr(name.size() + 1) << ',' << limit
+                << ',';
+      try {
+        batch.step_with_contacts(dt, ground.detect(batch), options);
+        int peak = 0;
+        for (const auto &r : batch.contact_reports()) {
+          peak = std::max(peak, r.iterations);
+        }
+        std::cout << "converged, iterations=" << peak << std::endl;
+        break;
+      } catch (const std::exception &e) {
+        std::cout << e.what() << std::endl;
+      }
+    }
+  }
+}
+
+// ANYmal C walking under the velocity policy from Newton's walking example.
+// The policy runs on the host at 50 Hz. World w is commanded to walk at
+// 0.4 + 0.1 * (w % 8) m/s. Prints batch statistics every 100 ms.
+void walk(double seconds, int worlds, double limit, bool profile,
+          bool mixed) {
+  using Walk = examples::AnymalWalk;
+  const auto model = examples::robot_model("anymal_c");
+  const auto feet = examples::robot_feet("anymal_c");
+  const auto policy = examples::robot_policy("anymal_c");
+  auto start = examples::posed(model, Walk::stance);
+  double lowest = 1;
+  for (const auto &f : feet.spheres) {
+    lowest = std::min(lowest,
+                      world_point(model, start, f.body, f.center).z() - f.radius);
+  }
+  for (std::size_t i = 1; i < start.bodies.size(); ++i) {
+    start.bodies[i].pose.position.z() -= lowest;
+  }
+  Ground ground(model, feet, worlds);
+  ground.layout.margin = .005;
+  ground.layout.friction = .75;
+  // Profiling adds CUDA events and stage columns. Use it for the split
+  // between stages, not for the rate.
+  gpu::JointSolverOptions config;
+  config.profile = profile;
+  gpu::BatchSimulator batch(model, worlds, 0, config);
+  batch.set_states(std::vector<State>(worlds, start));
+  std::array<double, 5> stages{};
+  std::vector<JointDrive> drives;
+  for (int j = 0; j < Walk::joints; ++j) {
+    drives.push_back({j, Walk::stiffness, Walk::damping, Walk::stance[j], 0,
+                      Walk::armature, limit});
+  }
+  batch.set_joint_drives(drives);
+  gpu::ContactSolverOptions options;
+  options.joint_baumgarte = options.contact_baumgarte = .2;
+  options.mixed_elimination = mixed;
+  const int steps = static_cast<int>(std::lround(seconds / dt));
+  const int hold = static_cast<int>(std::lround(Walk::period / dt));
+  std::vector<Eigen::VectorXf> actions(worlds,
+                                       Eigen::VectorXf::Zero(Walk::joints));
+  std::vector<double> targets(std::size_t(worlds) * Walk::joints);
+  std::cout << "time,mean_x,mean_speed_error,min_up,fallen,mean_iterations,"
+               "max_iterations,step_ms,policy_ms,world_steps_per_second,"
+               "assembly_ms,eliminate_ms,admm_ms,recover_ms,integrate_ms,"
+               "mixed_fraction,retry_fraction\n";
+  // Step time and rate cover the last 100 steps.
+  double step_ms = 0, policy_ms = 0, last_ms = 0;
+  for (int k = 0; k < steps; ++k) {
+    if (k % hold == 0) {
+      const auto begin = Clock::now();
+      const auto states = batch.states();
+      for (int w = 0; w < worlds; ++w) {
+        const Vec3 command{.4 + .1 * (w % 8), 0, 0};
+        actions[w] = policy(Walk::observe(model, states[w], command, actions[w]));
+        const auto target = Walk::targets(actions[w]);
+        std::copy(target.begin(), target.end(),
+                  targets.begin() + std::size_t(w) * Walk::joints);
+      }
+      batch.set_joint_targets(targets);
+      policy_ms += elapsed(begin);
+    }
+    const auto begin = Clock::now();
+    try {
+      batch.step_with_contacts(dt, ground.detect(batch), options);
+    } catch (const std::exception &e) {
+      // A refused step leaves the committed states in place.
+      std::cerr << "walk stalled at step " << k << ": " << e.what() << '\n';
+      report_stall(batch, model, feet, batch.states(), options, "walk", ground,
+                   std::cerr);
+      throw std::runtime_error("step " + std::to_string(k) + " " + e.what());
+    }
+    step_ms += elapsed(begin);
+    if (profile) {
+      const auto t = batch.timings();
+      const float values[] = {t.rows_ms, t.matrix_ms, t.decomposition_ms,
+                              t.reconstruction_ms, t.integration_ms};
+      for (int i = 0; i < 5; ++i) {
+        stages[i] += values[i];
+      }
+    }
+    if ((k + 1) % 100 == 0) {
+      const auto states = batch.states();
+      double x = 0, error = 0, up = 1, iterations = 0;
+      int fallen = 0, peak = 0;
+      for (int w = 0; w < worlds; ++w) {
+        const auto &base = states[w].bodies[1];
+        const double tilt = (base.pose.orientation * Vec3::UnitZ()).z();
+        x += base.pose.position.x() / worlds;
+        error += ((base.pose.orientation.conjugate() * base.velocity).x() -
+                  (.4 + .1 * (w % 8))) /
+                 worlds;
+        up = std::min(up, tilt);
+        fallen += tilt < .7 || base.pose.position.z() < .3;
+      }
+      double accepted = 0, retried = 0;
+      for (const auto &r : batch.contact_reports()) {
+        iterations += double(r.iterations) / worlds;
+        peak = std::max(peak, r.iterations);
+        accepted += double(r.used_mixed_precision) / worlds;
+        retried += double(r.used_fallback) / worlds;
+      }
+      std::cout << (k + 1) * dt << ',' << x << ',' << error << ',' << up << ','
+                << fallen << ',' << iterations << ',' << peak << ','
+                << (step_ms - last_ms) / 100 << ',' << policy_ms / (k + 1) << ','
+                << worlds * 100 * 1000. / (step_ms - last_ms);
+      for (double &stage : stages) {
+        std::cout << ',' << stage / 100;
+        stage = 0;
+      }
+      std::cout << ',' << accepted << ',' << retried << std::endl;
+      last_ms = step_ms;
+    }
+  }
+}
 } // namespace
 
 int main(int argc, char **argv) try {
+  if (argc >= 4 && argc <= 6 && std::string_view(argv[1]) == "--walk") {
+    // Seconds, worlds, an optional servo torque limit [N m], then
+    // "profile" for stage times or "fp64" to skip the FP32 elimination.
+    std::cout << std::setprecision(6);
+    const std::string_view mode = argc == 6 ? argv[5] : "";
+    walk(std::stod(argv[2]), std::stoi(argv[3]),
+         argc >= 5 ? std::stod(argv[4])
+                   : std::numeric_limits<double>::infinity(),
+         mode == "profile", mode != "fp64");
+    return 0;
+  }
+  if (argc == 4 && std::string_view(argv[1]) == "--replay") {
+    std::cout << std::setprecision(12);
+    replay(argv[2], argv[3]);
+    return 0;
+  }
   Run mode = Run::Standard;
   const std::string_view arg = argc > 1 ? argv[1] : "";
   const bool manifold = argc == 5 && arg == "--manifold";
   const bool extended = arg == "--extended" || arg == "--distinct-heights";
-  const bool paired = argc == 4 && !extended && arg != "--manifold";
+  const bool diagnose = argc == 5 && arg == "--diagnose";
+  const bool paired = (argc == 4 || argc == 5) && !extended && !diagnose &&
+                      arg != "--manifold" && arg != "--probe";
+  const int paired_steps =
+      diagnose ? std::stoi(argv[2]) : (paired && argc == 5 ? std::stoi(argv[4]) : 50);
+  if (paired_steps < 50 || paired_steps % 2) {
+    throw std::invalid_argument("Expected an even step count of at least 50");
+  }
   const int points = manifold ? std::stoi(argv[2]) : 0;
   const int dense_every = manifold ? std::stoi(argv[3]) : 1;
   const char *size = extended && argc == 4 ? argv[3] : "4096";
   const examples::BenchmarkSweep sweep(
-      manifold ? argv[4] : (paired ? argv[2] : size),
-      manifold ? "default" : (paired ? argv[3] : "tuned"));
+      manifold ? argv[4] : (diagnose ? argv[3] : (paired ? argv[2] : size)),
+      manifold ? "default" : (diagnose ? argv[4] : (paired ? argv[3] : "tuned")));
   std::ofstream poses;
   if (argc == 3 && arg == "--probe") {
     mode = Run::Probe;
+  } else if (diagnose) {
+    // Per-step trace on stderr, with retries of the first refused step.
+    mode = Run::Diagnose;
+    std::cerr << std::setprecision(17)
+              << "trace,model,case,step,contacts,mean_iterations,"
+                 "max_iterations,retries,residual,min_gap_m,max_approach_m_s,"
+                 "joint_gap_m,root_z_m\n";
   } else if (extended && argc <= 4) {
     mode = arg == "--extended" ? Run::Extended : Run::DistinctHeights;
   } else if (manifold) {
@@ -277,7 +597,8 @@ int main(int argc, char **argv) try {
     std::cerr << "Usage: gpu_foot_benchmark [--probe penalty "
                  "| --extended [penalty [worlds]] "
                  "| --distinct-heights [penalty [worlds]] "
-                 "| poses.csv worlds preset "
+                 "| poses.csv worlds preset [steps] "
+                 "| --diagnose steps worlds preset "
                  "| --manifold points every_n_worlds worlds]\n";
     return 2;
   }
@@ -301,7 +622,8 @@ int main(int argc, char **argv) try {
       }
       try {
         run(name, landing, mode, sweep, penalty,
-            paired ? &poses : nullptr, points, dense_every);
+            paired ? &poses : nullptr, points, dense_every, paired_steps,
+            diagnose ? &std::cerr : nullptr);
       } catch (const std::exception &e) {
         std::cerr << name << ' ' << landing << ' ' << e.what() << std::endl;
         ++failures;

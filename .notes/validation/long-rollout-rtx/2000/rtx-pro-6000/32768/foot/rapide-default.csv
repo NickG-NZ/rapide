@@ -1,0 +1,1 @@
+model,case,worlds,penalty,trial,steps,wall_ms,world_steps_per_second,final_contacts,min_gap_m,root_dz_m,root_x_m,normal_Ns,joint_gap_m,max_residual,mean_iterations,max_iterations,detection_ms,assembly_ms,eliminate_ms,admm_ms,recover_ms,integrate_ms,mixed_fraction,retry_fraction

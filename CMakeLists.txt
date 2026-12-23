@@ -30,7 +30,9 @@ if(RAPIDE_WITH_CUDA)
         rapide/gpu/batch.cpp
         rapide/gpu/backend.cpp
         rapide/gpu/contact_kernels.cu
-        rapide/gpu/kernels.cu)
+        rapide/gpu/contact_kernels6.cu
+        rapide/gpu/kernels.cu
+        rapide/gpu/kernels6.cu)
     target_link_libraries(rapide_cuda PUBLIC rapide PRIVATE CUDA::cudart CUDA::cusolver)
     set(RAPIDE_GPU_CONTACT_ROWS 224 CACHE STRING
         "Rows per world in the CUDA contact solve: a multiple of 32 from 224 to 1024 (see tools/contact_rows.py)")
@@ -137,6 +139,9 @@ target_compile_options(robot_bike_rollout PRIVATE -Wall -Wextra)
 add_executable(accuracy_rollout examples/accuracy_rollout.cpp)
 target_link_libraries(accuracy_rollout PRIVATE rapide)
 target_compile_options(accuracy_rollout PRIVATE -Wall -Wextra -O2)
+add_executable(anymal_walk examples/anymal_walk.cpp)
+target_link_libraries(anymal_walk PRIVATE rapide)
+target_compile_options(anymal_walk PRIVATE -Wall -Wextra)
 
 # Tests
 include(CTest)
