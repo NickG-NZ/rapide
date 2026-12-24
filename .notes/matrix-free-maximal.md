@@ -24,9 +24,11 @@ Paired Steel baseline: `skild-ai/newton@4616e85f4b6e24d8fd5205cd7a706e3e2fe0ad8b
   - **Exceeds `>128` bilateral or `>224` coupled contact rows**: Existing Rapide rejects these; MatrixFree solves `sliders_1025` at `1.08–1.18M ws/s`, `sliders_2050` at `518–549k ws/s`, `g1_dense_40_235` at `117.9k ws/s` (H100), and `plate_345_1040` at `19.0k ws/s` (H100).
   - **Beats `SparseDirect` on `anymal_c` (1:64 FP64 GPUs)**: `1.12×` on L4 @ 4k (`4.74M` vs `4.25M`), `1.17×` on RTX PRO 6000 @ 4k (`14.04M` vs `11.96M`), **`1.26×`** on RTX PRO 6000 @ 16k (`19.13M` vs `15.24M`), and `1.16×` on RTX PRO 6000 @ 32k (`19.25M` vs `16.56M`) at `-17%` memory.
   - **Beats Steel v0.4.0 on H100 `four_bar` @ 4k**: `31.60M` vs `25.41M ws/s` (**`1.24×`**) at `1000×` tighter closure (`4.89e-8` vs `9.8e-7 m`).
-- **Where existing direct/sparse solvers and Steel still win**:
-  - For `<= 128` bilateral rows and `<= 224` coupled contact rows when memory fits, existing Rapide `MixedDirect` (`1.5×–3.4×` faster on bilateral) and direct-Cholesky Schur-eliminated ADMM (`2.4×–5.8×` faster on contacts) remain faster, and Steel v0.4.0 (reduced-coordinate CRBA + PGS at `5e-4 m` pose tolerance) is `1.25×–4.5×` faster on bilateral trees/loops and `3.0×–8.1×` faster on 8-sphere contacts.
-- **Routing verdict**: **Keep `JointSolver::MatrixFree` opt-in for `<= 128` bilateral / `<= 224` contact rows** so `Auto` preserves Rapide's fastest direct/sparse paths and redundant-contact `rho = 1e-5` pulse. Consider promoting `MatrixFree` as an automatic fallback strictly when `rows > 128` (bilateral) or `active_rows > 224` (contacts) in a separate follow-up change.
+- **Matched-accuracy throughput reality check (why it is not competitive on `<= 128` / `<= 224` systems)**:
+  - **On standard robots (`<= 128` bilateral / `<= 224` contact rows), fully matrix-free maximal PCG/ADMM is NOT competitive on raw throughput** against either Rapide's existing direct/sparse Cholesky paths (`MixedDirect` is `1.5×–3.4×` faster on bilateral; direct Schur-eliminated ADMM is `2.4×–5.8×` faster on coupled contacts) or Steel v0.4.0 (`1.25×–4.5×` faster on bilateral trees/loops; `3.0×–8.1×` faster on 8-sphere contacts).
+  - **Structural cause**: Articulated robots like `g1` have `~10⁴×` link inertia ratios (`9.8 kg` torso vs `0.074 kg` ankle ring), so maximal-coordinate PCG with local diagonal/5×5 preconditioners needs **82–113 bilateral iterations** (`142–178` inner iterations in contacts, `634–1,555` on a 210-link chain) to hit `1e-8`, whereas `SparseDirect`/`MixedDirect` exploits tree sparsity to factor `R <= 128` in a **single pass** inside on-chip shared memory/registers, direct contact ADMM amortizes one Cholesky factor across all outer iterations (and can safely pulse `rho = 1e-5`), and Steel eliminates tree joints analytically in reduced coordinates (CRBA).
+  - **Where MatrixFree genuinely wins**: (1) **Beyond old caps (`> 128` bilateral / `> 224` coupled contacts)** where `O(R^2)` matrices explode memory and existing paths reject the problem; (2) **Low-VRAM batches** (`11%–74%` less bilateral RAM; up to `6.1×` less VRAM on ungrouped H100 contact batches).
+  - **Routing verdict**: **Keep `JointSolver::MatrixFree` opt-in for `<= 128` bilateral / `<= 224` contact rows** so `Auto` preserves Rapide's fastest direct/sparse paths and redundant-contact `rho = 1e-5` pulse, while keeping MatrixFree available when VRAM is constrained or models cross old caps. Consider routing automatically strictly above direct/sparse caps in a separate follow-up change.
 
 ---
 
@@ -92,65 +94,117 @@ Generated via [modal_matrix_free_paired.py](../../tools/modal_matrix_free_paired
 - **Pose error vs `rapide-tuned`**: `1.0e-13 – 1.7e-12 m` on all 7 robot models (`4.9e-8 m` closure / `3.9e-10 rad` angle on `four_bar`), `7.9e-13 – 5.3e-10 m` on all 6 coupled foot scenarios.
 - **Pose error vs fastest passing Steel v0.4.0**: `7.7e-7 – 6.4e-5 m` on bilateral robots; `1.15e-5 – 4.53e-4 m` on coupled foot contacts.
 
-### 5.1 Paired Bilateral & Closed-Loop Throughput (Best Passing Preset per Engine, 50 steps @ 1 ms)
+### 5.1 Complete Paired Side-by-Side Throughput: Bilateral Joints & Closed Loops (`world-steps/s`, 50 steps @ 1 ms)
 
-| GPU / Worlds | Model | Best MF (ws/s) | Mem (MiB) | Steel Best Passing (ws/s) | MF / Steel | Rapide Tuned (ws/s) | MF / Tuned | Rapide Best (ws/s) | Pos Err vs Rapide / Steel (m) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **L4 / 4k** | four_bar | `mf_mixed_diag` 8.47M | 20.1 | `eps0.001` 24.26M | 0.35× | 9.98M | 0.85× | `mixed` 15.87M | gap 4.9e-8 / 9.8e-7 |
-| L4 / 4k | fr3 | `mf_mixed_bjac` 4.14M | 30.3 | `tuned` 19.97M | 0.21× | 5.44M | 0.76× | `mixed` 10.23M | 5.9e-13 / 9.1e-6 |
-| L4 / 4k | anymal_c | `mf_mixed_bjac` **4.74M** | 46.4 | `tuned` 11.08M | 0.43× | 4.25M | **1.12×** | `mixed` 7.25M | 1.7e-12 / 7.7e-7 |
-| L4 / 4k | g1_arms | `mf_mixed_diag` 3.26M | 46.8 | `tuned` 11.63M | 0.28× | 3.99M | 0.82× | `mixed` 7.43M | 1.5e-13 / 1.6e-5 |
-| L4 / 4k | h1 | `mf_mixed_diag` 2.23M | 61.3 | `tuned` 6.67M | 0.33× | 2.92M | 0.76× | `mixed` 4.87M | 1.2e-12 / 6.9e-6 |
-| L4 / 4k | g1 | `mf_mixed_diag` 1.43M | 72.0 | `tuned` 5.32M | 0.27× | 2.31M | 0.62× | `mixed` 4.14M | 5.7e-13 / 2.7e-6 |
-| L4 / 4k | payload | `mf_mixed_diag` 2.44M | 56.9 | `reuse1` 5.33M | 0.46× | 3.07M | 0.79× | `mixed` 4.62M | 3.2e-13 / 1.5e-5 |
-| L4 / 4k | inline_four | `mf_mixed_diag` 2.95M | 45.5 | `eps1e-05` 8.68M | 0.34× | 3.39M | 0.87× | `mixed` 4.60M | 7.8e-13 / 6.4e-5 |
-| **L4 / 16k** | anymal_c | `mf_mixed_bjac` 4.07M | 185.5 | `tuned` 7.84M | 0.52× | 4.08M | **1.00×** | `mixed` 6.96M | 1.7e-12 / 7.7e-7 |
-| L4 / 16k | payload / g1 | 1.97M / 1.26M | 228 / 288 | 4.26M / 3.87M | 0.46× / 0.33× | 2.82M / 2.14M | 0.70× / 0.59× | 4.42M / 3.87M | 3.2e-13 / 2.7e-6 |
-| **H100 / 4k** | four_bar | `mf_fp64_diag` **31.60M** | 20.4 | `eps0.0003` 25.41M | **1.24×** | 60.24M | 0.52× | `mixed` 60.69M | gap 4.9e-8 / 9.8e-7 |
-| H100 / 4k | anymal_c | `mf_mixed_bjac` 13.15M | 46.4 | `tuned` 17.92M | 0.73× | 21.24M | 0.62× | `tuned` 21.24M | 1.7e-12 / 7.7e-7 |
-| H100 / 4k | payload | `mf_mixed_diag` 7.60M | 56.9 | `reuse1` 9.49M | 0.80× | 16.10M | 0.47× | `mixed` 17.04M | 3.2e-13 / 1.5e-5 |
-| H100 / 4k | inline_four | `mf_mixed_diag` 9.71M | 45.5 | `eps0.0003` 14.41M | 0.67× | 15.80M | 0.61× | `tuned` 15.80M | 7.8e-13 / 1.7e-5 |
-| H100 / 4k | g1 | `mf_mixed_diag` 4.01M | 72.0 | `tuned` 11.64M | 0.34× | 13.52M | 0.30× | `default` 13.52M | 5.7e-13 / 2.7e-6 |
-| **H100 / 16k** | four_bar | `mf_fp64_diag` 38.53M | 81.5 | `eps3e-05` 62.63M | 0.62× | 98.07M | 0.39× | `tuned` 98.07M | gap 4.9e-8 / 1.0e-6 |
-| H100 / 16k | anymal_c / payload | 14.41M / 7.66M | 186 / 232 | 31.58M / 16.47M | 0.46× / 0.47× | 31.18M / 22.48M | 0.46× / 0.34× | 31.18M / 22.48M | 1.7e-12 / 1.5e-5 |
-| H100 / 16k | h1 / g1 | 6.66M / 4.39M | 245 / 288 | 21.52M / 17.82M | 0.31× / 0.25× | 21.61M / 16.96M | 0.31× / 0.26× | 21.61M / 16.96M | 1.2e-12 / 6.9e-6 |
-| **H100 / 32k** | anymal_c / payload | 14.78M / 7.80M | 371 / 465 | 28.42M / 15.33M | 0.52× / 0.51× | 33.28M / 24.68M | 0.44× / 0.32× | 33.33M / 24.71M | 1.7e-12 / 1.5e-5 |
-| H100 / 32k | h1 / g1 | 6.83M / 4.51M | 491 / 576 | 17.62M / 14.50M | 0.39× / 0.31× | 22.26M / 17.06M | 0.31× / 0.26× | 22.30M / 17.09M | 1.2e-12 / 6.9e-6 |
-| **RTX6000 / 4k** | four_bar | `mf_mixed_diag` 20.64M | 20.1 | `eps3e-05` 32.49M | 0.64× | 24.64M | 0.84× | `mixed` 39.51M | gap 4.9e-8 / 1.0e-6 |
-| RTX6000 / 4k | anymal_c | `mf_mixed_bjac` **14.04M** | 46.4 | `tuned` 23.24M | 0.60× | 11.96M | **1.17×** | `mixed` 22.42M | 1.7e-12 / 7.7e-7 |
-| RTX6000 / 4k | payload / inline_four | 7.86M / 8.82M | 57 / 46 | 13.00M / 20.23M | 0.60× / 0.44× | 9.60M / 10.20M | 0.82× / 0.86× | 16.70M / 15.75M | 7.8e-13 / 1.8e-5 |
-| RTX6000 / 4k | h1 / g1 | 7.24M / 4.80M | 61 / 72 | 17.88M / 15.13M | 0.40× / 0.32× | 10.78M / 7.64M | 0.67× / 0.63× | 17.58M / 15.13M | 1.0e-12 / 6.9e-6 |
-| **RTX6000 / 16k** | four_bar | `mf_mixed_diag` 32.24M | 80.3 | `tuned` 92.75M | 0.35× | 34.94M | **0.92×** | `mixed` 56.50M | gap 4.9e-8 / 9.1e-7 |
-| RTX6000 / 16k | anymal_c | `mf_mixed_bjac` **19.13M** | 185.5 | `tuned` 41.19M | 0.46× | 15.24M | **1.26×** | `mixed` 29.06M | 1.7e-12 / 7.7e-7 |
-| RTX6000 / 16k | inline_four / payload | 11.16M / 9.30M | 182 / 228 | 34.56M / 21.93M | 0.32× / 0.42× | 12.29M / 11.58M | **0.91×** / 0.80× | 17.79M / 18.94M | 7.8e-13 / 6.4e-5 |
-| RTX6000 / 16k | h1 / g1 | 8.66M / 5.16M | 245 / 288 | 26.36M / 21.88M | 0.33× / 0.24× | 10.96M / 8.31M | 0.79× / 0.62× | 20.97M / 16.49M | 1.0e-12 / 6.9e-6 |
-| **RTX6000 / 32k** | anymal_c | `mf_mixed_bjac` **19.25M** | 371.0 | `tuned` 43.16M | 0.45× | 16.56M | **1.16×** | `mixed` 30.39M | 1.7e-12 / 7.7e-7 |
-| RTX6000 / 32k | fr3 / g1_arms | 17.73M / 12.39M | 242 / 374 | 83.65M / 44.00M | 0.21× / 0.28× | 22.64M / 15.26M | 0.78× / 0.81× | 42.99M / 31.51M | 1.1e-12 / 1.6e-5 |
-| RTX6000 / 32k | h1 / g1 | 8.53M / 5.07M | 491 / 576 | 26.91M / 21.89M | 0.32× / 0.23× | 11.36M / 8.69M | 0.75× / 0.58× | 21.92M / 17.37M | 1.0e-12 / 6.9e-6 |
-| RTX6000 / 32k | inline_four / payload | 10.27M / 8.60M | 364 / 455 | 38.92M / 22.63M | 0.26× / 0.38× | 13.13M / 12.19M | 0.78× / 0.71× | 19.20M / 20.12M | 7.8e-13 / 1.7e-5 |
+Every row below ran sequentially on the exact same Modal GPU allocation and passed all pose, closure, and residual checks (fastest solver per row in **bold**).
+
+| GPU | Envs | Robot | Rapide Default | Rapide Tuned | Rapide Mixed | MF FP64 Diag | MF Mixed Diag | MF Mixed BJac | Steel v0.4.0 (best pass) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| L4 | 4,096 | `four_bar` | 9.98M | 9.98M | 15.87M | 2.81M | 8.47M | 7.66M | **24.26M** (`eps0.001`) |
+| L4 | 4,096 | `fr3` | 5.49M | 5.44M | 10.23M | 1.22M | 3.77M | 4.14M | **19.97M** (`tuned`) |
+| L4 | 4,096 | `anymal_c` | 4.25M | 4.25M | 7.25M | 1.07M | 4.19M | 4.74M | **11.08M** (`tuned`) |
+| L4 | 4,096 | `g1_arms` | 4.08M | 3.99M | 7.43M | 855k | 3.26M | 2.81M | **11.63M** (`tuned`) |
+| L4 | 4,096 | `h1` | 2.92M | 2.92M | 4.87M | 509k | 2.23M | 1.96M | **6.67M** (`tuned`) |
+| L4 | 4,096 | `g1` | 2.33M | 2.31M | 4.14M | 349k | 1.43M | 1.25M | **5.32M** (`tuned`) |
+| L4 | 4,096 | `payload` | 3.08M | 3.07M | 4.62M | 509k | 2.44M | 1.81M | **5.33M** (`reuse1`) |
+| L4 | 4,096 | `inline_four` | 3.39M | 3.39M | 4.60M | 541k | 2.95M | 2.11M | **8.68M** (`eps1e-05`) |
+| L4 | 16,384 | `four_bar` | 10.66M | 10.66M | 17.13M | 2.93M | 9.42M | 8.53M | **29.06M** (`eps3e-05`) |
+| L4 | 16,384 | `fr3` | 5.85M | 5.75M | 10.20M | 1.24M | 3.69M | 4.04M | **16.73M** (`tuned`) |
+| L4 | 16,384 | `anymal_c` | 4.14M | 4.08M | 6.96M | 1.06M | 3.67M | 4.07M | **7.84M** (`tuned`) |
+| L4 | 16,384 | `g1_arms` | 3.85M | 3.72M | 7.24M | 850k | 2.80M | 2.45M | **7.80M** (`tuned`) |
+| L4 | 16,384 | `h1` | 2.70M | 2.67M | 4.67M | 504k | 1.90M | 1.71M | **4.83M** (`tuned`) |
+| L4 | 16,384 | `g1` | 2.17M | 2.14M | **3.87M** | 340k | 1.26M | 1.11M | **3.87M** (`tuned`) |
+| L4 | 16,384 | `payload` | 2.84M | 2.82M | **4.42M** | 498k | 1.97M | 1.62M | 4.26M (`reuse1`) |
+| L4 | 16,384 | `inline_four` | 3.30M | 3.29M | 4.45M | 533k | 2.45M | 1.86M | **7.94M** (`eps0.0003`) |
+| **H100** | 4,096 | `four_bar` | 52.32M | 60.24M | **60.69M** | 31.60M | 23.62M | 19.73M | 25.41M (`eps0.0003`) |
+| H100 | 4,096 | `fr3` | 30.68M | 30.48M | **31.92M** | 16.24M | 9.75M | 10.15M | 25.75M (`tuned`) |
+| H100 | 4,096 | `anymal_c` | 21.12M | **21.24M** | 20.60M | 12.55M | 12.23M | 13.15M | 17.92M (`tuned`) |
+| H100 | 4,096 | `g1_arms` | 21.28M | 20.55M | **23.13M** | 9.78M | 8.76M | 7.26M | 18.76M (`tuned`) |
+| H100 | 4,096 | `h1` | **15.71M** | 15.65M | 14.82M | 5.35M | 6.07M | 5.82M | 13.28M (`tuned`) |
+| H100 | 4,096 | `g1` | **13.52M** | **13.52M** | 13.23M | 3.57M | 4.01M | 3.79M | 11.64M (`tuned`) |
+| H100 | 4,096 | `payload` | 16.11M | 16.10M | **17.04M** | 6.95M | 7.60M | 6.21M | 9.49M (`reuse1`) |
+| H100 | 4,096 | `inline_four` | 15.64M | **15.80M** | 15.01M | 8.85M | 9.71M | 7.58M | 14.41M (`eps0.0003`) |
+| H100 | 16,384 | `four_bar` | 97.67M | **98.07M** | 91.33M | 38.53M | 30.27M | 24.58M | 62.63M (`eps3e-05`) |
+| H100 | 16,384 | `fr3` | 44.59M | 43.66M | 41.51M | 17.11M | 11.00M | 11.40M | **52.16M** (`tuned`) |
+| H100 | 16,384 | `anymal_c` | 31.12M | 31.18M | 27.24M | 12.72M | 13.33M | 14.41M | **31.58M** (`tuned`) |
+| H100 | 16,384 | `g1_arms` | 30.22M | 29.43M | 30.75M | 10.01M | 9.55M | 8.03M | **32.58M** (`tuned`) |
+| H100 | 16,384 | `h1` | 21.59M | **21.61M** | 17.84M | 5.58M | 6.66M | 6.48M | 21.52M (`tuned`) |
+| H100 | 16,384 | `g1` | 16.93M | 16.96M | 15.46M | 3.72M | 4.39M | 4.22M | **17.82M** (`tuned`) |
+| H100 | 16,384 | `payload` | 22.41M | **22.48M** | 21.50M | 7.66M | 7.56M | 6.40M | 16.47M (`reuse1`) |
+| H100 | 16,384 | `inline_four` | 23.47M | 23.48M | 20.02M | 9.47M | 9.56M | 7.75M | **26.97M** (`tuned`) |
+| H100 | 32,768 | `fr3` | 48.68M | 47.56M | 43.78M | 17.18M | 11.37M | 11.85M | **58.02M** (`tuned`) |
+| H100 | 32,768 | `anymal_c` | **33.33M** | 33.28M | 29.22M | 13.03M | 13.59M | 14.78M | 28.42M (`tuned`) |
+| H100 | 32,768 | `g1_arms` | **33.04M** | 32.08M | 32.18M | 10.16M | 9.88M | 8.30M | 28.09M (`tuned`) |
+| H100 | 32,768 | `h1` | **22.30M** | 22.26M | 18.99M | 5.64M | 6.83M | 6.68M | 17.62M (`default`) |
+| H100 | 32,768 | `g1` | **17.09M** | 17.06M | 16.40M | 3.80M | 4.51M | 4.35M | 14.50M (`default`) |
+| H100 | 32,768 | `payload` | **24.71M** | 24.68M | 22.73M | 7.80M | 7.70M | 6.61M | 15.33M (`reuse1`) |
+| H100 | 32,768 | `inline_four` | 25.22M | 25.20M | 21.65M | 9.65M | 9.65M | 7.87M | **26.22M** (`tuned`) |
+| **RTX PRO 6000** | 4,096 | `four_bar` | 24.70M | 24.64M | **39.51M** | 8.66M | 20.64M | 19.97M | 32.49M (`eps3e-05`) |
+| RTX PRO 6000 | 4,096 | `fr3` | 14.27M | 14.13M | 28.48M | 3.99M | 10.91M | 12.28M | **33.91M** (`tuned`) |
+| RTX PRO 6000 | 4,096 | `anymal_c` | 11.96M | 11.96M | 22.42M | 3.51M | 11.98M | 14.04M | **23.24M** (`tuned`) |
+| RTX PRO 6000 | 4,096 | `g1_arms` | 11.62M | 11.23M | 22.24M | 2.78M | 9.19M | 8.61M | **24.70M** (`tuned`) |
+| RTX PRO 6000 | 4,096 | `h1` | 10.75M | 10.78M | 17.58M | 1.67M | 7.24M | 6.30M | **17.88M** (`tuned`) |
+| RTX PRO 6000 | 4,096 | `g1` | 7.66M | 7.64M | **15.13M** | 1.12M | 4.80M | 4.01M | **15.13M** (`tuned`) |
+| RTX PRO 6000 | 4,096 | `payload` | 9.65M | 9.60M | **16.70M** | 1.72M | 7.86M | 6.57M | 13.00M (`reuse1`) |
+| RTX PRO 6000 | 4,096 | `inline_four` | 10.25M | 10.20M | 15.75M | 1.82M | 8.82M | 6.94M | **20.23M** (`eps0.001`) |
+| RTX PRO 6000 | 16,384 | `four_bar` | 34.94M | 34.94M | 56.50M | 10.30M | 32.24M | 30.81M | **92.75M** (`tuned`) |
+| RTX PRO 6000 | 16,384 | `fr3` | 21.04M | 20.75M | 40.28M | 4.43M | 14.13M | 16.24M | **73.09M** (`tuned`) |
+| RTX PRO 6000 | 16,384 | `anymal_c` | 15.24M | 15.24M | 29.06M | 3.87M | 15.85M | 19.13M | **41.19M** (`tuned`) |
+| RTX PRO 6000 | 16,384 | `g1_arms` | 14.49M | 14.24M | 30.10M | 3.10M | 12.09M | 11.23M | **43.45M** (`tuned`) |
+| RTX PRO 6000 | 16,384 | `h1` | 10.96M | 10.96M | 20.97M | 1.84M | 8.66M | 6.83M | **26.36M** (`tuned`) |
+| RTX PRO 6000 | 16,384 | `g1` | 8.32M | 8.31M | 16.49M | 1.27M | 5.16M | 4.33M | **21.88M** (`tuned`) |
+| RTX PRO 6000 | 16,384 | `payload` | 11.57M | 11.58M | 18.94M | 1.85M | 9.30M | 6.84M | **21.93M** (`reuse1`) |
+| RTX PRO 6000 | 16,384 | `inline_four` | 12.29M | 12.29M | 17.79M | 1.98M | 11.16M | 7.90M | **34.56M** (`eps1e-05`) |
+| RTX PRO 6000 | 32,768 | `fr3` | 22.97M | 22.64M | 42.99M | 4.58M | 15.41M | 17.73M | **83.65M** (`tuned`) |
+| RTX PRO 6000 | 32,768 | `anymal_c` | 16.52M | 16.56M | 30.39M | 3.97M | 16.26M | 19.25M | **43.16M** (`tuned`) |
+| RTX PRO 6000 | 32,768 | `g1_arms` | 15.53M | 15.26M | 31.51M | 3.22M | 12.39M | 11.56M | **44.00M** (`tuned`) |
+| RTX PRO 6000 | 32,768 | `h1` | 11.36M | 11.36M | 21.92M | 1.94M | 8.53M | 6.75M | **26.91M** (`tuned`) |
+| RTX PRO 6000 | 32,768 | `g1` | 8.69M | 8.69M | 17.37M | 1.33M | 5.07M | 4.34M | **21.89M** (`tuned`) |
+| RTX PRO 6000 | 32,768 | `payload` | 12.19M | 12.19M | 20.12M | 1.92M | 8.60M | 6.88M | **22.63M** (`reuse1`) |
+| RTX PRO 6000 | 32,768 | `inline_four` | 13.12M | 13.13M | 19.20M | 2.05M | 10.27M | 7.72M | **38.92M** (`eps0.0003`) |
 
 *Architecture insight*: On 1:64 FP64 GPUs (L4 SM89 and RTX PRO 6000 SM120), mixed-precision IR-PCG (`mf_mixed_diag` / `mf_mixed_bjacobi`) dominates pure FP64 by 3–5× and matches/beats FP64 `SparseDirect` on `anymal_c` (`1.12×–1.26×`) and approaches it on `four_bar` (`0.92×`), `inline_four` (`0.91×`), and `g1_arms` (`0.85×`). On H100 (1:2 native FP64), pure FP64 `mf_fp64_diag` outperforms `mf_mixed_diag` on small/medium models (`four_bar`, `fr3`, `g1_arms`, `payload`), while H100's 1:2 FP64 also favors direct sparse Cholesky.
 
-### 5.2 Paired Coupled Frictional Contacts (`mf_admm_mixed`, 0% Fallback, 1 Outer Iter, 50 steps @ 1 ms)
+### 5.2 Complete Paired Side-by-Side Throughput: Coupled Frictional Contacts (`world-steps/s`, 0% Fallback, 1 Outer Iter, 50 steps @ 1 ms)
 
-| GPU / Worlds | Scenario | MF (ws/s) | Steel Best Passing (ws/s) | MF / Steel | Rapide Tuned (ws/s) | MF / Tuned | Mem MF / Rapide (MiB) | Max Res | Pos Err vs Rapide / Steel (m) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **L4 / 4k** | anymal_c support / landing | 0.62M / 0.69M | `i8` 4.11M / 4.58M | 0.15× / 0.15× | 1.74M / 1.73M | 0.36× / 0.40× | 131 / 161 (-19%) | 2.2e-10 | 4.1e-12 / 1.6e-5 |
-| L4 / 4k | g1 support / landing | 0.37M / 0.41M | `reuse12`/`def` 1.47M / 1.75M | 0.25× / 0.23× | 0.99M / 0.99M | 0.37× / 0.42× | 229 / 431 (**-47%**) | 1.1e-9 | 1.9e-12 / 3.5e-5 |
-| L4 / 4k | h1 support / landing | 0.34M / 0.33M | `def`/`i24` 1.70M / 1.46M | 0.20× / 0.23× | 1.04M / 1.09M | 0.33× / 0.30× | 198 / 333 (**-41%**) | 9.9e-10 | 5.3e-10 / 4.5e-4 |
-| **L4 / 16k** | anymal_c / g1 / h1 (land) | 0.69M / 0.40M / 0.33M | 4.12M / 1.62M / 1.40M | 0.17–0.24× | 1.79M / 0.97M / 1.08M | 0.31–0.41× | 525–917 / 372–760* | 1.1e-9 | 4.0e-11 / 4.5e-4 |
-| **H100 / 4k** | anymal_c support / landing | 2.15M / 2.31M | `i8` 7.10M / 7.70M | 0.30× / 0.30× | 9.23M / 9.18M | 0.23× / 0.25× | 131 / 435 (**3.3× less**) | 2.2e-10 | 4.1e-12 / 1.6e-5 |
-| H100 / 4k | g1 support / landing | 1.15M / 1.27M | `reuse12` 3.51M / 4.08M | 0.33× / 0.31× | 5.62M / 5.57M | 0.21× / 0.23× | 229 / 1,396 (**6.1× less**) | 1.1e-9 | 1.9e-12 / 3.5e-5 |
-| H100 / 4k | h1 support / landing | 1.07M / 1.00M | `reuse12`/`i24` 3.90M / 3.30M | 0.27× / 0.30× | 5.79M / 5.91M | 0.18× / 0.17× | 198 / 1,047 (**5.3× less**) | 9.9e-10 | 5.3e-10 / 4.5e-4 |
-| **H100 / 16k** | anymal_c support / landing | 2.31M / 2.54M | `i8` 12.96M / 14.36M | 0.18× / 0.18× | 12.05M / 12.10M | 0.19× / 0.21× | 525 / 1,739 (**3.3× less**) | 2.2e-10 | 4.1e-12 / 1.6e-5 |
-| H100 / 16k | g1 support / landing | 1.21M / 1.36M | `i12`/`reuse12` 4.92M / 5.88M | 0.25× / 0.23× | 6.93M / 6.88M | 0.18× / 0.20× | 917 / 5,582 (**6.1× less**) | 1.1e-9 | 1.9e-12 / 3.5e-5 |
-| H100 / 16k | h1 support / landing | 1.12M / 1.08M | `reuse12`/`i24` 5.62M / 4.69M | 0.20× / 0.23× | 7.24M / 7.48M | 0.15× / 0.14× | 793 / 4,188 (**5.3× less**) | 9.9e-10 | 5.3e-10 / 4.5e-4 |
-| **RTX6000 / 4k** | anymal_c support / landing | 1.99M / 2.16M | `i8` 10.26M / 10.93M | 0.19× / 0.20× | 8.13M / 7.94M | 0.25× / 0.27× | 131 / 435 (**3.3× less**) | 2.2e-10 | 5.3e-12 / 1.6e-5 |
-| RTX6000 / 4k | g1 support / landing | 1.20M / 1.32M | `def` 4.83M / 5.47M | 0.25× / 0.24× | 4.97M / 4.75M | 0.24× / 0.28× | 229 / 1,396 (**6.1× less**) | 7.7e-10 | 1.9e-12 / 3.5e-5 |
-| RTX6000 / 4k | h1 support / landing | 1.10M / 1.04M | `def`/`i24` 5.48M / 4.77M | 0.20× / 0.22× | 5.37M / 5.14M | 0.21× / 0.20× | 198 / 1,047 (**5.3× less**) | 7.2e-10 | 1.3e-10 / 4.5e-4 |
-| **RTX6000 / 16k** | anymal_c support / landing | 2.22M / 2.43M | `i8` 17.74M / 19.48M | 0.13× / 0.12× | 9.14M / 8.91M | 0.24× / 0.27× | 525 / 646 (-19%) | 2.2e-10 | 5.3e-12 / 1.6e-5 |
-| RTX6000 / 16k | g1 support / landing | 1.33M / 1.48M | `reuse12`/`i12` 6.78M / 8.12M | 0.20× / 0.18× | 5.35M / 5.12M | 0.25× / 0.29× | 917 / 1,725 (**-47%**) | 7.7e-10 | 1.9e-12 / 5.5e-5 |
-| RTX6000 / 16k | h1 support / landing | 1.27M / 1.21M | `reuse12`/`i24` 7.80M / 6.37M | 0.16× / 0.19× | 5.82M / 5.57M | 0.22× / 0.22× | 793 / 1,332 (**-41%**) | 7.2e-10 | 1.3e-10 / 4.5e-4 |
+| GPU | Envs | Robot (Case) | Rapide Default | Rapide Tuned | MF ADMM Mixed | Steel v0.4.0 (best pass) | Mem MF / Rapide (MiB) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| L4 | 4,096 | `anymal_c` (support) | 1.70M | 1.74M | 624k | **4.11M** (`i8`) | 131 / 161 (-19%) |
+| L4 | 4,096 | `anymal_c` (landing) | 1.88M | 1.73M | 689k | **4.58M** (`i8`) | 131 / 161 (-19%) |
+| L4 | 4,096 | `g1` (support) | 987k | 988k | 367k | **1.47M** (`reuse12`) | 229 / 431 (**-47%**) |
+| L4 | 4,096 | `g1` (landing) | 1.06M | 986k | 410k | **1.75M** (`default`) | 229 / 431 (**-47%**) |
+| L4 | 4,096 | `h1` (support) | 1.02M | 1.04M | 339k | **1.70M** (`default`) | 198 / 333 (**-41%**) |
+| L4 | 4,096 | `h1` (landing) | 1.19M | 1.09M | 330k | **1.46M** (`i24`) | 198 / 333 (**-41%**) |
+| L4 | 16,384 | `anymal_c` (support) | 1.75M | 1.80M | 625k | **3.72M** (`i8`) | 525 / 372* |
+| L4 | 16,384 | `anymal_c` (landing) | 1.92M | 1.79M | 695k | **4.12M** (`i8`) | 525 / 372* |
+| L4 | 16,384 | `g1` (support) | 985k | 985k | 350k | **1.39M** (`reuse12`) | 917 / 760* |
+| L4 | 16,384 | `g1` (landing) | 1.06M | 974k | 396k | **1.62M** (`i12`) | 917 / 760* |
+| L4 | 16,384 | `h1` (support) | 1.00M | 1.03M | 331k | **1.60M** (`reuse12`) | 793 / 618* |
+| L4 | 16,384 | `h1` (landing) | 1.17M | 1.08M | 332k | **1.40M** (`i24`) | 793 / 618* |
+| **H100** | 4,096 | `anymal_c` (support) | 9.11M | **9.23M** | 2.15M | 7.10M (`i8`) | 131 / 435 (**3.3× less**) |
+| H100 | 4,096 | `anymal_c` (landing) | **9.72M** | 9.18M | 2.31M | 7.70M (`i8`) | 131 / 435 (**3.3× less**) |
+| H100 | 4,096 | `g1` (support) | 5.60M | **5.62M** | 1.15M | 3.51M (`reuse12`) | 229 / 1,396 (**6.1× less**) |
+| H100 | 4,096 | `g1` (landing) | **5.96M** | 5.57M | 1.27M | 4.08M (`reuse12`) | 229 / 1,396 (**6.1× less**) |
+| H100 | 4,096 | `h1` (support) | 5.67M | **5.79M** | 1.07M | 3.90M (`reuse12`) | 198 / 1,047 (**5.3× less**) |
+| H100 | 4,096 | `h1` (landing) | **6.35M** | 5.91M | 997k | 3.30M (`i24`) | 198 / 1,047 (**5.3× less**) |
+| H100 | 16,384 | `anymal_c` (support) | 11.78M | 12.05M | 2.31M | **12.96M** (`i8`) | 525 / 1,739 (**3.3× less**) |
+| H100 | 16,384 | `anymal_c` (landing) | 12.70M | 12.10M | 2.54M | **14.36M** (`i8`) | 525 / 1,739 (**3.3× less**) |
+| H100 | 16,384 | `g1` (support) | 6.85M | **6.93M** | 1.21M | 4.92M (`i12`) | 917 / 5,582 (**6.1× less**) |
+| H100 | 16,384 | `g1` (landing) | **7.26M** | 6.88M | 1.36M | 5.88M (`reuse12`) | 917 / 5,582 (**6.1× less**) |
+| H100 | 16,384 | `h1` (support) | 7.03M | **7.24M** | 1.12M | 5.62M (`reuse12`) | 793 / 4,188 (**5.3× less**) |
+| H100 | 16,384 | `h1` (landing) | **7.98M** | 7.48M | 1.08M | 4.69M (`i24`) | 793 / 4,188 (**5.3× less**) |
+| **RTX PRO 6000** | 4,096 | `anymal_c` (support) | 8.16M | 8.13M | 1.99M | **10.26M** (`i8`) | 131 / 435 (**3.3× less**) |
+| RTX PRO 6000 | 4,096 | `anymal_c` (landing) | 7.89M | 7.94M | 2.16M | **10.93M** (`i8`) | 131 / 435 (**3.3× less**) |
+| RTX PRO 6000 | 4,096 | `g1` (support) | **4.97M** | **4.97M** | 1.20M | 4.83M (`default`) | 229 / 1,396 (**6.1× less**) |
+| RTX PRO 6000 | 4,096 | `g1` (landing) | 4.77M | 4.75M | 1.32M | **5.47M** (`default`) | 229 / 1,396 (**6.1× less**) |
+| RTX PRO 6000 | 4,096 | `h1` (support) | 5.38M | 5.37M | 1.10M | **5.48M** (`default`) | 198 / 1,047 (**5.3× less**) |
+| RTX PRO 6000 | 4,096 | `h1` (landing) | **5.14M** | **5.14M** | 1.04M | 4.77M (`i24`) | 198 / 1,047 (**5.3× less**) |
+| RTX PRO 6000 | 16,384 | `anymal_c` (support) | 9.15M | 9.14M | 2.22M | **17.74M** (`i8`) | 525 / 646 (-19%) |
+| RTX PRO 6000 | 16,384 | `anymal_c` (landing) | 8.91M | 8.91M | 2.43M | **19.48M** (`i8`) | 525 / 646 (-19%) |
+| RTX PRO 6000 | 16,384 | `g1` (support) | 5.34M | 5.35M | 1.33M | **6.78M** (`reuse12`) | 917 / 1,725 (**-47%**) |
+| RTX PRO 6000 | 16,384 | `g1` (landing) | 5.15M | 5.12M | 1.48M | **8.12M** (`i12`) | 917 / 1,725 (**-47%**) |
+| RTX PRO 6000 | 16,384 | `h1` (support) | 5.82M | 5.82M | 1.27M | **7.80M** (`reuse12`) | 793 / 1,332 (**-41%**) |
+| RTX PRO 6000 | 16,384 | `h1` (landing) | 5.57M | 5.57M | 1.21M | **6.37M** (`i24`) | 793 / 1,332 (**-41%**) |
 
 *\*Memory nuance*: On 24 GiB L4 at 16,384 worlds, Rapide's default contact path automatically engages its chunked/grouped small-workspace mode (`760 MiB` on G1 vs MatrixFree's `917 MiB` flat unchunked allocation), whereas on 80 GiB H100 (`5,582 MiB` vs `917 MiB` = **6.1×**) and 96 GiB RTX PRO 6000 (`1,725 MiB` vs `917 MiB` = **1.9×** @ 16k, `1,396` vs `229 MiB` = **6.1×** @ 4k) Rapide allocates ungrouped/wider contact buffers.
 
