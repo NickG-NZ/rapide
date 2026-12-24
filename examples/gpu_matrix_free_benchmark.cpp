@@ -6,9 +6,11 @@
 #include "rapide/maximal/backend.hpp"
 #include "rapide/maximal/constraints.hpp"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cuda_runtime_api.h>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -471,11 +473,24 @@ void bench_dense_patch(int worlds, int steps, int trials, double dt) {
   }
 }
 
-// Compute equal-and-opposite joint PD torques in world frame for revolute
-// robots (support/landing: hold q=0; locomotion: gentle cyclic gait target).
+// Compute physically stable, subtree-inertia-scaled equal-and-opposite joint
+// PD torques in world frame for revolute robots. Uses direct-child reflected
+// inertia so heavy legs stand cleanly while light distal links (e.g. G1
+// wrists/ankles) satisfy explicit-Euler stability (kd * dt / I_eff <= 0.4).
 void compute_pd_forces(const Model &model, const std::vector<State> &states,
-                       double t, bool locomotion, double kp, double kd,
+                       double t, bool locomotion, double dt,
                        std::vector<Forces> &out) {
+  std::vector<double> subtree_i(model.bodies.size(), 0.);
+  for (std::size_t bi = 1; bi < model.bodies.size(); ++bi) {
+    subtree_i[bi] = std::max(1e-5, model.bodies[bi].inertia.trace() / 3.);
+  }
+  for (const auto &j : model.joints) {
+    if (j.a > 0 && j.b > 0) {
+      const auto &cb = model.bodies[j.b];
+      const double r2 = (j.frame_a.position - model.bodies[j.a].com).squaredNorm();
+      subtree_i[j.a] += std::max(1e-5, cb.inertia.trace() / 3.) + cb.mass * r2;
+    }
+  }
   out.resize(states.size());
   for (std::size_t w = 0; w < states.size(); ++w) {
     out[w] = zero_forces(model);
@@ -487,6 +502,9 @@ void compute_pd_forces(const Model &model, const std::vector<State> &states,
       }
       const auto &a = st.bodies[j.a];
       const auto &b = st.bodies[j.b];
+      const double i_eff = subtree_i[j.b];
+      const double kp = std::min(180., 0.08 * i_eff / (dt * dt));
+      const double kd = std::min(10., 0.40 * i_eff / dt);
       const Eigen::Quaterniond qa = a.pose.orientation * j.frame_a.orientation;
       const Eigen::Quaterniond qb = b.pose.orientation * j.frame_b.orientation;
       const Eigen::Quaterniond qrel = qa.conjugate() * qb;
@@ -500,15 +518,590 @@ void compute_pd_forces(const Model &model, const std::vector<State> &states,
       if (locomotion) {
         const double phase = 2. * 3.141592653589793 * 1.5 * t +
                              (ji % 2 ? 3.141592653589793 : 0.);
-        q_ref = 0.04 * std::sin(phase);
+        q_ref = 0.03 * std::sin(phase);
       }
-      const double tau = std::clamp(-kp * (q_ang - q_ref) - kd * qd, -120., 120.);
+      const double tau = std::clamp(-kp * (q_ang - q_ref) - kd * qd, -100., 100.);
       const Vec3 torque_w = axis_w * tau;
       out[w][j.b].torque += torque_w;
       if (j.a > 0) {
         out[w][j.a].torque -= torque_w;
       }
     }
+  }
+}
+
+void write_paired_poses(std::ostream &out, const Model &model,
+                        const std::string &name, const std::string &scen,
+                        const std::string &preset, int worlds,
+                        const std::vector<State> &states) {
+  const int sample_worlds = std::min(worlds, 8);
+  for (int w = 0; w < sample_worlds; ++w) {
+    const auto &s = states[w];
+    for (std::size_t i = 1; i < s.bodies.size(); ++i) {
+      const Vec3 origin = world_point(model, s, static_cast<int>(i), Vec3::Zero());
+      const auto &q = s.bodies[i].pose.orientation;
+      out << name << ',' << scen << ',' << worlds << ',' << preset << ',' << w
+          << ',' << i << ',' << origin.x() << ',' << origin.y() << ','
+          << origin.z() << ',' << q.x() << ',' << q.y() << ',' << q.z() << ','
+          << q.w() << '\n';
+    }
+  }
+}
+
+// Exact 1-DOF analytic reference matching examples/gpu_joint_benchmark.cpp.
+std::array<double, 2> check_four_bar_paired(const std::vector<State> &states,
+                                            const examples::FourBar &mechanism,
+                                            const Pose &mount, int steps,
+                                            double dt) {
+  const auto inverse = mount.orientation.conjugate();
+  const Vec3 gravity = inverse * Vec3{0, 0, -9.81};
+  double gap = 0, angle_error = 0;
+  for (std::size_t w = 0; w < states.size(); ++w) {
+    const auto &bodies = states[w].bodies;
+    const auto &follower = bodies[mechanism.follower].pose;
+    const Vec3 end = inverse * (follower.position - mount.position +
+                                follower.orientation * Vec3{-.5, 0, 0});
+    const Vec3 crank = inverse * (bodies[mechanism.crank].pose.position -
+                                  mount.position);
+    double angle = .5 + .003 * (w % 129), speed = 0;
+    for (int i = 0; i < steps; ++i) {
+      const double torque = .2 + .01 * (w % 129) +
+                            3 * (gravity.y() * std::cos(angle) -
+                                 gravity.x() * std::sin(angle));
+      speed += dt * torque / (8. / 3.);
+      angle += dt * speed;
+    }
+    gap = std::max(gap, (end - Vec3{2, 0, 0}).norm());
+    angle_error = std::max(
+        angle_error, std::abs(std::atan2(crank.y(), crank.x()) - angle));
+  }
+  return {gap, angle_error};
+}
+
+void run_paired_joint(int worlds, int steps, int trials, double dt) {
+  std::cout << std::setprecision(10)
+            << "model,case,preset,worlds,trials,steps,workspace_bytes,wall_ms,"
+               "world_steps_per_second,max_gap,max_angle,min_gap_m,"
+               "max_residual,mean_iters,fallback_frac\n";
+  const Pose mount{{.2, -.3, .7}, rotation_increment(Vec3{.7, -.2, .3})};
+  const auto fb = examples::build_four_bar(.7, mount);
+  SolverOptions ref_opts;
+  ref_opts.stabilization = ConstraintStabilization::Baumgarte;
+  ref_opts.baumgarte_joint_factor = .2;
+  std::vector<State> init;
+  init.reserve(worlds);
+  std::vector<Forces> loads(worlds, zero_forces(fb.model));
+  for (int w = 0; w < worlds; ++w) {
+    if (w >= 129) {
+      const auto copy = init[w % 129];
+      init.push_back(copy);
+      loads[w] = loads[w % 129];
+      continue;
+    }
+    maximal::MaximalBackend ref;
+    ref.setup(fb.model, ref_opts);
+    ref.set_state(examples::build_four_bar(.5 + .003 * (w % 129), mount)
+                      .model.initial_state);
+    init.push_back(ref.state());
+    loads[w][fb.crank].torque =
+        mount.orientation * Vec3{0, 0, .2 + .01 * (w % 129)};
+  }
+  struct Preset {
+    const char *name;
+    gpu::MatrixFreePreconditioner precond;
+    bool mixed;
+  };
+  const Preset presets[] = {
+      {"mf_fp64_diag", gpu::MatrixFreePreconditioner::Diagonal, false},
+      {"mf_mixed_diag", gpu::MatrixFreePreconditioner::Diagonal, true},
+      {"mf_mixed_bjacobi", gpu::MatrixFreePreconditioner::BlockJacobi, true},
+  };
+  for (const auto &p : presets) {
+    gpu::JointSolverOptions opts;
+    opts.solver = gpu::JointSolver::MatrixFree;
+    opts.baumgarte_factor = .2;
+    opts.matrix_free_preconditioner = p.precond;
+    opts.matrix_free_mixed_precision = p.mixed;
+    gpu::BatchSimulator sim(fb.model, worlds, 0, opts);
+    sim.set_states(init);
+    sim.set_forces(loads);
+    for (int k = 0; k < 10; ++k) {
+      sim.step(dt);
+    }
+    std::vector<double> wall(trials);
+    for (int t = 0; t < trials; ++t) {
+      sim.set_states(init);
+      const auto t0 = Clock::now();
+      for (int k = 0; k < steps; ++k) {
+        sim.step(dt);
+      }
+      wall[t] = ms_since(t0);
+    }
+    const auto reports = sim.joint_reports();
+    const auto states = sim.states();
+    const auto err = check_four_bar_paired(states, fb, mount, steps, dt);
+    double max_res = 0., mean_it = 0., fb_frac = 0.;
+    for (int w = 0; w < worlds; ++w) {
+      max_res = std::max(max_res, reports[w].stabilization_error);
+      mean_it += reports[w].iterations;
+      fb_frac += reports[w].used_fallback ? 1. : 0.;
+    }
+    std::sort(wall.begin(), wall.end());
+    const double med = wall[trials / 2];
+    std::cout << "four_bar,loop," << p.name << ',' << worlds << ',' << trials
+              << ',' << steps << ',' << sim.workspace_bytes() << ',' << med
+              << ',' << (worlds * steps * 1000. / med) << ',' << err[0] << ','
+              << err[1] << ",0," << max_res << ',' << (mean_it / worlds) << ','
+              << (fb_frac / worlds) << std::endl;
+  }
+}
+
+void run_paired_robot(int worlds, int steps, int trials, double dt,
+                      std::ostream *poses) {
+  std::cout << std::setprecision(10)
+            << "model,case,preset,worlds,trials,steps,workspace_bytes,wall_ms,"
+               "world_steps_per_second,max_gap,max_angle,min_gap_m,"
+               "max_residual,mean_iters,fallback_frac\n";
+  if (poses) {
+    *poses << std::setprecision(17)
+           << "model,case,worlds,preset,world,body,x,y,z,qx,qy,qz,qw\n";
+  }
+  struct Preset {
+    const char *name;
+    gpu::MatrixFreePreconditioner precond;
+    bool mixed;
+  };
+  const Preset presets[] = {
+      {"mf_fp64_diag", gpu::MatrixFreePreconditioner::Diagonal, false},
+      {"mf_mixed_diag", gpu::MatrixFreePreconditioner::Diagonal, true},
+      {"mf_mixed_bjacobi", gpu::MatrixFreePreconditioner::BlockJacobi, true},
+  };
+  for (const char *name :
+       {"fr3", "anymal_c", "g1_arms", "h1", "g1", "payload", "inline_four"}) {
+    const Model model = examples::robot_model(name);
+    std::vector<State> init(worlds);
+    std::vector<Forces> loads(worlds);
+    for (int w = 0; w < worlds; ++w) {
+      init[w] = examples::robot_start(model, name, w % 8);
+      loads[w] = examples::robot_forces(model, name, w % 8);
+    }
+    const bool grounded = !maximal::grounded_hinges(model).empty();
+    for (const auto &p : presets) {
+      gpu::JointSolverOptions opts;
+      opts.solver = gpu::JointSolver::MatrixFree;
+      opts.baumgarte_factor = grounded ? 1. : .2;
+      if (grounded) {
+        opts.hinge_integration = HingeIntegration::Curvature;
+      }
+      opts.matrix_free_preconditioner = p.precond;
+      opts.matrix_free_mixed_precision = p.mixed;
+      gpu::BatchSimulator sim(model, worlds, 0, opts);
+      sim.set_states(init);
+      sim.set_forces(loads);
+      for (int k = 0; k < 10; ++k) {
+        sim.step(dt);
+      }
+      std::vector<double> wall(trials);
+      for (int t = 0; t < trials; ++t) {
+        sim.set_states(init);
+        const auto t0 = Clock::now();
+        for (int k = 0; k < steps; ++k) {
+          sim.step(dt);
+        }
+        wall[t] = ms_since(t0);
+      }
+      const auto reports = sim.joint_reports();
+      const auto states = sim.states();
+      double max_res = 0., mean_it = 0., fb_frac = 0., max_gap = 0.,
+             max_angle = 0.;
+      for (int w = 0; w < worlds; ++w) {
+        max_res = std::max(max_res, reports[w].stabilization_error);
+        mean_it += reports[w].iterations;
+        fb_frac += reports[w].used_fallback ? 1. : 0.;
+        if (w < 8) {
+          const auto c = maximal::assemble_constraints(model, states[w]);
+          max_gap = std::max(max_gap, c.position_error());
+          max_angle = std::max(max_angle, c.orientation_error());
+        }
+      }
+      if (poses) {
+        write_paired_poses(*poses, model, name, "joints", p.name, worlds,
+                           states);
+      }
+      std::sort(wall.begin(), wall.end());
+      const double med = wall[trials / 2];
+      std::cout << name << ",joints," << p.name << ',' << worlds << ','
+                << trials << ',' << steps << ',' << sim.workspace_bytes() << ','
+                << med << ',' << (worlds * steps * 1000. / med) << ','
+                << max_gap << ',' << max_angle << ",0," << max_res << ','
+                << (mean_it / worlds) << ',' << (fb_frac / worlds) << std::endl;
+    }
+  }
+}
+
+void run_paired_foot(int worlds, int steps, int trials, double dt,
+                     std::ostream *poses) {
+  std::cout << std::setprecision(10)
+            << "model,case,preset,worlds,trial,steps,workspace_bytes,wall_ms,"
+               "world_steps_per_second,max_gap,max_angle,min_gap_m,"
+               "max_residual,mean_iters,mean_inner_iters,fallback_frac\n";
+  if (poses) {
+    *poses << std::setprecision(17)
+           << "model,case,worlds,preset,world,body,x,y,z,qx,qy,qz,qw\n";
+  }
+  for (const char *name : {"g1", "anymal_c", "h1"}) {
+    const Model model = examples::robot_model(name);
+    const auto feet = examples::robot_feet(name);
+    FootDetector detector(model, feet, worlds);
+    for (const bool landing : {false, true}) {
+      const std::string scen = landing ? "landing" : "support";
+      std::vector<State> init;
+      init.reserve(worlds);
+      for (int w = 0; w < worlds; ++w) {
+        init.push_back(examples::foot_start(model, feet, landing, w));
+      }
+      gpu::JointSolverOptions j_opts;
+      j_opts.solver = gpu::JointSolver::MatrixFree;
+      gpu::ContactSolverOptions c_opts;
+      // Match gpu_foot_benchmark tuned preset exactly (joint/contact beta=0.01).
+      c_opts.joint_baumgarte = .01;
+      c_opts.contact_baumgarte = .01;
+      c_opts.penalty = .03;
+      c_opts.warm_start = true;
+      c_opts.max_iterations = 4000;
+      c_opts.matrix_free_mixed_precision = true;
+
+      gpu::BatchSimulator sim(model, worlds, 0, j_opts);
+      sim.set_states(init);
+      for (int k = 0; k < 10; ++k) {
+        sim.step_with_contacts(dt, detector.detect(sim), c_opts);
+      }
+      std::vector<double> wall(trials);
+      for (int t = 0; t < trials; ++t) {
+        sim.set_states(init);
+        const auto t0 = Clock::now();
+        for (int k = 0; k < steps; ++k) {
+          sim.step_with_contacts(dt, detector.detect(sim), c_opts);
+        }
+        wall[t] = ms_since(t0);
+      }
+      const auto reports = sim.contact_reports();
+      const auto states = sim.states();
+      double max_res = 0., mean_it = 0., mean_in = 0., fb_frac = 0.,
+             max_gap = 0., max_angle = 0., min_cgap = 1.;
+      for (int w = 0; w < worlds; ++w) {
+        max_res = std::max({max_res, reports[w].feasibility_error,
+                            reports[w].complementarity_error,
+                            reports[w].friction_error});
+        mean_it += reports[w].iterations;
+        mean_in += reports[w].inner_iterations;
+        fb_frac += reports[w].used_fallback ? 1. : 0.;
+        for (const auto &s : feet.spheres) {
+          min_cgap = std::min(
+              min_cgap,
+              world_point(model, states[w], s.body, s.center).z() - s.radius);
+        }
+        if (w < 8) {
+          const auto c = maximal::assemble_constraints(model, states[w]);
+          max_gap = std::max(max_gap, c.position_error());
+          max_angle = std::max(max_angle, c.orientation_error());
+        }
+      }
+      if (poses) {
+        write_paired_poses(*poses, model, name, scen, "mf_admm_mixed", worlds,
+                           states);
+      }
+      for (int t = 0; t < trials; ++t) {
+        std::cout << name << ',' << scen << ",mf_admm_mixed," << worlds << ','
+                  << t << ',' << steps << ',' << sim.workspace_bytes() << ','
+                  << wall[t] << ',' << (worlds * steps * 1000. / wall[t]) << ','
+                  << max_gap << ',' << max_angle << ',' << min_cgap << ','
+                  << max_res << ',' << (mean_it / worlds) << ','
+                  << (mean_in / worlds) << ',' << (fb_frac / worlds)
+                  << std::endl;
+      }
+    }
+  }
+}
+
+void run_extras(int worlds, int steps, int trials, double dt) {
+  auto mech_energy = [](const Model &model, const State &st) {
+    double e = 0.;
+    for (std::size_t i = 1; i < model.bodies.size(); ++i) {
+      const auto &b = model.bodies[i];
+      const auto &s = st.bodies[i];
+      const Vec3 com_w = world_point(model, st, static_cast<int>(i), b.com);
+      e += 0.5 * b.mass * s.velocity.squaredNorm() +
+           0.5 * s.omega.dot(b.inertia * s.omega) + b.mass * 9.81 * com_w.z();
+    }
+    return e;
+  };
+  auto max_slip = [](const Model &model, const State &st,
+                     const examples::Feet &feet) {
+    double slip = 0.;
+    for (const auto &s : feet.spheres) {
+      const Vec3 p = world_point(model, st, s.body, s.center);
+      if (p.z() - s.radius <= 1e-3) {
+        const auto &bs = st.bodies[s.body];
+        const Vec3 r = bs.pose.orientation * (s.center - model.bodies[s.body].com);
+        const Vec3 v = bs.velocity + (bs.pose.orientation * bs.omega).cross(r);
+        slip = std::max(slip, std::hypot(v.x(), v.y()));
+      }
+    }
+    return slip;
+  };
+
+  std::cout << std::setprecision(10)
+            << "case,regime,solver,worlds,rows,steps,workspace_bytes,wall_ms,"
+               "world_steps_per_second,p50_step_ms,p95_step_ms,p99_step_ms,"
+               "mean_iters,mean_inner_iters,fallback_frac,max_residual,"
+               "max_gap_m,min_contact_gap_m,max_slip_m_s,energy_J,"
+               "energy_rel_diff,max_pose_err_m\n";
+
+  // 1. Cold solve vs identical-contact replay vs end-to-end (with detection)
+  //    plus slip & energy parity vs Rapide default.
+  for (const char *rname : {"anymal_c", "g1", "h1"}) {
+    const Model model = examples::robot_model(rname);
+    const auto feet = examples::robot_feet(rname);
+    std::vector<State> initial;
+    initial.reserve(worlds);
+    for (int w = 0; w < worlds; ++w) {
+      initial.push_back(examples::foot_start(model, feet, false, w));
+    }
+    FootDetector detector(model, feet, worlds);
+
+    struct Regime {
+      const char *name;
+      bool warm_start;
+      bool fixed_contacts;
+    };
+    const Regime regimes[] = {
+        {"cold_end_to_end", false, false},
+        {"warm_fixed_replay", true, true},
+        {"warm_end_to_end", true, false},
+    };
+    for (const auto &reg : regimes) {
+      std::vector<State> ref_states;
+      double ref_energy = 0.;
+      for (const bool mf : {false, true}) {
+        gpu::JointSolverOptions j_opts;
+        if (mf) {
+          j_opts.solver = gpu::JointSolver::MatrixFree;
+        }
+        gpu::ContactSolverOptions c_opts;
+        c_opts.penalty = .03;
+        c_opts.warm_start = reg.warm_start;
+        c_opts.max_iterations = 4000;
+        c_opts.matrix_free_mixed_precision = mf;
+
+        gpu::BatchSimulator sim(model, worlds, 0, j_opts);
+        sim.set_states(initial);
+        const auto fixed_c = detector.detect(sim);
+        for (int k = 0; k < 5; ++k) {
+          sim.step_with_contacts(
+              dt, reg.fixed_contacts ? fixed_c : detector.detect(sim), c_opts);
+        }
+        const std::size_t bytes = sim.workspace_bytes();
+        std::vector<double> wall, lats;
+        for (int t = 0; t < trials; ++t) {
+          sim.set_states(initial);
+          const auto t0 = Clock::now();
+          for (int k = 0; k < steps; ++k) {
+            const auto s0 = Clock::now();
+            sim.step_with_contacts(
+                dt, reg.fixed_contacts ? fixed_c : detector.detect(sim), c_opts);
+            if (t == trials - 1) {
+              lats.push_back(ms_since(s0));
+            }
+          }
+          wall.push_back(ms_since(t0));
+        }
+        const auto reps = sim.contact_reports();
+        const auto states = sim.states();
+        double max_res = 0., sum_it = 0., sum_in = 0., sum_fb = 0.;
+        int rows = 0;
+        for (int w = 0; w < worlds; ++w) {
+          rows = std::max(rows, reps[w].rows);
+          sum_it += reps[w].iterations;
+          sum_in += reps[w].inner_iterations;
+          sum_fb += reps[w].used_fallback ? 1. : 0.;
+          max_res = std::max({max_res, reps[w].feasibility_error,
+                              reps[w].complementarity_error,
+                              reps[w].friction_error});
+        }
+        double max_gap = 0., min_cgap = 1., slip = 0., energy = 0., pose_err = 0.;
+        const int sample = std::min(worlds, 8);
+        for (int w = 0; w < sample; ++w) {
+          const auto c = maximal::assemble_constraints(model, states[w]);
+          max_gap = std::max(max_gap, c.position_error());
+          for (const auto &s : feet.spheres) {
+            min_cgap = std::min(
+                min_cgap,
+                world_point(model, states[w], s.body, s.center).z() - s.radius);
+          }
+          slip = std::max(slip, max_slip(model, states[w], feet));
+          energy += mech_energy(model, states[w]) / sample;
+          if (mf && !ref_states.empty()) {
+            for (std::size_t b = 1; b < model.bodies.size(); ++b) {
+              pose_err = std::max(
+                  pose_err,
+                  (states[w].bodies[b].pose.position -
+                   ref_states[w].bodies[b].pose.position)
+                      .norm());
+            }
+          }
+        }
+        if (!mf) {
+          ref_states.assign(states.begin(), states.begin() + sample);
+          ref_energy = energy;
+        }
+        const double e_rel =
+            mf ? std::abs(energy - ref_energy) / std::max(1., std::abs(ref_energy))
+               : 0.;
+        std::sort(wall.begin(), wall.end());
+        const double med = wall[trials / 2];
+        std::cout << rname << "_support," << reg.name << ','
+                  << (mf ? "mf_admm_mixed" : "rapide_default") << ',' << worlds
+                  << ',' << rows << ',' << steps << ',' << bytes << ',' << med
+                  << ',' << (worlds * steps * 1000. / med) << ','
+                  << percentile(lats, .50) << ',' << percentile(lats, .95)
+                  << ',' << percentile(lats, .99) << ',' << (sum_it / worlds)
+                  << ',' << (sum_in / worlds) << ',' << (sum_fb / worlds) << ','
+                  << max_res << ',' << max_gap << ',' << min_cgap << ',' << slip
+                  << ',' << energy << ',' << e_rel << ',' << pose_err
+                  << std::endl;
+      }
+    }
+  }
+
+  // 2. Dense humanoid foot patch beyond 224 rows: G1 with 40 sole points
+  //    (20 per foot = 120 contact rows + 115 joint rows = 235 active rows).
+  {
+    const int dworlds = std::min(worlds, 1024);
+    const int dsteps = 20;
+    const Model model = examples::robot_model("g1");
+    const auto feet = examples::robot_feet("g1");
+    std::vector<examples::FootSphere> dense_spheres;
+    for (int foot = 0; foot < 2; ++foot) {
+      const auto &s0 = feet.spheres[4 * foot + 0];
+      const auto &s1 = feet.spheres[4 * foot + 1];
+      const auto &s2 = feet.spheres[4 * foot + 2];
+      const auto &s3 = feet.spheres[4 * foot + 3];
+      for (int iu = 0; iu < 5; ++iu) {
+        const double u = iu / 4.;
+        for (int iv = 0; iv < 4; ++iv) {
+          const double v = iv / 3.;
+          const Vec3 c = (1. - u) * ((1. - v) * s0.center + v * s1.center) +
+                         u * ((1. - v) * s2.center + v * s3.center);
+          dense_spheres.push_back({s0.body, c, s0.radius});
+        }
+      }
+    }
+    const int pts = static_cast<int>(dense_spheres.size()); // 40 spheres
+    std::vector<State> initial;
+    initial.reserve(dworlds);
+    for (int w = 0; w < dworlds; ++w) {
+      initial.push_back(examples::foot_start(model, feet, false, w));
+    }
+    std::vector<gpu::DeviceContact> h_c(std::size_t(dworlds) * pts);
+    std::vector<int> h_cnt(dworlds, pts), h_st(dworlds, 0);
+    for (int w = 0; w < dworlds; ++w) {
+      for (int i = 0; i < pts; ++i) {
+        const auto &sp = dense_spheres[i];
+        const Vec3 p = world_point(model, initial[w], sp.body, sp.center);
+        const double gap = p.z() - sp.radius;
+        h_c[std::size_t(w) * pts + i] = {
+            0, sp.body, {p.x(), p.y(), p.z() - sp.radius}, {0., 0., 1.}, gap, .8};
+      }
+    }
+    DeviceBuf<gpu::DeviceContact> d_c(h_c.size());
+    DeviceBuf<int> d_cnt(dworlds), d_st(dworlds);
+    cudaMemcpy(d_c.data, h_c.data(), h_c.size() * sizeof(gpu::DeviceContact),
+               cudaMemcpyHostToDevice);
+    cudaMemcpy(d_cnt.data, h_cnt.data(), dworlds * sizeof(int),
+               cudaMemcpyHostToDevice);
+    cudaMemcpy(d_st.data, h_st.data(), dworlds * sizeof(int),
+               cudaMemcpyHostToDevice);
+    const gpu::DeviceContactBatch cbatch{d_c.data, d_cnt.data, d_st.data, pts};
+
+    // Confirm existing Rapide rejects >224 coupled rows cleanly.
+    bool default_rejected = false;
+    try {
+      gpu::BatchSimulator base(model, 8);
+      base.set_states(std::span<const State>(initial.data(), 8));
+      gpu::ContactSolverOptions c_opts;
+      c_opts.penalty = .03;
+      base.step_with_contacts(dt, {d_c.data, d_cnt.data, d_st.data, pts}, c_opts);
+    } catch (const std::exception &) {
+      default_rejected = true;
+    }
+    if (!default_rejected) {
+      std::cerr << "[WARN] Expected default Rapide to reject 235-row dense G1 patch\n";
+    }
+
+    gpu::JointSolverOptions j_opts;
+    j_opts.solver = gpu::JointSolver::MatrixFree;
+    gpu::ContactSolverOptions c_opts;
+    c_opts.penalty = .03;
+    c_opts.warm_start = true;
+    c_opts.max_iterations = 4000;
+    c_opts.matrix_free_mixed_precision = true;
+
+    gpu::BatchSimulator sim(model, dworlds, 0, j_opts);
+    sim.set_states(initial);
+    sim.step_with_contacts(dt, cbatch, c_opts);
+    const std::size_t bytes = sim.workspace_bytes();
+    std::vector<double> wall, lats;
+    for (int t = 0; t < trials; ++t) {
+      sim.set_states(initial);
+      const auto t0 = Clock::now();
+      for (int k = 0; k < dsteps; ++k) {
+        const auto s0 = Clock::now();
+        sim.step_with_contacts(dt, cbatch, c_opts);
+        if (t == trials - 1) {
+          lats.push_back(ms_since(s0));
+        }
+      }
+      wall.push_back(ms_since(t0));
+    }
+    const auto reps = sim.contact_reports();
+    const auto states = sim.states();
+    const auto impulses = sim.contact_impulses();
+    double max_res = 0., sum_it = 0., sum_in = 0., sum_fb = 0.;
+    for (int w = 0; w < dworlds; ++w) {
+      sum_it += reps[w].iterations;
+      sum_in += reps[w].inner_iterations;
+      sum_fb += reps[w].used_fallback ? 1. : 0.;
+      max_res = std::max({max_res, reps[w].feasibility_error,
+                          reps[w].complementarity_error,
+                          reps[w].friction_error});
+    }
+    double max_gap = 0., min_cgap = 1., slip = 0., energy = 0.;
+    for (int w = 0; w < 8; ++w) {
+      const auto c = maximal::assemble_constraints(model, states[w]);
+      max_gap = std::max(max_gap, c.position_error());
+      for (const auto &sp : dense_spheres) {
+        min_cgap = std::min(
+            min_cgap,
+            world_point(model, states[w], sp.body, sp.center).z() - sp.radius);
+      }
+      slip = std::max(slip, max_slip(model, states[w], feet));
+      energy += mech_energy(model, states[w]) / 8.;
+    }
+    // Verify variable-length impulses beyond 224 rows (row 234 is last contact).
+    if (impulses[0].size() != 235) {
+      throw std::runtime_error("Unexpected dense G1 impulse count");
+    }
+    std::sort(wall.begin(), wall.end());
+    const double med = wall[trials / 2];
+    std::cout << "g1_dense_40_235,beyond_224_cap,mf_admm_mixed," << dworlds
+              << ",235," << dsteps << ',' << bytes << ',' << med << ','
+              << (dworlds * dsteps * 1000. / med) << ','
+              << percentile(lats, .50) << ',' << percentile(lats, .95) << ','
+              << percentile(lats, .99) << ',' << (sum_it / dworlds) << ','
+              << (sum_in / dworlds) << ',' << (sum_fb / dworlds) << ','
+              << max_res << ',' << max_gap << ',' << min_cgap << ',' << slip
+              << ',' << energy << ",0,0" << std::endl;
   }
 }
 
@@ -542,8 +1135,6 @@ void bench_rollout(const std::string &robot_name, const std::string &scenario,
   gpu::BatchSimulator sim(model, worlds, 0, j_opts);
   sim.set_states(initial);
   std::vector<Forces> pd_forces;
-  const double kp = robot_name == "anymal_c" ? 180. : 300.;
-  const double kd = robot_name == "anymal_c" ? 12. : 20.;
 
   double max_res = 0., max_gap = 0., min_cgap = 1.;
   double sum_contacts = 0., min_contacts = 1e9, max_contacts = 0.;
@@ -552,11 +1143,8 @@ void bench_rollout(const std::string &robot_name, const std::string &scenario,
   const auto t0 = Clock::now();
   try {
     for (int k = 0; k < steps; ++k) {
-      if (k % 2 == 0) {
-        compute_pd_forces(model, sim.states(), k * dt, locomotion, kp, kd,
-                          pd_forces);
-        sim.set_forces(pd_forces);
-      }
+      compute_pd_forces(model, sim.states(), k * dt, locomotion, dt, pd_forces);
+      sim.set_forces(pd_forces);
       sim.step_with_contacts(dt, detector.detect(sim), c_opts);
       completed_steps = k + 1;
       if (k == 0 || (k + 1) % 50 == 0 || k + 1 == steps) {
@@ -628,9 +1216,36 @@ int main(int argc, char **argv) try {
   const int worlds = argc > 1 ? std::stoi(argv[1]) : 4096;
   const int steps = argc > 2 ? std::stoi(argv[2]) : 50;
   const std::string mode = argc > 3 ? argv[3] : "all";
+  const std::string pose_path = argc > 4 ? argv[4] : "";
   constexpr int trials = 3;
   constexpr double dt = .001;
   constexpr double beta = .2;
+
+  if (mode == "paired_joint") {
+    run_paired_joint(worlds, steps, trials, dt);
+    return 0;
+  }
+  if (mode == "extras") {
+    run_extras(worlds, steps, trials, dt);
+    return 0;
+  }
+  if (mode == "paired_robot" || mode == "paired_foot") {
+    std::ofstream pose_file;
+    if (!pose_path.empty()) {
+      pose_file.open(pose_path);
+      if (!pose_file) {
+        throw std::runtime_error("Cannot open pose file: " + pose_path);
+      }
+    }
+    if (mode == "paired_robot") {
+      run_paired_robot(worlds, steps, trials, dt,
+                       pose_path.empty() ? nullptr : &pose_file);
+    } else {
+      run_paired_foot(worlds, steps, trials, dt,
+                      pose_path.empty() ? nullptr : &pose_file);
+    }
+    return 0;
+  }
 
   std::cout << std::setprecision(10)
             << "model,solver,worlds,bodies,rows,steps,workspace_bytes,wall_ms,"
@@ -864,6 +1479,15 @@ int main(int argc, char **argv) try {
         bench_rollout(rname, scen, true, worlds, steps, dt, nullptr,
                       &ref_final);
       }
+    }
+  }
+  if (mode == "rollout_anymal") {
+    for (const char *scen : {"support", "landing", "locomotion"}) {
+      std::vector<State> ref_final;
+      bench_rollout("anymal_c", scen, false, worlds, steps, dt, &ref_final,
+                    nullptr);
+      bench_rollout("anymal_c", scen, true, worlds, steps, dt, nullptr,
+                    &ref_final);
     }
   }
   return 0;
