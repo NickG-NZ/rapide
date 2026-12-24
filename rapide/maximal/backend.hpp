@@ -6,6 +6,8 @@
 #include "rapide/maximal/hinge_tree.hpp"
 #include <Eigen/QR>
 #include <functional>
+#include <limits>
+#include <numbers>
 #include <utility>
 
 namespace rapide::maximal {
@@ -18,6 +20,7 @@ class MaximalBackend final : public SimulationBackend {
 public:
   void setup(const Model &model, const SolverOptions &options) override {
     contact_callback_ = {};
+    drives_.clear();
     model_ = model;
     state_ = model.initial_state;
     options_ = options;
@@ -52,6 +55,13 @@ public:
     contact_callback_ = std::move(callback);
     state_ = std::move(next);
     report_ = std::move(report);
+  }
+
+  void set_joint_drives(std::vector<JointDrive> drives) override {
+    for (const auto &drive : drives) {
+      validate_drive(model_, drive);
+    }
+    drives_ = std::move(drives);
   }
 
   /** Predict velocities from world forces/COM torques and gyroscopic bias,
@@ -92,6 +102,7 @@ public:
           integration::advance_linear(s.velocity, linear_acceleration, dt);
     }
     auto constraints = system(next, contact_callback_);
+    add_drives(constraints, next, dt);
     const bool baumgarte =
         options_.stabilization == ConstraintStabilization::Baumgarte;
     const bool close_hinges = !hinges_.empty() && !contact_callback_;
@@ -129,7 +140,7 @@ public:
       const Eigen::VectorXd joint_velocity = final.joints.jacobian * final_v;
       const Eigen::VectorXd contact_rhs = velocity_rhs(final, final_v, dt);
       report.constraint_rows = final.joint_rows();
-      report.rank = impulse.rank;
+      report.rank = impulse.rank - int(constraints.compliance.size());
       report.position_error = final.joints.position_error();
       report.orientation_error = final.joints.orientation_error();
       report.penetration_error = final.contacts.penetration();
@@ -146,6 +157,11 @@ public:
     }
     report.constraint_impulses =
         impulse.impulses.head(constraints.joint_rows());
+    report.drive_impulses.setZero(drives_.size());
+    for (std::size_t i = 0; i < constraints.drive_of_row.size(); ++i) {
+      report.drive_impulses(constraints.drive_of_row[i]) +=
+          impulse.impulses(constraints.joint_rows() + i);
+    }
     report.contact = contact_report(constraints, impulse);
     model_.validate_state(next);
     state_ = std::move(next);
@@ -166,9 +182,120 @@ private:
     ContactConstraints contacts;
     Eigen::MatrixXd jacobian;
     Eigen::VectorXd residual, hinge_bias;
+    // Drive rows follow the joints: J v + compliance * impulse = drive_target.
+    // A finite drive_limit bounds the magnitude of that row's impulse.
+    Eigen::VectorXd compliance, drive_target, drive_limit;
+    std::vector<int> drive_of_row;
 
     int joint_rows() const { return static_cast<int>(joints.residual.size()); }
+
+    // Rows without sign or cone conditions: hard joints, then drives.
+    int bilateral_rows() const {
+      return joint_rows() + static_cast<int>(compliance.size());
+    }
+
+    Eigen::VectorXd softness(int rows) const {
+      Eigen::VectorXd out = Eigen::VectorXd::Zero(rows);
+      out.segment(joint_rows(), compliance.size()) = compliance;
+      return out;
+    }
+
+    Eigen::VectorXd limits() const {
+      Eigen::VectorXd out = Eigen::VectorXd::Constant(
+          bilateral_rows(), std::numeric_limits<double>::infinity());
+      out.tail(drive_limit.size()) = drive_limit;
+      return out;
+    }
   };
+
+  /** A servo torque evaluated at the new velocity is a compliant velocity row.
+   *  With k = dt * stiffness + damping the impulse is dt * (stiffness *
+   *  (target - q) + damping * target_velocity - k * qdot_next). Armature
+   *  adds the impulse -armature * (qdot_next - qdot) to the same row. A
+   *  limited servo with armature uses two rows on the same axis, so that
+   *  only the servo's impulse is bounded. */
+  void add_drives(System &out, const State &state, double dt) const {
+    if (drives_.empty()) {
+      return;
+    }
+    int nd = 0;
+    for (const auto &drive : drives_) {
+      nd += std::isfinite(drive.effort_limit) && drive.armature > 0 ? 2 : 1;
+    }
+    const int nb = out.joint_rows();
+    const int nc = static_cast<int>(out.contacts.gaps.size());
+    out.jacobian.resize(nb + nd + nc, model_.nv);
+    out.jacobian.setZero();
+    out.jacobian.topRows(nb) = out.joints.jacobian;
+    out.jacobian.bottomRows(nc) = out.contacts.jacobian;
+    out.residual.setZero(nb + nd + nc);
+    out.residual.head(nb) = out.joints.residual;
+    out.residual.tail(nc) = out.contacts.gaps;
+    out.compliance.resize(nd);
+    out.drive_target.resize(nd);
+    out.drive_limit.setConstant(nd, std::numeric_limits<double>::infinity());
+    out.drive_of_row.resize(nd);
+    int row = nb;
+    for (std::size_t i = 0; i < drives_.size(); ++i) {
+      const auto &drive = drives_[i];
+      const auto &joint = model_.joints[drive.joint];
+      const auto &a = state.bodies[joint.a];
+      const auto &b = state.bodies[joint.b];
+      const Vec3 axis =
+          a.pose.orientation * joint.frame_a.orientation * Vec3::UnitZ();
+      Vec3 angular_a = -axis, angular_b = axis;
+      Vec3 linear_a = Vec3::Zero(), linear_b = Vec3::Zero();
+      double error = joint_position(model_, state, drive.joint) - drive.target;
+      if (joint.type == JointType::Revolute) {
+        error = std::remainder(error, 2 * std::numbers::pi);
+      } else {
+        const Vec3 arm_a = a.pose.orientation *
+                           (joint.frame_a.position - model_.bodies[joint.a].com);
+        const Vec3 arm_b = b.pose.orientation *
+                           (joint.frame_b.position - model_.bodies[joint.b].com);
+        const Vec3 d = b.pose.position + arm_b - a.pose.position - arm_a;
+        angular_a = axis.cross(d) - arm_a.cross(axis);
+        angular_b = arm_b.cross(axis);
+        linear_a = -axis;
+        linear_b = axis;
+      }
+      const double rate =
+          angular_a.dot(a.pose.orientation * a.omega) + linear_a.dot(a.velocity) +
+          angular_b.dot(b.pose.orientation * b.omega) + linear_b.dot(b.velocity);
+      const double servo = dt * (dt * drive.stiffness + drive.damping);
+      const double push =
+          dt * (drive.damping * drive.target_velocity - drive.stiffness * error);
+      const bool limited = std::isfinite(drive.effort_limit);
+      const auto add = [&](double k, double momentum, double limit) {
+        const int oa = model_.bodies[joint.a].velocity_offset;
+        const int ob = model_.bodies[joint.b].velocity_offset;
+        if (oa >= 0) {
+          out.jacobian.block<1, 3>(row, oa) =
+              (a.pose.orientation.conjugate() * angular_a).transpose();
+          out.jacobian.block<1, 3>(row, oa + 3) = linear_a.transpose();
+        }
+        if (ob >= 0) {
+          out.jacobian.block<1, 3>(row, ob) =
+              (b.pose.orientation.conjugate() * angular_b).transpose();
+          out.jacobian.block<1, 3>(row, ob + 3) = linear_b.transpose();
+        }
+        out.compliance(row - nb) = 1 / k;
+        out.drive_target(row - nb) = momentum / k;
+        out.drive_limit(row - nb) = limit;
+        out.drive_of_row[row - nb] = static_cast<int>(i);
+        ++row;
+      };
+      if (limited && drive.armature > 0) {
+        add(drive.armature, drive.armature * rate,
+            std::numeric_limits<double>::infinity());
+        add(servo, push, dt * drive.effort_limit);
+      } else {
+        add(servo + drive.armature, push + drive.armature * rate,
+            limited ? dt * drive.effort_limit
+                    : std::numeric_limits<double>::infinity());
+      }
+    }
+  }
 
   System system(const State &state, const ContactCallback &callback,
                 bool touching_only = false) const {
@@ -194,6 +321,8 @@ private:
                                const Eigen::VectorXd &v, double dt,
                                bool baumgarte = false) const {
     Eigen::VectorXd rhs = -constraints.jacobian * v;
+    rhs.segment(constraints.joint_rows(), constraints.compliance.size()) +=
+        constraints.drive_target;
     if (dt > 0) {
       if (baumgarte) {
         rhs.head(constraints.joint_rows()) -=
@@ -223,7 +352,7 @@ private:
   Solution velocity_solve(const System &constraints, const Eigen::VectorXd &v,
                           double dt, bool baumgarte = false) const {
     const auto &contacts = constraints.contacts;
-    const int nb = constraints.joint_rows();
+    const int nb = constraints.bilateral_rows();
     const int nc = static_cast<int>(contacts.contacts.size());
     bool frictional = false;
     for (const auto &contact : contacts.contacts) {
@@ -231,10 +360,11 @@ private:
     }
     if (!frictional) {
       return solve(constraints.jacobian,
-                   velocity_rhs(constraints, v, dt, baumgarte), nb);
+                   velocity_rhs(constraints, v, dt, baumgarte), nb, {},
+                   constraints.softness(nb + nc), constraints.limits());
     }
     Eigen::MatrixXd jacobian(nb + 3 * nc, model_.nv);
-    jacobian.topRows(nb) = constraints.joints.jacobian;
+    jacobian.topRows(nb) = constraints.jacobian.topRows(nb);
     Eigen::VectorXd rhs(nb + 3 * nc), friction(nc);
     const Eigen::VectorXd normal_rhs =
         velocity_rhs(constraints, v, dt, baumgarte);
@@ -248,7 +378,9 @@ private:
       rhs.segment<2>(o + 1) = -jacobian.middleRows(o + 1, 2) * v;
       friction(i) = contacts.contacts[i].friction;
     }
-    auto result = solve(jacobian, rhs, nb, friction);
+    auto result =
+        solve(jacobian, rhs, nb, friction, constraints.softness(nb + 3 * nc),
+              constraints.limits());
     const Eigen::VectorXd full = result.impulses;
     result.impulses.resize(nb + nc);
     result.impulses.head(nb) = full.head(nb);
@@ -297,15 +429,21 @@ private:
    *  incompatible rows produce a least-squares result checked by assembly.
    *  Normal-only rows use a nonnegative QP. Friction blocks use circular-cone
    *  ADMM with the selected Coulomb or convex law. Bilateral rank remains a
-   *  separate diagnostic. */
+   *  separate diagnostic. A nonempty softness adds a compliance to each
+   *  row's diagonal, so that row solves J*delta + softness*p = rhs. A
+   *  finite limit bounds the magnitude of a bilateral row's impulse. */
   Solution solve(const Eigen::MatrixXd &j, const Eigen::VectorXd &rhs,
-                 int bilateral_rows,
-                 const Eigen::VectorXd &friction = {}) const {
+                 int bilateral_rows, const Eigen::VectorXd &friction = {},
+                 const Eigen::VectorXd &softness = {},
+                 const Eigen::VectorXd &limits = {}) const {
     if (j.rows() == 0) {
       return {Eigen::VectorXd::Zero(model_.nv), Eigen::VectorXd{}, 0, {}};
     }
     const Eigen::MatrixXd response = inverse_mass_times(j.transpose());
-    const Eigen::MatrixXd w = j * response;
+    Eigen::MatrixXd w = j * response;
+    if (softness.size()) {
+      w.diagonal() += softness;
+    }
     Eigen::VectorXd scale(w.rows());
     for (int i = 0; i < w.rows(); ++i) {
       scale(i) = w(i, i) > 0 ? 1 / std::sqrt(w(i, i)) : 1;
@@ -320,8 +458,12 @@ private:
     }
     ImpulseSolution contact;
     Eigen::VectorXd p;
-    if (bilateral_rows < j.rows()) {
-      contact = solve_contact_admm(w, rhs, bilateral_rows, options_, friction);
+    // Bounded rows need the projected solve even without contacts.
+    const bool bounded =
+        (limits.array() < std::numeric_limits<double>::infinity()).any();
+    if (bilateral_rows < j.rows() || bounded) {
+      contact = solve_contact_admm(w, rhs, bilateral_rows, options_, friction, -1,
+                                   limits);
       p = contact.impulses;
     } else {
       p = scale.asDiagonal() * decomposition.solve(scale.asDiagonal() * rhs);
@@ -433,6 +575,7 @@ private:
   }
 
   std::vector<HingeEdge> hinges_;
+  std::vector<JointDrive> drives_;
   ContactCallback contact_callback_;
   Model model_;
   State state_;

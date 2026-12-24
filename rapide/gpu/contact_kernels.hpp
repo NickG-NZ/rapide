@@ -29,10 +29,19 @@ struct ContactWorkspace {
 // another elimination, ADMM and recovery before the regular pass.
 inline constexpr int max_contact_events = 9;
 
-cudaError_t launch_contact_step(
-    const BodyProperties *bodies, int body_count, const JointRow *joints,
-    int joint_rows, const double *state, const double *forces, double *next,
-    std::size_t worlds, Vector gravity, double dt, DeviceContactBatch contacts,
-    ContactSolverOptions options, ContactWorkspace ws, JointWorkspace jw,
-    int *failure, cudaStream_t stream, cudaEvent_t *events, int &event_count);
+#define RAPIDE_CONTACT_LAUNCHER                                                \
+  cudaError_t launch_contact_step(                                             \
+      const BodyProperties *bodies, int body_count, const JointRow *joints,    \
+      int joint_rows, const double *state, const double *forces, double *next, \
+      std::size_t worlds, Vector gravity, double dt,                           \
+      DeviceContactBatch contacts, ContactSolverOptions options,               \
+      ContactWorkspace ws, JointWorkspace jw, int *failure,                    \
+      cudaStream_t stream, cudaEvent_t *events, int &event_count)
+namespace hinge5 {
+RAPIDE_CONTACT_LAUNCHER;
+} // namespace hinge5
+namespace hinge6 {
+RAPIDE_CONTACT_LAUNCHER;
+} // namespace hinge6
+#undef RAPIDE_CONTACT_LAUNCHER
 } // namespace rapide::gpu::detail

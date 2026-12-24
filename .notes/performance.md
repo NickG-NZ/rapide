@@ -1,5 +1,31 @@
 # Maximal-coordinate GPU performance
 
+## Passive rollouts of 500 and 2,000 steps, 20 December 2026
+
+[Method and raw results](validation/long-rollout-rtx/protocol.md)
+
+**Rapide completed two of six cases at 500 steps and none at 2,000.**
+Every earlier Steel pairing ran 50 steps. With no controller and only
+foot contact the robots fold, and the G1 pelvis drops 0.68 m in 500
+steps. Rates are default presets on RTX PRO 6000 in millions of
+world-steps/s.
+
+| Worlds | Case | Rapide | Steel | Rapide / Steel |
+| ---: | --- | ---: | ---: | ---: |
+| 4,096 | G1 support | 2.89 | 4.98 | 58% |
+| 4,096 | H1 landing | 2.38 | 6.24 | 38% |
+| 32,768 | G1 support | 3.26 | 7.07 | 46% |
+| 32,768 | H1 landing | 2.81 | 8.73 | 32% |
+
+The completed cases averaged 12 and 24 ADMM iterations per world-step
+against one over 50 steps. Of the other four, three solved every step and
+then exceeded the benchmark's 0.1 mm limits on joint separation or
+foot penetration. H1 support stalled at the 2,000-iteration limit with
+residuals near 1e-6. No run diverged. Steel completed all its presets
+at 500 steps. At 2,000 steps its default preset failed on G1 and H1
+and completed ANYmal C. Long comparisons need joint controllers. [Joint
+controllers and a walking policy](controllers.md) are in progress.
+
 ## H1 impact and load transfer on RTX PRO 6000, 20 December 2026
 
 [Method and raw results](validation/transfer-rtx/protocol.md) ·

@@ -1,6 +1,7 @@
 #pragma once
 #include "rapide/aba/backend.hpp"
 #include "rapide/maximal/backend.hpp"
+#include <algorithm>
 #include <functional>
 #include <memory>
 
@@ -73,6 +74,24 @@ public:
     springs_.push_back({joint, stiffness, damping, rest});
   }
 
+  /** Add or retarget an implicit PD servo; see JointDrive. Zero gains and
+   *  armature remove it. Only the maximal backend supports drives. */
+  void set_joint_drive(JointId joint, double stiffness, double damping,
+                       double target, double target_velocity = 0,
+                       double armature = 0,
+                       double effort_limit =
+                           std::numeric_limits<double>::infinity()) {
+    auto drives = drives_;
+    std::erase_if(drives, [&](const auto &d) { return d.joint == joint; });
+    if (stiffness != 0 || damping != 0 || armature != 0) {
+      drives.push_back({joint, stiffness, damping, target, target_velocity,
+                        armature, effort_limit});
+      validate_drive(model_, drives.back());
+    }
+    backend_->set_joint_drives(drives);
+    drives_ = std::move(drives);
+  }
+
   StepReport step(double dt) {
     auto forces = callback_ ? callback_(model_, state()) : zero_forces(model_);
     if (forces.size() != model_.bodies.size()) {
@@ -125,6 +144,7 @@ private:
   };
 
   std::vector<JointSpring> springs_;
+  std::vector<JointDrive> drives_;
   std::vector<double> efforts_;
   Model model_;
   std::unique_ptr<SimulationBackend> backend_;

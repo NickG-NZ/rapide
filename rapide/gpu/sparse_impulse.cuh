@@ -1,7 +1,14 @@
 #pragma once
+#include "rapide/gpu/hinge_layout.hpp"
 #include "rapide/gpu/kernels.hpp"
 
-namespace rapide::gpu::detail {
+namespace rapide::gpu::detail::RAPIDE_HINGE_NAMESPACE {
+// Compliance of a drive row, and zero for a rigid row.
+__device__ inline double row_compliance(const JointWorkspace &ws, int row) {
+  const int drive = ws.drives.find(row);
+  return drive >= 0 ? 1 / ws.drives.stiffness(drive) : 0.;
+}
+
 // Joint-only and coupled steps share the incidence list and Jacobians,
 // but keep their impulses in buffers with different world strides.
 template <bool hinges, bool world_major = false>
@@ -20,7 +27,7 @@ accumulate_joint_impulses(const JointWorkspace &ws, std::size_t world,
       const Vector impulse{p[0], p[1], p[2]};
       linear = left ? linear - impulse : linear + impulse;
 #pragma unroll
-      for (int t = 0; t < 5; ++t) {
+      for (int t = 0; t < hinge_rows; ++t) {
         const auto v = world_major ? jac[j + t + (left ? 0 : rows)]
                                    : ws.jacobian.load(world, j + t, !left);
         angular = angular + v * p[t];
@@ -33,7 +40,8 @@ accumulate_joint_impulses(const JointWorkspace &ws, std::size_t world,
   }
 }
 
-// Recover one entry of J M^-1 J^T from the original FP64 hinge axes.
+// Recover one entry of J M^-1 J^T from the original FP64 hinge axes,
+// with the compliance of a drive row on the diagonal.
 __device__ inline double hinge_entry(const JointWorkspace &ws, const Vector *jac,
                                      int rows, RowCoupling pair) {
   const int a = pair.p % max_joint_rows, b = pair.q % max_joint_rows;
@@ -45,6 +53,11 @@ __device__ inline double hinge_entry(const JointWorkspace &ws, const Vector *jac
     const auto &body = ws.refinement.bodies[p ? joint.b : joint.a];
     w += dot(jac[a + p * rows], body.inverse_inertia * jac[b + q * rows]) +
          pair.linear * body.inverse_mass;
+  }
+  if constexpr (hinge_rows == 6) {
+    if (a == b) {
+      w += row_compliance(ws, a);
+    }
   }
   return w;
 }
@@ -72,16 +85,18 @@ __device__ inline void hinge_body_response(
   }
 }
 
+// Velocity of row r given the body responses to the joint impulses. A
+// drive row's residual also needs row_compliance times its impulse.
 __device__ inline double hinge_velocity(const HingeRefinement &ref, int rows,
                                         const Vector *jac, const Vector *velocity,
                                         int r) {
   const auto &joint = ref.joints[r];
   double v = dot(jac[r], velocity[joint.a]) +
              dot(jac[r + rows], velocity[joint.b]);
-  if (r % 5 < 3) {
+  if (r % hinge_rows < 3) {
     const auto *linear = velocity + ref.body_count;
-    v += component(linear[joint.b] - linear[joint.a], r % 5);
+    v += component(linear[joint.b] - linear[joint.a], r % hinge_rows);
   }
   return v;
 }
-} // namespace rapide::gpu::detail
+} // namespace rapide::gpu::detail::RAPIDE_HINGE_NAMESPACE

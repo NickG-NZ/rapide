@@ -1,3 +1,4 @@
+#include "rapide/gpu/hinge_layout.hpp"
 #include "rapide/gpu/sparse_factor.cuh"
 #include "rapide/gpu/sparse_branch.cuh"
 #include "rapide/gpu/sparse_impulse.cuh"
@@ -7,7 +8,7 @@
 #include <cuda_runtime.h>
 #include <type_traits>
 
-namespace rapide::gpu::detail {
+namespace rapide::gpu::detail::RAPIDE_HINGE_NAMESPACE {
 __global__ void copy_pair_poses(const double *state, std::size_t count,
                                 std::size_t worlds, int a, int b,
                                 double *destination) {
@@ -39,6 +40,37 @@ void launch_copy_pair_poses(const double *state, std::size_t count,
       static_cast<unsigned>(std::min(needed, std::size_t{65535}));
   copy_pair_poses<<<blocks, threads, 0, stream>>>(state, count, worlds, a, b,
                                                   destination);
+}
+
+__global__ void copy_poses(const double *state, std::size_t count,
+                           std::size_t worlds, std::size_t bodies,
+                           double *destination) {
+  const std::size_t stride = static_cast<std::size_t>(blockDim.x) * gridDim.x;
+  for (std::size_t i =
+           static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < worlds * bodies; i += stride) {
+    const std::size_t world = i / bodies, body = i % bodies;
+    const auto pose = load_state(state, count, body * worlds + world);
+    double *out = destination + i * 7;
+    out[0] = pose.position.x;
+    out[1] = pose.position.y;
+    out[2] = pose.position.z;
+    out[3] = pose.orientation.x;
+    out[4] = pose.orientation.y;
+    out[5] = pose.orientation.z;
+    out[6] = pose.orientation.w;
+  }
+}
+
+void launch_copy_poses(const double *state, std::size_t count,
+                       std::size_t worlds, std::size_t bodies,
+                       double *destination, cudaStream_t stream) {
+  constexpr unsigned threads = 256;
+  const auto needed = (worlds * bodies + threads - 1) / threads;
+  const auto blocks =
+      static_cast<unsigned>(std::min(needed, std::size_t{65535}));
+  copy_poses<<<blocks, threads, 0, stream>>>(state, count, worlds, bodies,
+                                             destination);
 }
 
 __global__ void integrate_batch(const BodyProperties *bodies,
@@ -97,7 +129,8 @@ __global__ void
 assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
                     int rows, const double *predicted, std::size_t count,
                     std::size_t worlds, double bias, JointWorkspace ws,
-                    const double *incoming = nullptr, double half_dt = 0) {
+                    const double *incoming = nullptr, double half_dt = 0,
+                    const double *before = nullptr) {
   const std::size_t stride = std::size_t(blockDim.x) * gridDim.x;
   for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
        i < (grouped ? ws.jacobian.worlds : worlds * ws.joint_count);
@@ -108,8 +141,8 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
     const auto world = grouped ? i : (by_world ? i / ws.joint_count : i % worlds);
     const auto joint = grouped ? blockIdx.y
                                : (by_world ? i % ws.joint_count : i / worlds);
-    const int first = revolute ? 5 * joint : ws.offsets[joint];
-    const int n = revolute ? 5 : ws.offsets[joint + 1] - first;
+    const int first = revolute ? hinge_rows * joint : ws.offsets[joint];
+    const int n = revolute ? hinge_rows : ws.offsets[joint + 1] - first;
     const auto &id = joints[first];
     const auto a = load_state(predicted, count, id.a * worlds + world);
     const auto b = load_state(predicted, count, id.b * worlds + world);
@@ -129,7 +162,8 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
       const auto k = world * rows + first + j;
       auto descriptor = joints[first + j];
       if constexpr (revolute) {
-        // Three translation axes followed by the first two rotation axes.
+        // Three translation axes followed by the first two rotation axes,
+        // then the hinge axis for a drive row.
         descriptor.prismatic = false;
         descriptor.angular = j >= 3;
         descriptor.axis = j % 3;
@@ -150,6 +184,8 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
       } else {
         ws.rows[k] = row;
       }
+      // Store the right-hand side once. This loop is unrolled per row.
+      double value;
       if constexpr (sparse_hinges) {
         static_assert(revolute && compact);
         double rhs = -dot(row.angular_a, a.omega);
@@ -160,15 +196,28 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
         if (j < 3) {
           rhs -= component(b.velocity, j);
         }
-        ws.rhs[k] = rhs - bias * row.residual;
+        value = rhs;
       } else {
-        ws.rhs[k] = -dot(row.angular_a, a.omega) - dot(row.linear_a, a.velocity) -
-                    dot(row.angular_b, b.omega) - dot(row.linear_b, b.velocity) -
-                    bias * row.residual;
+        value = -dot(row.angular_a, a.omega) - dot(row.linear_a, a.velocity) -
+                dot(row.angular_b, b.omega) - dot(row.linear_b, b.velocity);
       }
-      if (revolute && incoming) {
-        ws.rhs[k] -= j < 3 ? component(chord, j) : dot(row.angular_b, bend);
+      // A hinge's sixth row is its drive. Other layouts look each row up.
+      const int drive = revolute ? (j == 5 ? ws.drives.find(first + j) : -1)
+                                 : ws.drives.find(first + j);
+      if (drive >= 0) {
+        // Armature resists the change from the rate before this step.
+        const auto wa = load_state(before, count, id.a * worlds + world).omega;
+        const auto wb = load_state(before, count, id.b * worlds + world).omega;
+        value += ws.drives.bias(
+            drive, row.residual, dot(row.angular_a, wa) + dot(row.angular_b, wb),
+            world, worlds);
+      } else {
+        value -= bias * row.residual;
+        if (revolute && incoming) {
+          value -= j < 3 ? component(chord, j) : dot(row.angular_b, bend);
+        }
       }
+      ws.rhs[k] = value;
       // The compact matrix block can reuse the same angular response for
       // scaling and the physical matrix.
       if constexpr (compact) {
@@ -183,6 +232,9 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
                     (j < 3 ? pb.inverse_mass : 0.);
       } else {
         diagonal = delassus(id, row, id, row, bodies);
+      }
+      if (drive >= 0) {
+        diagonal += 1 / ws.drives.stiffness(drive);
       }
       ws.scale[k] = diagonal > 0 ? 1 / sqrt(diagonal) : 1;
     }
@@ -219,7 +271,7 @@ assemble_entries(const BodyProperties *bodies, const JointRow *joints, int rows,
   __shared__ double3 axes[explicit_axes ? capacity * group : 1];
   const bool active = group == 1 || world < ws.jacobian.worlds;
   if (active && i < rows) {
-    Real linear_norm2 = i % 5 < 3 ? 1 : 0;
+    Real linear_norm2 = i % hinge_rows < 3 ? 1 : 0;
     if constexpr (explicit_axes) {
       const auto v = ws.jacobian.direction(world, i, rows);
       axes[i * group + lane] = make_double3(v.x, v.y, v.z);
@@ -251,6 +303,10 @@ assemble_entries(const BodyProperties *bodies, const JointRow *joints, int rows,
         body[k] = id;
       }
       diagonal += (v.x * u.x + v.y * u.y + v.z * u.z) + linear_norm2 * mass;
+    }
+    if constexpr (explicit_axes || hinge_rows == 6) {
+      // A drive row's compliance is part of its diagonal.
+      diagonal += Real(row_compliance(ws, i));
     }
     Real s = diagonal > 0 ? Real(1) / sqrt(diagonal) : Real(1);
     if constexpr (float_matrix) {
@@ -290,6 +346,11 @@ assemble_entries(const BodyProperties *bodies, const JointRow *joints, int rows,
           const auto v = angular[p * group + lane], u = response[q * group + lane];
           w += (v.x * u.x + v.y * u.y + v.z * u.z) +
                translation * inverse_mass[p];
+        }
+      }
+      if constexpr (explicit_axes || hinge_rows == 6) {
+        if (a == b) {
+          w += Real(row_compliance(ws, a));
         }
       }
       if constexpr (float_matrix) {
@@ -963,29 +1024,29 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
     const dim3 grid(blocks_for(ws.jacobian.worlds), ws.joint_count);
     if (ws.revolute_only && ws.sparse.scale_matrix && !ws.refinement.angular) {
       assemble_joint_rows<true, true, false, true><<<grid, 128, 0, stream>>>(
-          bodies, joints, rows, predicted, count, worlds, bias, ws, incoming, .5 * dt);
+          bodies, joints, rows, predicted, count, worlds, bias, ws, incoming, .5 * dt, state);
     } else if (ws.revolute_only) {
       assemble_joint_rows<true, true, true, true><<<grid, 128, 0, stream>>>(
-          bodies, joints, rows, predicted, count, worlds, bias, ws, incoming, .5 * dt);
+          bodies, joints, rows, predicted, count, worlds, bias, ws, incoming, .5 * dt, state);
     } else {
       assemble_joint_rows<false, true, false, true><<<grid, 128, 0, stream>>>(
-          bodies, joints, rows, predicted, count, worlds, bias, ws);
+          bodies, joints, rows, predicted, count, worlds, bias, ws, nullptr, 0, state);
     }
   } else if (paired && ws.revolute_only) {
     assemble_joint_rows<true, true, true><<<blocks, 128, 0, stream>>>(
-        bodies, joints, rows, predicted, count, worlds, bias, ws, incoming, .5 * dt);
+        bodies, joints, rows, predicted, count, worlds, bias, ws, incoming, .5 * dt, state);
   } else if (ws.jacobian.data && !ws.revolute_only) {
     assemble_joint_rows<false, true><<<blocks, 128, 0, stream>>>(
-        bodies, joints, rows, predicted, count, worlds, bias, ws);
+        bodies, joints, rows, predicted, count, worlds, bias, ws, nullptr, 0, state);
   } else if (ws.jacobian.data) {
     assemble_joint_rows<true, true><<<blocks, 128, 0, stream>>>(
-        bodies, joints, rows, predicted, count, worlds, bias, ws, incoming, .5 * dt);
+        bodies, joints, rows, predicted, count, worlds, bias, ws, incoming, .5 * dt, state);
   } else if (ws.revolute_only) {
     assemble_joint_rows<true><<<blocks, 128, 0, stream>>>(
-        bodies, joints, rows, predicted, count, worlds, bias, ws, incoming, .5 * dt);
+        bodies, joints, rows, predicted, count, worlds, bias, ws, incoming, .5 * dt, state);
   } else {
     assemble_joint_rows<false><<<blocks, 128, 0, stream>>>(
-        bodies, joints, rows, predicted, count, worlds, bias, ws);
+        bodies, joints, rows, predicted, count, worlds, bias, ws, nullptr, 0, state);
   }
   if (rows_done) {
     const auto status = cudaEventRecord(rows_done, stream);
@@ -1057,4 +1118,4 @@ void launch_joint_solution(const BodyProperties *bodies, const JointRow *joints,
         bodies, joints, rows, active, options, ws, failure);
   }
 }
-} // namespace rapide::gpu::detail
+} // namespace rapide::gpu::detail::RAPIDE_HINGE_NAMESPACE

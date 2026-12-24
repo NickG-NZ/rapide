@@ -1,0 +1,2 @@
+exit=1
+step 577 CUDA contact step was not committed: world=7, status=3, iterations=2000, primal=5.10031e-09, dual=5.59051e-07, feasibility=5.59052e-07, complementarity=2.87959e-08, friction=1.06554e-07, penalty=0.5

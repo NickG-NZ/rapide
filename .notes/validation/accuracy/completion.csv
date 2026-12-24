@@ -1,0 +1,547 @@
+scenario,engine,requested_s,simulated_s,failure,relaxed_steps,loosest_tolerance,mean_admm_iterations,max_admm_iterations,wall_s
+anymal_c_collapse,kamino,3.000,3.000,none,0,,,,101.8
+anymal_c_collapse,mujoco,3.000,3.000,none,0,,,,63.0
+anymal_c_collapse,rapide-0.01-0.01-1-1e-8,3.000,0.510,"step 510: CUDA contact step was not committed: world=7, status=3, iterations=2000, primal=0.000130882, dual=0.000334911, feasibility=0.00124712, complementarity=4.17412e-05, friction=0.000916609",0,,76,481,0.7
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,3.000,3.000,none,0,,5,45,1.5
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,3.000,3.000,none,0,,5,39,1.6
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,3.000,3.000,none,0,,8,62,1.5
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,3.000,3.000,none,0,,8,50,1.5
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,3.000,3.000,none,0,,11,385,1.6
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,3.000,0.625,"step 625: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=6.8434e-05, dual=0.000537368, feasibility=0.000535562, complementarity=1.16694e-05, friction=0.000496623",0,,29,138,0.6
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,3.000,3.000,none,0,,13,456,1.8
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,3.000,0.510,"step 513: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=6.16018e-05, dual=0.000104413, feasibility=2.34598e-05, complementarity=4.81598e-06, friction=0.000119859",0,,36,80,0.5
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-5,3.000,0.510,"step 513: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=6.16018e-05, dual=0.000104413, feasibility=2.34598e-05, complementarity=4.81598e-06, friction=0.000119859",0,,36,80,0.5
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,3.000,3.000,none,0,,16,478,1.9
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,3.000,0.510,"step 512: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0.000156201, dual=0.000238389, feasibility=0.000139918, complementarity=3.20316e-06, friction=0.000234225",0,,45,100,0.6
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,3.000,3.000,none,0,,20,855,2.1
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,3.000,0.510,"step 512: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0.000156197, dual=0.000238383, feasibility=0.000139916, complementarity=3.20311e-06, friction=0.000234221",0,,54,178,0.6
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,3.000,0.520,"step 522: CUDA contact step was not committed: world=7, status=3, iterations=2000, primal=6.49756e-06, dual=8.76769e-12, feasibility=1.43585e-06, complementarity=3.26946e-08, friction=3.12328e-06",0,,66,736,0.6
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,3.000,3.000,none,9,1e-07,25,1349,2.6
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,3.000,3.000,none,84,1e-03,23,1086,5.4
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,3.000,3.000,none,9,1e-07,25,1349,2.6
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,3.000,0.530,"step 533: CUDA contact step was not committed: world=7, status=3, iterations=2000, primal=2.8388e-05, dual=0.000167984, feasibility=0.000159319, complementarity=4.19026e-06, friction=0.000166893",9,1e-04,70,666,1.2
+anymal_c_collapse,rapide-0.2-0.2-0.03-1e-8-20000,3.000,0.510,"step 512: CUDA contact step was not committed: world=0, status=3, iterations=20000, primal=0.000156198, dual=0.000238383, feasibility=0.000139916, complementarity=3.20311e-06, friction=0.000234221",0,,69,478,0.8
+anymal_c_collapse,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,3.000,3.000,none,88,1e-03,23,1800,5.3
+anymal_c_collapse,rapide,3.000,0.510,"step 512: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0.000156198, dual=0.000238383, feasibility=0.000139916, complementarity=3.20311e-06, friction=0.000234221",0,,69,478,0.7
+anymal_c_collapse,steel-12,3.000,3.000,none,0,,,,11.2
+anymal_c_collapse,steel,3.000,3.000,none,0,,,,37.7
+anymal_c_drop,kamino,1.500,1.500,none,0,,,,79.4
+anymal_c_drop,mujoco,1.500,1.500,none,0,,,,51.0
+anymal_c_drop,rapide-0.01-0.01-1-1e-8,1.500,1.500,none,0,,15,496,1.1
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,1.500,1.500,none,0,,3,31,0.7
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,1.500,1.500,none,0,,3,55,0.7
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,1.500,1.500,none,0,,5,49,0.7
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,1.500,1.500,none,0,,5,52,0.7
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,1.500,1.500,none,0,,6,57,0.7
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,1.500,1.500,none,0,,6,96,0.8
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,1.500,1.500,none,0,,7,74,0.8
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,1.500,1.500,none,0,,8,128,0.8
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-5,1.500,1.500,none,0,,8,128,0.8
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,1.500,1.500,none,0,,9,91,0.9
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,1.500,1.500,none,0,,9,140,0.9
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,1.500,1.500,none,0,,11,130,0.9
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,1.500,1.500,none,0,,11,443,0.9
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,1.500,1.500,none,0,,12,152,0.9
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,1.500,1.500,none,0,,12,152,0.9
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,1.500,1.500,none,0,,14,481,1.0
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,1.500,1.500,none,0,,12,152,0.9
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,1.500,1.500,none,0,,14,481,1.1
+anymal_c_drop,rapide-0.2-0.2-0.03-1e-8-20000,1.500,1.500,none,0,,14,481,1.0
+anymal_c_drop,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,1.500,1.500,none,0,,15,481,1.1
+anymal_c_drop,rapide,1.500,1.500,none,0,,14,481,1.0
+anymal_c_drop,steel-12,1.500,1.500,none,0,,,,5.6
+anymal_c_drop,steel,1.500,1.500,none,0,,,,31.6
+anymal_c_fall,kamino,3.000,3.000,none,0,,,,98.8
+anymal_c_fall,mujoco,3.000,3.000,none,0,,,,62.7
+anymal_c_fall,rapide-0.01-0.01-1-1e-8,3.000,3.000,none,0,,13,528,1.6
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,3.000,3.000,none,0,,3,29,1.0
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,3.000,3.000,none,0,,3,35,1.1
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,3.000,3.000,none,0,,4,39,1.1
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,3.000,3.000,none,0,,4,51,1.1
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,3.000,3.000,none,0,,5,58,1.1
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,3.000,3.000,none,0,,6,61,1.1
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,3.000,3.000,none,0,,6,77,1.1
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,3.000,3.000,none,0,,7,75,1.2
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-5,3.000,3.000,none,0,,7,75,1.2
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,3.000,3.000,none,0,,8,96,1.2
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,3.000,3.000,none,0,,8,87,1.2
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,3.000,3.000,none,0,,9,114,1.3
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,3.000,3.000,none,0,,10,496,1.5
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,3.000,3.000,none,0,,11,144,1.3
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,3.000,3.000,none,0,,11,144,1.3
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,3.000,3.000,none,0,,13,503,1.4
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,3.000,3.000,none,0,,11,144,1.3
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,3.000,3.000,none,0,,13,503,1.5
+anymal_c_fall,rapide-0.2-0.2-0.03-1e-8-20000,3.000,3.000,none,0,,13,503,1.4
+anymal_c_fall,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,3.000,3.000,none,0,,13,527,1.5
+anymal_c_fall,rapide,3.000,3.000,none,0,,13,503,1.5
+anymal_c_fall,steel-12,3.000,3.000,none,0,,,,11.8
+anymal_c_fall,steel,3.000,3.000,none,0,,,,38.7
+anymal_c_stand,kamino,2.000,2.000,none,0,,,,74.9
+anymal_c_stand,mujoco,2.000,2.000,none,0,,,,51.9
+anymal_c_stand,rapide-0.01-0.01-1-1e-8,2.000,2.000,none,0,,2,88,0.8
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,2.000,2.000,none,0,,1,15,0.7
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,2.000,2.000,none,0,,1,16,0.7
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,2.000,2.000,none,0,,1,28,0.7
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,2.000,2.000,none,0,,1,33,0.8
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,2.000,2.000,none,0,,1,38,0.8
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,2.000,2.000,none,0,,1,48,0.7
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,2.000,2.000,none,0,,1,53,0.7
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,2.000,2.000,none,0,,2,60,0.7
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-5,2.000,2.000,none,0,,2,60,0.8
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,2.000,2.000,none,0,,2,62,0.7
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,2.000,2.000,none,0,,2,74,0.7
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,2.000,2.000,none,0,,2,71,0.7
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,2.000,2.000,none,0,,2,86,0.9
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,2.000,2.000,none,0,,2,86,0.7
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,2.000,2.000,none,0,,2,86,0.7
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,2.000,2.000,none,0,,2,99,0.7
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,2.000,2.000,none,0,,2,86,0.7
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,2.000,2.000,none,0,,2,99,0.9
+anymal_c_stand,rapide-0.2-0.2-0.03-1e-8-20000,2.000,2.000,none,0,,2,99,0.7
+anymal_c_stand,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,2.000,2.000,none,0,,2,88,0.7
+anymal_c_stand,rapide,2.000,2.000,none,0,,2,99,0.8
+anymal_c_stand,steel-12,2.000,2.000,none,0,,,,7.3
+anymal_c_stand,steel,2.000,2.000,none,0,,,,32.8
+anymal_c_tumble,kamino,1.000,1.000,none,0,,,,58.2
+anymal_c_tumble,mujoco,1.000,1.000,none,0,,,,37.2
+anymal_c_tumble,rapide-0.01-0.01-1-1e-8,1.000,1.000,none,0,,0,0,0.4
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,1.000,1.000,none,0,,0,0,0.3
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,1.000,1.000,none,0,,0,0,0.3
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,1.000,1.000,none,0,,0,0,0.3
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,1.000,1.000,none,0,,0,0,0.4
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,1.000,1.000,none,0,,0,0,0.4
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,1.000,1.000,none,0,,0,0,0.3
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,1.000,1.000,none,0,,0,0,0.3
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,1.000,1.000,none,0,,0,0,0.3
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-5,1.000,1.000,none,0,,0,0,0.4
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,1.000,1.000,none,0,,0,0,0.3
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,1.000,1.000,none,0,,0,0,0.3
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,1.000,1.000,none,0,,0,0,0.3
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,1.000,1.000,none,0,,0,0,0.3
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,1.000,1.000,none,0,,0,0,0.4
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,1.000,1.000,none,0,,0,0,0.4
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,1.000,1.000,none,0,,0,0,0.4
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,1.000,1.000,none,0,,0,0,0.4
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,1.000,1.000,none,0,,0,0,0.5
+anymal_c_tumble,rapide-0.2-0.2-0.03-1e-8-20000,1.000,1.000,none,0,,0,0,0.3
+anymal_c_tumble,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,1.000,1.000,none,0,,0,0,0.4
+anymal_c_tumble,rapide,1.000,1.000,none,0,,0,0,0.3
+anymal_c_tumble,steel-12,1.000,1.000,none,0,,,,2.4
+anymal_c_tumble,steel,1.000,1.000,none,0,,,,16.7
+anymal_c_walk,kamino,4.000,4.000,none,0,,,,111.0
+anymal_c_walk,mujoco,4.000,4.000,none,0,,,,69.8
+anymal_c_walk,rapide-0.01-0.01-1-1e-8,4.000,0.920,"step 920: CUDA contact step was not committed: world=2, status=3, iterations=2000, primal=4.23276e-08, dual=1.38671e-15, feasibility=2.88965e-08, complementarity=9.13228e-09, friction=2.12474e-08",0,,10,473,0.4
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,4.000,4.000,none,0,,7,35,1.3
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,4.000,4.000,none,0,,9,528,1.4
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,4.000,4.000,none,0,,10,54,1.4
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,4.000,4.000,none,0,,12,1649,1.4
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,4.000,4.000,none,0,,12,86,1.4
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,4.000,0.920,"step 920: CUDA contact step was not committed: world=2, status=3, iterations=2000, primal=0.000318878, dual=3.00051e-12, feasibility=6.34735e-06, complementarity=4.25668e-05, friction=0.000161212",0,,5,58,0.5
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,4.000,4.000,none,0,,15,112,1.4
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,4.000,0.920,"step 920: CUDA contact step was not committed: world=2, status=3, iterations=2000, primal=7.53727e-05, dual=6.38316e-13, feasibility=1.50096e-06, complementarity=9.14439e-06, friction=3.80955e-05",0,,6,70,0.5
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-5,4.000,0.920,"step 920: CUDA contact step was not committed: world=2, status=3, iterations=2000, primal=7.53727e-05, dual=6.38316e-13, feasibility=1.50096e-06, complementarity=9.14439e-06, friction=3.80955e-05",0,,6,70,0.5
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,4.000,4.000,none,0,,18,139,1.5
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,4.000,0.920,"step 920: CUDA contact step was not committed: world=1, status=3, iterations=2000, primal=3.30565e-06, dual=1.10788e-13, feasibility=6.57066e-08, complementarity=7.16632e-07, friction=1.65992e-06",0,,7,86,0.5
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,4.000,4.000,none,0,,21,167,2.2
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,4.000,0.920,"step 920: CUDA contact step was not committed: world=1, status=3, iterations=2000, primal=5.85885e-07, dual=1.95595e-14, feasibility=1.16461e-08, complementarity=1.2692e-07, friction=2.94182e-07",0,,8,129,0.5
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,4.000,4.000,none,0,,24,195,1.7
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,4.000,4.000,none,0,,24,195,1.6
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,4.000,4.000,none,81,1e-03,50,1635,3.4
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,4.000,4.000,none,0,,24,195,1.7
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,4.000,0.920,"step 920: CUDA contact step was not committed: world=2, status=3, iterations=2000, primal=0.000342165, dual=3.05807e-12, feasibility=6.81347e-06, complementarity=4.36348e-05, friction=0.00017296",0,,9,201,0.5
+anymal_c_walk,rapide-0.2-0.2-0.03-1e-8-20000,4.000,1.300,"step 1303: CUDA contact step was not committed: world=3, status=3, iterations=20000, primal=2.06895e-06, dual=1.03046e-06, feasibility=0, complementarity=6.22622e-07, friction=5.41751e-06",0,,36,4646,0.8
+anymal_c_walk,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,4.000,4.000,none,109,1e-03,55,1846,3.8
+anymal_c_walk,rapide,4.000,0.920,"step 920: CUDA contact step was not committed: world=1, status=3, iterations=2000, primal=1.21381e-07, dual=4.04959e-15, feasibility=2.41443e-09, complementarity=2.62928e-08, friction=6.09468e-08",0,,9,201,0.5
+anymal_c_walk,steel-12,4.000,4.000,none,0,,,,14.6
+anymal_c_walk,steel,4.000,4.000,none,0,,,,40.8
+brick_drop,kamino,1.500,1.500,none,0,,,,61.4
+brick_drop,mujoco,1.500,1.500,none,0,,,,51.2
+brick_drop,rapide-0.01-0.01-1-1e-8,1.500,0.190,"step 193: CUDA contact step was not committed: world=2, status=3, iterations=2000, primal=5.90237e-08, dual=4.77013e-07, feasibility=4.66932e-07, complementarity=8.70547e-09, friction=5.57027e-07",0,,2,49,0.2
+brick_drop,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,1.500,1.500,none,0,,2,95,0.4
+brick_drop,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,1.500,1.500,none,0,,2,103,0.4
+brick_drop,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,1.500,1.500,none,0,,2,107,0.4
+brick_drop,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,1.500,1.500,none,0,,3,111,0.4
+brick_drop,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,1.500,1.500,none,0,,3,118,0.5
+brick_drop,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,1.500,1.500,none,0,,4,119,0.4
+brick_drop,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,1.500,1.500,none,0,,4,128,0.4
+brick_drop,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,1.500,1.500,none,0,,4,128,0.4
+brick_drop,rapide-0.2-0.2-0.03-1e-5,1.500,1.500,none,0,,4,128,0.6
+brick_drop,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,1.500,1.500,none,0,,4,134,0.4
+brick_drop,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,1.500,0.285,"step 288: CUDA contact step was not committed: world=5, status=3, iterations=2000, primal=6.33252e-07, dual=3.62085e-06, feasibility=3.33622e-06, complementarity=2.0383e-07, friction=4.47128e-06",0,,9,135,0.4
+brick_drop,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,1.500,1.500,none,0,,4,141,0.4
+brick_drop,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,1.500,0.190,"step 193: CUDA contact step was not committed: world=2, status=3, iterations=2000, primal=6.39227e-08, dual=4.965e-07, feasibility=4.88754e-07, complementarity=1.0058e-08, friction=5.88299e-07",0,,4,140,0.3
+brick_drop,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,1.500,0.155,"step 155: CUDA contact step was not committed: world=1, status=3, iterations=2000, primal=3.43998e-09, dual=8.47033e-09, feasibility=1.31978e-08, complementarity=1.31903e-10, friction=1.49914e-08",0,,3,145,0.2
+brick_drop,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,1.500,1.500,none,1,1e-07,4,147,0.5
+brick_drop,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,1.500,1.500,none,11,1e-05,5,302,0.6
+brick_drop,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,1.500,1.500,none,1,1e-07,4,147,0.5
+brick_drop,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,1.500,1.500,none,11,1e-05,5,302,0.7
+brick_drop,rapide-0.2-0.2-0.03-1e-8-20000,1.500,0.190,"step 193: CUDA contact step was not committed: world=2, status=3, iterations=20000, primal=6.68975e-08, dual=4.8026e-07, feasibility=4.52174e-07, complementarity=1.14714e-08, friction=5.9122e-07",0,,4,146,0.5
+brick_drop,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,1.500,1.500,none,14,1e-05,3,1067,0.6
+brick_drop,rapide,1.500,0.190,"step 193: CUDA contact step was not committed: world=2, status=3, iterations=2000, primal=6.16873e-08, dual=4.79615e-07, feasibility=4.72134e-07, complementarity=9.74229e-09, friction=5.68167e-07",0,,4,146,0.3
+brick_drop,steel-12,1.500,1.500,none,0,,,,6.4
+brick_drop,steel,1.500,1.500,none,0,,,,31.4
+brick_push,kamino,1.000,1.000,none,0,,,,61.2
+brick_push,mujoco,1.000,1.000,none,0,,,,48.3
+brick_push,rapide-0.01-0.01-1-1e-8,1.000,1.000,none,0,,3,29,0.5
+brick_push,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,1.000,1.000,none,0,,43,101,0.6
+brick_push,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,1.000,1.000,none,0,,35,83,0.6
+brick_push,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,1.000,1.000,none,0,,50,102,0.6
+brick_push,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,1.000,1.000,none,0,,52,99,0.7
+brick_push,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,1.000,1.000,none,0,,58,112,0.7
+brick_push,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,1.000,1.000,none,0,,60,107,0.7
+brick_push,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,1.000,1.000,none,0,,60,122,0.7
+brick_push,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,1.000,1.000,none,0,,64,114,0.8
+brick_push,rapide-0.2-0.2-0.03-1e-5,1.000,1.000,none,0,,64,114,0.8
+brick_push,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,1.000,1.000,none,0,,35,129,0.7
+brick_push,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,1.000,1.000,none,0,,11,99,0.5
+brick_push,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,1.000,1.000,none,0,,20,104,0.4
+brick_push,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,1.000,1.000,none,0,,11,107,0.4
+brick_push,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,1.000,1.000,none,0,,20,109,0.4
+brick_push,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,1.000,1.000,none,0,,20,109,0.5
+brick_push,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,1.000,1.000,none,0,,11,114,0.4
+brick_push,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,1.000,1.000,none,0,,20,109,0.5
+brick_push,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,1.000,1.000,none,0,,11,114,0.5
+brick_push,rapide-0.2-0.2-0.03-1e-8-20000,1.000,1.000,none,0,,11,114,0.4
+brick_push,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,1.000,1.000,none,0,,3,29,0.3
+brick_push,rapide,1.000,1.000,none,0,,11,114,0.4
+brick_push,steel-12,1.000,1.000,none,0,,,,4.2
+brick_push,steel,1.000,1.000,none,0,,,,29.1
+brick_slide,kamino,1.500,1.500,none,0,,,,64.7
+brick_slide,mujoco,1.500,1.500,none,0,,,,50.0
+brick_slide,rapide-0.01-0.01-1-1e-8,1.500,1.500,none,0,,2,36,0.4
+brick_slide,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,1.500,1.500,none,0,,15,89,0.6
+brick_slide,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,1.500,1.500,none,0,,21,83,0.5
+brick_slide,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,1.500,1.500,none,0,,16,103,0.6
+brick_slide,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,1.500,1.500,none,0,,27,95,0.7
+brick_slide,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,1.500,1.500,none,0,,19,101,0.6
+brick_slide,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,1.500,1.500,none,0,,32,105,0.7
+brick_slide,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,1.500,1.500,none,0,,20,110,0.6
+brick_slide,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,1.500,1.500,none,0,,34,111,0.7
+brick_slide,rapide-0.2-0.2-0.03-1e-5,1.500,1.500,none,0,,34,111,0.7
+brick_slide,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,1.500,1.500,none,0,,10,119,0.5
+brick_slide,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,1.500,1.500,none,0,,6,118,0.4
+brick_slide,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,1.500,1.500,none,0,,8,116,0.4
+brick_slide,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,1.500,1.500,none,0,,6,125,0.5
+brick_slide,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,1.500,1.500,none,0,,8,121,0.5
+brick_slide,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,1.500,1.500,none,0,,8,121,0.5
+brick_slide,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,1.500,1.500,none,0,,6,132,0.4
+brick_slide,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,1.500,1.500,none,0,,8,121,0.5
+brick_slide,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,1.500,1.500,none,0,,6,132,0.4
+brick_slide,rapide-0.2-0.2-0.03-1e-8-20000,1.500,1.500,none,0,,6,132,0.5
+brick_slide,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,1.500,1.500,none,0,,2,36,0.3
+brick_slide,rapide,1.500,1.500,none,0,,6,132,0.4
+brick_slide,steel-12,1.500,1.500,none,0,,,,6.3
+brick_slide,steel,1.500,1.500,none,0,,,,31.3
+g1_collapse,kamino,3.000,3.000,none,0,,,,117.6
+g1_collapse,mujoco,3.000,3.000,none,0,,,,62.9
+g1_collapse,rapide-0.01-0.01-1-1e-8,3.000,0.010,"step 12: CUDA contact step was not committed: world=3, status=3, iterations=2000, primal=4.96603e-10, dual=9.18174e-07, feasibility=1.34668e-09, complementarity=1.74002e-07, friction=9.18145e-07",0,,84,337,0.2
+g1_collapse,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,3.000,3.000,none,0,,21,102,4.0
+g1_collapse,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,3.000,3.000,none,0,,20,86,4.2
+g1_collapse,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,3.000,3.000,none,0,,32,390,7.3
+g1_collapse,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,3.000,3.000,none,0,,30,196,5.3
+g1_collapse,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,3.000,3.000,none,0,,78,494,21.4
+g1_collapse,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,3.000,0.745,"step 745: CUDA contact step was not committed: world=5, status=3, iterations=2000, primal=0.000130059, dual=0.000533409, feasibility=0.000491761, complementarity=2.00704e-06, friction=0.000361589",0,,22,287,0.7
+g1_collapse,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,3.000,3.000,none,0,,46,828,11.4
+g1_collapse,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,3.000,0.495,"step 499: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=2.39854e-06, dual=5.41344e-06, feasibility=3.49429e-06, complementarity=0.000114666, friction=6.76105e-06",0,,19,431,0.5
+g1_collapse,rapide-0.2-0.2-0.03-1e-5,3.000,0.495,"step 499: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=2.39854e-06, dual=5.41344e-06, feasibility=3.49429e-06, complementarity=0.000114666, friction=6.76105e-06",0,,19,431,0.5
+g1_collapse,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,3.000,0.905,"step 906: CUDA contact step was not committed: world=7, status=3, iterations=2000, primal=0.00013157, dual=0.00425434, feasibility=0.00641252, complementarity=0.000240167, friction=0.00416142",0,,52,501,2.4
+g1_collapse,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,3.000,0.020,"step 23: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=1.43894e-06, dual=5.37461e-06, feasibility=6.81181e-06, complementarity=1.90273e-07, friction=1.15965e-05",0,,86,336,0.3
+g1_collapse,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,3.000,0.025,"step 28: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=4.74516e-07, dual=0.000158634, feasibility=0.000131426, complementarity=2.91724e-05, friction=0.000158849",0,,111,732,0.3
+g1_collapse,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,3.000,0.015,"step 19: CUDA contact step was not committed: world=1, status=3, iterations=2000, primal=9.15596e-08, dual=3.43724e-07, feasibility=4.81874e-07, complementarity=1.37204e-08, friction=6.91629e-07",0,,112,360,0.3
+g1_collapse,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,3.000,0.015,"step 19: CUDA contact step was not committed: world=2, status=3, iterations=2000, primal=1.91544e-06, dual=8.28858e-09, feasibility=1.67717e-05, complementarity=2.85137e-06, friction=1.40988e-05",0,,136,707,0.3
+g1_collapse,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,3.000,3.000,none,495,1e-05,143,1443,65.6
+g1_collapse,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,3.000,3.000,none,744,1e-03,98,1741,81.7
+g1_collapse,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,3.000,3.000,none,495,1e-05,143,1443,65.5
+g1_collapse,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,3.000,0.745,"step 745: CUDA contact step was not committed: world=5, status=3, iterations=2000, primal=0.000133982, dual=0.000549787, feasibility=0.000506713, complementarity=2.12947e-06, friction=0.000372583",36,1e-04,51,1007,1.8
+g1_collapse,rapide-0.2-0.2-0.03-1e-8-20000,3.000,0.015,"step 15: CUDA contact step was not committed: world=4, status=3, iterations=20000, primal=7.71849e-08, dual=4.34666e-06, feasibility=1.1908e-07, complementarity=2.13918e-07, friction=4.42071e-06",0,,117,287,0.4
+g1_collapse,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,3.000,3.000,none,697,1e-03,109,1698,85.1
+g1_collapse,rapide,3.000,0.015,"step 15: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=7.72178e-08, dual=4.3482e-06, feasibility=1.1914e-07, complementarity=2.13953e-07, friction=4.42229e-06",0,,117,287,0.4
+g1_collapse,steel-12,3.000,3.000,none,0,,,,11.5
+g1_collapse,steel,3.000,3.000,none,0,,,,39.2
+g1_drop,kamino,1.500,1.500,none,0,,,,86.7
+g1_drop,mujoco,1.500,1.500,none,0,,,,53.3
+g1_drop,rapide-0.01-0.01-1-1e-8,1.500,0.100,"step 101: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=6.81538e-06, dual=0.000173245, feasibility=2.03304e-05, complementarity=0.000320662, friction=0.00017272",0,,7,931,0.3
+g1_drop,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,1.500,1.500,none,0,,8,207,0.9
+g1_drop,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,1.500,1.500,none,0,,7,335,1.0
+g1_drop,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,1.500,1.500,none,0,,10,389,1.1
+g1_drop,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,1.500,1.500,none,0,,13,345,1.2
+g1_drop,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,1.500,1.500,none,0,,13,456,1.1
+g1_drop,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,1.500,0.330,"step 331: CUDA contact step was not committed: world=1, status=3, iterations=2000, primal=0.000817527, dual=0.000890087, feasibility=0.0020867, complementarity=0.000789899, friction=0.00876389",0,,11,518,0.5
+g1_drop,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,1.500,1.500,none,0,,18,511,1.2
+g1_drop,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,1.500,0.100,"step 101: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=6.81766e-06, dual=0.000173215, feasibility=2.03384e-05, complementarity=0.000320477, friction=0.00017269",0,,4,462,0.3
+g1_drop,rapide-0.2-0.2-0.03-1e-5,1.500,0.100,"step 101: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=6.81766e-06, dual=0.000173215, feasibility=2.03384e-05, complementarity=0.000320477, friction=0.00017269",0,,4,462,0.2
+g1_drop,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,1.500,1.500,none,0,,30,884,1.9
+g1_drop,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,1.500,0.100,"step 101: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=6.81422e-06, dual=0.000173215, feasibility=2.03322e-05, complementarity=0.000320458, friction=0.00017269",0,,4,519,0.3
+g1_drop,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,1.500,0.205,"step 205: CUDA contact step was not committed: world=3, status=3, iterations=2000, primal=6.43977e-08, dual=7.29555e-06, feasibility=8.41162e-06, complementarity=4.35458e-05, friction=7.39392e-06",0,,13,958,0.5
+g1_drop,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,1.500,0.100,"step 101: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=6.81426e-06, dual=0.000173215, feasibility=2.03324e-05, complementarity=0.000320459, friction=0.00017269",0,,5,674,0.3
+g1_drop,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,1.500,0.145,"step 147: CUDA contact step was not committed: world=1, status=3, iterations=2000, primal=4.96201e-08, dual=2.94645e-08, feasibility=4.21957e-07, complementarity=3.58736e-07, friction=3.2345e-07",0,,5,586,0.3
+g1_drop,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,1.500,1.500,none,21,1e-06,59,1346,2.7
+g1_drop,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,1.500,1.500,none,48,1e-03,77,1743,4.4
+g1_drop,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,1.500,1.500,none,21,1e-06,59,1346,2.7
+g1_drop,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,1.500,0.100,"step 101: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=6.8143e-06, dual=0.000173215, feasibility=2.03325e-05, complementarity=0.000320459, friction=0.00017269",0,,6,831,0.3
+g1_drop,rapide-0.2-0.2-0.03-1e-8-20000,1.500,0.100,"step 101: CUDA contact step was not committed: world=0, status=3, iterations=20000, primal=6.8143e-06, dual=0.000173215, feasibility=2.03325e-05, complementarity=0.000320459, friction=0.00017269",0,,6,831,0.3
+g1_drop,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,1.500,1.500,none,55,1e-03,76,1650,5.4
+g1_drop,rapide,1.500,0.100,"step 101: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=6.8143e-06, dual=0.000173215, feasibility=2.03325e-05, complementarity=0.000320459, friction=0.00017269",0,,6,831,0.3
+g1_drop,steel-12,1.500,1.500,none,0,,,,5.7
+g1_drop,steel,1.500,1.500,none,0,,,,31.4
+g1_fall,kamino,3.000,3.000,none,0,,,,110.1
+g1_fall,mujoco,3.000,3.000,none,0,,,,65.3
+g1_fall,rapide-0.01-0.01-1-1e-8,3.000,0.260,"step 264: CUDA contact step was not committed: world=7, status=3, iterations=2000, primal=2.12995e-06, dual=1.37924e-05, feasibility=1.31525e-05, complementarity=1.17236e-06, friction=2.44463e-05",0,,47,623,0.8
+g1_fall,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,3.000,3.000,none,0,,10,55,1.7
+g1_fall,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,3.000,3.000,none,0,,11,60,1.8
+g1_fall,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,3.000,3.000,none,0,,15,89,1.8
+g1_fall,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,3.000,3.000,none,0,,20,281,2.1
+g1_fall,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,3.000,3.000,none,0,,19,452,1.9
+g1_fall,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,3.000,3.000,none,0,,28,229,2.4
+g1_fall,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,3.000,3.000,none,0,,24,536,2.1
+g1_fall,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,3.000,0.225,"step 227: CUDA contact step was not committed: world=7, status=3, iterations=2000, primal=2.70454e-05, dual=6.17327e-05, feasibility=0.000212997, complementarity=1.6005e-05, friction=0.000155303",0,,16,152,0.3
+g1_fall,rapide-0.2-0.2-0.03-1e-5,3.000,0.225,"step 227: CUDA contact step was not committed: world=7, status=3, iterations=2000, primal=2.70454e-05, dual=6.17327e-05, feasibility=0.000212997, complementarity=1.6005e-05, friction=0.000155303",0,,16,152,0.4
+g1_fall,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,3.000,3.000,none,0,,30,855,2.3
+g1_fall,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,3.000,0.225,"step 229: CUDA contact step was not committed: world=7, status=3, iterations=2000, primal=9.71088e-07, dual=8.20174e-07, feasibility=7.1287e-06, complementarity=8.03356e-07, friction=5.24143e-06",0,,27,451,0.4
+g1_fall,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,3.000,0.135,"step 137: CUDA contact step was not committed: world=3, status=3, iterations=2000, primal=0.000217299, dual=1.07584e-07, feasibility=0.00312279, complementarity=3.99508e-05, friction=0.00186663",0,,14,583,0.3
+g1_fall,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,3.000,0.260,"step 264: CUDA contact step was not committed: world=7, status=3, iterations=2000, primal=0.000106581, dual=0.000122777, feasibility=0.000421144, complementarity=7.39993e-05, friction=0.00107421",0,,37,559,0.5
+g1_fall,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,3.000,0.125,"step 129: CUDA contact step was not committed: world=5, status=3, iterations=2000, primal=9.07463e-07, dual=3.78462e-06, feasibility=8.11967e-06, complementarity=1.38841e-07, friction=5.89725e-06",0,,6,768,0.3
+g1_fall,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,3.000,3.000,none,17,1e-06,45,1230,3.3
+g1_fall,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,3.000,3.000,none,8,1e-03,80,1638,5.3
+g1_fall,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,3.000,3.000,none,17,1e-06,45,1230,3.3
+g1_fall,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,3.000,0.260,"step 264: CUDA contact step was not committed: world=7, status=3, iterations=2000, primal=0.000106591, dual=0.000122788, feasibility=0.000421201, complementarity=7.40074e-05, friction=0.00107431",1,1e-07,43,543,0.5
+g1_fall,rapide-0.2-0.2-0.03-1e-8-20000,3.000,0.260,"step 263: CUDA contact step was not committed: world=7, status=3, iterations=20000, primal=2.38516e-05, dual=0.000155779, feasibility=0.000116193, complementarity=1.60849e-05, friction=0.000290246",0,,43,543,0.6
+g1_fall,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,3.000,3.000,none,6,1e-05,77,1347,5.3
+g1_fall,rapide,3.000,0.260,"step 263: CUDA contact step was not committed: world=7, status=3, iterations=2000, primal=3.10679e-07, dual=2.00781e-06, feasibility=2.27997e-06, complementarity=7.36454e-07, friction=3.27244e-06",0,,43,543,0.5
+g1_fall,steel-12,3.000,3.000,none,0,,,,11.4
+g1_fall,steel,3.000,3.000,none,0,,,,37.5
+g1_stand,kamino,2.000,2.000,none,0,,,,23.7
+g1_stand,mujoco,2.000,2.000,none,0,,,,31.7
+g1_stand,rapide-0.01-0.01-1-1e-8,2.000,2.000,none,0,,1,33,0.9
+g1_stand,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,2.000,2.000,none,0,,2,14,1.0
+g1_stand,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,2.000,2.000,none,0,,2,15,0.9
+g1_stand,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,2.000,2.000,none,0,,1,31,1.0
+g1_stand,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,2.000,2.000,none,0,,1,31,1.0
+g1_stand,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,2.000,2.000,none,0,,1,48,0.9
+g1_stand,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,2.000,2.000,none,0,,1,47,1.0
+g1_stand,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,2.000,2.000,none,0,,1,58,1.0
+g1_stand,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,2.000,2.000,none,0,,1,57,1.0
+g1_stand,rapide-0.2-0.2-0.03-1e-5,2.000,2.000,none,0,,1,57,0.9
+g1_stand,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,2.000,2.000,none,0,,1,66,0.9
+g1_stand,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,2.000,2.000,none,0,,1,65,1.0
+g1_stand,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,2.000,2.000,none,0,,1,75,0.9
+g1_stand,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,2.000,2.000,none,0,,1,73,0.9
+g1_stand,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,2.000,2.000,none,0,,1,80,0.9
+g1_stand,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,2.000,2.000,none,0,,1,80,0.9
+g1_stand,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,2.000,2.000,none,0,,1,79,0.9
+g1_stand,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,2.000,2.000,none,0,,1,80,0.9
+g1_stand,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,2.000,2.000,none,0,,1,79,1.1
+g1_stand,rapide-0.2-0.2-0.03-1e-8-20000,2.000,2.000,none,0,,1,79,0.9
+g1_stand,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,2.000,2.000,none,0,,1,33,0.9
+g1_stand,rapide,2.000,2.000,none,0,,1,79,1.0
+g1_stand,steel-12,2.000,2.000,none,0,,,,8.5
+g1_stand,steel,2.000,2.000,none,0,,,,23.1
+g1_tumble,kamino,1.000,1.000,none,0,,,,5.0
+g1_tumble,mujoco,1.000,1.000,none,0,,,,12.5
+g1_tumble,rapide-0.01-0.01-1-1e-8,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide-0.2-0.2-0.03-1e-5,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,1.000,1.000,none,0,,0,0,0.5
+g1_tumble,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,1.000,1.000,none,0,,0,0,0.5
+g1_tumble,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide-0.2-0.2-0.03-1e-8-20000,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,rapide,1.000,1.000,none,0,,0,0,0.4
+g1_tumble,steel-12,1.000,1.000,none,0,,,,2.4
+g1_tumble,steel,1.000,1.000,none,0,,,,6.6
+g1_walk,kamino,4.000,4.000,none,0,,,,61.8
+g1_walk,mujoco,4.000,4.000,none,0,,,,40.0
+g1_walk,rapide-0.01-0.01-1-1e-8,4.000,0.010,"step 10: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=4.85776e-08, dual=8.02587e-07, feasibility=3.46129e-07, complementarity=1.85712e-08, friction=8.34688e-07",0,,47,585,0.3
+g1_walk,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,4.000,4.000,none,0,,15,48,1.9
+g1_walk,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,4.000,4.000,none,0,,18,94,2.0
+g1_walk,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,4.000,4.000,none,0,,22,118,2.0
+g1_walk,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,4.000,4.000,none,0,,28,192,2.6
+g1_walk,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,4.000,4.000,none,0,,38,519,4.5
+g1_walk,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,4.000,0.265,"step 269: CUDA contact step was not committed: world=3, status=3, iterations=2000, primal=4.68737e-05, dual=4.01567e-05, feasibility=0.000315198, complementarity=3.33516e-05, friction=0.000236331",0,,51,98,0.4
+g1_walk,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,4.000,0.350,"step 352: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0.0646844, dual=2.58391e-09, feasibility=0.628047, complementarity=0.0310969, friction=0.522115",0,,225,1173,0.9
+g1_walk,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,4.000,0.265,"step 269: CUDA contact step was not committed: world=6, status=3, iterations=2000, primal=4.00683e-06, dual=2.31884e-06, feasibility=2.90455e-05, complementarity=3.75264e-06, friction=2.13569e-05",0,,74,542,0.5
+g1_walk,rapide-0.2-0.2-0.03-1e-5,4.000,0.265,"step 269: CUDA contact step was not committed: world=6, status=3, iterations=2000, primal=4.00683e-06, dual=2.31884e-06, feasibility=2.90455e-05, complementarity=3.75264e-06, friction=2.13569e-05",0,,74,542,0.6
+g1_walk,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,4.000,0.105,"step 109: CUDA contact step was not committed: world=1, status=3, iterations=2000, primal=0.000535442, dual=3.09699e-08, feasibility=0.0057425, complementarity=0.00025015, friction=0.00422243",0,,67,482,0.4
+g1_walk,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,4.000,0.265,"step 268: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=2.45522e-07, dual=2.08372e-07, feasibility=1.65289e-06, complementarity=1.87905e-07, friction=1.23621e-06",0,,92,650,0.5
+g1_walk,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,4.000,0.105,"step 106: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=3.68861e-06, dual=0.000200372, feasibility=0.000209593, complementarity=1.70498e-05, friction=0.000197626",0,,82,834,0.4
+g1_walk,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,4.000,0.185,"step 185: CUDA contact step was not committed: world=3, status=3, iterations=2000, primal=2.84983e-06, dual=1.78901e-05, feasibility=1.03063e-05, complementarity=1.47885e-05, friction=2.84234e-05",0,,81,502,0.5
+g1_walk,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,4.000,0.005,"step 9: CUDA contact step was not committed: world=7, status=3, iterations=2000, primal=1.76874e-08, dual=6.91847e-07, feasibility=1.06332e-06, complementarity=1.43056e-08, friction=7.86258e-07",0,,73,604,0.2
+g1_walk,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,4.000,4.000,none,92,1e-04,88,1743,5.9
+g1_walk,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,4.000,4.000,none,80,1e-03,112,1342,6.3
+g1_walk,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,4.000,4.000,none,92,1e-04,88,1743,5.9
+g1_walk,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,4.000,0.275,"step 276: CUDA contact step was not committed: world=3, status=3, iterations=2000, primal=1.92624e-05, dual=1.65466e-05, feasibility=0.000129925, complementarity=1.37453e-05, friction=9.71627e-05",16,1e-04,140,1103,1.2
+g1_walk,rapide-0.2-0.2-0.03-1e-8-20000,4.000,0.185,"step 185: CUDA contact step was not committed: world=0, status=3, iterations=20000, primal=1.94142e-09, dual=1.23182e-08, feasibility=6.76511e-09, complementarity=6.67456e-09, friction=1.97002e-08",0,,122,3337,0.6
+g1_walk,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,4.000,4.000,none,126,1e-03,126,1942,7.1
+g1_walk,rapide,4.000,0.010,"step 10: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=4.57937e-08, dual=7.95827e-07, feasibility=3.26432e-07, complementarity=1.73751e-08, friction=8.24463e-07",0,,71,562,0.2
+g1_walk,steel-12,4.000,4.000,none,0,,,,15.1
+g1_walk,steel,4.000,4.000,none,0,,,,19.7
+h1_collapse,kamino,3.000,3.000,none,0,,,,73.7
+h1_collapse,mujoco,3.000,3.000,none,0,,,,31.1
+h1_collapse,rapide-0.01-0.01-1-1e-8,3.000,0.030,"step 32: CUDA contact step was not committed: world=3, status=3, iterations=2000, primal=2.71939e-07, dual=8.73227e-06, feasibility=2.1861e-06, complementarity=2.38312e-06, friction=8.19481e-06",0,,205,1337,0.3
+h1_collapse,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,3.000,3.000,none,0,,20,78,3.9
+h1_collapse,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,3.000,3.000,none,0,,23,70,4.6
+h1_collapse,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,3.000,3.000,none,0,,26,303,4.2
+h1_collapse,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,3.000,3.000,none,0,,31,184,5.5
+h1_collapse,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,3.000,3.000,none,0,,35,310,5.6
+h1_collapse,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,3.000,1.585,"step 1587: CUDA contact step was not committed: world=1, status=3, iterations=2000, primal=0.000212854, dual=0.000186504, feasibility=4.88567e-05, complementarity=9.23935e-06, friction=0.000182465",0,,36,530,2.6
+h1_collapse,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,3.000,3.000,none,0,,67,504,9.1
+h1_collapse,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,3.000,1.075,"step 1079: CUDA contact step was not committed: world=1, status=3, iterations=2000, primal=7.11297e-06, dual=4.39329e-05, feasibility=1.41206e-05, complementarity=3.23518e-07, friction=4.37333e-05",0,,34,486,1.3
+h1_collapse,rapide-0.2-0.2-0.03-1e-5,3.000,1.075,"step 1079: CUDA contact step was not committed: world=1, status=3, iterations=2000, primal=7.11297e-06, dual=4.39329e-05, feasibility=1.41206e-05, complementarity=3.23518e-07, friction=4.37333e-05",0,,34,486,1.3
+h1_collapse,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,3.000,3.000,none,0,,113,747,17.2
+h1_collapse,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,3.000,0.275,"step 277: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=2.275e-08, dual=1.49624e-06, feasibility=1.49582e-06, complementarity=2.07088e-08, friction=1.52526e-06",0,,24,497,0.4
+h1_collapse,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,3.000,0.005,"step 7: CUDA contact step was not committed: world=1, status=3, iterations=2000, primal=2.61586e-05, dual=1.09525e-10, feasibility=1.49107e-05, complementarity=1.17529e-07, friction=2.25966e-05",0,,257,1014,0.2
+h1_collapse,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,3.000,0.270,"step 273: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=7.11096e-05, dual=7.22432e-12, feasibility=0.00026524, complementarity=2.5605e-06, friction=0.000257983",0,,31,1326,0.4
+h1_collapse,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,3.000,0.000,"step 0: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=2.25619e-08, dual=7.42165e-07, feasibility=1.05035e-06, complementarity=1.23279e-09, friction=7.72318e-07",0,,,,0.2
+h1_collapse,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,3.000,3.000,none,1390,1e-05,168,1335,88.1
+h1_collapse,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,3.000,3.000,none,1694,1e-03,174,1940,222.9
+h1_collapse,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,3.000,3.000,none,1390,1e-05,168,1335,88.3
+h1_collapse,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,3.000,1.705,"step 1706: CUDA contact step was not committed: world=1, status=3, iterations=2000, primal=0.000333384, dual=0.00014129, feasibility=4.19464e-05, complementarity=5.74083e-06, friction=0.000136782",414,1e-04,111,1940,37.8
+h1_collapse,rapide-0.2-0.2-0.03-1e-8-20000,3.000,0.010,"step 13: CUDA contact step was not committed: world=3, status=3, iterations=20000, primal=5.1327e-07, dual=1.93028e-05, feasibility=3.75857e-06, complementarity=1.55618e-06, friction=1.84496e-05",0,,288,1337,0.3
+h1_collapse,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,3.000,3.000,none,1702,1e-03,184,1899,223.0
+h1_collapse,rapide,3.000,0.010,"step 13: CUDA contact step was not committed: world=3, status=3, iterations=2000, primal=5.1327e-07, dual=1.93028e-05, feasibility=3.75857e-06, complementarity=1.55618e-06, friction=1.84496e-05",0,,288,1337,0.3
+h1_collapse,steel-12,3.000,3.000,none,0,,,,11.3
+h1_collapse,steel,3.000,3.000,none,0,,,,15.0
+h1_drop,kamino,1.500,1.500,none,0,,,,34.6
+h1_drop,mujoco,1.500,1.500,none,0,,,,18.9
+h1_drop,rapide-0.01-0.01-1-1e-8,1.500,0.415,"step 418: CUDA contact step was not committed: world=2, status=3, iterations=2000, primal=7.53266e-07, dual=6.32013e-05, feasibility=4.28694e-06, complementarity=1.97334e-05, friction=6.39763e-05",0,,23,1368,0.7
+h1_drop,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,1.500,1.500,none,0,,5,61,0.9
+h1_drop,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,1.500,1.500,none,0,,5,55,0.9
+h1_drop,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,1.500,1.500,none,0,,7,179,0.9
+h1_drop,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,1.500,1.500,none,0,,8,179,1.0
+h1_drop,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,1.500,0.240,"step 243: CUDA contact step was not committed: world=2, status=3, iterations=2000, primal=0.0063877, dual=1.05453e-06, feasibility=0.0159266, complementarity=0.00535604, friction=0.0155458",0,,7,505,0.3
+h1_drop,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,1.500,1.500,none,0,,13,518,1.2
+h1_drop,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,1.500,0.240,"step 242: CUDA contact step was not committed: world=2, status=3, iterations=2000, primal=0.00832382, dual=9.79027e-08, feasibility=0.0124811, complementarity=0.00240309, friction=0.00917728",0,,11,624,0.4
+h1_drop,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,1.500,1.500,none,0,,19,534,1.3
+h1_drop,rapide-0.2-0.2-0.03-1e-5,1.500,1.500,none,0,,19,534,1.3
+h1_drop,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,1.500,0.240,"step 241: CUDA contact step was not committed: world=2, status=3, iterations=2000, primal=2.82436e-06, dual=0.000173772, feasibility=0.000223716, complementarity=5.44956e-05, friction=0.000174453",0,,14,858,0.4
+h1_drop,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,1.500,0.575,"step 576: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=1.15884e-05, dual=2.9808e-05, feasibility=5.76563e-05, complementarity=3.69018e-06, friction=5.42219e-05",0,,16,1296,0.7
+h1_drop,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,1.500,0.170,"step 174: CUDA contact step was not committed: world=2, status=3, iterations=2000, primal=5.16072e-06, dual=0.000161074, feasibility=0.000222769, complementarity=3.45913e-05, friction=0.0001638",0,,7,1006,0.3
+h1_drop,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,1.500,0.285,"step 288: CUDA contact step was not committed: world=7, status=3, iterations=2000, primal=2.76242e-06, dual=0.000267419, feasibility=2.64789e-05, complementarity=0.000266821, friction=0.000265185",0,,16,1432,0.5
+h1_drop,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,1.500,0.100,"step 103: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=3.28666e-13, dual=1.15393e-08, feasibility=7.61652e-09, complementarity=5.53198e-09, friction=1.2693e-08",0,,8,1181,0.4
+h1_drop,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,1.500,1.500,none,63,1e-03,53,1440,4.2
+h1_drop,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,1.500,1.500,none,14,1e-03,46,1749,2.4
+h1_drop,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,1.500,0.250,"step 253: CUDA contact step was not committed: world=2, status=3, iterations=2000, primal=0.0067844, dual=5.6666e-08, feasibility=0.000240774, complementarity=0.00182356, friction=0.00625311",15,1e-04,27,1287,1.2
+h1_drop,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,1.500,0.285,"step 288: CUDA contact step was not committed: world=7, status=3, iterations=2000, primal=2.76242e-06, dual=0.000267419, feasibility=2.64789e-05, complementarity=0.000266821, friction=0.000265185",0,,17,1368,0.5
+h1_drop,rapide-0.2-0.2-0.03-1e-8-20000,1.500,0.285,"step 288: CUDA contact step was not committed: world=7, status=3, iterations=20000, primal=2.76242e-06, dual=0.000267419, feasibility=2.64789e-05, complementarity=0.000266821, friction=0.000265185",0,,17,1368,0.5
+h1_drop,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,1.500,1.500,none,12,1e-05,47,1593,2.3
+h1_drop,rapide,1.500,0.285,"step 288: CUDA contact step was not committed: world=7, status=3, iterations=2000, primal=2.76242e-06, dual=0.000267419, feasibility=2.64789e-05, complementarity=0.000266821, friction=0.000265185",0,,17,1368,0.5
+h1_drop,steel-12,1.500,1.500,none,0,,,,5.7
+h1_drop,steel,1.500,1.500,none,0,,,,8.7
+h1_fall,kamino,3.000,3.000,none,0,,,,66.5
+h1_fall,mujoco,3.000,3.000,none,0,,,,31.3
+h1_fall,rapide-0.01-0.01-1-1e-8,3.000,0.240,"step 241: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=2.16025e-06, dual=0.000161552, feasibility=8.44111e-06, complementarity=2.37659e-05, friction=0.000162602",0,,29,403,0.4
+h1_fall,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,3.000,3.000,none,0,,14,58,1.7
+h1_fall,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,3.000,3.000,none,0,,14,59,1.8
+h1_fall,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,3.000,3.000,none,0,,19,102,1.9
+h1_fall,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,3.000,3.000,none,0,,22,141,2.1
+h1_fall,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,3.000,3.000,none,0,,26,502,2.1
+h1_fall,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,3.000,3.000,none,0,,32,443,2.5
+h1_fall,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,3.000,0.310,"step 312: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=0.0365803, dual=3.88159e-07, feasibility=0.221928, complementarity=0.00969777, friction=0.165625",0,,39,932,0.7
+h1_fall,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,3.000,0.720,"step 723: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=1.10163e-06, dual=1.27279e-05, feasibility=1.25381e-05, complementarity=1.18294e-07, friction=9.25448e-06",0,,10,518,0.6
+h1_fall,rapide-0.2-0.2-0.03-1e-5,3.000,0.720,"step 723: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=1.10163e-06, dual=1.27279e-05, feasibility=1.25381e-05, complementarity=1.18294e-07, friction=9.25448e-06",0,,10,518,0.6
+h1_fall,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,3.000,0.235,"step 239: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=1.92172e-06, dual=0.00016978, feasibility=0.000101344, complementarity=1.28831e-05, friction=0.000169747",0,,16,285,0.4
+h1_fall,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,3.000,0.240,"step 241: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=6.63286e-07, dual=4.96399e-05, feasibility=4.08048e-07, complementarity=7.99629e-06, friction=5.13415e-05",0,,16,164,0.4
+h1_fall,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,3.000,0.235,"step 239: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=2.99536e-06, dual=0.000263186, feasibility=0.000157339, complementarity=1.91816e-05, friction=0.000263213",0,,22,332,0.4
+h1_fall,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,3.000,0.240,"step 241: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=2.16924e-06, dual=0.000162221, feasibility=8.46438e-06, complementarity=2.38522e-05, friction=0.000163275",0,,20,168,0.4
+h1_fall,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,3.000,0.235,"step 239: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=1.92175e-06, dual=0.000169774, feasibility=0.000101382, complementarity=1.28875e-05, friction=0.000169744",0,,28,437,0.5
+h1_fall,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,3.000,3.000,none,336,1e-04,151,1941,13.5
+h1_fall,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,3.000,3.000,none,261,1e-03,135,1993,11.2
+h1_fall,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,3.000,3.000,none,336,1e-04,151,1941,13.5
+h1_fall,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,3.000,1.510,"step 1512: CUDA contact step was not committed: world=6, status=3, iterations=2000, primal=0.00015045, dual=0.000254953, feasibility=0.000154026, complementarity=7.22187e-05, friction=0.000318741",16,1e-04,79,1532,2.8
+h1_fall,rapide-0.2-0.2-0.03-1e-8-20000,3.000,0.235,"step 239: CUDA contact step was not committed: world=4, status=3, iterations=20000, primal=5.02123e-07, dual=3.637e-05, feasibility=9.52229e-06, complementarity=5.63228e-06, friction=3.73012e-05",0,,26,281,0.5
+h1_fall,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,3.000,3.000,none,282,1e-03,133,1945,11.9
+h1_fall,rapide,3.000,0.235,"step 239: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=5.02123e-07, dual=3.637e-05, feasibility=9.52229e-06, complementarity=5.63228e-06, friction=3.73012e-05",0,,26,281,0.5
+h1_fall,steel-12,3.000,3.000,none,0,,,,11.1
+h1_fall,steel,3.000,3.000,none,0,,,,15.9
+h1_stand,kamino,2.000,2.000,none,0,,,,26.1
+h1_stand,mujoco,2.000,2.000,none,0,,,,21.2
+h1_stand,rapide-0.01-0.01-1-1e-8,2.000,2.000,none,0,,2,681,1.0
+h1_stand,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,2.000,2.000,none,0,,2,16,1.0
+h1_stand,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,2.000,2.000,none,0,,2,17,0.9
+h1_stand,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,2.000,2.000,none,0,,1,38,0.9
+h1_stand,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,2.000,2.000,none,0,,1,36,0.9
+h1_stand,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,2.000,2.000,none,0,,1,55,0.9
+h1_stand,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,2.000,2.000,none,0,,1,53,0.9
+h1_stand,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,2.000,2.000,none,0,,1,65,0.8
+h1_stand,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,2.000,2.000,none,0,,1,62,0.9
+h1_stand,rapide-0.2-0.2-0.03-1e-5,2.000,2.000,none,0,,1,62,0.9
+h1_stand,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,2.000,2.000,none,0,,2,238,0.9
+h1_stand,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,2.000,2.000,none,0,,2,131,0.9
+h1_stand,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,2.000,2.000,none,0,,2,386,1.0
+h1_stand,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,2.000,2.000,none,0,,2,231,1.0
+h1_stand,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,2.000,2.000,none,0,,2,909,1.0
+h1_stand,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,2.000,2.000,none,0,,2,909,0.9
+h1_stand,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,2.000,2.000,none,0,,2,381,0.9
+h1_stand,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,2.000,2.000,none,0,,2,909,0.9
+h1_stand,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,2.000,2.000,none,0,,2,381,0.9
+h1_stand,rapide-0.2-0.2-0.03-1e-8-20000,2.000,2.000,none,0,,2,381,0.9
+h1_stand,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,2.000,2.000,none,0,,2,681,0.9
+h1_stand,rapide,2.000,2.000,none,0,,2,381,0.9
+h1_stand,steel-12,2.000,2.000,none,0,,,,7.5
+h1_stand,steel,2.000,2.000,none,0,,,,10.8
+h1_tumble,kamino,1.000,1.000,none,0,,,,4.9
+h1_tumble,mujoco,1.000,1.000,none,0,,,,12.1
+h1_tumble,rapide-0.01-0.01-1-1e-8,1.000,1.000,none,0,,0,0,0.4
+h1_tumble,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,1.000,1.000,none,0,,0,0,0.5
+h1_tumble,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,1.000,1.000,none,0,,0,0,0.5
+h1_tumble,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,1.000,1.000,none,0,,0,0,0.5
+h1_tumble,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,1.000,1.000,none,0,,0,0,0.4
+h1_tumble,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,1.000,1.000,none,0,,0,0,0.4
+h1_tumble,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,1.000,1.000,none,0,,0,0,0.4
+h1_tumble,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,1.000,1.000,none,0,,0,0,0.3
+h1_tumble,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,1.000,1.000,none,0,,0,0,0.4
+h1_tumble,rapide-0.2-0.2-0.03-1e-5,1.000,1.000,none,0,,0,0,0.4
+h1_tumble,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,1.000,1.000,none,0,,0,0,0.4
+h1_tumble,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,1.000,1.000,none,0,,0,0,0.4
+h1_tumble,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,1.000,1.000,none,0,,0,0,0.4
+h1_tumble,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,1.000,1.000,none,0,,0,0,0.4
+h1_tumble,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,1.000,1.000,none,0,,0,0,0.4
+h1_tumble,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,1.000,1.000,none,0,,0,0,0.3
+h1_tumble,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,1.000,1.000,none,0,,0,0,0.3
+h1_tumble,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,1.000,1.000,none,0,,0,0,0.4
+h1_tumble,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,1.000,1.000,none,0,,0,0,0.4
+h1_tumble,rapide-0.2-0.2-0.03-1e-8-20000,1.000,1.000,none,0,,0,0,0.4
+h1_tumble,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,1.000,1.000,none,0,,0,0,0.3
+h1_tumble,rapide,1.000,1.000,none,0,,0,0,0.4
+h1_tumble,steel-12,1.000,1.000,none,0,,,,2.4
+h1_tumble,steel,1.000,1.000,none,0,,,,4.6
+h1_walk,kamino,4.000,4.000,none,0,,,,70.4
+h1_walk,mujoco,4.000,4.000,none,0,,,,40.4
+h1_walk,rapide-0.01-0.01-1-1e-8,4.000,0.000,"step 4: CUDA contact step was not committed: world=1, status=3, iterations=2000, primal=1.58131e-10, dual=1.75587e-08, feasibility=8.96104e-10, complementarity=3.04282e-10, friction=1.76483e-08",0,,39,206,0.3
+h1_walk,rapide-0.2-0.2-0.03-1e-2-2000-0-convex,4.000,4.000,none,0,,20,51,1.9
+h1_walk,rapide-0.2-0.2-0.03-1e-2-2000-0-coulomb,4.000,4.000,none,0,,23,56,2.2
+h1_walk,rapide-0.2-0.2-0.03-1e-3-2000-0-convex,4.000,4.000,none,0,,29,113,2.0
+h1_walk,rapide-0.2-0.2-0.03-1e-3-2000-0-coulomb,4.000,4.000,none,0,,32,482,2.3
+h1_walk,rapide-0.2-0.2-0.03-1e-4-2000-0-convex,4.000,4.000,none,0,,38,484,2.2
+h1_walk,rapide-0.2-0.2-0.03-1e-4-2000-0-coulomb,4.000,4.000,none,0,,49,534,2.7
+h1_walk,rapide-0.2-0.2-0.03-1e-5-2000-0-convex,4.000,4.000,none,0,,52,523,2.5
+h1_walk,rapide-0.2-0.2-0.03-1e-5-2000-0-coulomb,4.000,0.660,"step 663: CUDA contact step was not committed: world=1, status=3, iterations=2000, primal=1.18123e-05, dual=0.00036923, feasibility=0.000323293, complementarity=0.000172994, friction=0.000555133",0,,53,831,0.8
+h1_walk,rapide-0.2-0.2-0.03-1e-5,4.000,0.660,"step 663: CUDA contact step was not committed: world=1, status=3, iterations=2000, primal=1.18123e-05, dual=0.00036923, feasibility=0.000323293, complementarity=0.000172994, friction=0.000555133",0,,53,831,0.7
+h1_walk,rapide-0.2-0.2-0.03-1e-6-2000-0-convex,4.000,0.660,"step 662: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=9.8528e-07, dual=0.000112779, feasibility=0.000143894, complementarity=4.04888e-05, friction=0.000116747",0,,51,436,0.6
+h1_walk,rapide-0.2-0.2-0.03-1e-6-2000-0-coulomb,4.000,2.925,"step 2925: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=8.42568e-06, dual=6.80677e-05, feasibility=9.13836e-06, complementarity=4.27947e-06, friction=6.74741e-05",0,,82,914,2.5
+h1_walk,rapide-0.2-0.2-0.03-1e-7-2000-0-convex,4.000,0.660,"step 662: CUDA contact step was not committed: world=4, status=3, iterations=2000, primal=9.68414e-07, dual=0.000110848, feasibility=0.000141431, complementarity=3.98081e-05, friction=0.000114748",0,,66,539,0.8
+h1_walk,rapide-0.2-0.2-0.03-1e-7-2000-0-coulomb,4.000,2.925,"step 2925: CUDA contact step was not committed: world=0, status=3, iterations=2000, primal=8.5203e-06, dual=6.88322e-05, feasibility=9.24103e-06, complementarity=4.32972e-06, friction=6.8232e-05",0,,102,1142,2.8
+h1_walk,rapide-0.2-0.2-0.03-1e-8-2000-0-convex,4.000,0.545,"step 547: CUDA contact step was not committed: world=6, status=3, iterations=2000, primal=8.20725e-08, dual=3.6105e-06, feasibility=0, complementarity=1.62698e-06, friction=3.59799e-06",0,,87,512,0.8
+h1_walk,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-convex,4.000,4.000,none,2,1e-04,104,958,3.5
+h1_walk,rapide-0.2-0.2-0.03-1e-8-2000-1e-2-coulomb,4.000,4.000,none,7,1e-03,128,1243,4.5
+h1_walk,rapide-0.2-0.2-0.03-1e-8-2000-1e-4-convex,4.000,4.000,none,2,1e-04,104,958,3.5
+h1_walk,rapide-0.2-0.2-0.03-1e-8-2000-1e-4,4.000,2.920,"step 2923: CUDA contact step was not committed: world=6, status=3, iterations=2000, primal=1.37166e-05, dual=0.000110717, feasibility=1.47598e-05, complementarity=7.01044e-05, friction=0.000109755",3,1e-05,122,1243,3.3
+h1_walk,rapide-0.2-0.2-0.03-1e-8-20000,4.000,0.005,"step 7: CUDA contact step was not committed: world=2, status=3, iterations=20000, primal=1.79309e-08, dual=1.09879e-06, feasibility=1.06356e-07, complementarity=3.80701e-08, friction=1.11727e-06",0,,101,460,0.3
+h1_walk,rapide-0.2-0.2-1-1e-8-2000-1e-2-coulomb,4.000,4.000,none,8,1e-03,141,1339,4.8
+h1_walk,rapide,4.000,0.005,"step 7: CUDA contact step was not committed: world=2, status=3, iterations=2000, primal=1.79309e-08, dual=1.09879e-06, feasibility=1.06356e-07, complementarity=3.80701e-08, friction=1.11727e-06",0,,101,460,0.4
+h1_walk,steel-12,4.000,4.000,none,0,,,,14.9
+h1_walk,steel,4.000,4.000,none,0,,,,18.0

@@ -32,11 +32,12 @@ __device__ void expand_joints(int nb, JointWorkspace jw, ContactWorkspace ws,
   }
 }
 
-// If every column of B touches one of at most two five-row hinges,
-// write B = E W. E selects their rows and W holds the coefficients.
-// Only ten solves for A^-1 E are needed regardless of the point count.
+// If every column of B touches one of at most two hinges, write
+// B = E W. E selects their rows and W holds the coefficients. Only one
+// solve per row of those hinges is needed for A^-1 E regardless of the
+// point count.
 struct HingeBasis {
-  static constexpr int width = 5;
+  static constexpr int width = hinge_rows;
   static constexpr int columns = 2 * width;
   int first, second;
   bool active;
@@ -99,7 +100,7 @@ __global__ void factor_contact_joints(int nb, JointWorkspace jw,
     // Flight needs just the factored free RHS. Other layouts go directly
     // to the regular pass, including changes that preserve the row count.
     const int m = report.rows - nb;
-    if (jw.sparse.serial_rows == 25 && m &&
+    if (jw.sparse.serial_rows == serial_long && m &&
         !contact_basis(jw, ws.ids + base + nb, m).active) {
       return;
     }
@@ -290,14 +291,16 @@ __device__ __forceinline__ void forward_serial(const SparseColumn *tail,
       y[i + j] = column[(row + j) * pitch];
     }
   }
-  if constexpr (rows == 25) {
-    // Two triangles share the middle panel. The first ten pivots
-    // update it and the second triangle consumes it exactly once.
-    forward_triangle<10, 15>(factor + tail->first, y);
-    forward_triangle<15, 15>(factor + tail[10 * max_branches].first, y + 10);
+  if constexpr (rows == serial_long) {
+    // Two triangles share the middle panel. The pivots of the first two
+    // hinges update it and the second triangle consumes it exactly once.
+    constexpr int pair = 2 * panel_rows, triple = 3 * panel_rows;
+    forward_triangle<pair, triple>(factor + tail->first, y);
+    forward_triangle<triple, triple>(factor + tail[pair * max_branches].first,
+                                     y + pair);
   } else {
-    static_assert(rows == 20);
-    forward_triangle<20, 20>(factor + tail->first, y);
+    static_assert(rows == serial_short);
+    forward_triangle<serial_short, serial_short>(factor + tail->first, y);
   }
 #pragma unroll
   for (int i = 0; i < rows; i += panel_rows) {
@@ -317,7 +320,8 @@ constexpr int cache_limit = 1024;
 bool defer_substitution(int nb, const JointWorkspace &jw,
                         const ContactWorkspace &ws) {
   return ws.prefer_deferred && jw.sparse.forward_paths &&
-         (jw.sparse.serial_rows == 20 || jw.sparse.serial_rows == 25) &&
+         (jw.sparse.serial_rows == serial_short ||
+          jw.sparse.serial_rows == serial_long) &&
          ws.stride - nb <= warp_rows && jw.pair_count <= cache_limit;
 }
 
@@ -510,7 +514,7 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
   const int stride = ws.stride, m = report.rows - nb, lane = threadIdx.x;
   const double *h = ws.matrix + base * stride;
   constexpr bool mixed = std::is_same_v<Scalar, float>;
-  static_assert(!mixed || (deferred && (compact == (serial == 25))));
+  static_assert(!mixed || (deferred && (compact == (serial == serial_long))));
   const double *rhs = (mixed ? ws.impulses : ws.rhs) + base;
   Scalar *b = factor + jw.pair_count;
   Scalar *x = b + nb;
@@ -536,7 +540,7 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
   double *response = ws.factor + base * stride;
   double *gram = nullptr;
   if constexpr (deferred) {
-    static_assert(panels && (serial == 20 || serial == 25));
+    static_assert(panels && (serial == serial_short || serial == serial_long));
     __shared__ Scalar diagonal[max_joint_rows];
     __shared__ unsigned paths[warp_rows + 1];
     if constexpr (compact) {
@@ -712,10 +716,9 @@ __device__ void reverse_contact_load(const JointWorkspace &jw,
 // Recover joint impulses, then verify the uncondensed physical equations,
 // including cone feasibility, complementarity and Coulomb stationarity.
 template <int threads, bool deferred, bool predict_delta = false>
-__global__ void recover_contacts(int nb, DeviceContactBatch input,
-                                 ContactSolverOptions options,
-                                 JointWorkspace jw, ContactWorkspace ws,
-                                 int *failure) {
+__global__ void RAPIDE_CONTACT_BOUND(threads)
+recover_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
+                 JointWorkspace jw, ContactWorkspace ws, int *failure) {
   const auto world = std::size_t(blockIdx.x), base = world * ws.stride;
   auto &report = ws.reports[world];
   if (report.status || !report.eliminated_joints || report.used_mixed_precision) {
@@ -740,7 +743,7 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
   static_assert(!predict_delta || deferred);
   double prior = 0.;
   if (predict_delta && lane < n) {
-    prior = jw.sparse.serial_rows == 25 ? predicted_load(ws, world)[lane]
+    prior = jw.sparse.serial_rows == serial_long ? predicted_load(ws, world)[lane]
                                         : ws.previous[world].impulses[lane];
   }
   if (lane >= nb && lane < n) {
@@ -748,7 +751,7 @@ __global__ void recover_contacts(int nb, DeviceContactBatch input,
     z[lane] = (report.impulses[lane] - prior) / scale;
   }
   __syncthreads();
-  const auto basis = predict_delta && jw.sparse.serial_rows == 20
+  const auto basis = predict_delta && jw.sparse.serial_rows == serial_short
                          ? HingeBasis{}
                          : contact_basis(jw, spans, m);
   if (basis.active) {

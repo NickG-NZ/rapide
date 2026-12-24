@@ -1,6 +1,7 @@
 #pragma once
 #include "rapide/backend.hpp"
 #include <Eigen/Cholesky>
+#include <algorithm>
 #include <sstream>
 
 namespace rapide::maximal {
@@ -37,13 +38,16 @@ inline Vec3 project_friction_cone(const Vec3 &value, double mu) {
  *  scaling within each block preserves its circular cone. Proximal/penalty
  *  shifts are algorithmic and do not add physical compliance. An optional
  *  multiplier tolerance separates force/impulse splitting error from the
- *  geometric residual tolerance; negative preserves the original criterion. */
+ *  geometric residual tolerance; negative preserves the original criterion.
+ *  A finite entry of limits bounds the magnitude of that bilateral row's
+ *  impulse. The row then holds only while its impulse is inside the bound. */
 inline ImpulseSolution solve_contact_admm(const Eigen::MatrixXd &w,
                                           const Eigen::VectorXd &rhs,
                                           int bilateral_rows,
                                           const SolverOptions &options,
                                           const Eigen::VectorXd &friction = {},
-                                          double multiplier_tolerance = -1) {
+                                          double multiplier_tolerance = -1,
+                                          const Eigen::VectorXd &limits = {}) {
   const int rows = static_cast<int>(rhs.size());
   Eigen::VectorXd scale(rows);
   for (int i = 0; i < rows; ++i) {
@@ -89,6 +93,12 @@ inline ImpulseSolution solve_contact_admm(const Eigen::MatrixXd &w,
     }
     x = factor.solve(b - correction + proximal * x + rho * (z - dual));
     z = x + dual;
+    for (int i = 0; i < limits.size(); ++i) {
+      if (std::isfinite(limits(i))) {
+        const double bound = limits(i) / scale(i);
+        z(i) = std::clamp(z(i), -bound, bound);
+      }
+    }
     if (cones) {
       for (int i = 0; i < friction.size(); ++i) {
         const int o = bilateral_rows + 3 * i;
@@ -111,9 +121,17 @@ inline ImpulseSolution solve_contact_admm(const Eigen::MatrixXd &w,
         (rho * scale.cwiseInverse().asDiagonal() * (z - previous))
             .lpNorm<Eigen::Infinity>();
     result.complementarity_error = 0.;
-    double feasibility =
-        bilateral_rows ? residual.head(bilateral_rows).lpNorm<Eigen::Infinity>()
-                       : 0.;
+    double feasibility = 0;
+    for (int i = 0; i < bilateral_rows; ++i) {
+      double error = std::abs(residual(i));
+      if (i < limits.size() && std::isfinite(limits(i))) {
+        // A saturated row may leave a residual that pushes into its bound.
+        const double bound = limits(i) / scale(i);
+        const double step = z(i) - scale(i) * residual(i);
+        error = std::abs(z(i) - std::clamp(step, -bound, bound)) / scale(i);
+      }
+      feasibility = std::max(feasibility, error);
+    }
     result.friction_error = 0;
     if (cones) {
       for (int i = 0; i < friction.size(); ++i) {

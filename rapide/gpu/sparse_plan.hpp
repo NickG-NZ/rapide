@@ -17,7 +17,7 @@ static_assert(max_joint_rows * (max_joint_rows + 1) / 2 + max_joint_rows <=
 
 struct alignas(8) SparseColumn {
   SparseIndex first, end, row; // Diagonal first. Zero end denotes an idle lane.
-  SparseIndex prefix = 0; // External rows before the rest of a five-row panel.
+  SparseIndex prefix = 0; // External rows before the rest of a hinge's panel.
 };
 // Each lane visits every eighth off-diagonal entry. Include the first
 // two destinations with the pivot to avoid dependent index loads on
@@ -36,7 +36,7 @@ struct alignas(8) SparseUpdate {
   SparseIndex left, right, inverse, target;
 };
 
-// One five-row elimination with exactly one five-row neighbor. The
+// One hinge's elimination with exactly one neighboring hinge. The
 // neighbor's self block receives the Schur update. It may be embedded
 // in a wider column with other neighbors before or after its triangle.
 struct alignas(8) BranchPanel {
@@ -109,16 +109,19 @@ struct SparsePlan {
   std::vector<int> body_offsets, endpoints;
 };
 
-// Combine five waves only when each active branch is one dense triangular
-// panel with a common set of external rows. At the first wave the branches
-// already have disjoint supports, so no inter-branch barrier is needed
-// within such a panel. A failed check leaves the scalar schedule usable.
+// Combine one hinge's waves only when each active branch is one dense
+// triangular panel with a common set of external rows. At the first wave
+// the branches already have disjoint supports, so no inter-branch barrier
+// is needed within such a panel. A failed check leaves the scalar schedule
+// usable. A hinge has five rows, or six with a drive row. The planners
+// take that count as panel.
 inline constexpr int panel_rows = 5;
 
 // Recognize a prefix of the original pivot order. A valid panel touches
-// all ten rows in its first wave, so the wave scheduler already guarantees
+// all rows of both hinges in its first wave, so the wave scheduler already guarantees
 // that separate branches cannot race on a shared neighbor.
-inline void plan_branch_panels(int n, SparsePlan &plan) {
+inline void plan_branch_panels(int n, SparsePlan &plan,
+                               int panel_rows = detail::panel_rows) {
   plan.branches.clear();
   std::vector<SparseColumn> by_row(n);
   for (auto col : plan.columns) {
@@ -187,7 +190,8 @@ inline void plan_branch_panels(int n, SparsePlan &plan) {
   }
 }
 
-inline bool mark_response_panels(int n, SparsePlan &plan) {
+inline bool mark_response_panels(int n, SparsePlan &plan,
+                                 int panel_rows = detail::panel_rows) {
   if (plan.waves.empty() || plan.waves.size() % panel_rows) {
     return false;
   }
@@ -239,12 +243,13 @@ inline bool mark_response_panels(int n, SparsePlan &plan) {
   return true;
 }
 
-// A dense 20-row triangle or two 15-row triangles sharing five pivots
-// can finish the forward solve in registers. Check the packed slots and
+// A dense triangle of four hinges, or two triangles of three hinges that
+// share one, can finish the forward solve in registers. Check the packed slots and
 // target order as well as the shape. Row numbers may jump between panels.
-inline SparseIndex serial_forward_rows(int n, const SparsePlan &plan) {
+inline SparseIndex serial_forward_rows(int n, const SparsePlan &plan,
+                                       int panel_rows = detail::panel_rows) {
   const int waves = static_cast<int>(plan.waves.size());
-  for (int rows : {25, 20}) {
+  for (int rows : {5 * panel_rows, 4 * panel_rows}) {
     if (waves < rows) {
       continue;
     }
@@ -255,7 +260,9 @@ inline SparseIndex serial_forward_rows(int n, const SparsePlan &plan) {
       const auto *wave = tail + i * max_branches;
       // Wave branches are populated left to right. Only the first may
       // be active here, including on the last pivot in each panel.
-      const int end = rows == 25 && i < 10 ? 15 : rows;
+      const int end = rows == 5 * panel_rows && i < 2 * panel_rows
+                          ? 3 * panel_rows
+                          : rows;
       if (wave[1].end || wave->first != slot || wave->end != slot + end - i) {
         matches = false;
         break;
@@ -277,18 +284,18 @@ inline SparseIndex serial_forward_rows(int n, const SparsePlan &plan) {
 // A right hand side supported on one panel can reach only that panel
 // and its later neighbors through the factor, including fill. Keep the
 // original wave order and a final, unrestricted path for wider supports.
-inline void plan_forward_paths(int n, SparsePlan &plan) {
+inline void plan_forward_paths(int n, SparsePlan &plan,
+                               int panel_rows = detail::panel_rows) {
   plan.forward_paths.clear();
   plan.serial_rows = 0;
-  if (!mark_response_panels(n, plan)) {
+  if (!mark_response_panels(n, plan, panel_rows)) {
     return;
   }
-  plan.serial_rows = serial_forward_rows(n, plan);
+  plan.serial_rows = serial_forward_rows(n, plan, panel_rows);
   const auto waves = plan.waves.size() - plan.serial_rows;
-  static_assert(max_joint_rows / panel_rows <= 32);
+  static_assert(max_joint_rows / detail::panel_rows <= 32);
   const int count = n / panel_rows;
-  // The verified panels partition the rows into consecutive groups of
-  // five. Each path has count slots with zero end marking unused slots.
+  // The verified panels partition the rows into consecutive hinges. Each path has count slots with zero end marking unused slots.
   plan.forward_paths.resize((count + 1) * count);
   for (int source = 0; source <= count; ++source) {
     auto *next = plan.forward_paths.data() + source * count;

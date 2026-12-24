@@ -81,6 +81,9 @@ struct StepReport {
    * mode). Final pose/velocity diagnostics above remain physical, uncorrected
    * errors. */
   double stabilization_error = 0;
+  /** One per joint drive in the order supplied: the impulse of the servo
+   *  and its armature on the joint. Without armature, effort is impulse / dt. */
+  Eigen::VectorXd drive_impulses;
   ContactReport contact, contact_impact, contact_projection;
 };
 
@@ -97,6 +100,13 @@ public:
     if (callback) {
       throw std::invalid_argument(
           "This backend does not support hard contacts");
+    }
+  }
+
+  /** Replace all joint drives. Gains and targets hold until replaced. */
+  virtual void set_joint_drives(std::vector<JointDrive> drives) {
+    if (!drives.empty()) {
+      throw std::invalid_argument("This backend does not support joint drives");
     }
   }
 

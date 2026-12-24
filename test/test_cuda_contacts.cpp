@@ -5,7 +5,9 @@
 #include "rapide/maximal/constraints.hpp"
 #include "rapide/maximal/contact.hpp"
 #include "rapide/maximal/state.hpp"
+#include <algorithm>
 #include <array>
+#include <span>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -1060,7 +1062,9 @@ TEST_CASE("GPU joint elimination preserves every G1 foot impulse") {
   batch.set_states(std::array{state, state});
   // Reserve more collision slots than fit in a solve. Only active rows
   // count, including when a tangent pair straddles a tile boundary.
-  Contacts contacts(2, 64);
+  // One more contact than fits beside the 115 joint rows: 37 by default.
+  const int overflow = (gpu::max_contact_solver_rows - 115) / 3 + 1;
+  Contacts contacts(2, std::max(64, overflow));
   for (int i = 0; i < points; ++i) {
     const auto &s = feet.spheres[i % 8];
     Vec3 p = world_point(model, state, s.body, s.center);
@@ -1099,10 +1103,10 @@ TEST_CASE("GPU joint elimination preserves every G1 foot impulse") {
                 .lpNorm<Eigen::Infinity>() < 1e-8);
   }
   // One overflowing world rolls back the whole batch, including history.
-  for (int i = 0; i < 37; ++i) {
+  for (int i = 0; i < overflow; ++i) {
     contacts.host[contacts.capacity + i] = contacts.host[i % points];
   }
-  contacts.counts[1] = 37;
+  contacts.counts[1] = overflow;
   REQUIRE_THROWS_WITH(batch.step_with_contacts(.001, contacts.upload()),
                       Catch::Matchers::ContainsSubstring("world=1, status=1"));
   REQUIRE(batch.time() == .001);
@@ -1560,5 +1564,63 @@ TEST_CASE(
     REQUIRE(contacts.counts[w] == 8);
     const auto joints = maximal::assemble_constraints(model, states[w]);
     REQUIRE(joints.position_error() < 1e-4);
+  }
+}
+
+TEST_CASE("GPU joint drives match the implicit servo update of one hinge") {
+  // Armature and an effort limit together use two rows on the hinge axis.
+  const double armature = GENERATE(0., .06);
+  const double limit = GENERATE(std::numeric_limits<double>::infinity(), 3.);
+  constexpr int worlds = 4;
+  constexpr double mass = 2, moment = .03, offset = .4;
+  ModelBuilder b;
+  const auto bar = b.add_body("bar", mass, Vec3{moment, moment, moment}.asDiagonal(),
+                              {}, Vec3{offset, 0, 0});
+  const auto hinge = b.add_joint(JointType::Revolute, 0, bar);
+  const auto model = b.build();
+  const double link = moment + mass * offset * offset, inertia = link + armature;
+  const double ke = 70, kd = 12, dt = .002;
+  gpu::BatchSimulator batch(model, worlds);
+  const JointDrive drive{hinge, ke, kd, 0, 0, armature, limit};
+  batch.set_joint_drives(std::span(&drive, 1));
+  std::vector<double> targets;
+  for (int w = 0; w < worlds; ++w) {
+    targets.push_back(.1 + .1 * w);
+  }
+  batch.set_joint_targets(targets);
+  REQUIRE_THROWS_AS(batch.step(dt), std::logic_error);
+  Contacts contacts(worlds, 1);
+  const auto input = contacts.upload();
+  const int rows = 5 + (armature > 0 && std::isfinite(limit) ? 2 : 1);
+  int saturated = 0;
+  // Keep the anchor gap small: it shifts the bar's lever arm.
+  gpu::ContactSolverOptions options;
+  options.joint_baumgarte = .2;
+  for (int step = 0; step < 1500; ++step) {
+    const auto before = batch.states();
+    batch.step_with_contacts(dt, input, options, Vec3::Zero());
+    const auto reports = batch.contact_reports();
+    for (int w = 0; w < worlds; ++w) {
+      const double q = joint_position(model, before[w], hinge);
+      const double rate = joint_velocity(model, before[w], hinge);
+      const double wanted = (inertia * rate + dt * ke * (targets[w] - q)) /
+                            (inertia + dt * dt * ke + dt * kd);
+      const double torque = inertia * (wanted - rate) / dt;
+      const double next = rate + dt * std::clamp(torque, -limit, limit) / inertia;
+      saturated += std::abs(torque) > limit;
+      REQUIRE(reports[w].rows == rows);
+      double impulse = 0;
+      for (int r = 5; r < rows; ++r) {
+        impulse += reports[w].impulses[r];
+      }
+      const double expected = link * (next - rate);
+      REQUIRE(std::abs(impulse - expected) < 1e-6 + 1e-3 * std::abs(expected));
+    }
+  }
+  REQUIRE((saturated > 50) == std::isfinite(limit));
+  // The 3 N m limit binds while the error exceeds about 0.04 rad.
+  const auto after = batch.states();
+  for (int w = 0; w < worlds; ++w) {
+    REQUIRE(std::abs(joint_position(model, after[w], hinge) - targets[w]) < 1e-3);
   }
 }

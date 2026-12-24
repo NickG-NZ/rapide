@@ -15,6 +15,10 @@ UV = "uv run --locked --only-group build"
 # Older workspaces may still default to a builder unsupported by this SDK.
 os.environ.setdefault("MODAL_IMAGE_BUILDER_VERSION", "2025.06")
 
+# Rows per world in the contact solve, fixed when the image is built. Set the
+# environment variable before `modal run`; tools/contact_rows.py picks a value.
+CONTACT_ROWS = int(os.environ.get("RAPIDE_GPU_CONTACT_ROWS", "224"))
+
 app = modal.App("rapide-cuda")
 image = (
     modal.Image.from_registry(
@@ -51,28 +55,37 @@ for directory in ("rapide", "examples", "test"):
         f"{REMOTE}/{directory}",
         copy=True,
         ignore=lambda p: "__pycache__" in p.parts or p.suffix == ".pyc"
-        or "newton_contacts" in p.parts,
+        or "newton_contacts" in p.parts or "newton" in p.parts
+        or p.name.startswith("test_newton_"),
     )
 image = image.run_commands(
     # Conan runs before CMakeLists.txt is copied, so no root preset is generated.
     f"{UV} cmake -S . -B build/Release -G Ninja "
     "-DCMAKE_TOOLCHAIN_FILE=build/Release/generators/conan_toolchain.cmake "
     "-DCMAKE_BUILD_TYPE=Release -DRAPIDE_WITH_CUDA=ON "
+    f"-DRAPIDE_GPU_CONTACT_ROWS={CONTACT_ROWS} "
     "'-DCMAKE_CUDA_ARCHITECTURES=80;89;90;120'",
     f"{UV} cmake --build build/Release --parallel 2 "
-    "--target test_gpu_packing test_cuda test_robot_models gpu_batch_rollout gpu_joint_benchmark gpu_robot_benchmark gpu_foot_benchmark",
+    "--target test_gpu_packing test_cuda test_robot_models gpu_batch_rollout gpu_joint_benchmark gpu_robot_benchmark gpu_foot_benchmark gpu_contact_capacity",
 )
 
 newton_image = image.run_commands("uv sync --locked --group newton-prototype")
-newton_image = newton_image.add_local_dir(
-    ROOT / "examples/newton_contacts", f"{REMOTE}/examples/newton_contacts",
-    copy=True, ignore=["__pycache__", "*.pyc"],
-).run_commands(
+for directory in ("rapide/collision/newton", "examples/newton_contacts"):
+    newton_image = newton_image.add_local_dir(
+        ROOT / directory, f"{REMOTE}/{directory}",
+        copy=True, ignore=["__pycache__", "*.pyc"],
+    )
+NEWTON_TESTS = ("contacts", "complex", "admm", "shapes")
+for test in NEWTON_TESTS:
+    newton_image = newton_image.add_local_file(
+        ROOT / f"test/test_newton_{test}.cpp", f"{REMOTE}/test/test_newton_{test}.cpp", copy=True
+    )
+newton_image = newton_image.run_commands(
     "uv run --locked --group newton-prototype cmake -S . -B build/Release "
     "-DRAPIDE_WITH_NEWTON_CONTACTS=ON "
     f"-DPython3_EXECUTABLE={REMOTE}/.venv/bin/python",
     "uv run --locked --group newton-prototype cmake --build build/Release "
-    "--parallel 2 --target test_newton_contacts test_newton_complex test_newton_admm gpu_contact_benchmark",
+    "--parallel 2 --target " + " ".join(f"test_newton_{test}" for test in NEWTON_TESTS) + " gpu_contact_benchmark",
 )
 
 
@@ -80,7 +93,7 @@ newton_image = newton_image.add_local_dir(
 def validate_newton(benchmark: bool = False, warm_start: bool = False) -> dict[str, str]:
     """Exercise Newton-generated kernels from a native executable on a real GPU."""
     artifacts = {}
-    binary = f"{REMOTE}/build/Release/examples/newton_contacts/test_newton_contacts"
+    binary = f"{REMOTE}/build/Release/test_newton_contacts"
     for name, command in {
         "gpu.txt": ["nvidia-smi"],
         "native-dependencies.txt": ["ldd", binary],
@@ -89,6 +102,7 @@ def validate_newton(benchmark: bool = False, warm_start: bool = False) -> dict[s
         "complex.txt": [binary.replace("test_newton_contacts", "test_newton_complex")],
         "cuda.txt": [f"{REMOTE}/build/Release/test_cuda"],
         "admm.txt": [binary.replace("test_newton_contacts", "test_newton_admm")],
+        "shapes.txt": [binary.replace("test_newton_contacts", "test_newton_shapes")],
     }.items():
         result = subprocess.run(command, capture_output=True, text=True, timeout=120)
         print(result.stdout, end="", flush=True)
@@ -97,7 +111,7 @@ def validate_newton(benchmark: bool = False, warm_start: bool = False) -> dict[s
         result.check_returncode()
         artifacts[name] = result.stdout
     if benchmark:
-        command = [binary.replace("test_newton_contacts", "gpu_contact_benchmark")]
+        command = [f"{REMOTE}/build/Release/examples/newton_contacts/gpu_contact_benchmark"]
         if warm_start:
             command.append("--warm-start")
         result = subprocess.run(
@@ -115,7 +129,7 @@ def validate_newton(benchmark: bool = False, warm_start: bool = False) -> dict[s
 @app.function(image=image, gpu="L4", cpu=2, memory=8192, timeout=1200)
 def validate(benchmark: bool = False, robots: bool = False, large: bool = False,
              feet: bool = False, extended_feet: bool = False,
-             distinct_heights: bool = False) -> dict[str, str]:
+             distinct_heights: bool = False, capacity: bool = False) -> dict[str, str]:
     """Run real-device tests and return logs plus the batched rollout CSV."""
     artifacts = {}
     commands = {
@@ -147,7 +161,8 @@ def validate(benchmark: bool = False, robots: bool = False, large: bool = False,
             cwd=REMOTE,
             capture_output=True,
             text=True,
-            timeout=900 if name.endswith(".csv") and name != "rollout.csv" else 120,
+            timeout=3300 if name == "capacity.csv"
+            else 900 if name.endswith(".csv") and name != "rollout.csv" else 120,
         )
         if name != "rollout.csv" or result.returncode:
             print(result.stdout, end="", flush=True)
@@ -158,6 +173,25 @@ def validate(benchmark: bool = False, robots: bool = False, large: bool = False,
         artifacts[name] = result.stdout
     if robots:
         artifacts["poses.csv"] = Path(REMOTE, "poses.csv").read_text()
+    if capacity:
+        # Wide builds can be slow. Stream the rows and keep those that finish.
+        import threading
+
+        process = subprocess.Popen(
+            [f"{REMOTE}/build/Release/gpu_contact_capacity", "40", "64"],
+            cwd=REMOTE, stdout=subprocess.PIPE, text=True,
+        )
+        timer = threading.Timer(2700, process.kill)
+        timer.start()
+        rows = []
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            rows.append(line)
+        code = process.wait()
+        timer.cancel()
+        if code:
+            rows.append(f"# stopped with exit status {code}; later cases did not run\n")
+        artifacts["capacity.csv"] = "".join(rows)
     return artifacts
 
 
@@ -165,13 +199,13 @@ def validate(benchmark: bool = False, robots: bool = False, large: bool = False,
 def main(output_dir: str = "build/modal", gpu: str = "L4", benchmark: bool = False,
          newton: bool = False, warm_start: bool = False, robots: bool = False,
          large: bool = False, feet: bool = False, extended_feet: bool = False,
-         distinct_heights: bool = False):
+         distinct_heights: bool = False, capacity: bool = False):
     """Run validation on a selected GPU and download its artifacts."""
     if gpu not in ("L4", "A100", "H100", "RTX-PRO-6000"):
         raise ValueError("Supported GPU choices are L4, A100, H100 and RTX-PRO-6000")
     # Modal otherwise permits an H200 substitution, which changes the benchmark.
     request = "H100!" if gpu == "H100" else gpu
-    if newton and (robots or large or feet or extended_feet or distinct_heights):
+    if newton and (robots or large or feet or extended_feet or distinct_heights or capacity):
         raise ValueError("Run robot, scaling and foot benchmarks separately from --newton")
     if warm_start and not (newton and benchmark):
         raise ValueError("--warm-start requires --newton --benchmark")
@@ -180,16 +214,18 @@ def main(output_dir: str = "build/modal", gpu: str = "L4", benchmark: bool = Fal
             benchmark=benchmark, warm_start=warm_start
         )
     else:
-        artifacts = validate.with_options(gpu=request).remote(
+        artifacts = validate.with_options(gpu=request, timeout=3600 if capacity else 1200).remote(
             benchmark=benchmark, robots=robots, large=large, feet=feet,
             extended_feet=extended_feet, distinct_heights=distinct_heights,
+            capacity=capacity,
         )
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
     for name, content in artifacts.items():
         (destination / name).write_text(content)
     (destination / "result.json").write_text(
-        json.dumps({"status": "passed", "gpu": gpu, "newton": newton, "benchmark": benchmark,
+        json.dumps({"status": "passed", "gpu": gpu, "contact_rows": CONTACT_ROWS,
+                    "capacity": capacity, "newton": newton, "benchmark": benchmark,
                     "robots": robots, "large": large, "feet": feet, "extended_feet": extended_feet,
                     "distinct_heights": distinct_heights, "warm_start": warm_start,
                     "artifacts": list(artifacts)}, indent=2)

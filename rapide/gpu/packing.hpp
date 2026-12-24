@@ -89,6 +89,80 @@ inline std::vector<JointRow> pack_joints(const Model &model,
   return out;
 }
 
+// Joint rows with one or two rows per drive; see DriveGain. Interleaved
+// drive rows follow their own joint's hard rows, so the joint solver can
+// eliminate them. Otherwise they follow every hard row. The map gives
+// each row's entry of gains, or -1.
+struct DrivenRows {
+  std::vector<JointRow> rows;
+  std::vector<DriveGain> gains;
+  std::vector<int> map;
+  // Rows of each model joint, including interleaved drive rows.
+  std::vector<int> joint_rows;
+};
+
+inline DrivenRows pack_drives(const Model &model,
+                              std::span<const JointDrive> drives,
+                              bool interleave) {
+  const auto hard = pack_joints(model);
+  DrivenRows out;
+  const auto add = [&](int id) {
+    const auto &drive = drives[id];
+    validate_drive(model, drive);
+    const auto &joint = model.joints[drive.joint];
+    if (joint.type != JointType::Revolute || drive.target_velocity != 0) {
+      throw std::invalid_argument(
+          "CUDA drives need a revolute joint and zero target velocity");
+    }
+    const auto q = [](const Eigen::Quaterniond &v) {
+      return Quaternion{v.w(), v.x(), v.y(), v.z()};
+    };
+    // The third angular row of the joint frame measures the hinge angle.
+    const JointRow row{
+        joint.a, joint.b, 2, true, false,
+        pack_vector(joint.frame_a.position - model.bodies[joint.a].com),
+        pack_vector(joint.frame_b.position - model.bodies[joint.b].com),
+        q(joint.frame_a.orientation), q(joint.frame_b.orientation)};
+    const double unbounded = std::numeric_limits<double>::infinity();
+    const auto push = [&](DriveGain gain) {
+      out.map.push_back(static_cast<int>(out.gains.size()));
+      out.rows.push_back(row);
+      out.gains.push_back(gain);
+    };
+    if (std::isfinite(drive.effort_limit) && drive.armature > 0) {
+      // Bound the servo impulse only, not the rotor's reaction.
+      push({0, 0, drive.armature, unbounded, id});
+      push({drive.stiffness, drive.damping, 0, drive.effort_limit, id});
+    } else {
+      push({drive.stiffness, drive.damping, drive.armature, drive.effort_limit,
+            id});
+    }
+  };
+  std::size_t next = 0;
+  for (std::size_t j = 0; j < model.joints.size(); ++j) {
+    const int count = maximal::JointConstraints(model.joints[j].type).rows();
+    const auto before = out.rows.size();
+    out.rows.insert(out.rows.end(), hard.begin() + next,
+                    hard.begin() + next + count);
+    out.map.insert(out.map.end(), count, -1);
+    next += count;
+    for (std::size_t d = 0; interleave && d < drives.size(); ++d) {
+      if (drives[d].joint == static_cast<JointId>(j)) {
+        add(static_cast<int>(d));
+      }
+    }
+    out.joint_rows.push_back(static_cast<int>(out.rows.size() - before));
+  }
+  for (std::size_t d = 0; !interleave && d < drives.size(); ++d) {
+    add(static_cast<int>(d));
+  }
+  if (out.rows.size() > max_joint_rows) {
+    throw std::invalid_argument(
+        "Joint rows and drive rows exceed 128 scalar rows per world");
+  }
+  return out;
+}
+
 inline std::vector<double> pack_states(const Model &model,
                                        std::span<const State> states) {
   const auto count = batch_entries(model, states.size());

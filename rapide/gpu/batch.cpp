@@ -10,9 +10,14 @@
 #include <array>
 #include <climits>
 #include <cusolverDn.h>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <utility>
+
+// Kernels built for a model's hinge layout; see hinge_layout.hpp.
+#define RAPIDE_HINGE_CALL(rows, function)                                      \
+  ((rows) == 6 ? detail::hinge6::function : detail::hinge5::function)
 
 namespace rapide::gpu {
 namespace {
@@ -158,6 +163,10 @@ struct BatchSimulator::Impl {
   bool matrix_free = false;
   std::size_t allocated_bytes = 0;
   std::size_t contact_allocated_bytes = 0;
+  // Rows per hinge of the kernels in use; see hinge_layout.hpp.
+  int hinge_rows = 5;
+  // As requested, before Auto and the hinge integration are resolved.
+  JointSolverOptions requested;
   JointSolverOptions options;
   detail::JointRow *joints = nullptr;
   detail::JointWorkspace ws;
@@ -185,12 +194,28 @@ struct BatchSimulator::Impl {
   int mf_committed_contact_stride = 0;
   std::size_t mf_committed_contact_bytes = 0;
   ContactSolveReport *committed_contact_reports = nullptr;
+  // Drives without an effort limit add rows to joints and are eliminated
+  // with them. A limit keeps every row in ADMM: bounded_joints then holds
+  // the hard rows followed by the drive rows.
+  std::vector<JointDrive> drives;
+  detail::JointRow *bounded_joints = nullptr;
+  detail::DriveGain *drive_gains = nullptr;
+  int *drive_rows = nullptr;
+  double *drive_targets = nullptr;
+  int bounded_rows = 0;
+
+  void release_drives() {
+    cudaFree(bounded_joints);
+    cudaFree(drive_gains);
+    cudaFree(drive_rows);
+    cudaFree(drive_targets);
+  }
 
   Impl(Model input, std::size_t world_count, int device_id,
-       JointSolverOptions config)
+       JointSolverOptions config, std::vector<JointDrive> servos = {})
       : model(std::move(input)), worlds(world_count),
         count(detail::batch_entries(model, world_count)), device(device_id),
-        options(config) {
+        requested(config), options(config), drives(std::move(servos)) {
     if (!std::isfinite(options.baumgarte_factor) ||
         options.baumgarte_factor < 0 || options.baumgarte_factor > 1 ||
         !std::isfinite(options.rank_threshold) || options.rank_threshold <= 0 ||
@@ -232,8 +257,23 @@ struct BatchSimulator::Impl {
       throw std::invalid_argument("Invalid CUDA matrix-free solver options");
     }
     matrix_free = options.solver == JointSolver::MatrixFree;
-    const auto packed_joints =
-        detail::pack_joints(model, /*enforce_limit=*/!matrix_free);
+    if (matrix_free && !drives.empty()) {
+      throw std::invalid_argument(
+          "JointSolver::MatrixFree does not support joint drives");
+    }
+    bool bounded = false;
+    for (const auto &drive : drives) {
+      bounded |= std::isfinite(drive.effort_limit);
+    }
+    detail::DrivenRows driven;
+    std::vector<detail::JointRow> mf_packed_joints;
+    if (matrix_free) {
+      mf_packed_joints = detail::pack_joints(model, /*enforce_limit=*/false);
+    } else {
+      driven = detail::pack_drives(
+          model, bounded ? std::span<const JointDrive>{} : drives, true);
+    }
+    const auto &packed_joints = matrix_free ? mf_packed_joints : driven.rows;
     if (packed_joints.size() > static_cast<std::size_t>(INT_MAX)) {
       throw std::length_error("CUDA joint row count exceeds index range");
     }
@@ -260,12 +300,24 @@ struct BatchSimulator::Impl {
     const auto packed_model = detail::pack_model(model);
     if (!matrix_free) {
       // At least three rows per joint. The plan is shared by all worlds.
-      for (const auto &joint : model.joints) {
-        ws.revolute_only &= joint.type == JointType::Revolute;
-        const int end = ws.offsets[ws.joint_count] +
-                        maximal::JointConstraints(joint.type).rows();
+      // The hinge kernels need the same layout on every joint: five rigid
+      // rows, or six when every hinge also has one drive row.
+      if (!model.joints.empty() && driven.joint_rows[0] == 6) {
+        hinge_rows = 6;
+      }
+      for (std::size_t j = 0; j < model.joints.size(); ++j) {
+        ws.revolute_only &= model.joints[j].type == JointType::Revolute &&
+                            driven.joint_rows[j] == hinge_rows;
+        const int end = ws.offsets[ws.joint_count] + driven.joint_rows[j];
         ws.offsets[++ws.joint_count] = end;
       }
+    }
+    if (!ws.revolute_only) {
+      hinge_rows = 5;
+    }
+    if (hinge_rows == 6) {
+      // The hinge closure kernels assume five rows per joint.
+      options.hinge_integration = HingeIntegration::Standard;
     }
     validate_hinge_integration(options.hinge_integration);
     if (options.hinge_integration != HingeIntegration::Standard) {
@@ -278,11 +330,11 @@ struct BatchSimulator::Impl {
               "HingeIntegration::Projected supports at most 25 grounded hinges");
         }
         tree.count = static_cast<int>(edges.size());
-        for (const auto &e : edges) {
-          tree.parent[e.joint] =
-              e.parent_edge < 0 ? -1 : edges[e.parent_edge].joint;
-          tree.reversed[e.joint] = e.reversed;
-        }
+      }
+      for (const auto &e : edges) {
+        tree.parent[e.joint] =
+            e.parent_edge < 0 ? -1 : edges[e.parent_edge].joint;
+        tree.reversed[e.joint] = e.reversed;
       }
     }
     detail::MatrixFreePlan mf_plan;
@@ -298,7 +350,7 @@ struct BatchSimulator::Impl {
       // The 20-row specialization groups consecutive rows into four blocks
       // of five. Verify the sparsity of the actual model, including any hub
       // or moving base that might couple non-neighboring blocks.
-      ws.block_tridiagonal = rows == detail::HingeBand::rows;
+      ws.block_tridiagonal = rows == detail::HingeBand::rows && hinge_rows == 5;
       for (int i = 0; i < rows; ++i) {
         const auto &x = packed_joints[i];
         for (int j = 0; j <= i; ++j) {
@@ -317,8 +369,8 @@ struct BatchSimulator::Impl {
       }
       if (sparse && rows) {
         plan = detail::plan_sparse(rows, pairs);
-        detail::plan_forward_paths(rows, plan);
-        detail::plan_branch_panels(rows, plan);
+        detail::plan_forward_paths(rows, plan, hinge_rows);
+        detail::plan_branch_panels(rows, plan, hinge_rows);
         pairs.swap(plan.pairs);
         couplings.reserve(pairs.size());
         for (int pair : pairs) {
@@ -332,7 +384,7 @@ struct BatchSimulator::Impl {
         }
         plan.body_offsets.push_back(0);
         for (std::size_t body = 0; body < model.bodies.size(); ++body) {
-          for (int r = 0; r < rows; r += ws.revolute_only ? 5 : 1) {
+          for (int r = 0; r < rows; r += ws.revolute_only ? hinge_rows : 1) {
             const auto &row = packed_joints[r];
             if (row.a == int(body) || row.b == int(body)) {
               plan.endpoints.push_back(2 * r + (row.b == int(body)));
@@ -556,6 +608,41 @@ struct BatchSimulator::Impl {
                               rows * sizeof(detail::JointRow),
                               cudaMemcpyHostToDevice, stream),
               "Upload joint rows");
+        if (!drives.empty()) {
+          const auto &all =
+              bounded ? detail::pack_drives(model, drives, false) : driven;
+          std::vector<double> targets;
+          for (const auto &drive : drives) {
+            targets.insert(targets.end(), worlds, drive.target);
+          }
+          allocate(drive_gains, all.gains.size(), allocated_bytes);
+          allocate(drive_rows, all.map.size(), allocated_bytes);
+          allocate(drive_targets, targets.size(), allocated_bytes);
+          check(cudaMemcpyAsync(drive_gains, all.gains.data(),
+                                all.gains.size() * sizeof(detail::DriveGain),
+                                cudaMemcpyHostToDevice, stream),
+                "Upload drive gains");
+          check(cudaMemcpyAsync(drive_rows, all.map.data(),
+                                all.map.size() * sizeof(int),
+                                cudaMemcpyHostToDevice, stream),
+                "Upload drive rows");
+          check(cudaMemcpyAsync(drive_targets, targets.data(),
+                                targets.size() * sizeof(double),
+                                cudaMemcpyHostToDevice, stream),
+                "Upload drive targets");
+          if (bounded) {
+            bounded_rows = static_cast<int>(all.rows.size());
+            allocate(bounded_joints, all.rows.size(), allocated_bytes);
+            check(cudaMemcpyAsync(bounded_joints, all.rows.data(),
+                                  all.rows.size() * sizeof(detail::JointRow),
+                                  cudaMemcpyHostToDevice, stream),
+                  "Upload bounded drive rows");
+          } else {
+            ws.drives = {drive_gains, drive_rows, drive_targets, 0, false};
+          }
+          // The host vectors must outlive these asynchronous copies.
+          check(cudaStreamSynchronize(stream), "Finish drive upload");
+        }
         if (can_use_eigen) {
           allocate(ws.eigenvalues, entries, allocated_bytes);
           allocate(ws.info, worlds, allocated_bytes);
@@ -703,20 +790,20 @@ struct BatchSimulator::Impl {
       }
     };
     record(0);
-    check(detail::launch_joint_system(
+    check(RAPIDE_HINGE_CALL(hinge_rows, launch_joint_system)(
               properties, joints, rows, current + start, forces + start,
               candidate + start, count, worlds, gravity, dt, options, local,
               queue, options.profile ? group_events[group][1] : nullptr),
           "Assemble group");
     record(2);
     check(cudaGetLastError(), "Assemble group");
-    detail::launch_joint_warp(rows, size, options, local, status, queue);
+    RAPIDE_HINGE_CALL(hinge_rows, launch_joint_warp)(rows, size, options, local, status, queue);
     check(cudaGetLastError(), "Solve group");
     record(3);
-    detail::launch_joint_apply(properties, joints, rows, candidate + start,
+    RAPIDE_HINGE_CALL(hinge_rows, launch_joint_apply)(properties, joints, rows, candidate + start,
                                count, worlds, dt, local, status, queue);
     if (tree.count) {
-      detail::launch_hinge_projection(joints, tree, candidate + start, count,
+      RAPIDE_HINGE_CALL(hinge_rows, launch_hinge_projection)(joints, tree, candidate + start, count,
                                       worlds, size, status, queue);
     }
     check(cudaGetLastError(), "Integrate group");
@@ -765,11 +852,17 @@ struct BatchSimulator::Impl {
       check(cudaMemsetAsync(status, 0, sizeof(*status), queue),
             "Clear contact status");
     }
-    check(detail::launch_contact_step(
-              properties, static_cast<int>(model.bodies.size()), joints, rows,
-              current + start, forces + start, candidate + start, worlds,
-              gravity, dt, input, config, contacts, joint, &status->solve,
-              queue, options.profile ? markers : nullptr, event_count),
+    if (!drives.empty()) {
+      joint.drives = {drive_gains, drive_rows, drive_targets + start, dt,
+                      bounded_rows != 0};
+    }
+    check(RAPIDE_HINGE_CALL(hinge_rows, launch_contact_step)(
+              properties, static_cast<int>(model.bodies.size()),
+              bounded_rows ? bounded_joints : joints,
+              bounded_rows ? bounded_rows : rows, current + start,
+              forces + start, candidate + start, worlds, gravity, dt, input,
+              config, contacts, joint, &status->solve, queue,
+              options.profile ? markers : nullptr, event_count),
           "Record contact step events");
     check(cudaGetLastError(), "Launch GPU contact ADMM");
   }
@@ -977,7 +1070,8 @@ struct BatchSimulator::Impl {
     next.stride = stride;
     next.prefer_deferred = prefer_deferred;
     auto next_group_size = contact_group_size;
-    if (prefer_deferred && worlds >= 32768 && ws.sparse.serial_rows == 20) {
+    if (prefer_deferred && worlds >= 32768 &&
+        ws.sparse.serial_rows == 4 * hinge_rows) {
       // On SM 12.0, larger groups amortize launches for the small
       // direct-column solve. Limit extra scratch to 2,048 slots and revert
       // to 512 if a larger contact reservation outgrows this path.
@@ -1098,6 +1192,7 @@ struct BatchSimulator::Impl {
     cudaFree(ws.jacobian.data);
     cudaFree(ws.rows);
     cudaFree(joints);
+    release_drives();
     cudaFree(failure);
     cudaFree(forces);
     cudaFree(candidate);
@@ -1211,8 +1306,33 @@ void BatchSimulator::copy_pair_poses_to_device(
     throw std::invalid_argument(
         "Pose export requires memory on the simulator CUDA device");
   }
-  detail::launch_copy_pair_poses(p.current, p.count, p.worlds, a, b,
+  RAPIDE_HINGE_CALL(p.hinge_rows, launch_copy_pair_poses)(p.current, p.count, p.worlds, a, b,
                                  destination, p.stream);
+  check(cudaGetLastError(), "Export GPU body poses");
+  check(cudaStreamSynchronize(p.stream), "Finish GPU pose export");
+}
+
+void BatchSimulator::copy_poses_to_device(
+    double *destination, std::size_t destination_entries) const {
+  const auto &p = *impl_;
+  const std::size_t bodies = p.model.bodies.size();
+  if (!destination ||
+      destination_entries !=
+          detail::checked_product(detail::checked_product(p.worlds, bodies),
+                                  7)) {
+    throw std::invalid_argument("Invalid GPU pose export buffer size");
+  }
+  DeviceScope scope(p.device);
+  cudaPointerAttributes attributes{};
+  check(cudaPointerGetAttributes(&attributes, destination),
+        "Inspect pose export buffer");
+  if (attributes.type != cudaMemoryTypeDevice ||
+      attributes.device != p.device) {
+    throw std::invalid_argument(
+        "Pose export requires memory on the simulator CUDA device");
+  }
+  RAPIDE_HINGE_CALL(p.hinge_rows, launch_copy_poses)(
+      p.current, p.count, p.worlds, bodies, destination, p.stream);
   check(cudaGetLastError(), "Export GPU body poses");
   check(cudaStreamSynchronize(p.stream), "Finish GPU pose export");
 }
@@ -1430,7 +1550,8 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
   // Clamp before multiplication. Assembly checks actual row counts on device.
   const int slots = std::min(contacts.capacity, max_contact_solver_rows);
   p.reserve_contacts(
-      std::clamp(p.rows + 3 * slots, 1, max_contact_solver_rows));
+      std::clamp(std::max(p.rows, p.bounded_rows) + 3 * slots, 1,
+                 max_contact_solver_rows));
   const auto size = p.contact_group_size ? p.contact_group_size : p.worlds;
   // All groups launch the same stages, even when only a subset of
   // their worlds need the FP64 pass.
@@ -1458,7 +1579,22 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
                 << ", primal=" << r.primal_error << ", dual=" << r.dual_error
                 << ", feasibility=" << r.feasibility_error
                 << ", complementarity=" << r.complementarity_error
-                << ", friction=" << r.friction_error;
+                << ", friction=" << r.friction_error
+                << ", penalty=" << r.penalty;
+        if (r.status == 1 && r.rows > p.contact_ws.stride) {
+          const int frictional = p.rows + 3 * r.contacts;
+          message << ": its " << r.contacts << " contacts need "
+                  << p.rows + r.contacts << " solver rows without friction or "
+                  << frictional << " with it";
+          if (frictional > max_contact_solver_rows) {
+            message << ", and this build allows " << max_contact_solver_rows
+                    << "; rebuild with a larger RAPIDE_GPU_CONTACT_ROWS "
+                       "(see tools/contact_rows.py)";
+          } else {
+            message << ", and the contact buffer's capacity reserves "
+                    << p.contact_ws.stride;
+          }
+        }
         break;
       }
     }
@@ -1511,8 +1647,60 @@ void BatchSimulator::set_forces(std::span<const Forces> forces) {
   check(cudaStreamSynchronize(p.stream), "Finish force upload");
 }
 
+void BatchSimulator::set_joint_drives(std::span<const JointDrive> drives) {
+  // Drive rows change the joint sparsity, so rebuild the device plan and
+  // carry over the committed states, forces and time.
+  const auto &old = *impl_;
+  const auto kept = states();
+  std::vector<double> forces(old.count * detail::force_fields);
+  {
+    DeviceScope scope(old.device);
+    check(cudaMemcpy(forces.data(), old.forces, forces.size() * sizeof(double),
+                     cudaMemcpyDeviceToHost),
+          "Download forces");
+  }
+  auto next = std::make_unique<Impl>(
+      old.model, old.worlds, old.device, old.requested,
+      std::vector<JointDrive>(drives.begin(), drives.end()));
+  next->time = old.time;
+  impl_ = std::move(next);
+  set_states(kept);
+  DeviceScope scope(impl_->device);
+  check(cudaMemcpy(impl_->forces, forces.data(), forces.size() * sizeof(double),
+                   cudaMemcpyHostToDevice),
+        "Restore forces");
+}
+
+void BatchSimulator::set_joint_targets(std::span<const double> targets) {
+  auto &p = *impl_;
+  const auto count = p.drives.size();
+  if (!count || targets.size() != p.worlds * count) {
+    throw std::invalid_argument("Expected one target per world and drive");
+  }
+  // Store by drive, then world, like the body state.
+  std::vector<double> packed(targets.size());
+  for (std::size_t w = 0; w < p.worlds; ++w) {
+    for (std::size_t d = 0; d < count; ++d) {
+      const double target = targets[w * count + d];
+      if (!std::isfinite(target)) {
+        throw std::invalid_argument("Nonfinite drive target");
+      }
+      packed[d * p.worlds + w] = target;
+    }
+  }
+  DeviceScope scope(p.device);
+  check(cudaMemcpyAsync(p.drive_targets, packed.data(),
+                        packed.size() * sizeof(double), cudaMemcpyHostToDevice,
+                        p.stream),
+        "Upload drive targets");
+  check(cudaStreamSynchronize(p.stream), "Finish drive target upload");
+}
+
 void BatchSimulator::step(double dt, const Vec3 &gravity) {
   auto &p = *impl_;
+  if (!p.drives.empty()) {
+    throw std::logic_error("Joint drives need step_with_contacts");
+  }
   if (!std::isfinite(dt) || dt <= 0 || !gravity.allFinite() ||
       !std::isfinite(p.time + dt)) {
     throw std::invalid_argument(
@@ -1543,8 +1731,9 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
                                      p.worlds, dt, p.mf_ws, p.failure,
                                      p.stream);
     if (p.tree.count) {
-      detail::launch_hinge_projection(p.joints, p.tree, p.candidate, p.count,
-                                      p.worlds, p.worlds, p.failure, p.stream);
+      RAPIDE_HINGE_CALL(p.hinge_rows, launch_hinge_projection)
+      (p.joints, p.tree, p.candidate, p.count, p.worlds, p.worlds, p.failure,
+       p.stream);
     }
     p.mark(5);
     check(cudaGetLastError(), "Launch matrix-free integration");
@@ -1580,7 +1769,7 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
         "Clear step status");
   if (p.rows) {
     p.mark(0);
-    check(detail::launch_joint_system(p.properties, p.joints, p.rows, p.current,
+    check(RAPIDE_HINGE_CALL(p.hinge_rows, launch_joint_system)(p.properties, p.joints, p.rows, p.current,
                                       p.forces, p.candidate, p.count, p.worlds,
                                       detail::pack_vector(gravity), dt,
                                       p.options, p.ws, p.stream, p.events[1]),
@@ -1601,7 +1790,7 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
   for (;;) {
     if (!p.rows) {
       p.mark(4);
-      detail::launch_integrate(p.properties, p.current, p.forces, p.candidate,
+      RAPIDE_HINGE_CALL(p.hinge_rows, launch_integrate)(p.properties, p.current, p.forces, p.candidate,
                                p.count, p.worlds, detail::pack_vector(gravity),
                                dt, &p.failure->integration, p.stream);
     } else if (eigen) {
@@ -1613,7 +1802,7 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
         // Accepted worlds need just their saved impulses for integration.
         attempt.clear_prefix = active;
         attempt.physical = nullptr;
-        check(detail::launch_dense_joint_matrix(p.properties, p.joints, p.rows,
+        check(RAPIDE_HINGE_CALL(p.hinge_rows, launch_dense_joint_matrix)(p.properties, p.joints, p.rows,
                                                 active, attempt, p.stream),
               "Rebuild dense matrix for eigen retry");
         check(cudaGetLastError(), "Assemble eigen retry matrix");
@@ -1625,23 +1814,23 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
                 static_cast<int>(active)),
             "Solve batched joint systems");
       p.mark(3);
-      detail::launch_joint_solution(p.properties, p.joints, p.rows, active,
+      RAPIDE_HINGE_CALL(p.hinge_rows, launch_joint_solution)(p.properties, p.joints, p.rows, active,
                                     p.options, attempt, &p.failure->solve,
                                     p.stream);
       check(cudaGetLastError(), "Reconstruct eigen impulses");
     } else {
-      detail::launch_joint_warp(p.rows, p.worlds, p.options, p.ws, p.failure,
+      RAPIDE_HINGE_CALL(p.hinge_rows, launch_joint_warp)(p.rows, p.worlds, p.options, p.ws, p.failure,
                                 p.stream);
       check(cudaGetLastError(), "Launch warp joint solver");
       p.mark(3);
     }
     if (p.rows) {
       p.mark(4);
-      detail::launch_joint_apply(p.properties, p.joints, p.rows, p.candidate,
+      RAPIDE_HINGE_CALL(p.hinge_rows, launch_joint_apply)(p.properties, p.joints, p.rows, p.candidate,
                                  p.count, p.worlds, dt, p.ws, p.failure,
                                  p.stream);
       if (p.tree.count) {
-        detail::launch_hinge_projection(p.joints, p.tree, p.candidate, p.count,
+        RAPIDE_HINGE_CALL(p.hinge_rows, launch_hinge_projection)(p.joints, p.tree, p.candidate, p.count,
                                         p.worlds, p.worlds, p.failure, p.stream);
       }
     }

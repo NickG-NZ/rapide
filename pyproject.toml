@@ -1,6 +1,8 @@
 [project]
 name = "rapide-tools"
 version = "0.1.0"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = []
 

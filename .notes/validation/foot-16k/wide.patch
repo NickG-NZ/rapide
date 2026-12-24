@@ -1,0 +1,80 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -33,4 +33,13 @@
+         rapide/gpu/kernels.cu)
+     target_link_libraries(rapide_cuda PUBLIC rapide PRIVATE CUDA::cudart CUDA::cusolver)
++    set(RAPIDE_GPU_CONTACT_ROWS 224 CACHE STRING
++        "Rows per world in the CUDA contact solve: a multiple of 32 from 224 to 1024 (see tools/contact_rows.py)")
++    math(EXPR contact_rows_remainder "${RAPIDE_GPU_CONTACT_ROWS} % 32")
++    if(NOT RAPIDE_GPU_CONTACT_ROWS MATCHES "^[0-9]+$" OR contact_rows_remainder
++       OR RAPIDE_GPU_CONTACT_ROWS LESS 224 OR RAPIDE_GPU_CONTACT_ROWS GREATER 1024)
++        message(FATAL_ERROR "RAPIDE_GPU_CONTACT_ROWS must be a multiple of 32 from 224 to 1024")
++    endif()
++    # Public: the contact report's layout depends on it.
++    target_compile_definitions(rapide_cuda PUBLIC RAPIDE_GPU_CONTACT_ROWS=${RAPIDE_GPU_CONTACT_ROWS})
+     set_target_properties(rapide_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+     add_executable(gpu_batch_rollout examples/gpu_batch_rollout.cpp)
+--- a/rapide/gpu/contacts.hpp
++++ b/rapide/gpu/contacts.hpp
+@@ -5,5 +5,14 @@
+ // Space for 128 joint rows and 32 frictional contacts, or any combination
+ // of joint and active contact rows within this total.
+-inline constexpr int max_contact_solver_rows = 224;
++#ifndef RAPIDE_GPU_CONTACT_ROWS
++#define RAPIDE_GPU_CONTACT_ROWS 224
++#endif
++inline constexpr int max_contact_solver_rows = RAPIDE_GPU_CONTACT_ROWS;
++// A CUDA block has at most 1024 threads. The first 224 lanes hold the joint
++// rows and the reduced contact system.
++static_assert(max_contact_solver_rows % 32 == 0 &&
++              max_contact_solver_rows >= 224 &&
++              max_contact_solver_rows <= 1024,
++              "RAPIDE_GPU_CONTACT_ROWS must be a multiple of 32 from 224 to 1024");
+
+ // Plain device data. Point is world-space, normal is A to B, gap < 0
+--- a/rapide/gpu/contact_kernels.cu
++++ b/rapide/gpu/contact_kernels.cu
+@@ -314,5 +314,5 @@
+ // joint coefficients and the contact-contact triangle.
+ template <bool prepared, int threads = lanes, bool predict_delta = false>
+-__global__ void
++__global__ void __launch_bounds__(threads)
+ assemble_contacts(const BodyProperties *bodies, int body_count,
+                   const JointRow *joints, int nb, const double *state,
+@@ -939,5 +939,5 @@
+ // need a handful this step. Each specialization owns disjoint worlds.
+ template <int width, bool predict_delta = false>
+-__global__ void solve_contacts(int nb, DeviceContactBatch input,
++__global__ void __launch_bounds__(width) solve_contacts(int nb, DeviceContactBatch input,
+                                ContactSolverOptions options,
+                                ContactWorkspace ws, int *failure,
+--- a/rapide/gpu/contact_schur.cuh
++++ b/rapide/gpu/contact_schur.cuh
+@@ -713,5 +713,5 @@
+ // including cone feasibility, complementarity and Coulomb stationarity.
+ template <int threads, bool deferred, bool predict_delta = false>
+-__global__ void recover_contacts(int nb, DeviceContactBatch input,
++__global__ void __launch_bounds__(threads) recover_contacts(int nb, DeviceContactBatch input,
+                                  ContactSolverOptions options,
+                                  JointWorkspace jw, ContactWorkspace ws,
+--- a/test/test_cuda_contacts.cpp
++++ b/test/test_cuda_contacts.cpp
+@@ -1061,5 +1061,6 @@
+   // Reserve more collision slots than fit in a solve. Only active rows
+   // count, including when a tangent pair straddles a tile boundary.
+-  Contacts contacts(2, 64);
++  const int overflow = (gpu::max_contact_solver_rows - 115) / 3 + 1;
++  Contacts contacts(2, std::max(64, overflow));
+   for (int i = 0; i < points; ++i) {
+     const auto &s = feet.spheres[i % 8];
+@@ -1100,8 +1101,8 @@
+   }
+   // One overflowing world rolls back the whole batch, including history.
+-  for (int i = 0; i < 37; ++i) {
++  for (int i = 0; i < overflow; ++i) {
+     contacts.host[contacts.capacity + i] = contacts.host[i % points];
+   }
+-  contacts.counts[1] = 37;
++  contacts.counts[1] = overflow;
+   REQUIRE_THROWS_WITH(batch.step_with_contacts(.001, contacts.upload()),
+                       Catch::Matchers::ContainsSubstring("world=1, status=1"));

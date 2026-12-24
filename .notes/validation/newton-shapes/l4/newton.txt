@@ -1,0 +1,1 @@
+PASS: 257 worlds, 771 pairs; sphere-plane, sphere-sphere, box-plane; analytic geometry, four-point manifolds, graph replay, stale-contact clearing.
