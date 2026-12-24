@@ -56,8 +56,12 @@ struct JointSolverOptions {
       MatrixFreePreconditioner::BlockJacobi;
   int matrix_free_max_iterations = 4000;
   double matrix_free_ssor_omega = 1.0;
-  int matrix_free_block_threads = 0; // 0 selects automatically (128 or 256)
+  int matrix_free_block_threads = 0; // 0 selects automatically (warp/128/256)
   bool matrix_free_mixed_precision = false;
+  // Benchmark-only control: assemble the dense R x R Delassus matrix and run
+  // the identical strided PCG mapping against it to isolate launch mapping
+  // from matrix removal. Never allocated when false.
+  bool matrix_free_assembled_control = false;
 };
 
 struct JointSolveReport {

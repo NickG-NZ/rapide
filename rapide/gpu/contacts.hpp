@@ -57,6 +57,8 @@ struct ContactSolverOptions {
   // JointSolver::MatrixFree).
   MatrixFreeContactMethod matrix_free_method = MatrixFreeContactMethod::ADMM;
   bool matrix_free_contact_blocks = true; // Use 3x3 contact preconditioner blocks
+  bool matrix_free_block_ssor = false;    // Coupled Block-SSOR inner precond
+  bool matrix_free_mixed_precision = false; // FP32 defect-correction inner PCG
   int matrix_free_inner_max_iterations = 256;
   double matrix_free_inner_tolerance = 1e-10;
 };

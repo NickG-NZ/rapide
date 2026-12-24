@@ -101,19 +101,25 @@ def run_suite(
             mode,
         ]
     for name, cmd in commands.items():
-        res = subprocess.run(
+        print(f"=== {name} (running) ===", flush=True)
+        lines: list[str] = []
+        with subprocess.Popen(
             cmd,
             cwd=REMOTE,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
-            timeout=1200,
-        )
-        print(f"=== {name} (rc={res.returncode}) ===", flush=True)
-        print(res.stdout[-4000:], end="", flush=True)
-        if res.stderr:
-            print(res.stderr[-2000:], end="", flush=True)
-        res.check_returncode()
-        artifacts[name] = res.stdout
+            bufsize=1,
+        ) as proc:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                print(line, end="", flush=True)
+                lines.append(line)
+            rc = proc.wait(timeout=1500)
+        print(f"=== {name} (rc={rc}) ===", flush=True)
+        if rc != 0:
+            raise subprocess.CalledProcessError(rc, cmd, "".join(lines))
+        artifacts[name] = "".join(lines)
     return artifacts
 
 

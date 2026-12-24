@@ -67,6 +67,10 @@ void release_matrix_free(detail::MatrixFreeWorkspace &ws) {
   cudaFree(ws.rhs);
   cudaFree(ws.diag_inv);
   cudaFree(ws.inv_blocks);
+  cudaFree(ws.diag_inv_f);
+  cudaFree(ws.inv_blocks_f);
+  cudaFree(ws.work_f);
+  cudaFree(ws.assembled_matrix);
   cudaFree(ws.impulses);
   cudaFree(ws.work);
   cudaFree(ws.dv_ang);
@@ -84,11 +88,13 @@ void release_matrix_free_contacts(detail::MatrixFreeContactWorkspace &ws) {
   cudaFree(ws.c_jac_lin_b);
   cudaFree(ws.c_blocks);
   cudaFree(ws.c_inv_blocks);
+  cudaFree(ws.c_inv_blocks_f);
   cudaFree(ws.c_body_offsets);
   cudaFree(ws.c_body_cursor);
   cudaFree(ws.c_body_endpoints);
   cudaFree(ws.j_blocks);
   cudaFree(ws.j_inv_blocks);
+  cudaFree(ws.j_inv_blocks_f);
   cudaFree(ws.rhs_phys);
   cudaFree(ws.rhs);
   cudaFree(ws.scale);
@@ -97,6 +103,7 @@ void release_matrix_free_contacts(detail::MatrixFreeContactWorkspace &ws) {
   cudaFree(ws.z);
   cudaFree(ws.dual);
   cudaFree(ws.pcg_work);
+  cudaFree(ws.pcg_work_f);
   cudaFree(ws.impulses);
   if (ws.owns_dv) {
     cudaFree(ws.dv_ang);
@@ -387,10 +394,16 @@ struct BatchSimulator::Impl {
         mf_ws.block_entries = mf_plan.block_entries;
         mf_ws.color_count = mf_plan.color_count;
         mf_ws.revolute_only = mf_plan.revolute_only;
+        const bool uses_warp = detail::mf_bilateral_uses_warp(
+            mf_ws.body_count, mf_ws.row_count, mf_ws.block_entries,
+            mf_ws.revolute_only, options);
         const std::size_t smem_needed = detail::mf_bilateral_shared_bytes(
             mf_ws.body_count, mf_ws.row_count, mf_ws.block_entries,
             mf_ws.revolute_only, options.matrix_free_preconditioner, true);
-        mf_ws.shared_work = smem_needed <= detail::mf_shared_work_limit;
+        mf_ws.shared_work =
+            !uses_warp && !options.matrix_free_mixed_precision &&
+            !options.matrix_free_assembled_control &&
+            smem_needed <= detail::mf_shared_work_limit;
 
         allocate(joints, rows, allocated_bytes);
         check(cudaMemcpyAsync(joints, packed_joints.data(),
@@ -409,13 +422,34 @@ struct BatchSimulator::Impl {
           allocate(mf_ws.jac_lin_b, entries, allocated_bytes);
         }
         allocate(mf_ws.rhs, entries, allocated_bytes);
-        if (options.matrix_free_preconditioner ==
-            MatrixFreePreconditioner::Diagonal) {
-          allocate(mf_ws.diag_inv, entries, allocated_bytes);
+        const bool use_f32_precond = options.matrix_free_mixed_precision &&
+                                     !options.matrix_free_assembled_control;
+        if (use_f32_precond) {
+          if (options.matrix_free_preconditioner ==
+              MatrixFreePreconditioner::Diagonal) {
+            allocate(mf_ws.diag_inv_f, entries, allocated_bytes);
+          } else {
+            allocate(mf_ws.inv_blocks_f,
+                     detail::checked_product(worlds, mf_ws.block_entries),
+                     allocated_bytes);
+          }
+          if (!uses_warp) {
+            allocate(mf_ws.work_f, detail::checked_product(entries, 5),
+                     allocated_bytes);
+          }
         } else {
-          allocate(mf_ws.inv_blocks,
-                   detail::checked_product(worlds, mf_ws.block_entries),
-                   allocated_bytes);
+          if (options.matrix_free_preconditioner ==
+              MatrixFreePreconditioner::Diagonal) {
+            allocate(mf_ws.diag_inv, entries, allocated_bytes);
+          } else {
+            allocate(mf_ws.inv_blocks,
+                     detail::checked_product(worlds, mf_ws.block_entries),
+                     allocated_bytes);
+          }
+        }
+        if (options.matrix_free_assembled_control) {
+          allocate(mf_ws.assembled_matrix,
+                   detail::checked_product(entries, rows), allocated_bytes);
         }
         allocate(mf_ws.impulses, entries, allocated_bytes);
         allocate(mf_committed_impulses, entries, allocated_bytes);
@@ -425,7 +459,7 @@ struct BatchSimulator::Impl {
         check(cudaMemsetAsync(mf_committed_impulses, 0,
                               entries * sizeof(double), stream),
               "Zero committed matrix-free impulses");
-        if (!mf_ws.shared_work) {
+        if (!uses_warp && !mf_ws.shared_work) {
           allocate(mf_ws.work, detail::checked_product(entries, 4),
                    allocated_bytes);
         }
@@ -813,7 +847,7 @@ struct BatchSimulator::Impl {
     }
   }
 
-  void reserve_matrix_free_contacts(int capacity) {
+  void reserve_matrix_free_contacts(int capacity, bool need_mixed) {
     if (capacity > (INT_MAX - rows) / 3) {
       throw std::length_error(
           "Matrix-free contact row count exceeds index range");
@@ -821,21 +855,23 @@ struct BatchSimulator::Impl {
     const int alloc_cap = std::max(1, capacity);
     const int stride = std::max(1, rows + 3 * alloc_cap);
     if (mf_contact_ws.reports && mf_contact_ws.capacity >= alloc_cap &&
-        mf_contact_ws.stride >= stride) {
+        mf_contact_ws.stride >= stride &&
+        (!need_mixed || mf_contact_ws.pcg_work_f != nullptr)) {
       return;
     }
     const int body_count = static_cast<int>(model.bodies.size());
+    const bool keep_mixed = need_mixed || (mf_contact_ws.pcg_work_f != nullptr);
     detail::MatrixFreeContactWorkspace next;
-    next.capacity = alloc_cap;
-    next.stride = stride;
+    next.capacity = std::max(alloc_cap, mf_contact_ws.capacity);
+    next.stride = std::max(stride, mf_contact_ws.stride);
     next.body_count = body_count;
     std::size_t next_bytes = 0;
     double *next_committed = nullptr;
     std::size_t next_committed_bytes = 0;
     try {
-      const auto cap_entries = detail::checked_product(worlds, alloc_cap);
+      const auto cap_entries = detail::checked_product(worlds, next.capacity);
       const auto c_row_entries = detail::checked_product(cap_entries, 3);
-      const auto row_entries = detail::checked_product(worlds, stride);
+      const auto row_entries = detail::checked_product(worlds, next.stride);
       allocate(next.c_a, cap_entries, next_bytes);
       allocate(next.c_b, cap_entries, next_bytes);
       allocate(next.c_mu, cap_entries, next_bytes);
@@ -846,6 +882,10 @@ struct BatchSimulator::Impl {
                next_bytes);
       allocate(next.c_inv_blocks, detail::checked_product(cap_entries, 9),
                next_bytes);
+      if (keep_mixed) {
+        allocate(next.c_inv_blocks_f, detail::checked_product(cap_entries, 9),
+                 next_bytes);
+      }
       allocate(next.c_body_offsets,
                detail::checked_product(worlds, body_count + 1), next_bytes);
       allocate(next.c_body_cursor, detail::checked_product(worlds, body_count),
@@ -856,6 +896,9 @@ struct BatchSimulator::Impl {
         const auto j_blk = detail::checked_product(worlds, mf_ws.block_entries);
         allocate(next.j_blocks, j_blk, next_bytes);
         allocate(next.j_inv_blocks, j_blk, next_bytes);
+        if (keep_mixed) {
+          allocate(next.j_inv_blocks_f, j_blk, next_bytes);
+        }
       }
       allocate(next.rhs_phys, row_entries, next_bytes);
       allocate(next.rhs, row_entries, next_bytes);
@@ -866,6 +909,10 @@ struct BatchSimulator::Impl {
       allocate(next.dual, row_entries, next_bytes);
       allocate(next.pcg_work, detail::checked_product(row_entries, 4),
                next_bytes);
+      if (keep_mixed) {
+        allocate(next.pcg_work_f, detail::checked_product(row_entries, 5),
+                 next_bytes);
+      }
       allocate(next.impulses, row_entries, next_bytes);
       check(cudaMemsetAsync(next.impulses, 0, row_entries * sizeof(double),
                             stream),
@@ -891,10 +938,10 @@ struct BatchSimulator::Impl {
             "Initialize committed matrix-free contact impulses");
       if (mf_committed_contact_impulses && mf_committed_contact_stride > 0) {
         const std::size_t copy_cols = static_cast<std::size_t>(
-            std::min(mf_committed_contact_stride, stride));
+            std::min(mf_committed_contact_stride, next.stride));
         check(cudaMemcpy2DAsync(
                   next_committed,
-                  static_cast<std::size_t>(stride) * sizeof(double),
+                  static_cast<std::size_t>(next.stride) * sizeof(double),
                   mf_committed_contact_impulses,
                   static_cast<std::size_t>(mf_committed_contact_stride) *
                       sizeof(double),
@@ -917,7 +964,7 @@ struct BatchSimulator::Impl {
     release_matrix_free_contacts(mf_contact_ws);
     mf_contact_ws = next;
     mf_committed_contact_impulses = next_committed;
-    mf_committed_contact_stride = stride;
+    mf_committed_contact_stride = next.stride;
     mf_committed_contact_bytes = next_committed_bytes;
     contact_allocated_bytes = next_bytes + mf_committed_contact_bytes;
   }
@@ -1306,7 +1353,8 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
     check_device_pointer(contacts.contacts, p.device);
   }
   if (p.matrix_free) {
-    p.reserve_matrix_free_contacts(contacts.capacity);
+    p.reserve_matrix_free_contacts(contacts.capacity,
+                                   options.matrix_free_mixed_precision);
     check(cudaMemsetAsync(p.failure, 0, sizeof(*p.failure), p.stream),
           "Clear matrix-free contact status");
     auto cws = p.mf_contact_ws;

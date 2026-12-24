@@ -1,0 +1,14 @@
+{
+  "status": "passed",
+  "gpu": "L4",
+  "tests": false,
+  "bench": true,
+  "worlds": 256,
+  "steps": 10,
+  "mode": "contacts_twist",
+  "artifacts": [
+    "gpu.txt",
+    "device.txt",
+    "benchmark.csv"
+  ]
+}

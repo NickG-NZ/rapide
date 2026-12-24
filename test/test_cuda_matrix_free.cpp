@@ -955,3 +955,376 @@ TEST_CASE(
     }
   }
 }
+
+TEST_CASE("CUDA matrix-free mixed-precision bilateral IR-PCG matches FP64 and CPU") {
+  // 1. Warp-per-world fast path (four_bar R=20, g1 R=115) across all 3 preconds.
+  for (const auto precond : {gpu::MatrixFreePreconditioner::Diagonal,
+                             gpu::MatrixFreePreconditioner::BlockJacobi,
+                             gpu::MatrixFreePreconditioner::BlockSSOR}) {
+    // four_bar (closed loop, rank-deficient)
+    {
+      const auto fb = examples::build_four_bar(.7);
+      constexpr int worlds = 17; // Not a multiple of 4 to test partial warps!
+      std::vector<State> init(worlds, fb.model.initial_state);
+      std::vector<Forces> loads(worlds, zero_forces(fb.model));
+      for (int w = 0; w < worlds; ++w) {
+        loads[w][fb.crank].torque = {0., 0., .3 + .1 * (w % 5)};
+      }
+      gpu::JointSolverOptions fp64_o, mix_o;
+      fp64_o.solver = mix_o.solver = gpu::JointSolver::MatrixFree;
+      fp64_o.baumgarte_factor = mix_o.baumgarte_factor = .2;
+      fp64_o.matrix_free_preconditioner = mix_o.matrix_free_preconditioner =
+          precond;
+      mix_o.matrix_free_mixed_precision = true;
+      gpu::BatchSimulator ref(fb.model, worlds, 0, fp64_o);
+      gpu::BatchSimulator mix(fb.model, worlds, 0, mix_o);
+      ref.set_states(init);
+      ref.set_forces(loads);
+      mix.set_states(init);
+      mix.set_forces(loads);
+      for (int k = 0; k < 5; ++k) {
+        ref.step(.001);
+        mix.step(.001);
+      }
+      const auto sr = ref.states(), sm = mix.states();
+      const auto rm = mix.joint_reports();
+      for (int w = 0; w < worlds; ++w) {
+        CAPTURE(int(precond), w, rm[w].iterations, rm[w].used_fallback,
+                rm[w].stabilization_error);
+        REQUIRE(rm[w].stabilization_error <= mix_o.velocity_tolerance);
+        check_mf_state(sm[w], sr[w], 1e-7, 1e-7);
+      }
+    }
+    // g1 (115 rows, 24 bodies)
+    {
+      const Model model = examples::robot_model("g1");
+      constexpr int worlds = 13;
+      std::vector<State> init(worlds);
+      std::vector<Forces> loads(worlds);
+      for (int w = 0; w < worlds; ++w) {
+        init[w] = examples::robot_start(model, "g1", w % 8);
+        loads[w] = examples::robot_forces(model, "g1", w % 8);
+      }
+      gpu::JointSolverOptions fp64_o, mix_o;
+      fp64_o.solver = mix_o.solver = gpu::JointSolver::MatrixFree;
+      fp64_o.baumgarte_factor = mix_o.baumgarte_factor = .2;
+      fp64_o.matrix_free_preconditioner = mix_o.matrix_free_preconditioner =
+          precond;
+      mix_o.matrix_free_mixed_precision = true;
+      gpu::BatchSimulator ref(model, worlds, 0, fp64_o);
+      gpu::BatchSimulator mix(model, worlds, 0, mix_o);
+      ref.set_states(init);
+      ref.set_forces(loads);
+      mix.set_states(init);
+      mix.set_forces(loads);
+      for (int k = 0; k < 5; ++k) {
+        ref.step(.001);
+        mix.step(.001);
+      }
+      const auto sr = ref.states(), sm = mix.states();
+      const auto rm = mix.joint_reports();
+      for (int w = 0; w < worlds; ++w) {
+        CAPTURE(int(precond), w, rm[w].iterations, rm[w].used_fallback,
+                rm[w].stabilization_error);
+        REQUIRE(rm[w].stabilization_error <= mix_o.velocity_tolerance);
+        check_mf_state(sm[w], sr[w], 1e-7, 1e-7);
+      }
+    }
+  }
+
+  // 2. Unbounded block mixed-precision IR-PCG on 210-hinge chain (1,050 rows)
+  // and 211-hinge closed loop (1,055 rows), including seamless FP64 fallback.
+  for (const bool closed : {false, true}) {
+    ModelBuilder builder;
+    Mat3 inertia;
+    inertia << .02, .003, -.002, .003, .04, .001, -.002, .001, .05;
+    int prev = 0;
+    Vec3 jpos = Vec3::Zero();
+    constexpr int links = 210;
+    for (int i = 0; i < links; ++i) {
+      const double ang = closed ? .15 * std::sin(2. * M_PI * i / links)
+                                : .15 * std::sin(.1 * i);
+      const Eigen::Quaterniond q = rotation_increment(Vec3{0., 0., ang});
+      const Vec3 half = q * Vec3{.1, 0., 0.};
+      const int body = builder.add_body("l" + std::to_string(i),
+                                        1. + .05 * (i % 5), inertia,
+                                        {jpos + half, q});
+      builder.add_joint(JointType::Revolute, prev, body,
+                        i == 0 ? Pose{{0., 0., 0.}} : Pose{{.1, 0., 0.}},
+                        {{-.1, 0., 0.}});
+      jpos += 2. * half;
+      prev = body;
+    }
+    if (closed) {
+      builder.add_joint(JointType::Revolute, prev, 0, {{.1, 0., 0.}}, {jpos});
+    }
+    const Model model = builder.build();
+    constexpr int worlds = 3;
+    std::vector<State> init(worlds, model.initial_state);
+    std::vector<Forces> loads(worlds, zero_forces(model));
+    for (int w = 0; w < worlds; ++w) {
+      loads[w].back().force = {.5 * w, -3. - .5 * w, -5.};
+    }
+    gpu::JointSolverOptions fp64_o, mix_o;
+    fp64_o.solver = mix_o.solver = gpu::JointSolver::MatrixFree;
+    fp64_o.baumgarte_factor = mix_o.baumgarte_factor = .2;
+    fp64_o.matrix_free_preconditioner = mix_o.matrix_free_preconditioner =
+        gpu::MatrixFreePreconditioner::BlockSSOR;
+    fp64_o.matrix_free_max_iterations = mix_o.matrix_free_max_iterations = 8000;
+    mix_o.matrix_free_mixed_precision = true;
+    gpu::BatchSimulator ref(model, worlds, 0, fp64_o);
+    gpu::BatchSimulator mix(model, worlds, 0, mix_o);
+    ref.set_states(init);
+    ref.set_forces(loads);
+    mix.set_states(init);
+    mix.set_forces(loads);
+    ref.step(.001);
+    mix.step(.001);
+    const auto sr = ref.states(), sm = mix.states();
+    const auto rm = mix.joint_reports();
+    for (int w = 0; w < worlds; ++w) {
+      CAPTURE(closed, w, rm[w].iterations, rm[w].used_fallback,
+              rm[w].stabilization_error);
+      REQUIRE(rm[w].stabilization_error <= mix_o.velocity_tolerance);
+      check_mf_state(sm[w], sr[w], 5e-7, 2e-6);
+    }
+  }
+}
+
+TEST_CASE("CUDA matrix-free tiled assembled control matches matrix-free") {
+  const Model model = examples::robot_model("g1");
+  constexpr int worlds = 9;
+  std::vector<State> init(worlds);
+  std::vector<Forces> loads(worlds);
+  for (int w = 0; w < worlds; ++w) {
+    init[w] = examples::robot_start(model, "g1", w % 8);
+    loads[w] = examples::robot_forces(model, "g1", w % 8);
+  }
+  gpu::JointSolverOptions mf_o, asm_o;
+  mf_o.solver = asm_o.solver = gpu::JointSolver::MatrixFree;
+  mf_o.baumgarte_factor = asm_o.baumgarte_factor = .2;
+  mf_o.matrix_free_preconditioner = asm_o.matrix_free_preconditioner =
+      gpu::MatrixFreePreconditioner::BlockJacobi;
+  asm_o.matrix_free_assembled_control = true;
+
+  gpu::BatchSimulator mf(model, worlds, 0, mf_o);
+  gpu::BatchSimulator ctrl(model, worlds, 0, asm_o);
+  REQUIRE(ctrl.workspace_bytes() > mf.workspace_bytes());
+  mf.set_states(init);
+  mf.set_forces(loads);
+  ctrl.set_states(init);
+  ctrl.set_forces(loads);
+  for (int k = 0; k < 5; ++k) {
+    mf.step(.001);
+    ctrl.step(.001);
+  }
+  const auto sm = mf.states(), sc = ctrl.states();
+  const auto rm = mf.joint_reports(), rc = ctrl.joint_reports();
+  for (int w = 0; w < worlds; ++w) {
+    REQUIRE(rc[w].stabilization_error <= asm_o.velocity_tolerance);
+    REQUIRE(rc[w].iterations == rm[w].iterations);
+    check_mf_state(sc[w], sm[w], 1e-10, 1e-10);
+  }
+}
+
+TEST_CASE("CUDA matrix-free mixed-precision and BlockSSOR contacts match FP64") {
+  // 1. G1 foot support (139 coupled rows -> warp fast path) with Mixed + BJac
+  // and Mixed + BlockSSOR vs default Rapide across 5 steps.
+  {
+    const Model model = examples::robot_model("g1");
+    const auto feet = examples::robot_feet("g1");
+    constexpr int worlds = 9;
+    std::vector<State> initial;
+    for (int w = 0; w < worlds; ++w) {
+      initial.push_back(examples::foot_start(model, feet, false, w % 8));
+    }
+    examples::FootLayout layout{};
+    std::vector<int> links;
+    for (const auto &s : feet.spheres) {
+      if (std::find(links.begin(), links.end(), s.body) == links.end()) {
+        links.push_back(s.body);
+      }
+      const int slot =
+          int(std::find(links.begin(), links.end(), s.body) - links.begin());
+      const Vec3 d = s.center - model.bodies[s.body].com;
+      layout.spheres[layout.count++] = {s.body, slot, {d.x(), d.y(), d.z()},
+                                        s.radius};
+    }
+    if (links.size() % 2) {
+      links.push_back(0);
+    }
+    MfDeviceBuf<double> poses(28 * worlds);
+    MfDeviceBuf<gpu::DeviceContact> d_contacts(worlds * feet.spheres.size());
+    MfDeviceBuf<int> d_counts(worlds), d_status(worlds);
+    auto detect = [&](gpu::BatchSimulator &sim) -> gpu::DeviceContactBatch {
+      for (std::size_t i = 0; i < links.size(); i += 2) {
+        sim.copy_pair_poses_to_device(links[i], links[i + 1],
+                                      poses.data + 7 * i * worlds, 14 * worlds);
+      }
+      examples::detect_feet(layout, poses.data, worlds, d_contacts.data,
+                            d_counts.data, d_status.data);
+      return {d_contacts.data, d_counts.data, d_status.data, layout.count};
+    };
+
+    gpu::BatchSimulator ref(model, worlds);
+    ref.set_states(initial);
+    gpu::ContactSolverOptions ref_c;
+    ref_c.penalty = .03;
+    ref_c.warm_start = true;
+    for (int k = 0; k < 5; ++k) {
+      ref.step_with_contacts(.001, detect(ref), ref_c);
+    }
+    const auto s_ref = ref.states();
+
+    for (const bool use_ssor : {false, true}) {
+      gpu::JointSolverOptions mf_j;
+      mf_j.solver = gpu::JointSolver::MatrixFree;
+      gpu::BatchSimulator mf(model, worlds, 0, mf_j);
+      mf.set_states(initial);
+      gpu::ContactSolverOptions c_opts = ref_c;
+      c_opts.matrix_free_mixed_precision = true;
+      c_opts.matrix_free_block_ssor = use_ssor;
+      c_opts.max_iterations = 4000;
+      for (int k = 0; k < 5; ++k) {
+        mf.step_with_contacts(.001, detect(mf), c_opts);
+      }
+      const auto s_mf = mf.states();
+      const auto r_mf = mf.contact_reports();
+      for (int w = 0; w < worlds; ++w) {
+        CAPTURE(use_ssor, w, r_mf[w].iterations, r_mf[w].inner_iterations,
+                r_mf[w].used_mixed_precision, r_mf[w].used_fallback);
+        check_contact_valid(r_mf[w], c_opts);
+        REQUIRE(r_mf[w].used_mixed_precision);
+        check_mf_state(s_mf[w], s_ref[w], 2e-6, 2e-5);
+      }
+    }
+  }
+
+  // 1b. H1 foot support (119 coupled rows, nearly rigid ankle roll Schur mode
+  // ~9.4e-6) with sticking predictor ON (1 outer iter, 0 fallback) and OFF
+  // (exercises contact-only ADMM early penalty balancing + warm-start fix).
+  {
+    const Model model = examples::robot_model("h1");
+    const auto feet = examples::robot_feet("h1");
+    constexpr int worlds = 4;
+    std::vector<State> initial;
+    for (int w = 0; w < worlds; ++w) {
+      initial.push_back(examples::foot_start(model, feet, false, w));
+    }
+    examples::FootLayout layout{};
+    std::vector<int> links;
+    for (const auto &s : feet.spheres) {
+      if (std::find(links.begin(), links.end(), s.body) == links.end()) {
+        links.push_back(s.body);
+      }
+      const int slot =
+          int(std::find(links.begin(), links.end(), s.body) - links.begin());
+      const Vec3 d = s.center - model.bodies[s.body].com;
+      layout.spheres[layout.count++] = {s.body, slot, {d.x(), d.y(), d.z()},
+                                        s.radius};
+    }
+    if (links.size() % 2) {
+      links.push_back(0);
+    }
+    MfDeviceBuf<double> poses(28 * worlds);
+    MfDeviceBuf<gpu::DeviceContact> d_contacts(worlds * feet.spheres.size());
+    MfDeviceBuf<int> d_counts(worlds), d_status(worlds);
+    auto detect = [&](gpu::BatchSimulator &sim) -> gpu::DeviceContactBatch {
+      for (std::size_t i = 0; i < links.size(); i += 2) {
+        sim.copy_pair_poses_to_device(links[i], links[i + 1],
+                                      poses.data + 7 * i * worlds, 14 * worlds);
+      }
+      examples::detect_feet(layout, poses.data, worlds, d_contacts.data,
+                            d_counts.data, d_status.data);
+      return {d_contacts.data, d_counts.data, d_status.data, layout.count};
+    };
+
+    gpu::ContactSolverOptions c_opts;
+    c_opts.joint_baumgarte = .2;
+    c_opts.contact_baumgarte = .2;
+    c_opts.penalty = .03;
+    c_opts.max_iterations = 2000;
+    c_opts.warm_start = true;
+    gpu::BatchSimulator ref(model, worlds);
+    ref.set_states(initial);
+    for (int k = 0; k < 4; ++k) {
+      ref.step_with_contacts(.001, detect(ref), c_opts);
+    }
+    const auto s_ref = ref.states();
+
+    for (const bool stick : {true, false}) {
+      gpu::JointSolverOptions mf_j;
+      mf_j.solver = gpu::JointSolver::MatrixFree;
+      gpu::BatchSimulator mf(model, worlds, 0, mf_j);
+      mf.set_states(initial);
+      c_opts.matrix_free_mixed_precision = true;
+      c_opts.warm_start = stick;
+      c_opts.sticking_predictor = stick;
+      for (int k = 0; k < 4; ++k) {
+        mf.step_with_contacts(.001, detect(mf), c_opts);
+      }
+      const auto s_mf = mf.states();
+      const auto r_mf = mf.contact_reports();
+      for (int w = 0; w < worlds; ++w) {
+        CAPTURE(stick, w, r_mf[w].iterations, r_mf[w].inner_iterations,
+                r_mf[w].used_fallback);
+        check_contact_valid(r_mf[w], c_opts);
+        REQUIRE(r_mf[w].used_mixed_precision);
+        if (stick) {
+          REQUIRE(r_mf[w].iterations == 1);
+          REQUIRE(!r_mf[w].used_fallback);
+        }
+        check_mf_state(s_mf[w], s_ref[w], 2e-6, 2e-5);
+      }
+    }
+  }
+
+  // 2. Unbounded block mixed-precision contact ADMM at 1,040 active rows!
+  {
+    ModelBuilder builder;
+    const int arm = builder.add_body(
+        "arm", 2., Vec3{.2, .2, .2}.asDiagonal(), {{0., 0., .5}});
+    const int plate = builder.add_body(
+        "plate", 5., Vec3{1., 1., 1.}.asDiagonal(), {{0., 0., 0.}});
+    builder.add_joint(JointType::Revolute, arm, plate, {{0., 0., -.5}}, {});
+    const Model model = builder.build();
+    constexpr int worlds = 4, dense_points = 345;
+    std::vector<State> initial(worlds, model.initial_state);
+    for (int w = 0; w < worlds; ++w) {
+      initial[w].bodies[plate].velocity = {.05 * (w % 3 + 1), 0., -.1};
+      initial[w].bodies[arm].velocity = {.05 * (w % 3 + 1), 0., -.1};
+    }
+    MfContacts dense_c(worlds, dense_points);
+    for (int w = 0; w < worlds; ++w) {
+      dense_c.counts[w] = w == 0 ? 0 : dense_points;
+      for (int i = 0; i < dense_c.counts[w]; ++i) {
+        const double x = -.3 + .6 * (i % 23) / 22.;
+        const double y = -.2 + .4 * (i / 23) / 14.;
+        dense_c.set(w, i, {0, plate, {x, y, 0.}, Vec3::UnitZ(), 0., .6});
+      }
+    }
+    gpu::JointSolverOptions mf_j;
+    mf_j.solver = gpu::JointSolver::MatrixFree;
+    gpu::BatchSimulator mf(model, worlds, 0, mf_j);
+    mf.set_states(initial);
+    gpu::ContactSolverOptions c_opts;
+    c_opts.joint_baumgarte = .2;
+    c_opts.contact_baumgarte = .2;
+    c_opts.penalty = 1.;
+    c_opts.max_iterations = 4000;
+    c_opts.warm_start = false;
+    c_opts.matrix_free_mixed_precision = true;
+    mf.step_with_contacts(.001, dense_c.upload(), c_opts);
+    const auto reports = mf.contact_reports();
+    const auto states = mf.states();
+    for (int w = 0; w < worlds; ++w) {
+      CAPTURE(w, reports[w].iterations, reports[w].inner_iterations);
+      check_contact_valid(reports[w], c_opts);
+      REQUIRE(reports[w].used_mixed_precision);
+      if (w > 0) {
+        REQUIRE(reports[w].rows == 1040);
+        REQUIRE(std::abs(states[w].bodies[plate].velocity.z()) < 1e-6);
+      }
+    }
+  }
+}
