@@ -1,5 +1,6 @@
-"""Build both Rapide solvers separately, then pair them with Steel on one H100."""
+"""Pair both Rapide solvers with Steel on H100 or RTX PRO 6000."""
 
+import os
 from pathlib import Path
 import subprocess
 
@@ -10,6 +11,9 @@ from tools.modal_steel import revision
 from tools.driven.prepare import prepare as maximal_source
 
 app = modal.App("rapide-driven")
+# Choose the hardware and its native CUDA target together at image construction.
+gpu = os.environ.get("RAPIDE_DRIVEN_GPU", "H100!")
+architecture = {"H100!": 90, "RTX-PRO-6000": 120}[gpu]
 maximal_dir = ROOT / "build/driven-maximal/rapide"
 if modal.is_local():
     # Only the submitting checkout has Git metadata. The remote image
@@ -18,7 +22,7 @@ if modal.is_local():
 configure = (
     f"{UV} cmake -S driven -B build/Release -G Ninja "
     f"-DCMAKE_TOOLCHAIN_FILE={REMOTE}/build/Release/generators/conan_toolchain.cmake "
-    "-DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=90"
+    f"-DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES={architecture}"
 )
 build = f"{UV} cmake --build build/Release --parallel 3 --target"
 maximal = (
@@ -60,7 +64,7 @@ bench = (
 )
 
 
-@app.function(image=bench, gpu="H100!", cpu=4, memory=32768, timeout=300)
+@app.function(image=bench, gpu=gpu, cpu=4, memory=32768, timeout=300)
 def smoke():
     for engine in ("maximal", "aba"):
         result = subprocess.run([f"build/Release/run_{engine}", "64", "50", f"{engine}.csv"],
@@ -86,9 +90,12 @@ for name in ("steel_benchmark", "steel_feet", "steel_robots", "steel_homogeneous
     paired = paired.add_local_file(ROOT / file, f"{REMOTE}/{file}")
 
 
-@app.function(image=paired, gpu="H100!", cpu=4, memory=49152, timeout=2400)
+@app.function(image=paired, gpu=gpu, cpu=4, memory=49152, timeout=2400)
 def compare(pilot: bool, reverse: bool):
     yield "gpu.txt", subprocess.check_output(["nvidia-smi"], text=True)
+    yield "device.txt", subprocess.check_output([
+        "nvidia-smi", "--query-gpu=name,uuid,compute_cap,driver_version,memory.total,power.limit",
+        "--format=csv"], text=True)
     yield "binaries.txt", subprocess.check_output(
         ["sha256sum", "build/Release/run_aba", "build/Release/run_maximal"], text=True)
     yield "newton.txt", revision + "\n"

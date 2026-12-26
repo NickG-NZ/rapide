@@ -1,9 +1,9 @@
-"""Untimed ABA iteration counts on the paired benchmark's H100 build."""
+"""Untimed ABA iteration counts on the paired benchmark's GPU build."""
 import subprocess
 
 import modal
 
-from tools.modal_driven import REMOTE, ROOT, bench, build, configure
+from tools.modal_driven import REMOTE, ROOT, bench, build, configure, gpu
 
 app = modal.App("rapide-hold-replay")
 image = (
@@ -17,7 +17,7 @@ image = (
 )
 
 
-@app.function(image=image, gpu="H100!", cpu=2, timeout=180)
+@app.function(image=image, gpu=gpu, cpu=2, timeout=180)
 def measure():
     return {
         "gpu.txt": subprocess.check_output(["nvidia-smi"], text=True),
@@ -27,8 +27,8 @@ def measure():
 
 
 @app.local_entrypoint()
-def main():
-    out = ROOT / "build/driven-trace"
+def main(output_dir: str = "build/driven-trace"):
+    out = ROOT / output_dir
     out.mkdir(parents=True, exist_ok=True)
     for name, text in measure.remote().items():
         (out / name).write_text(text)

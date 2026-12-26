@@ -223,7 +223,7 @@ def summary(root):
     write(root / "selected.csv", selected)
     if (root / "trace/trace.csv").exists():
         summarize_trace(root / "trace")
-    page = root.parent.parent / "technical-report" / "driven-h100.html"
+    page = root.parent.parent / "technical-report" / f"{root.name}.html"
     if page.is_file():
         # Keep the chart usable offline, including under file://.
         marker = '<script id="results" type="application/json">\n'
