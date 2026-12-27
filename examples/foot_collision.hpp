@@ -15,6 +15,8 @@ struct FootLayout {
   int count = 0;
   // For mixed G1 manifolds, only every Nth world has extra sole samples.
   int dense_every = 1;
+  // Report spheres within this height of the plane.
+  double margin = .001, friction = .6;
 };
 
 void detect_feet(FootLayout layout, const double *poses, int worlds,

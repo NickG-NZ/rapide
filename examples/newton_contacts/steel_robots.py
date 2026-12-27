@@ -12,7 +12,8 @@ from newton.solvers import SolverSteel
 from steel_benchmark import trials
 
 
-def build(path, worlds, *, feet=None, payload=False, gains=None, at_rest=False):
+def build(path, worlds, *, feet=None, payload=False, gains=None, at_rest=False,
+          armature=0., gap=.0005, friction=.6):
     scene = newton.ModelBuilder()
     links, tree, speeds = [], [], []
     origins = [wp.transform(wp.vec3(), wp.quat_identity())]
@@ -39,7 +40,7 @@ def build(path, worlds, *, feet=None, payload=False, gains=None, at_rest=False):
         else:
             speeds.append((len(scene.joint_qd), index))
             tree.append(scene.add_joint_revolute(
-                links[parent - 1] if parent else base, link, axis=newton.Axis.Z, armature=0,
+                links[parent - 1] if parent else base, link, axis=newton.Axis.Z, armature=armature,
                 **({} if gains is None else dict(target_ke=gains[0], target_kd=gains[1])),
                 parent_xform=wp.transform(wp.vec3(*v[10:13]), wp.quat(*v[13:17])),
                 child_xform=wp.transform(wp.vec3(), wp.quat(*v[17:21])),
@@ -62,7 +63,7 @@ def build(path, worlds, *, feet=None, payload=False, gains=None, at_rest=False):
     if payload:
         wrist_joint(14)  # The second wrist closes the loop.
     if feet is not None:
-        cfg = scene.ShapeConfig(density=0, gap=.0005, mu=.6, mu_rolling=0, mu_torsional=0)
+        cfg = scene.ShapeConfig(density=0, gap=gap, mu=friction, mu_rolling=0, mu_torsional=0)
         scene.add_ground_plane(cfg=cfg)
         shapes = []
         for body, x, y, z, radius in feet:
