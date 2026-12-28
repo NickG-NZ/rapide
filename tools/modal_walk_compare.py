@@ -1,4 +1,6 @@
 """Run a paired, closed-loop ANYmal walk on one GPU per invocation."""
+import gzip
+import os
 from pathlib import Path
 import subprocess
 
@@ -70,3 +72,43 @@ def main(output_dir: str, worlds: int = 4096, steps: int = 10000,
     failed = [name for name in names if not data[name + ".log"].rstrip().endswith("exit=0")]
     if failed:
         raise RuntimeError(f"Check the logs in {dest} for {failed}")
+
+
+@app.function(image=image, gpu=gpu, cpu=4, memory=32768, timeout=1800)
+def diagnose():
+    result = {
+        "gpu.txt": subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv"]
+        ),
+        "cpu.txt": subprocess.check_output(["lscpu"]),
+    }
+    # Repeat ABA on each side of the competitors to detect time/order effects.
+    jobs = [("profile", e) for e in ("aba1", "steel8", "aba2", "mjw100", "aba3")]
+    jobs += [("geometry", e) for e in ("aba", "steel8", "steel12", "steel64", "mjw100")]
+    for mode, name in jobs:
+        cmd = ["build/Release/walk_aba"]
+        if not name.startswith("aba"):
+            venv = "steel" if name.startswith("steel") else "mjw"
+            cmd = [f"/opt/{venv}/bin/python", "examples/newton_contacts/walk_compare.py", name]
+        sizes = ["4096", "2000"] if mode == "profile" else ["8", "10000"]
+        print("Starting", mode, name, flush=True)
+        run = subprocess.run(cmd + sizes, env={**os.environ, "WALK_" + mode.upper(): "1"},
+                             cwd=REMOTE, text=True, capture_output=True, timeout=700)
+        data = run.stdout + "\n" + run.stderr + f"\nexit={run.returncode}\n"
+        result[f"{mode}-{name}.log.gz"] = gzip.compress(data.encode(), mtime=0)
+        print(name, run.returncode, run.stdout[-190:], flush=True)
+        if run.returncode:
+            print(run.stderr[-700:], flush=True)
+    return result
+
+
+@app.local_entrypoint()
+def audit(output_dir: str = "build/walk-audit"):
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    data = diagnose.remote()
+    for name, blob in data.items():
+        (out / name).write_bytes(blob)
+    for name, blob in data.items():
+        if name.endswith(".log.gz") and not gzip.decompress(blob).rstrip().endswith(b"exit=0"):
+            raise RuntimeError(f"Check {out / name}")

@@ -1,6 +1,7 @@
 """Run the same C++ ANYmal controller with Newton Steel or MuJoCo Warp."""
 import ctypes as ct
 from importlib.metadata import version
+import os
 from pathlib import Path
 import sys
 import time
@@ -67,17 +68,33 @@ def run(engine, n, steps):
         pipe.collide(src, contacts)
         solver.step(src, dst, control, contacts, .001)
 
+    profile = "WALK_PROFILE" in os.environ
+    geometry = "WALK_GEOMETRY" in os.environ
+    read = upload = 0.
+
     def observe(k, update):
-        pose = np.ascontiguousarray(a.body_q.numpy(), dtype=np.float32)
-        twist = np.ascontiguousarray(a.body_qd.numpy(), dtype=np.float32)
+        nonlocal read, upload
+        if profile:
+            start = time.perf_counter()
+        state = b if k % 2 else a
+        pose = np.ascontiguousarray(state.body_q.numpy(), dtype=np.float32)
+        twist = np.ascontiguousarray(state.body_qd.numpy(), dtype=np.float32)
+        if profile and update:
+            read += time.perf_counter() - start
         assert pose.size == n * 13 * 7 and twist.size == n * 13 * 6
         if policy.observe_walk(k, pose.ctypes.data, twist.ctypes.data,
                                out.ctypes.data if update else None, physics, controller):
             raise ValueError(f"Bad state at step {k}")
         if update:
+            if profile:
+                start = time.perf_counter()
             targets[:, -12:] = out
             control.joint_target_q.assign(targets.ravel())
             wp.synchronize()
+            if profile:
+                upload += time.perf_counter() - start
+        elif profile:
+            print("transfer", k, read, upload, sep=",", flush=True)
 
     reset()
     step(a, b)
@@ -100,7 +117,7 @@ def run(engine, n, steps):
         wp.capture_launch(graphs[k % 2])
         wp.synchronize()
         physics += time.perf_counter() - t
-        if (k + 1) % 100 == 0:
+        if geometry or (k + 1) % 100 == 0:
             if steel and solver.constraint_overflow.numpy().any():
                 raise RuntimeError("Steel overflow")
             observe(k + 1, False)

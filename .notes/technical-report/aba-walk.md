@@ -1,7 +1,8 @@
 # Closed-loop ANYmal C walking on H100 and RTX PRO 6000
 
 28 December 2026 · [Protocol and reproduction](../validation/aba-walk/protocol.md) ·
-[Rates and diagnostics](../validation/aba-walk/summary.csv)
+[Rates and diagnostics](../validation/aba-walk/summary.csv) ·
+[Control timings and every-step foot gaps](../validation/aba-walk/audit/protocol.md)
 
 **ABA led physics throughput on H100. Steel led physics throughput on
 RTX PRO 6000.** With the host controller included, Steel led on H100

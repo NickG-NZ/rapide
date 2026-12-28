@@ -85,7 +85,7 @@ python3 tools/driven/analyze_walk.py .notes/validation/aba-walk
 To collect new measurements on two paid Modal allocations, run
 
 ```sh
-RAPIDE_DRIVEN_GPU=RTX-PRO-6000 uv run --locked --group modal modal run -m tools.modal_walk_compare --output-dir build/walk/rtx
-RAPIDE_DRIVEN_GPU='H100!' uv run --locked --group modal modal run -m tools.modal_walk_compare --output-dir build/walk/h100
+RAPIDE_DRIVEN_GPU=RTX-PRO-6000 uv run --locked --group modal modal run -m tools.modal_walk_compare::main --output-dir build/walk/rtx
+RAPIDE_DRIVEN_GPU='H100!' uv run --locked --group modal modal run -m tools.modal_walk_compare::main --output-dir build/walk/h100
 python3 tools/driven/analyze_walk.py build/walk
 ```

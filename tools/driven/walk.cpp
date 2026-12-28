@@ -3,6 +3,7 @@
 #include "examples/models/policy.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -14,6 +15,11 @@ using namespace rapide;
 using Walk = examples::AnymalWalk;
 
 namespace {
+using Clock = std::chrono::steady_clock;
+double elapsed(Clock::time_point start) {
+  return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
 struct WalkTest {
   Model model = examples::robot_model("anymal_c");
   examples::Feet feet = examples::robot_feet("anymal_c");
@@ -22,6 +28,9 @@ struct WalkTest {
   std::vector<Eigen::VectorXf> actions;
   std::vector<double> targets;
   double height = 0;
+  bool profile = std::getenv("WALK_PROFILE") != nullptr;
+  bool geometry = std::getenv("WALK_GEOMETRY") != nullptr;
+  double observations = 0, network = 0, read = 0, upload = 0;
 
   explicit WalkTest(int n)
       : actions(n, Eigen::VectorXf::Zero(12)), targets(n * 12) {
@@ -39,7 +48,16 @@ struct WalkTest {
   void control(const std::vector<State> &states, int step) {
     for (int w = 0; w < int(states.size()); ++w) {
       const Vec3 cmd{.4 + .1 * (w % 8), 0, 0};
-      actions[w] = policy(Walk::observe(model, states[w], cmd, actions[w]));
+      if (profile) {
+        auto t = Clock::now();
+        auto obs = Walk::observe(model, states[w], cmd, actions[w]);
+        observations += elapsed(t);
+        t = Clock::now();
+        actions[w] = policy(std::move(obs));
+        network += elapsed(t);
+      } else {
+        actions[w] = policy(Walk::observe(model, states[w], cmd, actions[w]));
+      }
       if (!actions[w].allFinite()) throw std::runtime_error("Nonfinite action");
       const auto q = Walk::targets(actions[w]);
       std::copy(q.begin(), q.end(), targets.begin() + 12 * w);
@@ -52,6 +70,23 @@ struct WalkTest {
   }
 
   void sample(const std::vector<State> &states, int step, double physics, double control) {
+    if (geometry) {
+      std::cout << "gap," << step;
+      for (const auto &s : states) {
+        double gap = 1e9;
+        for (const auto &f : feet.spheres) {
+          double d = world_point(model, s, f.body, f.center).z() - f.radius;
+          if (!std::isfinite(d)) throw std::runtime_error("Nonfinite foot height");
+          gap = std::min(gap, d);
+        }
+        std::cout << ',' << gap;
+      }
+      std::cout << '\n';
+      if (step % 100) return;
+    }
+    if (profile) {
+      std::cout << "stages," << step << ',' << observations << ',' << network << '\n';
+    }
     double x = 0, err = 0, up = 1, depth = 0;
     int fallen = 0;
     for (int w = 0; w < int(states.size()); ++w) {
@@ -94,6 +129,7 @@ extern "C" double init_walk(int n, float *stance) {
 extern "C" int observe_walk(int step, const float *q, const float *v,
                             float *out, double physics, double control) {
   try {
+    const auto before = Clock::now();
     for (auto &state : states) {
       for (int i = 1; i <= 13; ++i, q += 7, v += 6) {
         auto &b = state.bodies[i];
@@ -105,9 +141,11 @@ extern "C" int observe_walk(int step, const float *q, const float *v,
       }
     }
     if (out) {
+      if (test->profile) test->read += elapsed(before);
       test->control(states, step);
       std::copy(test->targets.begin(), test->targets.end(), out);
     } else {
+      if (test->profile) std::cout << "conversion," << step << ',' << test->read << '\n';
       test->sample(states, step, physics, control);
     }
     return 0;
@@ -136,13 +174,23 @@ int main(int argc, char **argv) {
   batch.set_joint_drives(drives);
   gpu::ContactSolverOptions opts;
   opts.joint_baumgarte = opts.contact_baumgarte = .2;
-  using Clock = std::chrono::steady_clock;
   double physics = 0, control = 0;
   for (int k = 0; k < steps; ++k) {
     if (k % 20 == 0) {
       auto t = Clock::now();
-      walk.control(batch.states(), k);
-      batch.set_joint_targets(walk.targets);
+      if (walk.profile) {
+        {
+          auto states = batch.states();
+          walk.read += elapsed(t);
+          walk.control(states, k);
+        }
+        auto u = Clock::now();
+        batch.set_joint_targets(walk.targets);
+        walk.upload += elapsed(u);
+      } else {
+        walk.control(batch.states(), k);
+        batch.set_joint_targets(walk.targets);
+      }
       control += std::chrono::duration<double>(Clock::now() - t).count();
     }
     auto t = Clock::now();
@@ -153,7 +201,10 @@ int main(int argc, char **argv) {
       return 1;
     }
     physics += std::chrono::duration<double>(Clock::now() - t).count();
-    if ((k + 1) % 100 == 0) {
+    if (walk.geometry || (k + 1) % 100 == 0) {
+      if (walk.profile) {
+        std::cout << "transfer," << k + 1 << ',' << walk.read << ',' << walk.upload << '\n';
+      }
       walk.sample(batch.states(), k + 1, physics, control);
     }
   }
