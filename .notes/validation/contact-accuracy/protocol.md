@@ -55,3 +55,13 @@ uv run --locked --group modal python -m modal run -m tools.modal_contact_accurac
 python3 tools/driven/analyze_contact_accuracy.py .notes/validation/contact-accuracy
 python3 tools/driven/plot_contact_accuracy.py .notes/validation/contact-accuracy/accuracy.csv .notes/technical-report/figures/contact-accuracy.png
 ```
+
+## External reference check
+
+The [Pinocchio check](../../../tools/driven/check_pinocchio.py) loads the eight input rows from the saved fixture. It builds a floating base and 12 revolute joints in Pinocchio 3.8.0 from the same authored inertias, offsets and frame rotations. It uses CRBA and world-aligned frame Jacobians. Only the inputs and physical assumptions are shared with the dense implementation. Each model computes its own contact response. The comparison checks both responses, all 12 impulse components, net impulse and the 13 COM twists. The independent PGS run starts at zero, uses relaxation 0.5, absolute and relative tolerances 1e-14 and a 50,000-iteration limit. The script rejects nonconvergence or differences above 1e-9 in velocities or impulses. The [per-start differences](pinocchio.csv) refer to the reference calculation alone. The engine scores in this report still use the original NumPy reference.
+
+The check ran locally on Apple silicon with Python 3.12. It needs no GPU or changes to the project environment. Use the optional packages below from the repository root.
+
+```sh
+uv run --no-project --python 3.12 --with pin==3.8.0 --with numpy==2.3.5 --with scipy==1.18.1 --with cmeel-urdfdom==4.0.1 --with cmeel-tinyxml2==10.0.0 python tools/driven/check_pinocchio.py .notes/validation/contact-accuracy
+```

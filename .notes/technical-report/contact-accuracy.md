@@ -34,6 +34,8 @@ All controllers used the same PyTorch policy at 50 Hz, with an independent feedb
 
 The [eight starts](../validation/contact-accuracy/one-step.csv) use one stance, six initial velocity combinations with feet on the plane, one closing gap and one free-flight step. We independently form the 18-coordinate mass matrix and a 12-row contact response in NumPy FP64. Each velocity error below is the root mean square of 104 vector differences across 13 moving links and eight worlds. Impulse is the RMS of eight net vector differences. All three errors use a rigid, perfectly inelastic reference.
 
+[Appendix C](rapide.md#c--rigid-contact-reference-and-limitations) describes the reference and its limitations. A separate [Pinocchio 3.8.0 calculation](../validation/contact-accuracy/pinocchio.csv) agreed with the NumPy net impulse vectors within 4.01e-12 N·s across all eight starts. Both implementations use the same rigid contact assumptions.
+
 | Engine and setting | COM velocity (m/s) | Angular velocity (rad/s) | Net impulse (N·s) |
 | --- | ---: | ---: | ---: |
 | Rapide FP32, 1e-4 | 4.76e-6 | 1.55e-5 | 8.02e-5 |
