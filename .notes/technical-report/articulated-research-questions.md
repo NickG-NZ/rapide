@@ -2,12 +2,11 @@
 
 29 December 2026 · Implementation baseline `e169e45` · [Precision follow-up](aba-precision.md)
 
-**Prior literature review is outstanding.** These are candidate contributions
-and testable explanations for the measurements. We have not established
-novelty, priority or a general advantage over other formulations. Reading
-a competitor's implementation or documentation does not settle those
-questions. Keep claims of originality out of the manuscript until the
-review is complete.
+**A [targeted literature review](literature-review.md) now covers these
+questions.** It identifies prior work on each method, including the local
+sliding equation and implicit drive terms. The experiments below still
+matter for distinguishing implementation effects from algorithmic ones.
+We have not established novelty, priority or a general advantage.
 
 ## Candidate contributions to investigate
 
@@ -101,8 +100,8 @@ The whole twist shifts, including the velocity from the hinge's moment arm.
 * **Evidence to collect.** See the [paired precision experiments](../validation/aba-precision/protocol.md).
   Sweep initial joint angle independently of tracking error and compare
   alternate parameterizations at fixed inputs. Include reversed joints,
-  slider travel and off-manifold poses. This is a numerical implementation
-  observation whose prior art remains unreviewed.
+  slider travel and off-manifold poses. [Section 5 of the review](literature-review.md#5--the-fp32-result-worth-investigating)
+  distinguishes the null-space identity from its use before FP32 rounding.
 
 ## Hardware attribution is open
 
@@ -123,13 +122,10 @@ factorization, contact response, iteration, recovery, validation and
 integration on identical states before attributing the gain to a particular
 bottleneck.
 
-## Literature review before submission
+## Outstanding work before submission
 
-Search prior work on constrained and implicit articulated dynamics, maximal
-and reduced-coordinate equivalence, GPU tree and branch scheduling, Delassus
-operators, block friction solvers and hybrid contact methods. For each
-candidate, record the closest derivation or implementation, its assumptions,
-the actual difference, and a test that isolates the difference. Distinguish
-an algorithmic contribution from an implementation choice and an empirical
-finding. Loop closure by tree elimination plus residual constraints and
-matrix-free maximal methods remain separate research directions.
+Use the [proposed tests](literature-review.md#7--what-to-put-in-the-paper)
+to check the drive and contact assumptions, isolate each change and
+measure the numerical failure boundaries. Loop closure by tree elimination
+plus residual constraints and matrix-free maximal methods remain separate
+research directions.

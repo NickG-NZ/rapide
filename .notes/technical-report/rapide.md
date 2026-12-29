@@ -398,13 +398,13 @@ We select the fastest passing Steel preset, then the fastest compatible Rapide p
 
 Paths are relative to `.notes/validation/`. The paired studies use CUDA 12.8.1, Steel 0.4.0 and Warp 1.20.0.
 
-[1] [**Parallel elimination.**](../validation/branches-l4/) Figure 1 uses `examples/models/robots.hpp` and its model files. The runs in `branches-l4/` compare `0939b08` and `630c203`.
+[1] [**Parallel elimination.**](../validation/branches-l4/parallel.csv) Figure 1 uses `examples/models/robots.hpp` and its model files. The runs in `branches-l4/` compare `0939b08` and `630c203`.
 
 [2] [**Jacobian reuse.**](../validation/hinge-jacobian/protocol.md) `hinge-jacobian/` compares `8dc3720` and `b6dd3e3`. See `tight.csv`, `speedup.csv` and `experiments.csv` for L4 and RTX PRO 6000 Blackwell.
 
 [3] [**Recovery.**](../validation/per-world-l4/retry.csv) `per-world-l4/retry.csv` varies near-singular starts. Each plotted time averages four paired median times. See `joint-retry/retry.cpp` for the fixture.
 
-[4] [**Contact.**](../validation/forward-paths-l4/) `forward-paths-l4/baseline-steps.csv` and `steps.csv` give the H1 traces. The coupled equations and friction checks are specified in `docs/design.md` at repository root.
+[4] [**Contact.**](../validation/forward-paths-l4/steps.csv) `forward-paths-l4/baseline-steps.csv` and `steps.csv` give the H1 traces. The coupled equations and friction checks are specified in `docs/design.md` at repository root.
 
 [5] [**Hinge geometry.**](../validation/hinge-projection/protocol.md) `hinge-projection/rollout.csv` and `protocol.md` document the CPU sweep and 4,099-world GPU replays of the update in `53b3e00`.
 
@@ -418,7 +418,7 @@ Paths are relative to `.notes/validation/`. The paired studies use CUDA 12.8.1, 
 
 [10] [**Workload selection.**](../validation/homogeneous-steel/protocol.md) `homogeneous-steel/protocol.md` distinguishes these matched trials from Skild’s published suites. Model provenance is in `examples/models/robots/SOURCES.md`.
 
-[14] [**Effort limits.**](../validation/limits-clamp-rtx/) `limits-clamp-rtx/` holds the walks with held servos and `limits-rtx/` those with the full-system fallback at `59d480c`. The policy is `anymal_walking_policy_physx.onnx` from Newton Assets `aec0b5b`. See `.notes/controllers.md` at repository root.
+[14] [**Effort limits.**](../validation/limits-clamp-rtx/walk-4096-40.csv) `limits-clamp-rtx/` holds the walks with held servos and `limits-rtx/` those with the full-system fallback at `59d480c`. The policy is `anymal_walking_policy_physx.onnx` from Newton Assets `aec0b5b`. See `.notes/controllers.md` at repository root.
 
 [15] [**Later foot comparisons.**](../validation/foot-16k/protocol.md) `foot-16k/best.csv` gives all three GPUs at 16,384 worlds on `f4d39a1`. `transfer-rtx/final/best.csv` gives RTX PRO 6000 at 4,096 and 32,768 worlds on `920d108`. The [scorecard](scorecard.csv) lists every pair behind Tables 2 and 3.
 
@@ -426,7 +426,7 @@ Paths are relative to `.notes/validation/`. The paired studies use CUDA 12.8.1, 
 
 # B | Controlling roundoff in articulated joints
 
-The change below applies to the single-precision articulated solver in Section 8. We have not yet reviewed the prior literature on this parameterization and make no claim of novelty.
+The change below applies to the single-precision articulated solver in Section 8. The freedom to choose a particular velocity follows from [null-space kinematics](https://www.diag.uniroma1.it/~labrob/pub/papers/SHOR08_Chp11.pdf). We report the observed effect on roundoff. The [literature review](literature-review.pdf) discusses related parameterizations and the limits of this result.
 
 ## A stationary knee
 
