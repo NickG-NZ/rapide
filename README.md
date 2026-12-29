@@ -67,33 +67,33 @@ collide.
 
 ## Quick look
 
-Drop a moving bike 15 cm onto compliant tires and let its rear suspension settle.
-The [bike model](examples/models/bike.hpp) defines the bodies, joints, tires and shock.
+Simulate 4,096 ANYmal C robots in parallel on one GPU. Hold their standing
+pose for one simulated second, then report the average base height.
 
-```cpp
-#include "examples/models/bike.hpp"
-#include "rapide/simulator.hpp"
-#include <iostream>
+Follow the [CUDA setup guide](docs/development.md#pytorch-controllers-on-cuda)
+for prerequisites, then install the Python bindings from the repository root.
 
-int main() {
-  using namespace rapide;
-  const auto bike = examples::build_bike(2.0, 0.0, 0.15); // Forward/lateral speed, drop height.
-  Simulator sim(bike.model);
-  sim.set_force_callback([&](const Model &model, const State &state) {
-    return examples::bike_forces(bike, model, state); // Tire and shock forces.
-  });
-
-  for (int step = 0; step < 3000; ++step) {
-    sim.step(0.001);
-  }
-  std::cout << "Frame height: "
-            << sim.state().bodies[bike.chassis].pose.position.z() << " m\n";
-}
+```bash
+python -m pip install ./python
 ```
 
-Bodies and joints are defined separately. Create bodies with `ModelBuilder::add_body`,
-then connect any pair with `add_joint`. Closing a
-[four-bar linkage](docs/examples.md#four-bar-linkage-closed-loop) takes one more joint.
+```python
+import rapide_cuda as rp
+
+model = rp.anymal_c()
+sim = rp.Batch(model, num_envs=4096)
+
+stance = sim.observe().joint_pos  # PyTorch CUDA tensor, shape (4096, 12)
+sim.step(stance, substeps=1000)
+
+base = model.body_names.index("base")
+heights = sim.observe().body_pos[:, base, 2]
+print(f"Mean base height: {heights.mean().item():.3f} m")
+```
+
+The model includes all 12 joint drives and ground contact at each foot.
+The [walking example](python/anymal_walk.py) uses a PyTorch policy to update
+each robot's joint targets 50 times per simulated second.
 
 ## Getting started
 
