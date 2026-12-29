@@ -1,18 +1,20 @@
 # Rapide: Scaling GPU Physics Without Softening Joints
 
-*A block-sparse solver for rigid-body dynamics in maximal coordinates*
+*Block-sparse joint elimination and articulated-body dynamics on GPUs*
 
 **Nick Goodson**
 
-*Technical report draft · 20 December 2026*
+*Technical report draft · 29 December 2026*
 
 ## Abstract
 
-Reduced coordinates describe a mechanism by its joint positions and are a common choice for GPU simulation of robots, though closed kinematic chains need separate treatment. Maximal coordinates describe every rigid body directly and impose all joints, including loop closures, as constraints. The cost is a coupled constraint solve at each timestep. We show that the structure of this solve can be exploited on a GPU. Its matrix is block sparse, and its sparsity pattern depends only on the joint graph, so it is the same for every world in a batch and every step of a rollout.
+Reduced coordinates describe a robot by its joint positions, but closed kinematic chains need separate treatment. Maximal coordinates describe every rigid body directly and impose all joints, including loop closures, as constraints. The cost is a coupled solve at each timestep.
 
-We present Rapide, a GPU simulator in maximal coordinates. Rapide derives a parallel elimination schedule from the joint graph and applies it across the batch. It reuses the resulting joint factorization to reduce frictional contact to a small dense problem in each world, which it solves with the proximal alternating direction method of multipliers (ADMM). Elimination runs in single precision where residuals evaluated in double precision confirm the solution. Joints remain rigid, and actuators with torque limits are handled within the same factorization.
+We present Rapide, a GPU simulator with two solvers for rigid-body motion. Its maximal-coordinate solver derives a parallel elimination schedule from the joint graph and reuses it across worlds and timesteps. It handles torque limits within this schedule and checks single-precision solves with double-precision residuals. Each world’s joint factorization reduces frictional contact to a small dense problem solved by the proximal alternating direction method of multipliers (ADMM). For trees, a second solver uses the articulated-body algorithm (ABA) to eliminate joint constraints and projected Gauss–Seidel iterations to resolve contact.
 
-We compare Rapide with Steel 0.4.0, a GPU simulator in reduced coordinates, on 13 workloads drawn from Steel’s benchmark robots and two closed-chain mechanisms. On an NVIDIA H100, Rapide’s geometric mean throughput relative to Steel was 1.31× at 4,096 worlds, 1.08× at 16,384 and 1.13× at 32,768. The largest gains at 4,096 worlds were for two arms carrying a shared payload (1.80×) and the Unitree G1 in stance (1.60×). Steel was faster on average on RTX PRO 6000 and L4, where the ratio ranged from 0.59× to 0.94×.
+We compare the maximal solver with Steel 0.4.0 on 13 workloads spanning benchmark robots and two closed-chain mechanisms. On NVIDIA H100, Rapide’s geometric mean throughput relative to Steel was 1.31× at 4,096 worlds, 1.08× at 16,384 and 1.13× at 32,768. Steel led on average on RTX PRO 6000 and L4, where the ratio ranged from 0.59× to 0.94×.
+
+In a separate ANYmal C walk with 4,096 worlds on H100, Rapide’s FP64 ABA solver sustained 2.25× the throughput of Steel and 2.89× that of MuJoCo Warp, including GPU policy evaluation. On RTX PRO 6000, both engines outpaced FP64 but trailed Rapide’s FP32 solve at a looser tolerance. We also compare the maximal solver’s trajectory during a Unitree G1 fall with those of Kamino, Steel and MuJoCo Warp.
 
 ![Joint coupling patterns for a serial arm, a quadruped, a bimanual grasp and an inline-four cranktrain](figures/structure.png)
 
@@ -33,6 +35,7 @@ Our hypothesis is that parallel elimination within a mechanism and reuse of its 
 - [5. Numerical accuracy and joint drift](#5--numerical-accuracy-and-joint-drift)
 - [6. Benchmark results](#6--benchmark-results)
 - [7. Ablation studies and discussion](#7--ablation-studies-and-discussion)
+- [8. Articulated dynamics under feedback control](#8--articulated-dynamics-under-feedback-control)
 - [A. Measurement protocol and evidence](#a--measurement-protocol-and-evidence)
 - [B. Controlling roundoff in articulated joints](#b--controlling-roundoff-in-articulated-joints)
 - [C. Rigid contact reference and limitations](#c--rigid-contact-reference-and-limitations)
@@ -212,7 +215,7 @@ During steps 15 through 70, fewer than 0.2% of baseline world-steps exceeded 200
 
 # 5 | Numerical accuracy and joint drift
 
-A joint can satisfy its velocity equations at every step and still drift apart. We use three tests to distinguish solver error, geometric drift and disagreement with a reference trajectory.
+A joint can satisfy its velocity equations at every step and still drift apart. We measure solver error, geometric drift and trajectory differences separately.
 
 ## Velocity residuals and CPU agreement
 
@@ -246,11 +249,19 @@ In a passive FR3 replay [6], Steel’s peak anchor gap was 0.52 µm over one sec
 
 Over the full second, RMS position error increased to 42.68 mm for Rapide and 155.61 mm for Steel. Rapide’s angular closure error reached 0.342 mrad, exceeding the 0.1 mrad limit. The reversal in ranking between anchor separation and trajectory error illustrates why we report both metrics. The reference is a numerical solution of the same idealized model.
 
+## Agreement across contact models
+
+In an [earlier L4 study](../accuracy-comparison.md) we applied a 0.2 s push to a standing Unitree G1 and followed its fall for 3 s. At the final step, corresponding link origins in Rapide differed by 2.93 mm from Kamino, 3.37 mm from Steel and 91.85 mm from MuJoCo Warp with its default soft contacts. We averaged distances over links and took the [median over eight worlds](../validation/accuracy/pairs.csv). These distances measure agreement between engines. No trajectory serves as ground truth.
+
+The maximal solver at revision `d256cfc` [stopped at 0.26 s](../validation/accuracy/completion.csv) with a fixed tolerance of $10^{-8}$. To obtain the full trajectory the test harness retried eight steps at looser tolerances, reaching $10^{-3}$. The 50-step benchmarks in Section 6 ran without this fallback.
+
 ---
 
 # 6 | Benchmark results
 
 **On H100, Rapide led Steel 0.4.0 on 13 of 13 workloads at 4,096 worlds, 5 of 13 at 16,384 and 9 of 13 at 32,768.** At these three batch sizes, the geometric mean throughput ratios across all 13 cases were 1.31×, 1.08× and 1.13× on H100, 0.94×, 0.70× and 0.68× on RTX PRO 6000, and 0.59×, 0.73× and 0.84× on L4.
+
+The largest gains at 4,096 worlds on H100 were for two arms carrying a shared payload (1.80×) and the Unitree G1 in stance (1.60×).
 
 ## Joint-only stepping
 
@@ -334,9 +345,35 @@ In the joint-only solver, assembly and residual evaluation share one Jacobian. I
 
 At 32,768 worlds these changes increased throughput by 11.0% on RTX PRO 6000 and 7.5% on L4 across four eligible mechanisms [2]. On RTX, fusing row and matrix assembly reduced assembly time but extended concurrent solves. The best fused variant in the second sweep reduced full-step throughput by 5.6%.
 
+---
+
+# 8 | Articulated dynamics under feedback control
+
+The two solvers start from the same predicted body velocities. The maximal solver assembles joint rows and can close loops. For a tree, Rapide can instead express each child’s velocity in terms of its parent’s velocity and the independent speed of the joint. This choice changes the linear solve while keeping the same body poses and velocities as simulator state.
+
+## From joint velocities to foot impulses
+
+The [articulated-body algorithm](../../rapide/gpu/articulated.hpp) factors independent branches in parallel. For ANYmal C, six floating-base speeds and twelve hinge speeds determine the motion of thirteen bodies. The solver computes how an impulse at each foot changes the velocities at all four feet. It reuses this response during projected Gauss–Seidel sweeps, updating the normal and both tangential impulses at each foot together. Before integrating the poses it checks the recovered body velocities against the joint and contact equations.
+
+## Walking with the same GPU policy
+
+We ran 4,096 ANYmal C worlds for 10,000 steps at 1 ms on flat ground. Every 20 steps the same neural network computed twelve joint targets from each world’s own observations. All engines used the same eight velocity commands. Each followed its own trajectory. The timer includes collision detection, physics, observations, inference and target updates. Section 7’s effort-limit experiment times physics alone.
+
+| GPU and Rapide solve | Rapide ABA | Steel | MuJoCo Warp | Relative to Steel | Relative to MuJoCo Warp |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| H100, FP64 | 16.640 | 7.382 | 5.754 | 2.25× | 2.89× |
+| RTX PRO 6000, FP64 | 8.958 | 10.185 | 9.275 | 0.88× | 0.97× |
+| RTX PRO 6000, FP32 | 13.347 | 10.354 | 9.315 | 1.29× | 1.43× |
+
+*Table 6. Sustained throughput in millions of world-steps per second over steps 501–10,000. Each row compares engines on one allocation. Steel used eight iterations. MuJoCo Warp used limits of 100 solver and 50 line-search iterations. Both ran through Newton. Rapide used a tolerance of $10^{-8}$ in the [FP64 runs](../validation/device-control/protocol.md) and $10^{-4}$ in the [FP32 run](../validation/contact-accuracy/protocol.md).*
+
+The RTX results depend on precision and the timing window. On the FP32 allocation, an FP64 solve at the same $10^{-4}$ tolerance reached 9.279 million world-steps/s. Including the first 500 steps reduced the FP32 rate to 6.69 million, behind MuJoCo Warp at 8.55 million. A [run-order check](device-control.md) found large first-use costs on this GPU.
+
+Appendix B explains how a change of joint velocity coordinates reduces FP32 roundoff. Appendix C describes the rigid-contact reference used in the [accuracy study](contact-accuracy.md). The solvers use different contact laws and stopping criteria, so the timing comparison does not establish equal accuracy.
+
 ## Conclusion
 
-A fixed joint graph exposes parallel work within a mechanism and across replicated worlds. The effect depends on the graph, the GPU and the distribution of contact solve times. The H100 results establish a throughput advantage across the matched suite at two batch sizes. Evaluating sustained motion under feedback control remains an open problem, particularly where accurate velocity solves coexist with finite-step drift. The walking runs in Section 7 cover one policy on one robot for five seconds.
+A fixed joint graph exposes parallel work within a mechanism and across replicated worlds. On H100 the maximal solver led Steel in geometric mean throughput at all three batch sizes, although it won only five of thirteen tasks at 16,384 worlds. The articulated solver led both baselines on the H100 walk. The walking results cover one robot and one policy. The two experiments use different workloads and timing windows, so they do not establish when to choose one Rapide solver over the other.
 
 ---
 
@@ -383,13 +420,13 @@ Paths are relative to `.notes/validation/`. The paired studies use CUDA 12.8.1, 
 
 [14] [**Effort limits.**](../validation/limits-clamp-rtx/) `limits-clamp-rtx/` holds the walks with held servos and `limits-rtx/` those with the full-system fallback at `59d480c`. The policy is `anymal_walking_policy_physx.onnx` from Newton Assets `aec0b5b`. See `.notes/controllers.md` at repository root.
 
-[15] [**Later foot comparisons.**](../validation/foot-16k/protocol.md) `foot-16k/best.csv` gives all three GPUs at 16,384 worlds on `f4d39a1`. `transfer-rtx/final/best.csv` gives RTX PRO 6000 at 4,096 and 32,768 worlds on `920d108`. `.notes/technical-report/scorecard.csv` lists every pair behind Tables 2 and 3.
+[15] [**Later foot comparisons.**](../validation/foot-16k/protocol.md) `foot-16k/best.csv` gives all three GPUs at 16,384 worlds on `f4d39a1`. `transfer-rtx/final/best.csv` gives RTX PRO 6000 at 4,096 and 32,768 worlds on `920d108`. The [scorecard](scorecard.csv) lists every pair behind Tables 2 and 3.
 
 ---
 
 # B | Controlling roundoff in articulated joints
 
-The experiments in Sections 1–7 use maximal coordinates. This appendix describes a separate implementation for trees. It uses the articulated-body algorithm (ABA) and projected Gauss–Seidel contact iterations. The change below applies to its single-precision solve. We have not yet reviewed the prior literature on this parameterization and make no claim of novelty.
+The change below applies to the single-precision articulated solver in Section 8. We have not yet reviewed the prior literature on this parameterization and make no claim of novelty.
 
 ## A stationary knee
 
