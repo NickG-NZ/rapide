@@ -76,6 +76,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--reference-log", type=Path, help="Check against external initial targets")
     parser.add_argument("--devices", nargs="+", choices=("rtx", "h100"), default=("rtx", "h100"))
-    parser.add_argument("--engines", nargs="+", choices=ENGINES, default=ENGINES)
+    parser.add_argument("--engines", nargs="+", choices=(*ENGINES, "aba32", "aba64"),
+                        default=ENGINES)
     args = parser.parse_args()
     summarize(args.directory, args.reference_log, args.devices, args.engines)

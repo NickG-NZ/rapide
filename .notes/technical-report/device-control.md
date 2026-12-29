@@ -2,7 +2,7 @@
 
 29 December 2026 · [Protocol](../validation/device-control/protocol.md) ·
 [Per-engine measurements](../validation/device-control/summary.csv) ·
-[Controller example](../../python/anymal_walk.py)
+[Controller example](../../python/anymal_walk.py) · [FP32 follow-up](aba-precision.md)
 
 **Rapide ABA led on H100. Steel 8 led on RTX PRO 6000.** All engines ran
 the same FP32 PyTorch policy at 50 Hz in 4,096 environments. Each 10-second

@@ -78,14 +78,15 @@ def sample(state, base, commands, com, feet):
 
 
 @torch.inference_mode()
-def run(engine, n, steps):
+def run(engine, n, steps, *, precision="fp64", tolerance=1e-8):
     torch.backends.cuda.matmul.allow_tf32 = False
     device = torch.device("cuda:0")
     print(torch.__version__, torch.cuda.get_device_name(device), "TF32 off", flush=True)
     com, feet = asset_data(device)
     controller = Walk(n, device)
     base = int(engine == "aba")
-    sim = simulation(n) if base else Newton(engine, n, com)
+    sim = (simulation(n, precision=precision, tolerance=tolerance)
+           if base else Newton(engine, n, com))
     initial = sim.observe()
     torch.testing.assert_close(initial.joint_pos, controller.stance.expand(n, -1), atol=1e-5, rtol=0)
     torch.testing.assert_close(initial.joint_vel, torch.zeros_like(initial.joint_vel))
@@ -101,7 +102,10 @@ def run(engine, n, steps):
             print("height", initial.body_pos[0, base, 2].item(), "first targets",
                   *targets[:8].flatten().tolist(), flush=True)
         start = time.perf_counter()
-        sim.step(substeps=20)
+        try:
+            sim.step(substeps=20)
+        except RuntimeError as exc:
+            raise RuntimeError(f"Failed in steps {k + 1} through {k + 20}") from exc
         physics += time.perf_counter() - start
         if (k + 20) % 100 == 0:
             if not base:
@@ -114,4 +118,8 @@ def run(engine, n, steps):
 
 
 if __name__ == "__main__":
-    run(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]))
+    engine, n, steps = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+    if engine in ("aba32", "aba64"):
+        run("aba", n, steps, precision="fp" + engine[-2:], tolerance=1e-4)
+    else:
+        run(engine, n, steps)

@@ -83,7 +83,7 @@ def measure(names: list[str], worlds: int, steps: int):
     print(data["gpu.txt"], flush=True)
     for engine in names:
         path = "build/Release/python:python:examples/newton_contacts"
-        if engine != "aba":
+        if not engine.startswith("aba"):
             path += ":/opt/steel" if engine.startswith("steel") else ":/opt/mjw"
         print("Starting", engine, worlds, steps, flush=True)
         result = subprocess.run([python, "device_walk.py", engine, str(worlds), str(steps)],

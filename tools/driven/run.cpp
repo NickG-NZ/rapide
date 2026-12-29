@@ -13,6 +13,8 @@ namespace {
 constexpr double dt = .001;
 constexpr double kp = 200, kd = 4;
 constexpr int trials = 3;
+bool fp32 = false;
+double tolerance = 1e-8;
 
 double target(int w, int j) {
   return ((5 * j + 3 * (w % 8)) % 17 - 8) / 1024.;
@@ -21,7 +23,8 @@ double target(int w, int j) {
 gpu::JointSolverOptions config() {
   gpu::JointSolverOptions options;
 #ifdef ENGINE_aba
-  options.solver = gpu::JointSolver::Articulated;
+  options.solver = fp32 ? gpu::JointSolver::ArticulatedFP32
+                        : gpu::JointSolver::Articulated;
 #endif
   return options;
 }
@@ -50,7 +53,7 @@ void reference() {
       const double expected = ((.02 + armature) * .25 + dt * kp * targets[w]) /
                               (.02 + armature + dt * (kd + dt * kp));
       const double error = std::abs(states[w].bodies[id].omega.z() - expected);
-      if (!(error < 1e-8)) {
+      if (!(error < (fp32 ? 1e-6 : 1e-8))) {
         throw std::runtime_error("rotor error " + std::to_string(error));
       }
     }
@@ -84,6 +87,7 @@ void run(const std::string &name, int n, int steps, bool driven,
   }
   gpu::ContactSolverOptions opts;
   opts.penalty = penalty;
+  opts.tolerance = tolerance;
   auto step = [&] { batch.step_with_contacts(dt, ground.detect(batch), opts); };
   std::array<double, trials> rates{};
   for (auto &rate : rates) {
@@ -142,6 +146,14 @@ void run(const std::string &name, int n, int steps, bool driven,
 } // namespace
 
 int main(int argc, char **argv) {
+#ifdef ENGINE_aba
+  if (argc == 6) {
+    const std::string precision = argv[4];
+    if (precision != "fp32" && precision != "fp64") return 2;
+    fp32 = precision == "fp32";
+    tolerance = std::stod(argv[5]);
+  } else
+#endif
   if (argc != 4) return 2;
   std::cout << std::setprecision(14);
   std::ofstream poses(argv[3]);

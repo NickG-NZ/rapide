@@ -1,6 +1,6 @@
 # Research questions for the articulated solver
 
-29 December 2026 · Implementation baseline `e169e45`
+29 December 2026 · Implementation baseline `e169e45` · [Precision follow-up](aba-precision.md)
 
 **Prior literature review is outstanding.** These are candidate contributions
 and testable explanations for the measurements. We have not established
@@ -81,6 +81,29 @@ Acceptance checks the reconstructed physical velocities.
   G1 accepted 400 of 400 sticking predictions. H1 needed redistribution in
   297 of 400 observations at the same point count. These are short holds.
 
+### 5. Use the freedom in the particular solution to limit roundoff
+
+The FP32 experiment exposed a conditioning question. For a child velocity
+`v = X v_parent + c + S q`, replacing `c` by `c − S α` and `q` by
+`q + α` preserves the physical velocity and the hard joint rows. For an
+authored drive rate `a q + b`, the new bias must also be `b − a α`.
+The FP32 path removes the free angular component of a hinge's particular
+velocity, or the free linear component of a slider's, before narrowing.
+The whole twist shifts, including the velocity from the hinge's moment arm.
+
+* **Question.** Can a choice of affine coordinates improve the accuracy
+  of reduced-precision elimination at large joint displacements, small
+  timesteps or strong stabilization? For the ANYmal stance, an angle of
+  0.8 rad and stabilization of 0.2 at 1 ms can introduce 160 rad/s in an
+  unconstrained direction. Adjacent FP32 values there differ by about
+  1.53e-5 rad/s. A physically stationary knee should not require resolving
+  that cancellation.
+* **Evidence to collect.** See the [paired precision experiments](../validation/aba-precision/protocol.md).
+  Sweep initial joint angle independently of tracking error and compare
+  alternate parameterizations at fixed inputs. Include reversed joints,
+  slider travel and off-manifold poses. This is a numerical implementation
+  observation whose prior art remains unreviewed.
+
 ## Hardware attribution is open
 
 In the [GPU-policy walk](device-control.md), sustained physics throughput
@@ -91,12 +114,14 @@ whole pattern. Rapide used FP64 dynamics, Steel FP32, and the engines
 differ in factorization, collision and launch structure. No measurement
 here assigns a causal fraction of the gap to precision.
 
-First compare FP32 and FP64 in the same Rapide code on both devices.
-Use matched tolerances as well as the original FP64 reference, log failures,
-and report which operations and buffers change precision. Compare identical
-single-step states before long feedback trajectories. Separate physics,
-control and first-use costs. Profile factorization, contact response,
-iteration, recovery, validation and integration before claiming a bottleneck.
+The [precision follow-up](aba-precision.md) compares FP32 and FP64 in
+the same Rapide code at matched tolerances on both devices. It records
+the original FP64 reference, failed trials and the operations that change
+precision. The RTX improvement is larger than the H100 improvement on the
+walk. The change also affects scratch sizes and iteration counts. Profile
+factorization, contact response, iteration, recovery, validation and
+integration on identical states before attributing the gain to a particular
+bottleneck.
 
 ## Literature review before submission
 
