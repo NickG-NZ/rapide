@@ -53,7 +53,6 @@ inline std::vector<Node> plan(const Model &model) {
                     : j->type == JointType::Revolute ? Kind::Hinge
                                                      : Kind::Slider;
         node.joint = pack_joint(model, *j);
-        node.joint_id = static_cast<int>(j - model.joints.data());
         enqueue(child);
         ++used;
       }
@@ -64,9 +63,6 @@ inline std::vector<Node> plan(const Model &model) {
         "CUDA ABA requires a forest with at most one mount per component");
   }
   int dofs = 0;
-  for (int i = 0; i < count; ++i) {
-    nodes[i].com = pack_vector(model.bodies[i].com);
-  }
   for (auto &node : nodes) {
     node.dof = dofs;
     dofs += node.width();

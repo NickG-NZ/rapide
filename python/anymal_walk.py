@@ -66,8 +66,8 @@ class Walk:
         return self.stance + .5 * self.last.index_select(1, self.inverse)
 
 
-def simulation(num_envs, device="cuda", *, precision="fp64", tolerance=1e-8):
-    return rp.Simulator(rp.anymal_c(), num_envs, device=device,
+def simulation(num_envs, device="cuda", *, solver="aba", precision="fp64", tolerance=1e-8):
+    return rp.Simulator(rp.anymal_c(), num_envs, device=device, solver=solver,
                         precision=precision, tolerance=tolerance)
 
 

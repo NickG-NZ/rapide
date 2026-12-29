@@ -5,11 +5,11 @@ import torch
 import rapide_cuda as rp
 
 
-def arm():
+def arm(solver="aba"):
     builder = rp.ModelBuilder()
     link = builder.add_body("arm", mass=1.0, inertia=[[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]])
     joint = builder.add_joint(rp.JointType.REVOLUTE, 0, link)
-    return rp.Simulator(builder.build(), 33, [rp.Drive(joint, kp=80, kd=4)])
+    return rp.Simulator(builder.build(), 33, [rp.Drive(joint, kp=80, kd=4)], solver=solver)
 
 
 class ModelTests(unittest.TestCase):
@@ -37,6 +37,64 @@ class ModelTests(unittest.TestCase):
 
 
 class ControllerTests(unittest.TestCase):
+    def test_solver_selection(self):
+        self.assertEqual(arm().solver, "aba")
+        with self.assertRaisesRegex(ValueError, "solver"):
+            arm("unknown")
+        with self.assertRaisesRegex(ValueError, "fp64"):
+            rp.Simulator(rp.anymal_c(), 4, solver="maximal", precision="fp32")
+
+    def test_maximal_drives_without_geometry(self):
+        with torch.cuda.stream(torch.cuda.Stream()):
+            sim = arm("maximal")
+            target = torch.linspace(-.5, .5, 33, device=sim.device)[:, None]
+            sim.set_targets(target)
+            with self.assertRaises(ValueError):
+                sim.set_targets(torch.full_like(target, float("nan")))
+            sim.step(substeps=20)
+            obs = sim.observe()
+            self.assertTrue((obs.joint_pos[1:] > obs.joint_pos[:-1]).all())
+            self.assertGreater(obs.joint_vel[-1, 0].item(), 0.)
+            sim.reset()
+            sim.step()
+            torch.testing.assert_close(sim.observe().joint_pos, torch.zeros_like(target))
+
+    def test_maximal_four_bar(self):
+        # Two vertical cranks linked at the top, with four parallel hinge axes.
+        builder = rp.ModelBuilder()
+        inertia = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]
+        left = builder.add_body("left", 1., inertia, rp.Pose([0., .5, 0.]))
+        top = builder.add_body("top", 1., inertia, rp.Pose([1., 1., 0.]))
+        right = builder.add_body("right", 1., inertia, rp.Pose([2., .5, 0.]))
+        hinge = rp.JointType.REVOLUTE
+        bottom = rp.Pose([0., -.5, 0.])
+        upper = rp.Pose([0., .5, 0.])
+        builder.add_joint(hinge, 0, left, rp.Pose(), bottom)
+        builder.add_joint(hinge, left, top, upper, rp.Pose([-1., 0., 0.]))
+        builder.add_joint(hinge, top, right, rp.Pose([1., 0., 0.]), upper)
+        builder.add_joint(hinge, 0, right, rp.Pose([2., 0., 0.]), bottom)
+        model = builder.build()
+        with self.assertRaises(ValueError):
+            rp.Simulator(model, 2, solver="aba")
+        sim = rp.Simulator(model, 2, solver="maximal")
+        sim.step(substeps=5)
+        obs = sim.observe()
+        self.assertEqual(obs.joint_pos.shape, (2, 4))
+        torch.testing.assert_close(obs.joint_pos, torch.zeros_like(obs.joint_pos))
+        torch.testing.assert_close(obs.body_pos[:, top, 2], torch.zeros(2, device=sim.device))
+
+    def test_maximal_ground_contact(self):
+        sim = rp.Simulator(rp.anymal_c(), 17, solver="maximal")
+        stance = sim.observe().joint_pos
+        target = stance + .01
+        sim.step(target, substeps=20)
+        obs = sim.observe()
+        self.assertTrue(torch.isfinite(obs.joint_pos).all())
+        self.assertGreater(obs.joint_vel.abs().max().item(), 0)
+        self.assertTrue((obs.body_pos[:, 1, 2] > .35).all())
+        sim.reset()
+        torch.testing.assert_close(sim.observe().joint_pos, stance)
+
     def test_ground_contacts_use_body_origins(self):
         builder = rp.ModelBuilder()
         spheres = []

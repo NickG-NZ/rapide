@@ -177,7 +177,7 @@ contact at all four feet and 12 joint drives set to the standing pose.
 import rapide_cuda as rp
 
 model = rp.anymal_c()
-sim = rp.Simulator(model, num_envs=4096)
+sim = rp.Simulator(model, num_envs=4096, solver="maximal")
 
 stance = sim.observe().joint_pos  # PyTorch CUDA tensor, shape (4096, 12)
 sim.step(stance, substeps=1000)
@@ -186,6 +186,12 @@ base = model.body_names.index("base")
 heights = sim.observe().body_pos[:, base, 2]
 print(f"Mean base height: {heights.mean().item():.3f} m")
 ```
+
+Choose `solver="maximal"` for maximal coordinates, including closed kinematic
+chains. Rapide uses a direct solve through 32 joint and drive rows and a sparse
+direct solve for 33 to 128 rows. For trees, `solver="aba"` (the default)
+uses the articulated-body algorithm. Both solvers expose the same tensors
+in model order, so you can switch solvers without changing the controller.
 
 If you previously unpacked `model, feet = rp.anymal_c()`, use
 `model = rp.anymal_c()` and omit `spheres=feet` when constructing the simulator.
@@ -229,8 +235,8 @@ original drive targets for all worlds. Reset any controller memory in your own c
 | Targets | `[worlds, drives]` | Absolute angles in rad, in `sim.drive_joints` order |
 
 Body 0 is the static world. Use `sim.model.body_names` to identify other
-bodies. The Python solver uses ABA on forests of fixed, revolute
-and prismatic joints. Drive targets control unbounded implicit PD motors
+bodies. Both solvers support fixed, revolute and prismatic joints.
+Drive targets control unbounded implicit PD motors
 on revolute joints with zero target speed.
 
 For custom models, `builder.build(drives=..., spheres=...)` stores the defaults
@@ -255,10 +261,10 @@ stream and read small status flags on the host. State and actions stay on
 the GPU. Use ordinary PyTorch stream ordering if producing targets on a
 different stream.
 
-`Simulator` defaults to `precision="fp64", tolerance=1e-8`. To experiment
-with lower-precision dynamics, pass `precision="fp32"` and an explicit
-`tolerance` appropriate for the problem. The precision setting controls
-the solver. Both modes use the same FP32 PyTorch interface.
+`Simulator` defaults to `precision="fp64", tolerance=1e-8`. The maximal
+solver requires `"fp64"`. For lower-precision ABA dynamics, pass
+`precision="fp32"` and an explicit `tolerance` appropriate for the problem.
+Both modes use the same FP32 PyTorch interface.
 
 ```python
 sim = rp.Simulator(model, num_envs=4096, precision="fp32", tolerance=1e-4)
@@ -268,7 +274,8 @@ Choose the tolerance against a reference run on your own model. A looser
 threshold changes when the solver accepts a step. Newton computes contact
 geometry in single precision in both modes.
 
-C++ callers can select `JointSolver::Articulated`, configure
+C++ callers can select `JointSolver::Auto` for maximal coordinates or
+`JointSolver::Articulated` for ABA, configure
 `set_joint_drives` and supply their own CUDA buffers and stream to
 `observe_device` and `set_joint_targets_device` without Python. The
 [batch header](../rapide/gpu/batch.hpp) specifies the packed layouts.

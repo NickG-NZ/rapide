@@ -1,4 +1,4 @@
-"""Batched Rapide ABA simulation with PyTorch CUDA observations and targets."""
+"""Batched Rapide simulation with PyTorch CUDA observations and targets."""
 from pathlib import Path
 from typing import NamedTuple
 
@@ -40,12 +40,17 @@ class Simulator:
     spheres. Pass drives or spheres to replace either set, or () to disable it.
     Newton detects sphere contacts against z=0 on the GPU. Drives use
     implicit position PD on revolute joints.
-    The default timestep is one millisecond.
+    The default timestep is one millisecond. Use solver="aba" for trees
+    (the default) or solver="maximal" for maximal coordinates and loops.
     """
 
     def __init__(self, model: Model, num_envs: int, drives=None, *, device="cuda",
                  dt=0.001, spheres=None, friction=0.75, margin=0.005,
-                 precision="fp64", tolerance=1e-8):
+                 solver="aba", precision="fp64", tolerance=1e-8):
+        if solver not in ("aba", "maximal"):
+            raise ValueError("solver must be 'aba' or 'maximal'")
+        if solver == "maximal" and precision != "fp64":
+            raise ValueError("The maximal solver requires precision='fp64'")
         if precision not in ("fp32", "fp64"):
             raise ValueError("precision must be 'fp32' or 'fp64'")
         if not isinstance(num_envs, int) or not 0 < num_envs <= (2**31 - 1) // 32:
@@ -57,13 +62,14 @@ class Simulator:
             device = torch.device("cuda", torch.cuda.current_device())
         drives = model.drives if drives is None else tuple(drives)
         spheres = model.spheres if spheres is None else tuple(spheres)
+        self.solver = solver
         self.device = device
         self.num_envs = num_envs
         self.model = model
         self.drive_joints = tuple(d.joint for d in drives)
         with torch.cuda.device(device):
             self._sim = _Batch(model, num_envs, device.index, dt, drives, spheres,
-                               margin, friction, precision == "fp32", tolerance)
+                               margin, friction, solver == "maximal", precision == "fp32", tolerance)
 
     def reset(self):
         """Restore initial states and drive targets in all worlds."""

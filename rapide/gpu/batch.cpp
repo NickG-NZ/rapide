@@ -2,6 +2,7 @@
 #include "rapide/gpu/articulated_kernels.hpp"
 #include "rapide/gpu/articulated_plan.hpp"
 #include "rapide/gpu/contact_kernels.hpp"
+#include "rapide/gpu/control.hpp"
 #include "rapide/gpu/kernels.hpp"
 #include "rapide/gpu/matrix_free_contact.hpp"
 #include "rapide/gpu/matrix_free_kernels.hpp"
@@ -159,6 +160,7 @@ struct BatchSimulator::Impl {
   double time = 0;
   cudaStream_t stream = nullptr;
   detail::BodyProperties *properties = nullptr;
+  detail::control::ObservationSlot *observation_slots = nullptr;
   double *current = nullptr, *candidate = nullptr, *forces = nullptr;
   detail::StepStatus *failure = nullptr;
   int rows = 0, solver_work_size = 0;
@@ -1522,6 +1524,7 @@ struct BatchSimulator::Impl {
     cudaFree(forces);
     cudaFree(candidate);
     cudaFree(current);
+    cudaFree(observation_slots);
     cudaFree(properties);
     if (stream) {
       cudaStreamDestroy(stream);
@@ -2041,10 +2044,7 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
 void BatchSimulator::observe_device(std::span<float> bodies,
                                     std::span<float> joints,
                                     cudaStream_t stream) const {
-  const auto &p = *impl_;
-  if (!p.nodes) {
-    throw std::logic_error("Device observations require Articulated");
-  }
+  auto &p = *impl_;
   if ((!bodies.empty() && bodies.size() != 13 * p.count) ||
       (!joints.empty() && joints.size() != 2 * p.worlds * p.model.joints.size())) {
     throw std::invalid_argument("Unexpected device observation size");
@@ -2053,8 +2053,38 @@ void BatchSimulator::observe_device(std::span<float> bodies,
   DeviceScope scope(p.device);
   if (!bodies.empty()) check_device_pointer(bodies.data(), p.device);
   if (!joints.empty()) check_device_pointer(joints.data(), p.device);
-  detail::articulated::observe(
-      p.nodes, p.current, p.worlds, int(p.model.bodies.size()),
+  if (!p.observation_slots) {
+    const auto &model = p.model;
+    std::vector<detail::control::ObservationSlot> slots(
+        std::max(model.bodies.size(), model.joints.size()));
+    for (std::size_t i = 0; i < model.bodies.size(); ++i) {
+      slots[i].com = detail::pack_vector(model.bodies[i].com);
+    }
+    for (std::size_t i = 0; i < model.joints.size(); ++i) {
+      const auto &joint = model.joints[i];
+      if (joint.type != JointType::Fixed && joint.type != JointType::Revolute &&
+          joint.type != JointType::Prismatic) {
+        throw std::invalid_argument("Controller observations require fixed, revolute or prismatic joints");
+      }
+      slots[i].joint = detail::pack_joint(model, joint);
+      slots[i].fixed = joint.type == JointType::Fixed;
+    }
+    detail::control::ObservationSlot *device_slots = nullptr;
+    std::size_t bytes = 0;
+    allocate(device_slots, slots.size(), bytes);
+    try {
+      check(cudaMemcpyAsync(device_slots, slots.data(), bytes, cudaMemcpyHostToDevice, stream),
+            "Upload controller layout");
+      check(cudaStreamSynchronize(stream), "Finish controller layout");
+    } catch (...) {
+      cudaFree(device_slots);
+      throw;
+    }
+    p.observation_slots = device_slots;
+    p.allocated_bytes += bytes;
+  }
+  detail::control::observe(
+      p.observation_slots, p.current, p.worlds, int(p.model.bodies.size()),
       int(p.model.joints.size()), bodies.empty() ? nullptr : bodies.data(),
       joints.empty() ? nullptr : joints.data(), stream);
   check(cudaGetLastError(), "Launch device observations");
@@ -2064,14 +2094,14 @@ void BatchSimulator::observe_device(std::span<float> bodies,
 void BatchSimulator::set_joint_targets_device(std::span<const float> targets,
                                               cudaStream_t stream) {
   auto &p = *impl_;
-  if (!p.nodes || p.drives.empty() || targets.size() != p.drives.size() * p.worlds) {
+  if (p.drives.empty() || targets.size() != p.drives.size() * p.worlds) {
     throw std::invalid_argument("Expected one device target per world and drive");
   }
   DeviceScope scope(p.device);
   check_device_pointer(targets.data(), p.device);
   auto *flag = &p.failure->solve;
   check(cudaMemsetAsync(flag, 0, sizeof(int), stream), "Clear target status");
-  detail::articulated::targets(targets.data(), p.worlds, targets.size(),
+  detail::control::targets(targets.data(), p.worlds, targets.size(),
                                p.drive_targets, flag, stream);
   check(cudaGetLastError(), "Launch device target validation and packing");
   int invalid = 0;

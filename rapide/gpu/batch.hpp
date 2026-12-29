@@ -100,7 +100,8 @@ public:
   void set_joint_drives(std::span<const JointDrive> drives);
   /** One position target per world and drive: targets[world * drives + i]. */
   void set_joint_targets(std::span<const double> targets);
-  /** Both articulated solvers. Write a committed snapshot to caller-owned FP32
+  /** Write a committed snapshot of fixed, revolute and prismatic models
+   * (including closed chains) to caller-owned FP32
    * CUDA buffers in authored order. Contiguous [world, body, 13] contains
    * origin xyz, quaternion xyzw, origin velocity xyz and angular velocity
    * xyz, all in world axes, including static body 0. Contiguous
@@ -108,7 +109,7 @@ public:
    * Either buffer can be empty. Synchronous on the supplied CUDA stream. */
   void observe_device(std::span<float> bodies, std::span<float> joints,
                       CUstream_st *stream = nullptr) const;
-  /** Both articulated solvers. Read contiguous FP32 CUDA [world, drive] targets
+  /** Read contiguous FP32 CUDA [world, drive] targets
    * in set_joint_drives order on the producer's stream. Synchronous.
    * A nonfinite entry rejects the whole update and preserves old targets. */
   void set_joint_targets_device(std::span<const float> targets,

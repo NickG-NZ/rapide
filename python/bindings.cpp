@@ -23,9 +23,11 @@ struct PythonModel {
   std::vector<Sphere> spheres;
 };
 
-gpu::JointSolverOptions articulated(bool fp32, double tolerance) {
+gpu::JointSolverOptions solver_options(bool maximal, bool fp32, double tolerance) {
   gpu::JointSolverOptions config;
-  config.solver = fp32 ? gpu::JointSolver::ArticulatedFP32 : gpu::JointSolver::Articulated;
+  if (!maximal) {
+    config.solver = fp32 ? gpu::JointSolver::ArticulatedFP32 : gpu::JointSolver::Articulated;
+  }
   config.velocity_tolerance = tolerance;
   config.baumgarte_factor = .2;
   return config;
@@ -46,12 +48,15 @@ struct Batch {
   std::vector<JointDrive> drives;
   double dt, tolerance;
   int device_id;
+  // Maximal drive rows use the contact solve even in a scene with no geometry.
+  // Counts and status are read-only, so one zero buffer suffices for both.
+  std::unique_ptr<int, decltype(&cudaFree)> empty_contacts{nullptr, cudaFree};
 
   Batch(const PythonModel &model, int count, int device, double timestep,
         const std::vector<JointDrive> &motors,
         const std::vector<Sphere> &spheres, double margin, double friction,
-        bool fp32, double tol)
-      : sim(model.dynamics, count, device, articulated(fp32, tol)), drives(motors),
+        bool maximal, bool fp32, double tol)
+      : sim(model.dynamics, count, device, solver_options(maximal, fp32, tol)), drives(motors),
         dt(timestep), tolerance(tol), device_id(device) {
     if (!std::isfinite(dt) || dt <= 0 || !std::isfinite(margin) || margin < 0 ||
         !std::isfinite(friction) || friction < 0) {
@@ -59,21 +64,43 @@ struct Batch {
     }
     if (!drives.empty()) sim.set_joint_drives(drives);
     ground = newton::ground_contacts(sim, spheres, margin, friction);
+    if (maximal && !ground && !drives.empty()) {
+      int *zeros = nullptr;
+      const auto bytes = count * sizeof(int);
+      if (const auto error = cudaMalloc(reinterpret_cast<void **>(&zeros), bytes); error != cudaSuccess) {
+        throw std::runtime_error(cudaGetErrorString(error));
+      }
+      empty_contacts.reset(zeros);
+      if (const auto error = cudaMemset(zeros, 0, bytes); error != cudaSuccess) {
+        throw std::runtime_error(cudaGetErrorString(error));
+      }
+      if (const auto error = cudaStreamSynchronize(nullptr); error != cudaSuccess) {
+        throw std::runtime_error(cudaGetErrorString(error));
+      }
+    }
   }
 
   ~Batch() {
     // Python can drop the last reference outside torch.cuda.device().
     int previous;
-    if (ground && cudaGetDevice(&previous) == cudaSuccess &&
+    if ((ground || empty_contacts) && cudaGetDevice(&previous) == cudaSuccess &&
         previous != device_id && cudaSetDevice(device_id) == cudaSuccess) {
       ground.reset();
+      empty_contacts.reset();
       cudaSetDevice(previous);
     }
   }
 
   void reset() {
     sim.set_states(std::vector<State>(sim.world_count(), sim.model().initial_state));
-    if (!drives.empty()) sim.set_joint_drives(drives);
+    if (!drives.empty()) {
+      std::vector<double> targets;
+      targets.reserve(sim.world_count() * drives.size());
+      for (std::size_t i = 0; i < sim.world_count(); ++i) {
+        for (const auto &drive : drives) targets.push_back(drive.target);
+      }
+      sim.set_joint_targets(targets);
+    }
   }
 
   void observe(const py::object &bodies, const py::object &joints, std::uintptr_t stream) {
@@ -87,10 +114,17 @@ struct Batch {
   void step(int substeps) {
     gpu::ContactSolverOptions opts;
     opts.tolerance = tolerance;
+    opts.mixed_elimination = false;
     opts.joint_baumgarte = opts.contact_baumgarte = .2;
     for (int i = 0; i < substeps; ++i) {
-      if (ground) sim.step_with_contacts(dt, ground->detect(), opts);
-      else sim.step(dt);
+      if (ground) {
+        sim.step_with_contacts(dt, ground->detect(), opts);
+      } else if (empty_contacts) {
+        const auto *zeros = empty_contacts.get();
+        sim.step_with_contacts(dt, {nullptr, zeros, zeros, 0}, opts);
+      } else {
+        sim.step(dt);
+      }
     }
   }
 };
@@ -170,7 +204,7 @@ PYBIND11_MODULE(_rapide_cuda, m) {
   m.def("_anymal_c", &anymal);
   py::class_<Batch>(m, "_Batch")
       .def(py::init<const PythonModel &, int, int, double, const std::vector<JointDrive> &,
-                    const std::vector<Sphere> &, double, double, bool, double>())
+                    const std::vector<Sphere> &, double, double, bool, bool, double>())
       .def("observe", &Batch::observe)
       .def("targets", &Batch::targets)
       .def("reset", &Batch::reset)

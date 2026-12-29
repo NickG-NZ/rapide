@@ -1,8 +1,8 @@
-#include "rapide/gpu/articulated_kernels.hpp"
+#include "rapide/gpu/control.hpp"
 #include <algorithm>
 #include <cuda_runtime.h>
 
-namespace rapide::gpu::detail::articulated {
+namespace rapide::gpu::detail::control {
 namespace {
 constexpr int threads = 256;
 
@@ -12,22 +12,22 @@ __device__ void put(float *out, Vector v) {
   out[2] = float(v.z);
 }
 
-// One lane per world/body. Use authored endpoints even if the tree planner
-// reversed this edge. Compute differences in FP64 before narrowing to FP32.
-__global__ void snapshot(const Node *nodes, const double *state,
+// Compute differences on the authored endpoints in FP64 before narrowing.
+__global__ void snapshot(const ObservationSlot *slots, const double *state,
                          std::size_t worlds, int bodies, int joints,
                          float *body_out, float *joint_out) {
   const std::size_t count = worlds * bodies;
-  for (std::size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+  const std::size_t entries = worlds * (bodies > joints ? bodies : joints);
+  for (std::size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < entries;
        i += blockDim.x * gridDim.x) {
     const int b = int(i / worlds);
     const std::size_t w = i % worlds;
-    const auto &node = nodes[b];
-    if (body_out) {
+    const auto &slot = slots[b];
+    if (body_out && b < bodies) {
       const auto s = load_state(state, count, i);
       auto *out = body_out + (w * bodies + b) * 13;
       const auto q = s.orientation;
-      const auto offset = q.rotate(node.com);
+      const auto offset = q.rotate(slot.com);
       const auto spin = q.rotate(s.omega);
       put(out, s.position - offset);
       put(out + 3, {q.x, q.y, q.z});
@@ -35,13 +35,13 @@ __global__ void snapshot(const Node *nodes, const double *state,
       put(out + 7, s.velocity - spin.cross(offset));
       put(out + 10, spin);
     }
-    if (!joint_out || node.joint_id < 0) continue;
-    auto *out = joint_out + 2 * (w * joints + node.joint_id);
-    if (node.kind == Kind::Fixed) {
+    if (!joint_out || b >= joints) continue;
+    auto *out = joint_out + 2 * (w * joints + b);
+    if (slot.fixed) {
       out[0] = out[1] = 0;
       continue;
     }
-    const auto &j = node.joint;
+    const auto &j = slot.joint;
     const auto a = load_state(state, count, j.a * worlds + w);
     const auto d = load_state(state, count, j.b * worlds + w);
     const auto g = joint_geometry(j, a, d, !j.prismatic);
@@ -83,11 +83,11 @@ int blocks(std::size_t count) {
 }
 } // namespace
 
-void observe(const Node *nodes, const double *state, std::size_t worlds,
+void observe(const ObservationSlot *slots, const double *state, std::size_t worlds,
              int bodies, int joints, float *body_out, float *joint_out,
              cudaStream_t stream) {
-  snapshot<<<blocks(worlds * bodies), threads, 0, stream>>>(
-      nodes, state, worlds, bodies, joints, body_out, joint_out);
+  snapshot<<<blocks(worlds * std::max(bodies, joints)), threads, 0, stream>>>(
+      slots, state, worlds, bodies, joints, body_out, joint_out);
 }
 
 void targets(const float *input, std::size_t worlds, std::size_t count,
@@ -95,4 +95,4 @@ void targets(const float *input, std::size_t worlds, std::size_t count,
   validate_targets<<<blocks(count), threads, 0, stream>>>(input, count, invalid);
   pack_targets<<<blocks(count), threads, 0, stream>>>(input, worlds, count, output, invalid);
 }
-} // namespace rapide::gpu::detail::articulated
+} // namespace rapide::gpu::detail::control

@@ -32,8 +32,6 @@ struct Node {
   }
 
   JointRow joint{};
-  Vector com{};
-  int joint_id = -1;
 };
 
 template <class Real> struct SpatialT {
