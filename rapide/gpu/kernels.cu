@@ -234,7 +234,7 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
         diagonal = delassus(id, row, id, row, bodies);
       }
       if (drive >= 0) {
-        diagonal += 1 / ws.drives.stiffness(drive);
+        diagonal += 1 / ws.drives.stiffness(drive, world);
       }
       ws.scale[k] = diagonal > 0 ? 1 / sqrt(diagonal) : 1;
     }
@@ -306,7 +306,7 @@ assemble_entries(const BodyProperties *bodies, const JointRow *joints, int rows,
     }
     if constexpr (explicit_axes || hinge_rows == 6) {
       // A drive row's compliance is part of its diagonal.
-      diagonal += Real(row_compliance(ws, i));
+      diagonal += Real(row_compliance(ws, i, world));
     }
     Real s = diagonal > 0 ? Real(1) / sqrt(diagonal) : Real(1);
     if constexpr (float_matrix) {
@@ -350,7 +350,7 @@ assemble_entries(const BodyProperties *bodies, const JointRow *joints, int rows,
       }
       if constexpr (explicit_axes || hinge_rows == 6) {
         if (a == b) {
-          w += Real(row_compliance(ws, a));
+          w += Real(row_compliance(ws, a, world));
         }
       }
       if constexpr (float_matrix) {

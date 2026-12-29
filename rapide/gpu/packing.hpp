@@ -93,7 +93,7 @@ inline std::vector<JointRow> pack_joints(const Model &model,
 // drive rows follow their own joint's hard rows, so the joint solver can
 // eliminate them. Otherwise they follow every hard row. The map gives
 // each row's entry of gains, or -1. Without limits every drive is one
-// unbounded row, the layout of a step that assumes no drive saturates.
+// row that keeps its limit only as a number, the layout of the fast pass.
 struct DrivenRows {
   std::vector<JointRow> rows;
   std::vector<DriveGain> gains;
@@ -131,7 +131,9 @@ inline DrivenRows pack_drives(const Model &model,
       out.gains.push_back(gain);
     };
     if (!limits) {
-      push({drive.stiffness, drive.damping, drive.armature, unbounded, id});
+      // The fast pass applies the limit through DriveInput::clamps.
+      push({drive.stiffness, drive.damping, drive.armature, drive.effort_limit,
+            id});
     } else if (std::isfinite(drive.effort_limit) && drive.armature > 0) {
       // Bound the servo impulse only, not the rotor's reaction.
       push({0, 0, drive.armature, unbounded, id});

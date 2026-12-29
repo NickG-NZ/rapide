@@ -124,11 +124,26 @@ struct DriveInput {
   double dt = 0;
   // Rows carry effort limits. Every bilateral row then stays in ADMM.
   bool bounded = false;
+  // Stored by drive, then world, like targets. Zero follows the servo law.
+  // At +1 or -1 the servo holds its effort limit in that direction, which
+  // leaves a row with the armature alone and a constant servo impulse.
+  signed char *clamps = nullptr;
+  std::size_t pitch = 0;
+  // A held servo without armature would have no row. This rotor inertia
+  // keeps its row and changes the servo impulse by a negligible amount.
+  static constexpr double held_inertia = 1e-9;
 
   RAPIDE_JOINT_HD int find(int row) const { return rows ? rows[row] : -1; }
 
-  RAPIDE_JOINT_HD double stiffness(int entry) const {
+  RAPIDE_JOINT_HD int clamp(int entry, std::size_t world) const {
+    return clamps ? clamps[gains[entry].drive * pitch + world] : 0;
+  }
+
+  RAPIDE_JOINT_HD double stiffness(int entry, std::size_t world) const {
     const auto &g = gains[entry];
+    if (clamp(entry, world)) {
+      return g.armature > held_inertia ? g.armature : held_inertia;
+    }
     return dt * (dt * g.stiffness + g.damping) + g.armature;
   }
 
@@ -136,9 +151,13 @@ struct DriveInput {
   RAPIDE_JOINT_HD double bias(int entry, double angle, double rate,
                               std::size_t world, std::size_t worlds) const {
     const auto &g = gains[entry];
+    if (const int held = clamp(entry, world)) {
+      return rate + held * dt * g.limit / stiffness(entry, world);
+    }
     const double error =
         ::remainder(angle - targets[g.drive * worlds + world], 6.283185307179586);
-    return (g.armature * rate - dt * g.stiffness * error) / stiffness(entry);
+    return (g.armature * rate - dt * g.stiffness * error) /
+           stiffness(entry, world);
   }
 };
 

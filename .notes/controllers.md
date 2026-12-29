@@ -194,3 +194,61 @@ Open: penalties below 0.03, the 4,096-world 40 N m walk at 0.03, H1 with leg
 limits (limiting all 19 drives with armature needs 133 joint rows, over the
 128 cap), G1, and keeping saturated worlds on the eliminated path by clamping
 the saturated drives instead of solving all rows.
+
+## Effort limits: hold saturated servos at their limit on the fast path
+
+Uncommitted work on top of `59d480c`. It replaces the bounded ADMM solve
+as the normal way a saturated world is handled; that solve remains as the
+last resort.
+
+A servo at its limit is a constant torque. Its drive row stays in place
+with the armature alone as its stiffness (a 1e-9 kg m^2 rotor when the
+drive has none) and the bias `rate + clamp * dt * limit / stiffness`, so the
+six-row hinge layout and joint elimination are unchanged. `DriveInput::clamps`
+holds -1, 0 or +1 per drive and world, and persists across steps.
+
+Each step:
+
+1. Solve every world with the current clamp set.
+2. `check_drive_limits` computes what the servo law asks for at the
+   candidate rates. A free servo outside its limit is held; a held servo
+   is released when the law asks for less. A 1e-7 relative margin keeps
+   rounding at the limit from switching a servo back and forth.
+3. If any world's set changed, solve the whole batch again, up to
+   `drive_limit_passes` (4) extra solves.
+4. Worlds still changing get the bounded ADMM solve.
+
+A re-solve runs every world, not only the changed ones. Masking them needs
+a check in each kernel of the eliminated path, starting with
+`predict_bodies`, which overwrites the candidate state.
+
+### Results (RTX PRO 6000, ANYmal C policy walk, 5 s at 1 ms)
+
+Raw rows: `.notes/validation/limits-clamp-rtx/`. `mean_solves` is the
+mean of `BatchSimulator::drive_limit_solves()` over 100 steps.
+
+| Run | Bounded ADMM fallback | Clamp and re-solve | Mean solves |
+| --- | ---: | ---: | ---: |
+| 64 worlds, 40 N m | 2,806 world-steps/s | 186,990 | 1.22 |
+| 4,096 worlds, 40 N m | stalled at step 2,939 | 3.53M | 1.23 |
+| 64 worlds, 80 N m | not recorded here | 209,162 | 1.04 |
+| 4,096 worlds, 80 N m | 1.62M | 4.10M | 1.04 |
+
+- No stall and no fall in any run. About 53% of sampled worlds hold a
+  limit at 40 N m.
+- The 80 N m trajectory matches the earlier run to six digits. At 40 N m
+  the distance walked after 5 s differs by 0.1% (3.610 m against 3.607 m).
+- CUDA suite: 68 of 69 cases pass. The failure, "CUDA matrix-free tiled
+  assembled control matches matrix-free" (1.27e-10 against 1e-10), is the
+  same on unmodified `d6d52d1`.
+
+### Open
+
+- The batches hold eight distinct velocity commands, so many worlds are
+  identical and change their clamp sets on the same steps. Measure solves
+  per step with distinct worlds.
+- Whether the bounded fallback ever ran is not recorded. Count it.
+- Mask re-solves to the changed worlds if solves per step grow.
+- H1 with leg limits, G1, and the Newton-contacts build are not run.
+- No test covers a servo without armature being held, beyond the
+  one-hinge test, or a release after a hold.

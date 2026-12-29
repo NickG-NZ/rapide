@@ -45,6 +45,9 @@ public:
   std::size_t workspace_bytes() const;
   double time() const;
   StepTimings timings() const;
+  /** Solves the last step_with_contacts ran: one, plus each pass that
+   *  settled which servos hold an effort limit. */
+  int drive_limit_solves() const;
   /** Explicit download of the last committed solve diagnostics, one per world.
    *  Zero before the first step and after state replacement. */
   std::vector<JointSolveReport> joint_reports() const;
@@ -80,9 +83,10 @@ public:
    *  drive's target and target velocities are zero. Replaces all drives.
    *  Only step_with_contacts applies them. Hard joint rows plus drive
    *  rows must fit 128, where a servo with both an effort limit and
-   *  armature counts two. Each step first solves all worlds without the
-   *  limits. A world whose servo ends outside a limit is solved again with
-   *  every joint row in ADMM and the limits as bounds; see
+   *  armature counts two. A servo at its effort limit applies that
+   *  limit as a constant torque. Each step checks which servos do against
+   *  the solved rates and solves again when that changed in any world;
+   *  see ContactSolverOptions::drive_limit_passes and
    *  ContactSolveReport::saturated_drives. This call rebuilds the device
    *  plan and resets solve reports. */
   void set_joint_drives(std::span<const JointDrive> drives);

@@ -137,6 +137,30 @@ For eligible sparse systems, Rapide forms both products in Eq. (3) from forward 
 
 **Mixed-precision extension.** Rounding a sustained support impulse at every step introduces fresh error even at rest. We evaluate the residual at the previous impulses in FP64, then use FP32 elimination to estimate the change in impulse. ADMM enforces friction on the total impulse in FP64. Recovery, physical checks and selective retries also use FP64. Only ANYmal C qualified on RTX PRO 6000 [9]. Table 3 uses the earlier FP64 baseline.
 
+## Joint drives and effort limits
+
+A position servo with stiffness $k_p$, damping $k_d$ and rotor inertia $I_r$ acts implicitly on a hinge. It contributes one compliant row along the hinge axis $J_d$, with impulse $\lambda_d$ over the timestep $h$
+
+$$
+\begin{aligned}
+J_d v^{+} + \lambda_d / k &= \beta \\
+k &= h (h k_p + k_d) + I_r \\
+\beta &= (I_r \omega - h k_p e) / k
+\end{aligned}
+\tag{5}
+$$
+
+Here $e$ is the angle error and $\omega$ the hinge rate before the step. The row is an equality, so it joins the five rigid rows of its hinge and is eliminated with them. When every hinge is driven, each joint block has six rows and the elimination schedule keeps its structure.
+
+Kamino bounds a servo's impulse inside ADMM, which keeps every joint row in the iteration [11]. Rapide instead treats a servo at its effort limit $\tau_{\max}$ as a constant torque. Each world stores, for each drive, whether the servo is free or held at either limit. A held servo keeps its row with the rotor alone as its stiffness
+
+$$
+J_d v^{+} + \lambda_d / I_r = \omega \pm h \tau_{\max} / I_r
+\tag{6}
+$$
+
+The row layout and the elimination are unchanged. After each solve, Rapide evaluates the servo law at the new hinge rates. It holds a free servo that left its limit and releases a held servo that now asks for less. If the set changed in any world, the batch is solved again. A held set carries over to the next step. Worlds that have not settled after four further solves fall back to ADMM on the full system with the limits as bounds.
+
 ## Method references
 
 [11] V. Tsounis et al. [Kamino: GPU-based Simulation of Rigid Multi-Body Physics with Kinematic Loops](https://arxiv.org/abs/2603.16536v2). arXiv:2603.16536v2, 2026.
@@ -161,16 +185,16 @@ $$
 z^{k+1} &= \Pi_{K} (x^{k+1} + d^{k}) \\
 d^{k+1} &= d^{k} + x^{k+1} - z^{k+1}
 \end{aligned}
-\tag{5}
+\tag{7}
 $$
 
 The projection $\Pi_K$ acts independently at each point. To recover Coulomb sliding, the de Saxcé correction $\Gamma$ adds $\mu$ times the estimated tangential speed to the normal velocity. Its tangential components vanish.
 
 The proximal term cancels at convergence and adds no compliance. Rapide reuses the shifted factors until a penalty change, then rescales $d$ to preserve the unscaled multiplier.
 
-**Warm start.** We predict sticking at previously loaded points and solve for their impulses using the current contact matrix. A projection test on all points screens the estimate, including any newly loaded contacts.
+**Warm start.** We predict sticking at previously loaded points and solve for their impulses using the current contact matrix. If a predicted normal impulse is tensile, we drop the most tensile point and solve again. If every point is in compression, we release the tangents that fall outside their cones. After eight attempts we revert to the previous impulses. A projection test on all points screens the estimate, including any newly loaded contacts.
 
-For a screened prediction, set $x^0 = z^0$ and $\rho d^0 = c' - C' z^0 - \Gamma^0$. Equation (5) then gives $x^1 = z^0$. The first iteration requires only the projection, dual update and convergence tests. Rapide factors the shifted matrix only if another iteration is necessary.
+For a screened prediction, set $x^0 = z^0$ and $\rho d^0 = c' - C' z^0 - \Gamma^0$. Equation (7) then gives $x^1 = z^0$. The first iteration requires only the projection, dual update and convergence tests. Rapide factors the shifted matrix only if another iteration is necessary.
 
 ## Acceptance and load transfer
 
@@ -200,7 +224,7 @@ For grounded hinge trees, we augment the stabilization target with a curvature e
 
 $$
 u = -\frac{\beta}{h} \phi - \frac{h}{2} K
-\tag{6}
+\tag{8}
 $$
 
 For pivot offset r, each anchor contributes ω × (ω × r) to the relative centripetal acceleration. The angular correction maps $ω_B$ × $ω_A$ through the two hinge alignment rows on body B. This estimates second-order constraint motion with one impulse solve [5].
@@ -283,6 +307,20 @@ The four branched trees gained 42% to 48% in throughput. The serial FR3 gained 6
 
 The bimanual payload illustrates the distinction between total speedup and the contribution of one optimization. Each wrist connects to the same 1 kg load through a spherical joint. Parallel elimination increased throughput by 17.8% in the paired L4 experiment. The 1.80× H100 result compares complete engines and includes differences in the treatment of loop closure.
 
+## Walking under effort limits
+
+ANYmal C tracks velocity commands under a learned policy that sets twelve joint targets at 50 Hz [14]. Its drives have gains of 150 N m/rad and 5 N m s/rad and 0.06 kg m² of rotor inertia. We compare the constant-torque treatment of Eq. (6) with the earlier fallback, which solved each saturated world by ADMM on the full 84-row system.
+
+| ANYmal C, 5 s at 1 ms | Limit | Worlds at a limit | Full-system fallback | Held servos | Solves per step |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 64 worlds | 40 N m | 53% | 0.003 | 0.187 | 1.22 |
+| 4,096 worlds | 40 N m | 53% | stalled at 2.9 s | 3.53 | 1.23 |
+| 4,096 worlds | 80 N m | 0% | 1.62 | 4.10 | 1.04 |
+
+*Table 5. Throughput in millions of world-steps per second on RTX PRO 6000, including contact detection and excluding policy evaluation on the host. The share of worlds at a limit is sampled every 100 steps. Each batch holds eight distinct velocity commands.*
+
+No world fell and no step was rejected with held servos. At 80 N m the base positions match the earlier run to six digits. At 40 N m the distance walked after 5 s differs by 0.1%. With half the worlds at a limit, throughput was 14% below the 80 N m run. The batches repeat eight commands, so worlds change their held sets on the same steps. Batches of distinct worlds may need more solves per step.
+
 ## Reuse across stages and worlds
 
 On L4 and RTX PRO 6000, concurrent CUDA streams reuse temporary storage across groups of worlds. For example, at 32,768 worlds with eight contacts on the Unitree G1, grouping reduced RTX matrix and factor storage from 9.43 GiB to 1.18 GiB. H100 was faster using the full batch [8].
@@ -293,7 +331,7 @@ At 32,768 worlds these changes increased throughput by 11.0% on RTX PRO 6000 and
 
 ## Conclusion
 
-A fixed joint graph exposes parallel work within a mechanism and across replicated worlds. The effect depends on the graph, the GPU and the distribution of contact solve times. The H100 results establish a throughput advantage across the matched suite at two batch sizes. Evaluating sustained motion under feedback control remains an open problem, particularly where accurate velocity solves coexist with finite-step drift.
+A fixed joint graph exposes parallel work within a mechanism and across replicated worlds. The effect depends on the graph, the GPU and the distribution of contact solve times. The H100 results establish a throughput advantage across the matched suite at two batch sizes. Evaluating sustained motion under feedback control remains an open problem, particularly where accurate velocity solves coexist with finite-step drift. The walking runs in Section 7 cover one policy on one robot for five seconds.
 
 ---
 
@@ -337,3 +375,5 @@ Paths are relative to `.notes/validation/`. The paired studies use CUDA 12.8.1, 
 [9] [**Mixed contact elimination.**](../validation/mixed-contact-rtx/protocol.md) `mixed-contact-rtx/protocol.md` describes the incremental solve in `c0fcbdd` and eligibility on RTX PRO 6000.
 
 [10] [**Workload selection.**](../validation/homogeneous-steel/protocol.md) `homogeneous-steel/protocol.md` distinguishes these matched trials from Skild’s published suites. Model provenance is in `examples/models/robots/SOURCES.md`.
+
+[14] [**Effort limits.**](../validation/limits-clamp-rtx/) `limits-clamp-rtx/` holds the walks with held servos and `limits-rtx/` those with the full-system fallback at `59d480c`. The policy is `anymal_walking_policy_physx.onnx` from Newton Assets `aec0b5b`. See `.notes/controllers.md` at repository root.

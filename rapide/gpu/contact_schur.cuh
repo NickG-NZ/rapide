@@ -134,7 +134,7 @@ __global__ void factor_contact_joints(int nb, JointWorkspace jw,
       const auto pair = jw.sparse.couplings[i];
       const auto *jac = jw.refinement.angular + 2 * nb * world;
       const auto *scale = ws.scale + base;
-      const double w = hinge_entry(jw, jac, nb, pair);
+      const double w = hinge_entry(jw, jac, nb, pair, world);
       factor[i] = matrix[i] =
           scale[pair.p % max_joint_rows] * scale[pair.q % max_joint_rows] * w;
     }

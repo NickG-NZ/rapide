@@ -465,9 +465,10 @@ void walk(double seconds, int worlds, double limit, bool profile,
   std::cout << "time,mean_x,mean_speed_error,min_up,fallen,mean_iterations,"
                "max_iterations,step_ms,policy_ms,world_steps_per_second,"
                "assembly_ms,eliminate_ms,admm_ms,recover_ms,integrate_ms,"
-               "mixed_fraction,retry_fraction,saturated_fraction\n";
+               "mixed_fraction,retry_fraction,saturated_fraction,mean_solves\n";
   // Step time and rate cover the last 100 steps.
   double step_ms = 0, policy_ms = 0, last_ms = 0;
+  int solves = 0;
   for (int k = 0; k < steps; ++k) {
     if (k % hold == 0) {
       const auto begin = Clock::now();
@@ -493,6 +494,7 @@ void walk(double seconds, int worlds, double limit, bool profile,
       throw std::runtime_error("step " + std::to_string(k) + " " + e.what());
     }
     step_ms += elapsed(begin);
+    solves += batch.drive_limit_solves();
     if (profile) {
       const auto t = batch.timings();
       const float values[] = {t.rows_ms, t.matrix_ms, t.decomposition_ms,
@@ -531,8 +533,9 @@ void walk(double seconds, int worlds, double limit, bool profile,
         std::cout << ',' << stage / 100;
         stage = 0;
       }
-      std::cout << ',' << accepted << ',' << retried << ',' << saturated
-                << std::endl;
+      std::cout << ',' << accepted << ',' << retried << ',' << saturated << ','
+                << solves / 100. << std::endl;
+      solves = 0;
       last_ms = step_ms;
     }
   }

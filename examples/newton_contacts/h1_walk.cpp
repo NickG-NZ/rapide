@@ -105,8 +105,9 @@ int main(int argc, char **argv) try {
   std::cout << "time,walking,fallen,mean_x_walking,min_up_walking,"
                "min_base_height,max_contacts,mean_contacts,mean_iterations,"
                "max_iterations,dense_worlds,deepest,max_speed,step_ms,"
-               "policy_ms,world_steps_per_second,retries,saturated_worlds\n";
+               "policy_ms,world_steps_per_second,retries,saturated_worlds,mean_solves\n";
   double step_ms = 0, policy_ms = 0;
+  int solves = 0;
   const auto elapsed = [](Clock::time_point begin) {
     return std::chrono::duration<double, std::milli>(Clock::now() - begin)
         .count();
@@ -219,6 +220,7 @@ int main(int argc, char **argv) try {
       }
     }
     step_ms += elapsed(begin);
+    solves += batch.drive_limit_solves();
     if ((k + 1) % 100 == 0) {
       const auto states = batch.states();
       const auto reports = batch.contact_reports();
@@ -255,8 +257,10 @@ int main(int argc, char **argv) try {
                 << iterations << ',' << peak << ',' << dense << ',' << deepest
                 << ',' << speed << ',' << step_ms / 100 << ','
                 << policy_ms / 100 << ',' << worlds * 100e3 / step_ms << ','
-                << retries << ',' << saturated << std::endl;
+                << retries << ',' << saturated << ',' << solves / 100.
+                << std::endl;
       step_ms = policy_ms = 0;
+      solves = 0;
     }
   }
   cudaFree(poses);

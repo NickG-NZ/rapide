@@ -77,11 +77,12 @@ __device__ __forceinline__ void sparse_substitute(const SparseWorkspace &plan,
 // world's physical entries and scaling before the regular double solve.
 __device__ inline void rebuild_hinge_matrix(const JointWorkspace &ws,
                                             const Vector *jac, int rows,
-                                            double *matrix, double *scale) {
+                                            double *matrix, double *scale,
+                                            std::size_t world) {
   for (int i = threadIdx.x; i < ws.pair_count; i += 32) {
     const auto pair = ws.sparse.couplings[i];
     const int a = pair.p % max_joint_rows, b = pair.q % max_joint_rows;
-    const double w = hinge_entry(ws, jac, rows, pair);
+    const double w = hinge_entry(ws, jac, rows, pair, world);
     matrix[i] = w;
     if (a == b) {
       scale[a] = w > 0 ? 1 / sqrt(w) : 1;
@@ -133,7 +134,8 @@ solve_sparse_world(int rows, std::size_t world, JointSolverOptions options,
     velocity = reinterpret_cast<Vector *>(rhs + rows + (ws.pair_count + rows) % 2);
   } else if constexpr (!mixed) {
     if (jac) {
-      rebuild_hinge_matrix(ws, jac, rows, ws.matrix + base, ws.scale + offset);
+      rebuild_hinge_matrix(ws, jac, rows, ws.matrix + base, ws.scale + offset,
+                           world);
     }
   }
   bool valid = true;
@@ -207,7 +209,7 @@ solve_sparse_world(int rows, std::size_t world, JointSolverOptions options,
       if constexpr (float_matrix) {
         residual += hinge_velocity(ref, rows, jac, velocity, r);
         if constexpr (hinge_rows == 6) {
-          residual += row_compliance(ws, r) * impulse[r];
+          residual += row_compliance(ws, r, world) * impulse[r];
         }
       } else {
         const auto row = plan.residual_rows[r];

@@ -9,7 +9,7 @@ struct StepStatus {
   int solve; // Outstanding warp rejections, or a terminal solve failure.
   int integration;
   int mixed; // Queue length for the FP64 Direct or SparseDirect retry.
-  int saturated; // Worlds whose unbounded drive solve exceeded an effort limit.
+  int saturated; // Worlds whose set of servos at an effort limit changed.
 };
 
 // Grouped hinge solves can store angular rows by world, side and row

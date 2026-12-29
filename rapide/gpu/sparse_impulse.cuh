@@ -4,9 +4,10 @@
 
 namespace rapide::gpu::detail::RAPIDE_HINGE_NAMESPACE {
 // Compliance of a drive row, and zero for a rigid row.
-__device__ inline double row_compliance(const JointWorkspace &ws, int row) {
+__device__ inline double row_compliance(const JointWorkspace &ws, int row,
+                                        std::size_t world) {
   const int drive = ws.drives.find(row);
-  return drive >= 0 ? 1 / ws.drives.stiffness(drive) : 0.;
+  return drive >= 0 ? 1 / ws.drives.stiffness(drive, world) : 0.;
 }
 
 // Joint-only and coupled steps share the incidence list and Jacobians,
@@ -43,7 +44,8 @@ accumulate_joint_impulses(const JointWorkspace &ws, std::size_t world,
 // Recover one entry of J M^-1 J^T from the original FP64 hinge axes,
 // with the compliance of a drive row on the diagonal.
 __device__ inline double hinge_entry(const JointWorkspace &ws, const Vector *jac,
-                                     int rows, RowCoupling pair) {
+                                     int rows, RowCoupling pair,
+                                     std::size_t world) {
   const int a = pair.p % max_joint_rows, b = pair.q % max_joint_rows;
   double w = 0;
   for (int k = 0; k < pair.count; ++k) {
@@ -56,7 +58,7 @@ __device__ inline double hinge_entry(const JointWorkspace &ws, const Vector *jac
   }
   if constexpr (hinge_rows == 6) {
     if (a == b) {
-      w += row_compliance(ws, a);
+      w += row_compliance(ws, a, world);
     }
   }
   return w;

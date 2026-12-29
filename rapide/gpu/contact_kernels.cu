@@ -287,7 +287,7 @@ __device__ __forceinline__ double contact_residual(
       v += s * hinge_velocity(ref, nb, jac, velocity, lane);
       if constexpr (hinge_rows == 6) {
         // z holds scaled impulses.
-        v += s * row_compliance(jw, lane) * (s * z[lane]);
+        v += s * row_compliance(jw, lane, blockIdx.x) * (s * z[lane]);
       }
     } else {
       const auto plan = jw.sparse;
@@ -526,7 +526,7 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     double compliance = 0.;
     const int drive = lane < nb ? drives.find(lane) : -1;
     if (drive >= 0) {
-      compliance = 1 / drives.stiffness(drive);
+      compliance = 1 / drives.stiffness(drive, world);
       rhs += drives.bias(drive, row.residual, rate, world, worlds);
     } else if (lane < nb) {
       rhs -= options.joint_baumgarte * row.residual / dt;
@@ -657,7 +657,7 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
       w = delassus(ws.ids[base + r], ws.rows[base + r], ws.ids[base + c],
                    ws.rows[base + c], bodies);
       if (r == c && r < nb && drives.find(r) >= 0) {
-        w += 1 / drives.stiffness(drives.find(r));
+        w += 1 / drives.stiffness(drives.find(r), world);
       }
     }
     const double value = scale[r] * scale[c] * w;
@@ -1134,7 +1134,7 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
   // Scaled impulse bound of an effort-limited drive row. Such a row
   // holds only while its impulse is inside the bound.
   double bound = HUGE_VAL;
-  if (!offset && lane < nb && drives.find(lane) >= 0) {
+  if (drives.bounded && !offset && lane < nb && drives.find(lane) >= 0) {
     bound = drives.dt * drives.gains[drives.find(lane)].limit / scale;
   }
   double x = 0, rho = options.penalty, u = 0;
@@ -1663,9 +1663,11 @@ __global__ void apply_contacts(const BodyProperties *bodies, int body_count,
   }
 }
 
-// Flag worlds where a drive that was solved without its effort limit ended
-// outside it. rows and drives use the bounded layout, whose limited rows
-// have no armature, so the servo impulse follows from the candidate rate.
+// Update which servos hold an effort limit from the candidate rates, and
+// flag the worlds where that set changed and the step must be solved again.
+// A free servo is held once its impulse leaves the limit. A held servo is
+// released once the servo law asks for less than the limit. rows and
+// drives use the layout of the fast pass.
 __global__ void check_drive_limits(const JointRow *rows, int count,
                                    DriveInput drives, int body_count,
                                    const double *state, const double *next,
@@ -1674,8 +1676,10 @@ __global__ void check_drive_limits(const JointRow *rows, int count,
                                    int *saturated) {
   const std::size_t world = blockIdx.x;
   const std::size_t state_count = worlds * body_count;
-  bool over = false;
-  for (int r = threadIdx.x; r < count; r += blockDim.x) {
+  // A world that already failed stays failed. It needs no second solve.
+  const bool live = world < active && !ws.reports[world].status;
+  bool changed = false, held = false;
+  for (int r = threadIdx.x; live && r < count; r += blockDim.x) {
     const int entry = drives.find(r);
     if (entry < 0 || !finite(drives.gains[entry].limit)) {
       continue;
@@ -1691,19 +1695,31 @@ __global__ void check_drive_limits(const JointRow *rows, int count,
     const double error =
         ::remainder(row.residual - drives.targets[g.drive * worlds + world],
                     6.283185307179586);
+    // What the servo law asks for at the candidate rate.
     const double impulse =
         -drives.dt * (g.stiffness * error +
                       (drives.dt * g.stiffness + g.damping) * rate);
-    over |= !(fabs(impulse) <= drives.dt * g.limit);
+    auto &clamp = drives.clamps[g.drive * drives.pitch + world];
+    // The margin keeps rounding at the limit from switching a servo back
+    // and forth between passes.
+    const double bound = drives.dt * g.limit, margin = 1e-7 * bound;
+    const int side = impulse > 0 ? 1 : -1;
+    const int next_clamp =
+        fabs(impulse) > bound + (clamp == side ? -margin : margin) ? side : 0;
+    changed |= next_clamp != clamp;
+    held |= next_clamp != 0;
+    clamp = static_cast<signed char>(next_clamp);
   }
-  // A world that already failed stays failed. It needs no second solve.
-  const bool any = __syncthreads_or(over) && world < active &&
-                   !ws.reports[world].status;
+  const bool any = __syncthreads_or(changed);
+  const bool holding = __syncthreads_or(held);
   if (threadIdx.x == 0) {
-    // Also keep how the unbounded pass laid out this world's report.
+    // Also keep how this pass laid out the world's report.
     flags[world] = any ? 1 | (ws.reports[world].eliminated_joints ? 2 : 0) : 0;
     if (any) {
       atomicAdd(saturated, 1);
+    }
+    if (live) {
+      ws.reports[world].saturated_drives = holding;
     }
   }
 }

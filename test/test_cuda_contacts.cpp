@@ -1568,9 +1568,8 @@ TEST_CASE(
 }
 
 TEST_CASE("GPU joint drives match the implicit servo update of one hinge") {
-  // Every world is first solved as if the limit were absent. Worlds
-  // outside it are solved again with the servo impulse bounded, and still
-  // report one drive row.
+  // A servo outside its limit is held at the limit and the step is
+  // solved again. The world still reports one drive row.
   const double armature = GENERATE(0., .06);
   const double limit = GENERATE(std::numeric_limits<double>::infinity(), 3.);
   constexpr int worlds = 4;
