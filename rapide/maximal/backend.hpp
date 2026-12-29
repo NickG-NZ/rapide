@@ -1,6 +1,6 @@
 #pragma once
 #include "rapide/backend.hpp"
-#include "rapide/maximal/admm.hpp"
+#include "rapide/maximal/contact_dispatch.hpp"
 #include "rapide/maximal/constraints.hpp"
 #include "rapide/maximal/contact.hpp"
 #include "rapide/maximal/hinge_tree.hpp"
@@ -21,6 +21,7 @@ public:
   void setup(const Model &model, const SolverOptions &options) override {
     contact_callback_ = {};
     drives_.clear();
+    held_.resize(0);
     model_ = model;
     state_ = model.initial_state;
     options_ = options;
@@ -46,6 +47,7 @@ public:
     auto report = assemble(state, contact_callback_);
     state_ = std::move(state);
     report_ = std::move(report);
+    held_.resize(0);
   }
 
   void set_contact_callback(ContactCallback callback) override {
@@ -55,11 +57,24 @@ public:
     contact_callback_ = std::move(callback);
     state_ = std::move(next);
     report_ = std::move(report);
+    held_.resize(0);
   }
 
   void set_joint_drives(std::vector<JointDrive> drives) override {
     for (const auto &drive : drives) {
       validate_drive(model_, drive);
+    }
+    // Retargeting the same servos may reuse the last active set. A changed
+    // layout invalidates the mapping from impulse rows to effort bounds.
+    if (drives.size() != drives_.size() ||
+        !std::equal(drives.begin(), drives.end(), drives_.begin(),
+                    [](const JointDrive &a, const JointDrive &b) {
+                      return a.joint == b.joint &&
+                             std::isfinite(a.effort_limit) ==
+                                 std::isfinite(b.effort_limit) &&
+                             (a.armature > 0) == (b.armature > 0);
+                    })) {
+      held_.resize(0);
     }
     drives_ = std::move(drives);
   }
@@ -109,7 +124,7 @@ public:
     if (close_hinges) {
       constraints.hinge_bias = hinge_curvature_bias(model_, state_, dt);
     }
-    const auto impulse = velocity_solve(constraints, v, dt, baumgarte);
+    auto impulse = velocity_solve(constraints, v, dt, baumgarte, true);
     v += impulse.delta;
     double stabilization_error = 0;
     if (baumgarte) {
@@ -165,6 +180,7 @@ public:
     report.contact = contact_report(constraints, impulse);
     model_.validate_state(next);
     state_ = std::move(next);
+    held_ = std::move(impulse.contact.held);
     report_ = std::move(report);
     return report_;
   }
@@ -350,7 +366,8 @@ private:
   }
 
   Solution velocity_solve(const System &constraints, const Eigen::VectorXd &v,
-                          double dt, bool baumgarte = false) const {
+                          double dt, bool baumgarte = false,
+                          bool advancing = false) const {
     const auto &contacts = constraints.contacts;
     const int nb = constraints.bilateral_rows();
     const int nc = static_cast<int>(contacts.contacts.size());
@@ -358,10 +375,16 @@ private:
     for (const auto &contact : contacts.contacts) {
       frictional |= contact.friction > 0;
     }
+    const bool reuse =
+        advancing && options_.contact_warm_start &&
+        options_.contact_solver == MaximalContactSolver::Automatic;
+    const auto start = contact_solver::previous_load(
+        contacts, frictional, reuse ? &report_.contact : nullptr);
     if (!frictional) {
       return solve(constraints.jacobian,
                    velocity_rhs(constraints, v, dt, baumgarte), nb, {},
-                   constraints.softness(nb + nc), constraints.limits());
+                   constraints.softness(nb + nc), constraints.limits(), start,
+                   reuse);
     }
     Eigen::MatrixXd jacobian(nb + 3 * nc, model_.nv);
     jacobian.topRows(nb) = constraints.jacobian.topRows(nb);
@@ -380,7 +403,7 @@ private:
     }
     auto result =
         solve(jacobian, rhs, nb, friction, constraints.softness(nb + 3 * nc),
-              constraints.limits());
+              constraints.limits(), start, reuse);
     const Eigen::VectorXd full = result.impulses;
     result.impulses.resize(nb + nc);
     result.impulses.head(nb) = full.head(nb);
@@ -406,7 +429,8 @@ private:
                 ? solution.tangent_impulses
                 : Eigen::Matrix<double, 3, Eigen::Dynamic>::Zero(
                       3, constraints.contacts.gaps.size()),
-            c.friction_error};
+            c.friction_error,
+            c.solver};
   }
 
   Eigen::MatrixXd inverse_mass_times(const Eigen::MatrixXd &rhs) const {
@@ -435,7 +459,9 @@ private:
   Solution solve(const Eigen::MatrixXd &j, const Eigen::VectorXd &rhs,
                  int bilateral_rows, const Eigen::VectorXd &friction = {},
                  const Eigen::VectorXd &softness = {},
-                 const Eigen::VectorXd &limits = {}) const {
+                 const Eigen::VectorXd &limits = {},
+                 const contact_solver::Start &start = {},
+                 bool reuse = false) const {
     if (j.rows() == 0) {
       return {Eigen::VectorXd::Zero(model_.nv), Eigen::VectorXd{}, 0, {}};
     }
@@ -444,37 +470,55 @@ private:
     if (softness.size()) {
       w.diagonal() += softness;
     }
-    Eigen::VectorXd scale(w.rows());
-    for (int i = 0; i < w.rows(); ++i) {
-      scale(i) = w(i, i) > 0 ? 1 / std::sqrt(w(i, i)) : 1;
-    }
-    const Eigen::MatrixXd normalized =
-        scale.asDiagonal() * w * scale.asDiagonal();
-    Eigen::CompleteOrthogonalDecomposition<Eigen::MatrixXd> decomposition;
-    decomposition.setThreshold(options_.rank_threshold);
-    if (bilateral_rows > 0) {
-      decomposition.compute(
-          normalized.topLeftCorner(bilateral_rows, bilateral_rows));
-    }
-    ImpulseSolution contact;
-    Eigen::VectorXd p;
-    // Bounded rows need the projected solve even without contacts.
     const bool bounded =
         (limits.array() < std::numeric_limits<double>::infinity()).any();
-    if (bilateral_rows < j.rows() || bounded) {
-      contact = solve_contact_admm(w, rhs, bilateral_rows, options_, friction, -1,
-                                   limits);
+    const bool projected = bilateral_rows < j.rows() || bounded;
+    ImpulseSolution contact;
+    Eigen::VectorXd p;
+    int rank = bilateral_rows;
+    const bool automatic =
+        projected && options_.contact_solver == MaximalContactSolver::Automatic;
+    if (automatic && contact_solver::automatic(
+                         w, rhs, bilateral_rows, friction, limits, options_,
+                         start, reuse ? &held_ : nullptr, contact)) {
       p = contact.impulses;
     } else {
-      p = scale.asDiagonal() * decomposition.solve(scale.asDiagonal() * rhs);
+      // Keep rank-revealing joint solves and the coupled ADMM reference for
+      // redundant constraints, unsafe recovery and unsettled effort limits.
+      const auto scale = contact_solver::row_scale(w, bilateral_rows, friction);
+      Eigen::CompleteOrthogonalDecomposition<Eigen::MatrixXd> decomposition;
+      decomposition.setThreshold(options_.rank_threshold);
+      if (bilateral_rows) {
+        const auto d = scale.head(bilateral_rows).asDiagonal();
+        decomposition.compute(
+            d * w.topLeftCorner(bilateral_rows, bilateral_rows) * d);
+        rank = static_cast<int>(decomposition.rank());
+      }
+      if (projected) {
+        auto config = options_;
+        contact.solver.dense_fallback = automatic;
+        contact.held.resize(0);
+        if (automatic && bounded) {
+          config.contact_admm_penalty = options_.drive_limit_penalty;
+          ++contact.solver.drive_solves;
+        }
+        contact_solver::iterate(w, rhs, bilateral_rows, config, friction, -1,
+                                limits, scale, nullptr, contact);
+        p = contact.impulses;
+        for (int i = 0; i < limits.size(); ++i) {
+          if (std::isfinite(limits(i)) && std::abs(p(i)) >= limits(i)) {
+            ++contact.solver.saturated_drives;
+          }
+        }
+      } else {
+        p = scale.asDiagonal() * decomposition.solve(scale.asDiagonal() * rhs);
+      }
     }
     const Eigen::VectorXd delta = response * p;
     if (!delta.allFinite() || !p.allFinite()) {
       throw std::runtime_error("Nonfinite constraint solve");
     }
-    return {delta, p,
-            bilateral_rows ? static_cast<int>(decomposition.rank()) : 0,
-            contact};
+    return {delta, std::move(p), rank, std::move(contact)};
   }
 
   double error(const System &c) const {
@@ -574,6 +618,7 @@ private:
     return report;
   }
 
+  Eigen::VectorXi held_;
   std::vector<HingeEdge> hinges_;
   std::vector<JointDrive> drives_;
   ContactCallback contact_callback_;

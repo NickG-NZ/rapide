@@ -14,6 +14,9 @@ enum class FrictionModel { Coulomb, ConvexCone };
 /** Maximal timestep drift correction; initialization always assembles poses. */
 enum class ConstraintStabilization { Projection, Baumgarte };
 
+/** DenseADMM keeps the cold, coupled CPU reference solve. */
+enum class MaximalContactSolver { Automatic, DenseADMM };
+
 struct SolverOptions {
   double position_tolerance = 1e-9;
   double orientation_tolerance = 1e-9;
@@ -25,6 +28,7 @@ struct SolverOptions {
   double contact_margin = 1e-6;
   double contact_tolerance = 1e-11;
   double contact_admm_penalty = 1.;
+  // Per ADMM pass. Automatic mode can retry cold and fall back to the full system.
   int max_contact_iterations = 20000;
   double friction_tolerance = 1e-8;
   FrictionModel friction_model = FrictionModel::Coulomb;
@@ -33,7 +37,20 @@ struct SolverOptions {
   double baumgarte_contact_factor = .01;
   HingeIntegration hinge_integration = HingeIntegration::Standard;
 
+  MaximalContactSolver contact_solver = MaximalContactSolver::Automatic;
+  bool contact_warm_start = true;
+  bool contact_newton = true;
+  // Additional active-set solves before using the bounded coupled system.
+  int drive_limit_passes = 4;
+  double drive_limit_penalty = .03;
+
   void validate() const {
+    if ((contact_solver != MaximalContactSolver::Automatic &&
+         contact_solver != MaximalContactSolver::DenseADMM) ||
+        drive_limit_passes < 0 || !std::isfinite(drive_limit_penalty) ||
+        drive_limit_penalty <= 0) {
+      throw std::invalid_argument("Invalid maximal contact solver options");
+    }
     validate_hinge_integration(hinge_integration);
     if (stabilization != ConstraintStabilization::Projection &&
         stabilization != ConstraintStabilization::Baumgarte) {

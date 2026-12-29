@@ -182,7 +182,7 @@ impulses bounded by a circular Coulomb cone. The default
 `SolverOptions::friction_model = FrictionModel::Coulomb` supports sticking and
 sliding using a de Saxce correction. `FrictionModel::ConvexCone` explicitly selects
 a convex relaxation that can introduce artificial normal separation during sliding.
-The direct joint solve remains in use when there are no contacts. Position projection corrects penetration and joint error
+The direct joint solve remains in use when there are no contacts or finite effort bounds. Position projection corrects penetration and joint error
 together using normal contact rows, without tangential position constraints.
 Installing a callback and assigning state also assemble contact constraints.
 
@@ -209,6 +209,50 @@ contacts for the penalty-force path, preserving its per-contact stiffness.
 See the [hard-contact derivation](../rapide/maximal/README.md#8-hard-contact)
 and [Coulomb friction formulation](../rapide/maximal/README.md#circular-coulomb-friction-and-the-convex-alternative)
 for equations, diagnostics, defaults, and usage examples.
+
+### CPU maximal contact dispatch
+
+By default, `MaximalContactSolver::Automatic` factors the scaled bilateral
+block in double precision. For an eligible system, it constructs the Schur
+complement, iterates over the contact rows, and recovers the joint and drive
+impulses. Before accepting, it checks the original coupled equations. Dependent
+joint rows or failed recovery select the dense solve. The CPU path has no CUDA
+block-size limit.
+
+The velocity solve screens the last committed contact impulses in the current
+frames and can predict a sticking support. For difficult Coulomb solves it
+tries a local Newton correction at iteration 25 for up to 32 contact rows, then
+every 100 iterations from 200. The grazing schedule delays those later
+attempts until 600. A correction must pass an ordinary ADMM iteration and all
+physical checks. The convex cone model skips this correction. A rejected
+iteration pass can retry from zero with residual balancing.
+`max_contact_iterations` applies to each pass.
+
+For effort-limited drives, the solver holds saturated servo impulses at their
+bounds, recomputes the coupled motion and releases any bound that no longer
+applies. Armature impulses remain free. After `drive_limit_passes` extra
+solves, unsettled bounds go to coupled ADMM at `drive_limit_penalty` (0.03
+by default). Assigning state or replacing the contact callback resets history.
+
+To reproduce the cold coupled reference, set the solver before construction.
+
+```cpp
+rapide::SolverOptions options;
+options.contact_solver = rapide::MaximalContactSolver::DenseADMM;
+rapide::Simulator simulator(model, options);
+```
+
+For comparisons in automatic mode, `contact_warm_start = false` disables
+reuse of contact and drive history. `contact_newton = false` disables the
+Newton correction. The low-level `maximal::solve_contact_admm` function
+always uses the dense reference algorithm. Neither choice changes the
+stabilization setting.
+
+Inspect `simulator.report().contact.solver` for elimination, warm-start and
+sticking prediction flags, Newton attempts and corrections, cold restarts,
+drive solves and dense fallback. `contact.iterations` counts ADMM work across
+the passes of that solve, including rejected trials. Post-step projection
+has its own `contact_projection` report.
 
 ## GPU backend
 
