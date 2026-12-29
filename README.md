@@ -17,6 +17,7 @@
 </p>
 
 <p align="center">
+  <a href="https://nickg-nz.github.io/rapide/">Project website</a> ·
   <a href="docs/media/robot-bike-step-hop.mp4">Robot bike video</a> ·
   <a href="docs/media/oxford-hammock-drop.mp4">Oxford cloth video</a>
 </p>

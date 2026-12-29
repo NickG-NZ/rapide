@@ -115,18 +115,18 @@ const mechanisms = {
   arm: {
     points: [[38,189],[37,137],[65,98],[115,90],[149,51],[204,52],[252,86]],
     bodies: chain(0, 7),
-    description: 'Only neighboring hinges share a link on a serial arm.'
+    description: 'The serial arm gives a block tridiagonal matrix.'
   },
   legs: {
     points: [[106,75],[68,51],[24,64],[204,75],[242,51],[286,64],
              [106,149],[68,173],[24,160],[204,149],[242,173],[286,160]],
     bodies: [chain(0,3),chain(3,3),chain(6,3),chain(9,3)].flat().concat([[0,3,6,9]]),
-    description: 'The four hips share a trunk, so each hip couples directly to the other three.'
+    description: 'The floating trunk couples the four hip blocks across branches.'
   },
   payload: {
     points: [...left, ...left.map(([x,y]) => [310-x,y])],
     bodies: [...chain(0,8), ...chain(8,8), [7,15]],
-    description: 'The shared payload couples the two wrists even though the arms have separate fixed bases.'
+    description: 'The shared payload introduces off-diagonal blocks between the two wrists.'
   }
 };
 
@@ -206,7 +206,7 @@ function showStructure(name) {
   }
   highlight({arm:3,legs:0,payload:7}[name]);
   figure.querySelector('figcaption span').textContent =
-    `${description} Only ${cells.length} of ${n*n} blocks can be nonzero before elimination.`;
+    `${description} The pattern contains ${cells.length} structural nonzeros in a ${n} × ${n} block matrix.`;
   figure.hidden = false;
 }
 for (const button of document.querySelectorAll('[data-model]')) {

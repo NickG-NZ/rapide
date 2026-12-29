@@ -3,30 +3,30 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Rapide — Parallel multibody dynamics on the GPU</title>
-  <meta name="description" content="Rapide is a research project on parallel multibody dynamics, sparse joint elimination and frictional contact in robots and closed mechanisms.">
+  <title>Rapide — Faster parallel multibody dynamics through maximal coordinate sparsity optimization</title>
+  <meta name="description" content="Rapide exploits the sparsity of maximal-coordinate joint constraints to parallelize GPU elimination within each mechanism and reuse the schedule across worlds.">
   <meta name="author" content="Nick Goodson">
   <meta name="theme-color" content="#ffffff">
   <link rel="canonical" href="https://nickg-nz.github.io/rapide/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Rapide">
   <meta property="og:url" content="https://nickg-nz.github.io/rapide/">
-  <meta property="og:title" content="Rapide — Parallel multibody dynamics on the GPU">
-  <meta property="og:description" content="How Rapide reuses the structure of a robot across thousands of simulations while keeping joint constraints rigid.">
-  <meta property="og:image" content="https://nickg-nz.github.io/rapide/site/preview.jpg?v=2">
+  <meta property="og:title" content="Rapide — Faster parallel multibody dynamics through maximal coordinate sparsity optimization">
+  <meta property="og:description" content="Rapide schedules sparse joint elimination within a warp and reuses the factors for Coulomb contact.">
+  <meta property="og:image" content="https://nickg-nz.github.io/rapide/site/preview.jpg?v=3">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Rapide. Parallel multibody dynamics on the GPU. An ANYmal C quadruped in motion.">
+  <meta property="og:image:alt" content="Rapide. Faster parallel multibody dynamics through maximal coordinate sparsity optimization. An ANYmal C quadruped in motion.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Rapide — Parallel multibody dynamics on the GPU">
+  <meta name="twitter:title" content="Rapide — Faster parallel multibody dynamics through maximal coordinate sparsity optimization">
   <meta name="twitter:description" content="Sparse joint elimination, frictional contact and articulated-body dynamics for robots and closed mechanisms.">
-  <meta name="twitter:image" content="https://nickg-nz.github.io/rapide/site/preview.jpg?v=2">
+  <meta name="twitter:image" content="https://nickg-nz.github.io/rapide/site/preview.jpg?v=3">
   <meta name="twitter:image:alt" content="An ANYmal C quadruped trotting in Rapide with its foot contacts highlighted.">
   <link rel="icon" href="site/mark.svg" type="image/svg+xml">
   <link rel="preload" as="font" href="site/geist-latin.woff2" type="font/woff2" crossorigin>
   <link rel="preload" as="image" href="site/trot.webp?v=2">
-  <link rel="stylesheet" href="site/style.css?v=2">
-  <script defer src="site/site.js?v=2"></script>
+  <link rel="stylesheet" href="site/style.css?v=3">
+  <script defer src="site/site.js?v=3"></script>
 </head>
 <body id="top">
   <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -57,7 +57,7 @@
   <main id="main">
     <div class="title-block">
       <h1>Rapide</h1>
-      <p>Parallel multibody dynamics on the GPU</p>
+      <p>Faster parallel multibody dynamics through maximal coordinate sparsity optimization</p>
       <div class="references">
         <span class="forthcoming">Paper forthcoming on arXiv</span>
         <a href="https://github.com/NickG-NZ/rapide/blob/main/docs/design.md#gpu-backend"><svg><use href="#document"/></svg>Technical details</a>
@@ -66,53 +66,57 @@
     </div>
 
     <section id="abstract" class="shell" aria-labelledby="abstract-title">
-      <div>
-        <h2 id="abstract-title">Abstract</h2>
-        <p>Thousands of simulated robots can move differently while sharing exactly the same mechanical structure. Rapide uses that structure to solve the equations of motion in parallel on a GPU.</p>
-        <p>We compute an elimination schedule from the connections between rigid bodies. Each simulated world follows the same schedule with its own joint angles, velocities and contacts. This lets us enforce rigid joints in closed mechanisms and reuse the joint solve when computing frictional contact.</p>
-      </div>
       <video id="trot" muted loop playsinline preload="none" poster="site/trot.webp?v=2" data-src="site/trot.mp4?v=2"
              aria-label="ANYmal C trotting with its ground contacts highlighted"></video>
+      <div>
+        <h2 id="abstract-title">Abstract</h2>
+        <p>Maximal coordinates put every rigid body in the simulation state and treat all joints, including loop closures, as constraints. This simplifies the description of closed chains but requires a coupled solve at each timestep.</p>
+        <p>Rapide’s maximal-coordinate GPU solver schedules sparse elimination of joint impulses within a warp. It reuses the schedule across worlds and checks single-precision solutions against every original row in double precision, including redundant loop constraints. The solver handles torque limits and reuses eligible joint factors to reduce the contact problem. It solves this problem by the proximal alternating direction method of multipliers (ADMM), with a selective semismooth Newton correction for difficult impacts and sliding contacts. In a one-second test on the grounded G1 arms, a hinge curvature correction reduced peak angular drift 20-fold without a second impulse solve. A separate tree solver combines the articulated-body algorithm (ABA) with projected Gauss–Seidel contact iterations.</p>
+      </div>
+      <div class="comparisons">
+        <p>We compare the maximal solver with Steel 0.4.0 on 13 workloads spanning benchmark robots and two closed-chain mechanisms. On NVIDIA H100, Rapide’s geometric mean throughput relative to Steel was 1.31× at 4,096 worlds, 1.08× at 16,384 and 1.13× at 32,768. Steel led on average on RTX PRO 6000 and L4, where the ratio ranged from 0.59× to 0.94×.</p>
+        <p>In a separate ANYmal C walk with 4,096 worlds on H100, Rapide’s FP64 ABA solver sustained 2.25× the throughput of Steel and 2.89× that of MuJoCo Warp, including GPU policy evaluation. On RTX PRO 6000, both engines outpaced FP64 but trailed Rapide’s FP32 solve at a looser tolerance. We also compare the maximal solver’s trajectory during a Unitree G1 fall with those of Kamino, Steel and MuJoCo Warp.</p>
+      </div>
     </section>
 
     <div class="gallery" role="group" aria-label="Recorded examples">
       <a href="site/pan.mp4" data-guide="docs/examples.md#franka-pan-lift" data-link="Pan lift example"
-         data-info="A Franka FR3 closes its fingers around a 320 g frying pan, lifts it nearly 24 cm, then sets it down and releases it. Friction at four contact points supports the weight and keeps the pan level.">
+         data-info="The Franka FR3 lifts a 320 g pan by 23.7 cm using four frictional contacts on the handle, then sets it down and releases the grasp.">
         <video muted loop playsinline preload="none" poster="site/pan.webp" aria-hidden="true"></video>
         <span>FR3 pan lift</span><svg><use href="#expand"/></svg>
       </a>
       <a href="site/plug.mp4" data-guide="docs/examples.md#ethernet-insertion" data-link="Insertion example"
-         data-info="The plug approaches 0.6 mm off center. As the drive pushes forward, the beveled socket guides it into a gap with just 0.15 mm of clearance on each side. The plug seats 12 mm deep before the drive pulls it back out.">
+         data-info="A compliant drive inserts the plug with a 0.6 mm lateral offset. The socket chamfer guides it into a channel with 0.15 mm clearance per side. The plug seats at 12 mm and retracts.">
         <video muted loop playsinline preload="none" poster="site/plug.webp" aria-hidden="true"></video>
         <span>Ethernet insertion</span><svg><use href="#expand"/></svg>
       </a>
       <a href="site/anymal_c.mp4" data-guide="python/anymal_walk.py" data-link="Walking policy"
-         data-info="A learned policy sets targets for twelve joints 50 times per simulated second. Watch the diagonal pairs of feet alternate as the quadruped trots forward.">
+         data-info="A learned policy updates all twelve joint targets at 50 Hz during a diagonal trot.">
         <video muted loop playsinline preload="none" poster="site/anymal_c.webp" aria-hidden="true"></video>
         <span>ANYmal C</span><svg><use href="#expand"/></svg>
       </a>
       <a href="site/h1.mp4" data-guide="examples/h1_walk.cpp" data-link="Walking example"
-         data-info="A recurrent policy controls the legs of this humanoid. As weight shifts from one foot to the other, Rapide solves for the ground forces that support the robot.">
+         data-info="A recurrent locomotion policy drives the legs through alternating single and double support.">
         <video muted loop playsinline preload="none" poster="site/h1.webp" aria-hidden="true"></video>
         <span>Unitree H1</span><svg><use href="#expand"/></svg>
       </a>
       <a href="site/fr3.mp4" data-guide="docs/design.md#cpu-articulated-contact-and-drives" data-link="Joint drives"
-         data-info="Seven driven joints on a Franka FR3 sweep the gripper through an arc. Moving the elbow changes the load on the shoulder, even when the shoulder’s own target stays fixed.">
+         data-info="Seven joint drives track a coordinated sweep of the FR3 gripper.">
         <video muted loop playsinline preload="none" poster="site/fr3.webp" aria-hidden="true"></video>
         <span>FR3 arm sweep</span><svg><use href="#expand"/></svg>
       </a>
       <a href="site/bike.mp4?v=2" data-guide="docs/robot-bicycle.md" data-link="Bicycle model"
-         data-info="Two closed linkages work together in this real-time replay. The torso rises as the suspension compresses, then folds back to draw the wheels up over the 35 cm step.">
+         data-info="Two four-bar linkages couple torso motion and rear suspension to the frame during a 35 cm step hop. Playback is at simulation speed.">
         <video muted loop playsinline preload="none" poster="site/bike.webp" aria-hidden="true"></video>
         <span>Robot bike</span><svg><use href="#expand"/></svg>
       </a>
       <a href="site/g1_arms.mp4" data-guide="examples/models/robots/SOURCES.md" data-link="Robot models"
-         data-info="The G1 upper body is fixed at the waist. Independent targets at the shoulders, elbows and wrists coordinate the two arms through a repeating gesture.">
+         data-info="The waist is fixed while both arms track independent shoulder, elbow and wrist targets.">
         <video muted loop playsinline preload="none" poster="site/g1_arms.webp" aria-hidden="true"></video>
         <span>Unitree G1</span><svg><use href="#expand"/></svg>
       </a>
       <a href="site/cloth.mp4" data-guide="docs/deformable-shells.md" data-link="Cloth solver"
-         data-info="A sheet falls edge-first onto a hammock pinned at four corners. This slow-motion replay shows Rapide’s separate CPU cloth solver handling contact between the sheets and inside each fold.">
+         data-info="A sheet drops edge-first onto a hammock pinned at four corners. The CPU shell solver resolves self-contact and contact between the two sheets. Playback is in slow motion.">
         <video muted loop playsinline preload="none" poster="site/cloth.webp" aria-hidden="true"></video>
         <span>Oxford cloth</span><svg><use href="#expand"/></svg>
       </a>
@@ -120,18 +124,18 @@
 
     <article id="method" class="paper">
       <h2>Method</h2>
-      <h3>Representing a closed mechanism</h3>
-      <p>Consider a robot bicycle jumping onto a step. One four-bar linkage raises the torso. A second links the rear wheel to a shock absorber. Each loop gives two paths to the same moving part. Both paths must agree on where that part is, even at the instant a tire hits the step.</p>
-      <p>Rapide’s maximal-coordinate solver gives every body its own position and orientation. A hinge imposes five constraints, leaving one axis free to rotate. The joint that closes a loop enters the equations in exactly the same way as any other hinge. No artificial spring is needed to hold the loop together.</p>
+      <h3>Closed chains in maximal coordinates</h3>
+      <p>The bicycle in Figure 1 has two four-bar loops. One actuator drives the torso linkage. The three passive hinges constrain torso pitch and height. In the rear suspension, a second loop maps swingarm rotation to shock compression.</p>
+      <p>Rapide assembles both loops directly in the joint Jacobian <i>J</i>. Loop closure can introduce redundant rows in <span class="math"><i>W</i> = <i>JM</i><sup>−1</sup><i>J</i><sup>T</sup></span>. The sparse solver skips deficient pivots without adding diagonal compliance. It checks the velocity residual on every original row, including those omitted from the factorization.</p>
 
       <figure>
         <video controls muted playsinline preload="none" poster="media/robot-bike-step-hop.png"
                src="media/robot-bike-step-hop.mp4?v=2" aria-label="Robot bike jumping onto a step, turning and hopping back down"></video>
-        <figcaption><strong>Figure 1.</strong> The bicycle approaches a 35 cm step at 3.5 m/s. After takeoff, the torso folds to draw the wheels upward. Both wheels land, then the bike turns and hops back down. <a href="https://github.com/NickG-NZ/rapide/blob/main/docs/robot-bicycle.md">Mechanism and controls</a></figcaption>
+        <figcaption><strong>Figure 1.</strong> The 40.5 kg bicycle approaches a 35 cm step at 3.5 m/s. The torso linkage folds in flight to raise the wheels relative to the center of mass. <a href="https://github.com/NickG-NZ/rapide/blob/main/docs/robot-bicycle.md">Mechanism and controls</a></figcaption>
       </figure>
 
-      <h3>Finding parallel work inside a robot</h3>
-      <p>Most pairs of joints have no direct interaction. An impulse at one joint immediately affects the bodies on either side. A second joint can feel that change directly only if it shares a moving body with the first. This tells us which blocks of the joint matrix can be nonzero before we know the robot’s pose.</p>
+      <h3>Parallel sparse elimination</h3>
+      <p>Two joint rows can couple in <i>W</i> only through a shared moving body. The joint graph therefore fixes the structural sparsity pattern across poses. Rapide computes a minimum-degree ordering and the resulting fill once per model.</p>
 
       <figure class="coupling" hidden>
         <div class="choices" role="group" aria-label="Mechanism">
@@ -143,36 +147,39 @@
           <svg class="mechanism" viewBox="0 0 310 224" role="group" aria-label="Numbered joints connected by rigid links"></svg>
           <svg class="matrix" viewBox="0 0 236 224" role="img" aria-label="Matrix of joint pairs that share a moving body"></svg>
         </div>
-        <figcaption aria-live="polite"><strong>Figure 2.</strong> <span></span> Each square represents a pair of joints. Orange marks the selected joint’s direct couplings. Select a numbered joint to trace its row and column.</figcaption>
+        <figcaption aria-live="polite"><strong>Figure 2.</strong> <span></span> Select a joint to highlight the corresponding block row and column before elimination.</figcaption>
       </figure>
 
-      <p>Eliminating a joint can create new couplings. Rapide computes where those entries will appear and groups independent updates into parallel steps. A group of 32 GPU threads, called a warp, cooperates on one world’s sparse solve. Thousands of worlds can reuse the plan. Only the numerical values need to change with the pose.</p>
+      <p>Two pivots can run concurrently only if their updates touch disjoint sets of rows. Even pivots on separate limbs can conflict if both update the same diagonal block. Rapide groups up to four independent pivots per wave and reuses the schedule across worlds.</p>
+      <p>One warp per world executes the waves in order and traverses them in reverse for back substitution. On eligible hinge chains, the mixed-precision solver keeps each five-row panel in registers across all five pivots, then resumes the general schedule at branch junctions.</p>
 
-      <h3>Reusing the joint solve for contact</h3>
-      <p>When a foot lands, friction changes how the leg moves. The joints in turn change how the foot responds to the ground. Solving each part in isolation would miss that feedback.</p>
-      <p>For a given step, Rapide factors the joint equations once. It uses those factors to compute how each possible contact impulse would move the mechanism with its joints constrained. The iterative solver can then work on the contacts alone. After recovering the joint impulses, Rapide checks both sets of equations and the Coulomb friction law.</p>
+      <h3>Joint elimination in frictional contact</h3>
+      <p>Rapide factors the full-rank joint block <i>A</i> once per solve. Given joint–contact coupling <i>B</i> and contact block <i>C</i>, it uses these factors to form the Schur complement <span class="math"><i>C</i> − <i>B</i><sup>T</sup><i>A</i><sup>−1</sup><i>B</i></span>. On eligible sparse systems, forward substitution suffices to assemble both the reduced matrix and the right-hand side.</p>
+      <p>Proximal ADMM then operates on three rows per contact. For difficult impacts and sliding contacts, the solver can apply a semismooth Newton correction. A single reverse sweep recovers the joint impulses for the combined load. If the joint block is rank deficient, ADMM solves the full coupled system.</p>
 
       <aside class="example">
         <video muted loop playsinline preload="none" poster="site/pan.webp" data-src="site/pan.mp4" aria-label="Franka gripper lifting a frying pan by its handle"></video>
         <div>
-          <h4>Why the contact points matter</h4>
-          <p>A 320 g pan weighs about 3.1 N. Its center of mass sits 13.8 cm from the grasp, so the fingers must also resist about 0.43 N·m of torque. In this CPU example, two contact points on each finger supply the friction needed to keep the pan level.</p>
+          <h4>Frictional grasp on the FR3</h4>
+          <p>The pan’s 13.8 cm center-of-mass offset produces a static moment of 0.43 N·m at the grasp. In this CPU simulation, two independently sprung pads per finger resist that moment through friction. The pan remains a free body.</p>
           <a href="https://github.com/NickG-NZ/rapide/blob/main/docs/examples.md#franka-pan-lift">Reproduce the lift</a>
         </div>
       </aside>
 
-      <h3>Checking accuracy in the original equations</h3>
-      <p>Some poses are harder to solve than others. As two links approach alignment, a small rounding error can translate into a large error in a joint impulse. A single precision setting for the whole batch can make every world pay the cost of a few difficult poses.</p>
-      <p>Rapide’s mixed-precision joint solver first computes the impulses in single precision. It measures the remaining error in double precision and solves for a correction using the same factors. Worlds that still miss the tolerance can retry in double precision. Worlds that passed keep their solution.</p>
+      <h3>Mixed-precision refinement and selective recovery</h3>
+      <p>The mixed solver factors the scaled joint matrix in FP32 and evaluates the unscaled residual <span class="math"><i>r</i> = <i>b</i> − <i>Wp</i></span> in FP64. It reuses the FP32 factors for the correction and accumulates the impulse update in FP64. Only worlds that fail the residual test enter the FP64 retry queue.</p>
 
-      <h3>When the mechanism is a tree</h3>
-      <p>For open chains such as a quadruped’s legs, Rapide also implements the articulated-body algorithm. It propagates each limb’s inertia toward the trunk and then resolves motion outward toward the feet. Independent branches can run in parallel. The controller sees the same body poses and velocities with either formulation.</p>
+      <h3>Hinge drift at finite timesteps</h3>
+      <p>Even a small velocity residual can coexist with substantial pose drift. For grounded hinge trees without contact, Rapide estimates second-order motion of the hinge anchors and axes from the incoming angular velocities. The correction changes only the right-hand side, preserving the factorization and the single impulse solve.</p>
+
+      <h3>Articulated trees</h3>
+      <p>For tree topologies, the ABA solver factors independent branches in parallel. On small systems it assembles the contact mobility once per step and reuses it across projected Gauss–Seidel iterations. The matrix-free path propagates contact responses along ancestor paths.</p>
       <p class="reading">Further reading <a href="https://github.com/NickG-NZ/rapide/blob/main/rapide/maximal/README.md">Constraint equations</a> <a href="https://github.com/NickG-NZ/rapide/blob/main/docs/development.md#articulated-trees-with-contact">Articulated dynamics</a></p>
     </article>
 
     <section id="start" class="paper" aria-labelledby="start-title">
       <h2 id="start-title">Getting started</h2>
-      <p>This example holds 4,096 copies of ANYmal C in a standing pose for one simulated second and reports their mean base height in metres. Newton detects collisions on the GPU. Rapide solves for motion, and PyTorch reads the resulting poses directly on the device.</p>
+      <p>This example tracks a fixed ANYmal C stance across 4,096 worlds for one simulated second. Newton handles collision detection on the GPU. PyTorch reads the resulting base heights directly from device memory.</p>
       <p>Follow the <a href="https://github.com/NickG-NZ/rapide/blob/main/docs/development.md#pytorch-controllers-on-cuda">CUDA setup guide</a>, then install the Python bindings from the repository root.</p>
       <div class="code-sample">
         <div class="code-head">Terminal<button type="button" hidden><svg><use href="#copy"/></svg><span>Copy</span></button></div>

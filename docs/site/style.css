@@ -100,6 +100,7 @@ nav a:hover, footer a:hover, #motion:hover { color: var(--link); }
 h1,h2,h3,h4 { color: var(--ink); font-weight: 600; line-height: 1.17; text-wrap: balance; }
 h1 { font-size: clamp(55px,5.4vw,79px); letter-spacing: -.06em; }
 .title-block p {
+  max-width: 24em;
   margin: 8px auto 0;
   font-size: clamp(21px,2.15vw,31px);
   font-weight: 440;
@@ -118,12 +119,22 @@ p { text-wrap: pretty; }
 p + p { margin-top: 16px; }
 #abstract {
   display: grid;
-  grid-template-columns: 51% 49%;
+  grid-template-columns: 56% 44%;
   align-items: center;
-  padding: 0 0 30px;
+  padding: 32px 0 46px;
 }
-#abstract > div { padding: 20px 0 20px 3%; }
+.comparisons {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4%;
+  border-top: 1px solid var(--line);
+  margin-top: 27px;
+  padding-top: 24px;
+}
+.comparisons p { margin: 0; }
 #trot {
+  grid-area: 1 / 2;
   width: 110%;
   margin-left: -3%;
   aspect-ratio: 820/640;
@@ -158,6 +169,9 @@ p + p { margin-top: 16px; }
 .gallery svg { right: 6%; bottom: 6%; transition: transform .2s; }
 .gallery a:hover svg { transform: scale(1.2); }
 .paper { width: min(782px,88%); margin: 78px auto; font-size: clamp(17px, 1.4vw, 18px); }
+.math, #method i { font-family: "Cambria Math", Georgia, serif; }
+.math { white-space: nowrap; }
+.math sup { line-height: 0; font-size: .72em; }
 .paper a {
   color: var(--link);
   font-weight: 515;
@@ -255,8 +269,9 @@ dialog video { aspect-ratio: 1; background: #191c21; }
 .back svg { transform: rotate(180deg); }
 
 @media(max-width: 920px) {
-  #abstract { grid-template-columns: 55% 45%; font-size: 16px; }
-  #trot { width: 116%; margin-left: -6%; }
+  #abstract { display: block; font-size: 16px; }
+  #trot { float: right; width: 46%; margin: 0 -4% 0 2%; }
+  .comparisons { clear: right; }
   .gallery { grid-template-columns: repeat(2,minmax(0,1fr)); }
   dialog[open] { grid-template-columns: 1fr; width: min(440px, 92vw); }
   .details { padding: 24px; }
@@ -270,9 +285,9 @@ dialog video { aspect-ratio: 1; background: #191c21; }
   .title-block { padding-bottom: 16px; }
   .references { font-size: 14px; gap: 12px 20px; }
   .forthcoming { width: 100%; }
-  #abstract { display: flex; flex-direction: column-reverse; padding: 0; }
-  #trot { width: min(110%, 455px); margin: 0 auto; align-self: center; }
-  #abstract > div { padding: 20px 1% 32px; }
+  #abstract { display: flex; flex-direction: column; padding: 0 1% 32px; }
+  #trot { width: min(110%, 455px); margin: 0 auto 20px; }
+  .comparisons { grid-template-columns: 1fr; border: 0; padding: 0; margin-top: 16px; gap: 16px; }
   h2 { font-size: 29px; margin-bottom: 15px; }
   .paper { margin: 54px auto; font-size: 16px; }
   .paper h3 { margin-top: 38px; }
