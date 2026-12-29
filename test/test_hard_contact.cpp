@@ -166,8 +166,8 @@ TEST_CASE(
   REQUIRE(limited.time() == 0);
   REQUIRE(limited.state().bodies[body].velocity.isZero());
   Simulator aba(builder.build(), Backend::ABA);
-  REQUIRE_THROWS_AS(aba.set_contact_callback(sphere_plane(body)),
-                    std::invalid_argument);
+  aba.set_contact_callback(sphere_plane(body));
+  REQUIRE(aba.step(.01).contact.impulses(0) == Approx(.0981));
 }
 
 TEST_CASE("An inconsistent pinned contact throws without committing") {

@@ -1,13 +1,18 @@
 // ANYmal C walking under the velocity policy from Newton's walking example,
-// on the CPU maximal backend. Prints the base trajectory as CSV.
+// on the CPU. Append --aba to select articulated dynamics. Prints the base trajectory as CSV.
 #include "examples/models/feet.hpp"
 #include "examples/models/policy.hpp"
 #include "rapide/simulator.hpp"
 #include <iostream>
+#include <string_view>
 
 using namespace rapide;
 
 int main(int argc, char **argv) try {
+  const bool aba = argc > 1 && std::string_view(argv[argc - 1]) == "--aba";
+  if (aba) {
+    --argc;
+  }
   using Walk = examples::AnymalWalk;
   const double seconds = argc > 1 ? std::stod(argv[1]) : 5;
   const double dt = argc > 2 ? std::stod(argv[2]) : .001;
@@ -31,7 +36,7 @@ int main(int argc, char **argv) try {
   options.stabilization = ConstraintStabilization::Baumgarte;
   options.baumgarte_joint_factor = options.baumgarte_contact_factor = .2;
   options.contact_margin = .005;
-  Simulator sim(model, options);
+  Simulator sim(model, aba ? Backend::ABA : Backend::Maximal, options);
   sim.set_state(state);
   sim.set_contact_callback([&](const Model &m, const State &s, double margin) {
     std::vector<HardContact> out;

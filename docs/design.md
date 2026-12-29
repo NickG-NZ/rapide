@@ -96,8 +96,9 @@ Simulator sim(model, options);
 
 `ConstraintStabilization::Projection` is the default. Both factors must be finite
 and lie in `[0, 1]`; zero disables the corresponding positional recovery, while
-one requests full linearized recovery within a step. ABA does not use these
-maximal-backend settings.
+one requests full linearized recovery within a step. ABA enforces its tree joints in
+coordinates. It always uses the contact factor for velocity-level recovery,
+independent of the maximal stabilization setting.
 
 For a joint residual `phi`, the velocity solve targets
 `J * v_next = -baumgarte_joint_factor * phi / dt`. This applies to both linear and
@@ -168,16 +169,17 @@ contact.
 
 ### Hard contact and friction
 
-`Simulator::set_contact_callback` installs a geometry query for the maximal backend.
+`Simulator::set_contact_callback` installs a geometry query for either CPU backend.
 Use `world.hard_contacts(state, margin, mu)` to obtain Coal contacts within the
 requested margin with friction coefficient `mu`. The coefficient defaults to zero
 (frictionless); set each returned `HardContact::friction` separately when contacts
-need different coefficients. The callback is queried at current, integrated, and
-position-correction trial states, and must not advance simulation. ABA explicitly rejects hard-contact callbacks.
+need different coefficients. Both backends query current and integrated states.
+Maximal also queries position-correction trial states. The callback must leave
+simulation state unchanged.
 
-Joint multipliers are free and contact normal impulses are nonnegative. A scaled
-ADMM solve enforces their coupled dynamics and complementarity; no penalty spring or
-physical compliance is added. With friction, each contact also has two tangential
+In maximal coordinates, joint multipliers are free and contact normal impulses
+are nonnegative. Scaled ADMM solves the coupled dynamics and complementarity
+without adding a penalty spring or physical compliance. With friction, each contact also has two tangential
 impulses bounded by a circular Coulomb cone. The default
 `SolverOptions::friction_model = FrictionModel::Coulomb` supports sticking and
 sliding using a de Saxce correction. `FrictionModel::ConvexCone` explicitly selects
@@ -190,7 +192,10 @@ Installing a callback and assigning state also assemble contact constraints.
 world-space tangential impulses on body B, and `friction_error` measures the
 selected friction law's residual.
 
-Near contacts use a gap/time-step velocity allowance. Do not apply penalty forces
+Near contacts use a gap/time-step velocity allowance. Choose a query margin that
+covers the expected closing distance in one step, including rotation. A point
+outside the margin can cross the surface before the next query. Neither CPU
+backend performs continuous collision detection. Do not apply penalty forces
 and hard constraints to the same contact; tire spring-damper forces are a separate,
 intentionally compliant model.
 
@@ -209,6 +214,50 @@ contacts for the penalty-force path, preserving its per-contact stiffness.
 See the [hard-contact derivation](../rapide/maximal/README.md#8-hard-contact)
 and [Coulomb friction formulation](../rapide/maximal/README.md#circular-coulomb-friction-and-the-convex-alternative)
 for equations, diagnostics, defaults, and usage examples.
+
+### CPU articulated contact and drives
+
+Select `Backend::ABA` for a tree of fixed, revolute and prismatic joints.
+The same contact callback, `set_joint_drive`, force and state APIs work on
+both CPU backends. The walking examples accept a final `--aba` argument.
+
+```sh
+./build/Release/anymal_walk 5 0.001 1 80 --aba
+./build/Release/h1_walk 5 0.001 0.5 0 2 limited --aba
+```
+
+Installing a contact query or assigning a compatible state validates the
+geometry, reports initial penetration and clears solver history. ABA resolves
+contacts on the next step. It never projects the initial pose. Supply a
+nonpenetrating initial state when immediate separation matters.
+
+ABA factors the articulated inertia once per drive active set and applies
+those factors to contact loads. It builds a dense contact mobility matrix
+`J M_eff^-1 Jᵀ`. The matrix grows with the contacts. There is no GPU row
+limit. The velocity bias includes the gap allowance and contact recovery
+above. ABA also estimates how far each material witness curves inward by
+advancing the current joint speeds for one step and subtracting the linear
+prediction. It ignores outward curvature because the contact point can
+change as a surface rolls. This estimate cannot prevent every post-step
+penetration. Inspect `penetration_error` and `contact_velocity_error` at the
+integrated pose separately from the pre-integration `stabilization_error`.
+
+For Coulomb friction, ABA tries a sticking prediction on multi-point
+supports and uses projected Gauss–Seidel (PGS) with the same three-component
+contact update as CUDA. Frictionless contacts use scalar updates. When those
+sweeps stall, a coupled contact-space ADMM solve uses the remaining
+`max_contact_iterations` budget. The convex cone friction model uses the
+coupled path directly. ABA checks the contact law again using velocities
+from forward kinematics. The report separates `contact.solver.pgs_sweeps`
+and `contact.solver.coupled_iterations` across drive solves. A successful
+sticking prediction can require zero sweeps.
+
+Implicit servos add `armature + dt * (damping + dt * stiffness)` to each
+driven joint's inertia pivot. Saturated servos keep the armature term and
+apply bounded effort. ABA revisits the bounds after the contact solve.
+If the bounds fail to settle within `drive_limit_passes` additional solves,
+or the contact solve fails, the step throws without advancing time or state.
+`contact_warm_start` and `contact_newton` apply to both CPU backends.
 
 ### CPU maximal contact dispatch
 
@@ -574,7 +623,7 @@ rapide/
 ├── model/                Shared Model/ModelBuilder, body state, joints, forces
 ├── backend.hpp           SimulationBackend, Backend selection, options/reports
 ├── simulator.hpp         Shared simulator and force/effort callbacks
-├── aba/                  Tree compilation, ABA forward dynamics and kinematics
+├── aba/                  Tree dynamics, contact impulses, drives and kinematics
 ├── maximal/              Coupled joint and hard-contact solver (ADMM, constraints)
 ├── integration/          Linear, quaternion and joint configuration updates
 ├── contact/

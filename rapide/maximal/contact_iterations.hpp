@@ -167,7 +167,7 @@ inline bool refine(const MatrixXd &h, const VectorXd &b, const VectorXd &mu,
   constexpr double sigma = .01;
   const int n = static_cast<int>(z.size());
   VectorXd p = z;
-  for (int k = 0; k < 12; ++k) {
+  for (int k = 0; k < (shift < 1e-7 ? 24 : 12); ++k) {
     VectorXd f = h * p - b;
     if (!f.allFinite() || !p.allFinite()) {
       return false;
@@ -310,8 +310,10 @@ struct Schedule {
     const bool early = small && k == 25;
     const bool late = k >= (grazing ? 600 : 200) && k % 100 == 0;
     if (coulomb && options.contact_newton && (early || late)) {
-      for (double shift : {1e-9, 1e-7, 1e-6, 1e-5, 1e-4}) {
-        if (shift == 1e-9 && !grazing) {
+      // Near-redundant supports can require a smaller direction shift
+      // and more local iterations to resolve a slow transfer of load.
+      for (double shift : {1e-9, 1e-7, 1e-6, 1e-5, 1e-4, 1e-8, 1e-10, 1e-11}) {
+        if (shift == 1e-9 && !grazing && early) {
           continue;
         }
         if (early && shift >= 1e-5) {

@@ -28,7 +28,7 @@ struct SolverOptions {
   double contact_margin = 1e-6;
   double contact_tolerance = 1e-11;
   double contact_admm_penalty = 1.;
-  // Per ADMM pass. Automatic mode can retry cold and fall back to the full system.
+  // Per maximal ADMM pass or combined ABA PGS and ADMM solve.
   int max_contact_iterations = 20000;
   double friction_tolerance = 1e-8;
   FrictionModel friction_model = FrictionModel::Coulomb;
@@ -40,7 +40,7 @@ struct SolverOptions {
   MaximalContactSolver contact_solver = MaximalContactSolver::Automatic;
   bool contact_warm_start = true;
   bool contact_newton = true;
-  // Additional active-set solves before using the bounded coupled system.
+  // Extra active-set solves before maximal retries with bounds or ABA fails.
   int drive_limit_passes = 4;
   double drive_limit_penalty = .03;
 
@@ -94,7 +94,7 @@ struct StepReport {
   Eigen::VectorXd impact_impulses;
   double penetration_error = 0;
   double contact_velocity_error = 0;
-  /** Baumgarte pre-integration biased velocity residual (zero in projection
+  /** Pre-integration biased velocity residual (zero in maximal projection
    * mode). Final pose/velocity diagnostics above remain physical, uncorrected
    * errors. */
   double stabilization_error = 0;

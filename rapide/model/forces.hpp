@@ -140,8 +140,8 @@ inline void add_joint_spring(const Model &model, const State &state,
                        damping * joint_velocity(model, state, id));
 }
 
-/** Implicit PD servo on a revolute or prismatic coordinate. The maximal
- *  solver evaluates effort = stiffness * (target - q) + damping *
+/** Implicit PD servo on a revolute or prismatic coordinate. Both CPU
+ *  backends evaluate effort = stiffness * (target - q) + damping *
  *  (target_velocity - qdot) at the end-of-step velocity, with q advanced by
  *  dt * qdot, so stiff gains stay stable. Revolute errors wrap to [-pi,pi].
  *  Armature is the rotor inertia reflected to the coordinate. It resists

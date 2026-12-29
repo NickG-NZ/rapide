@@ -8,6 +8,14 @@
 
 namespace rapide::aba {
 
+/** Factors needed to apply the inverse inertia to more loads at the same pose.
+ *  These contain no gravity, Coriolis terms or external forces. */
+template <typename S> struct ArticulatedFactors {
+  std::vector<SE3<S>> up, world;
+  std::vector<Twist<S>> axis;
+  std::vector<Eigen::MatrixX<S>> inverse, u;
+};
+
 /** Return generalized accelerations using Featherstone's articulated-body
  *  algorithm without forming a global mass matrix. A forward pass computes
  *  transforms, velocities, and bias forces; a backward pass eliminates joint
@@ -24,9 +32,18 @@ Eigen::VectorX<S> forward_dynamics(
     const TreeData<S> &model, const JointState<S> &state,
     const Eigen::VectorX<S> &tau, const std::vector<Wrench<S>> &f_ext,
     const Eigen::Matrix<S, 3, 1> &gravity = Eigen::Matrix<S, 3, 1>(S(0), S(0),
-                                                                   S(-9.81))) {
+                                                                   S(-9.81)),
+    ArticulatedFactors<S> *factors = nullptr,
+    const Eigen::VectorX<S> *extra_inertia = nullptr) {
+  if (extra_inertia && extra_inertia->size() != model.nv) {
+    throw std::invalid_argument("ABA generalized inertia size mismatch");
+  }
   const int nb = model.num_bodies();
   const int nj = model.num_joints();
+
+  if (factors) {
+    factors->axis.assign(nj, Twist<S>::Zero());
+  }
 
   // ── Workspace ─────────────────────────────────────────────────────────────
   std::vector<SE3<S>> X_up(nj);
@@ -114,7 +131,15 @@ Eigen::VectorX<S> forward_dynamics(
             U_vec6 << U_force.torque, U_force.force;
             U_mat[i] = U_vec6;
 
+            if (factors) {
+              factors->axis[i] = S_col;
+            }
+            // Implicit servo gain and rotor inertia also resist contact
+            // impulses. Use the same pivot in the force and impulse passes.
             S D = jt.S_transpose_force(U_force);
+            if (extra_inertia) {
+              D += (*extra_inertia)(model.v_idx[i]);
+            }
             D_inv[i] = Eigen::Matrix<S, 1, 1>(S(1) / D);
 
             S pa_proj = jt.S_transpose_force(pA[bi]);
@@ -181,6 +206,12 @@ Eigen::VectorX<S> forward_dynamics(
         model.joints[i]);
   }
 
+  if (factors) {
+    factors->up = std::move(X_up);
+    factors->world = std::move(X_world);
+    factors->inverse = std::move(D_inv);
+    factors->u = std::move(U_mat);
+  }
   return ddq;
 }
 
