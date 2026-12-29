@@ -467,13 +467,20 @@ uv run --locked --group modal modal run tools/gpu/modal_cuda.py
 uv run --locked --group modal modal run tools/gpu/modal_cuda.py --gpu RTX-PRO-6000 --output-dir build/modal-rtx
 ```
 
-The default GPU is an L4. The script uses an NVIDIA CUDA 12.8.1 development
-image, installs the locked build dependencies, and compiles the selected C++
-targets during image construction, before allocating the execution GPU. Modal
-caches those image layers and rebuilds the C++ layer when the source changes.
-The binaries include native code for A100 (SM80), L4 (SM89), H100 (SM90)
-and RTX PRO 6000 Blackwell (SM120). Both Modal launchers pin H100 requests
-to that model so an automatic H200 upgrade cannot affect the measurements.
+The default GPU is an L4. The script caches an NVIDIA CUDA 12.8.1 development
+image with the locked Python and Conan dependencies, then runs incremental
+Ninja builds on a CPU-only Modal container backed by a persistent build volume
+(`rapide-cuda-build-cache`) before allocating the execution GPU. Each run
+targets only the selected GPU's native architecture — A100 (SM80), L4 (SM89),
+H100 (SM90), or RTX PRO 6000 Blackwell (SM120) — and builds only the targets
+needed for the requested flags. Pass `--clean` to rebuild a cached
+configuration from scratch, `--cuda-architectures` (or
+`RAPIDE_CUDA_ARCHITECTURES`) to override the target architecture list, or
+`--cuda-filter PATTERN` to pass a Catch2 test filter to `test_cuda`. Newton
+contact images and functions are only registered when `--newton`,
+`--h1-walk-args`, or `modal deploy` is used. Both Modal launchers pin H100
+requests to that model so an automatic H200 upgrade cannot affect the
+measurements.
 
 Successful runs download device information, test logs, and `rollout.csv` into
 `build/modal/`; `result.json` records success. Use `--output-dir PATH` to change
