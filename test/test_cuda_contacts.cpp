@@ -1483,6 +1483,82 @@ TEST_CASE(
   }
 }
 
+TEST_CASE("CUDA controller snapshots and targets follow authored order") {
+  ModelBuilder builder;
+  const auto add = [&]() {
+    return builder.add_body("link", 1, Mat3::Identity(), {}, {.1, .2, .3});
+  };
+  const auto a = add(), b = add(), c = add(), d = add();
+  builder.add_joint(JointType::Revolute, b, a);
+  builder.add_joint(JointType::Fixed, c, d);
+  builder.add_joint(JointType::Revolute, 0, a);
+  builder.add_joint(JointType::Prismatic, b, c);
+  const auto model = builder.build();
+  constexpr int n = 65;
+  gpu::JointSolverOptions options;
+  options.solver = gpu::JointSolver::Articulated;
+  gpu::BatchSimulator cpu_targets(model, n, 0, options), sim(model, n, 0, options);
+  std::vector<State> states(n, model.initial_state);
+  std::vector<float> targets(n * 2);
+  for (int i = 0; i < n; ++i) {
+    states[i].bodies[a].pose.orientation = Eigen::AngleAxisd(.01 * i, Vec3::UnitZ());
+    states[i].bodies[a].omega = {.1, .2, -.3};
+    states[i].bodies[b].omega = {.3, .4, .5};
+    states[i].bodies[c].pose.position += Vec3(.2, .3, .4);
+    states[i].bodies[c].velocity.z() = .1 * i;
+    targets[i * 2] = .002f * i;
+    targets[i * 2 + 1] = -.003f * i;
+  }
+  const std::vector<JointDrive> drives{{2, 50, 5}, {0, 60, 4}};
+  for (auto *batch : {&cpu_targets, &sim}) {
+    batch->set_states(states);
+    batch->set_joint_drives(drives);
+  }
+  cudaStream_t stream;
+  checked(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  std::vector<float> bodies(13 * 5 * n), joints(2 * 4 * n);
+  Device<float> db(bodies.size()), dj(joints.size()), dt(targets.size());
+  REQUIRE_THROWS(sim.observe_device(bodies, {}));
+  REQUIRE_THROWS(sim.observe_device({}, {dj.data, 1}));
+  sim.observe_device({db.data, bodies.size()}, {dj.data, joints.size()}, stream);
+  checked(cudaMemcpy(bodies.data(), db.data, bodies.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  checked(cudaMemcpy(joints.data(), dj.data, joints.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  for (int i = 0; i < n; ++i) {
+    for (int j = 0; j < 5; ++j) {
+      auto *p = bodies.data() + 13 * (5 * i + j);
+      const auto &s = states[i].bodies[j];
+      const auto vec = [](float *v) { return Vec3(v[0], v[1], v[2]); };
+      CHECK((vec(p) - world_point(model, states[i], j, Vec3::Zero())).norm() < 1e-6);
+      CHECK((vec(p + 3) - s.pose.orientation.vec()).norm() < 1e-6);
+      CHECK(std::abs(p[6] - s.pose.orientation.w()) < 1e-6);
+      CHECK((vec(p + 7) - point_velocity(model, states[i], j, Vec3::Zero())).norm() < 1e-6);
+      CHECK((vec(p + 10) - s.pose.orientation * s.omega).norm() < 1e-6);
+    }
+    for (int j = 0; j < 4; ++j) {
+      const auto *p = joints.data() + 2 * (4 * i + j);
+      CHECK(std::abs(p[0] - (j == 1 ? 0 : joint_position(model, states[i], j))) < 1e-6);
+      CHECK(std::abs(p[1] - (j == 1 ? 0 : joint_velocity(model, states[i], j))) < 1e-6);
+    }
+  }
+  cpu_targets.set_joint_targets(std::vector<double>(targets.begin(), targets.end()));
+  REQUIRE_THROWS(sim.set_joint_targets_device(targets));
+  REQUIRE_THROWS(sim.set_joint_targets_device({dt.data, 1}));
+  dt.upload(targets);
+  sim.set_joint_targets_device({dt.data, targets.size()}, stream);
+  targets[0] = -4;
+  targets.back() = std::numeric_limits<float>::quiet_NaN();
+  dt.upload(targets);
+  REQUIRE_THROWS(sim.set_joint_targets_device({dt.data, targets.size()}, stream));
+  checked(cudaStreamDestroy(stream));
+  for (auto *batch : {&cpu_targets, &sim}) batch->step(.001);
+  const auto expected = cpu_targets.states(), actual = sim.states();
+  for (int i = 0; i < n; ++i) {
+    for (int j = 1; j < 5; ++j) {
+      CHECK((expected[i].bodies[j].omega - actual[i].bodies[j].omega).norm() < 1e-11);
+    }
+  }
+}
+
 TEST_CASE("CUDA driven G1 agrees with host ABA for distinct world targets") {
   namespace packed = gpu::detail;
   namespace tree = packed::articulated;

@@ -32,6 +32,8 @@ struct Node {
   }
 
   JointRow joint{};
+  Vector com{};
+  int joint_id = -1;
 };
 
 struct Spatial {

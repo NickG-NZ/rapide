@@ -68,14 +68,14 @@ void release_contacts(detail::ContactWorkspace &ws) {
 
 void check_device_pointer(const void *pointer, int device) {
   if (!pointer) {
-    throw std::invalid_argument("Null contact device buffer");
+    throw std::invalid_argument("Null CUDA device buffer");
   }
   cudaPointerAttributes attributes{};
   check(cudaPointerGetAttributes(&attributes, pointer),
-        "Inspect contact device buffer");
+        "Inspect CUDA device buffer");
   if (attributes.type != cudaMemoryTypeDevice || attributes.device != device) {
     throw std::invalid_argument(
-        "Contact buffers must be on the simulator CUDA device");
+        "Buffers must be on the simulator CUDA device");
   }
 }
 } // namespace
@@ -1194,6 +1194,49 @@ void BatchSimulator::set_joint_targets(std::span<const double> targets) {
   check(cudaMemcpyAsync(p.targets, packed.data(), packed.size() * sizeof(double),
                         cudaMemcpyHostToDevice, p.stream), "Upload ABA targets");
   check(cudaStreamSynchronize(p.stream), "Finish ABA target upload");
+}
+
+void BatchSimulator::observe_device(std::span<float> bodies,
+                                    std::span<float> joints,
+                                    cudaStream_t stream) const {
+  const auto &p = *impl_;
+  if (!p.nodes) {
+    throw std::logic_error("Device observations require Articulated");
+  }
+  if ((!bodies.empty() && bodies.size() != 13 * p.count) ||
+      (!joints.empty() && joints.size() != 2 * p.worlds * p.model.joints.size())) {
+    throw std::invalid_argument("Unexpected device observation size");
+  }
+  if (bodies.empty() && joints.empty()) return;
+  DeviceScope scope(p.device);
+  if (!bodies.empty()) check_device_pointer(bodies.data(), p.device);
+  if (!joints.empty()) check_device_pointer(joints.data(), p.device);
+  detail::articulated::observe(
+      p.nodes, p.current, p.worlds, int(p.model.bodies.size()),
+      int(p.model.joints.size()), bodies.empty() ? nullptr : bodies.data(),
+      joints.empty() ? nullptr : joints.data(), stream);
+  check(cudaGetLastError(), "Launch device observations");
+  check(cudaStreamSynchronize(stream), "Finish device observations");
+}
+
+void BatchSimulator::set_joint_targets_device(std::span<const float> targets,
+                                              cudaStream_t stream) {
+  auto &p = *impl_;
+  if (!p.drive_count || targets.size() != p.drive_count * p.worlds) {
+    throw std::invalid_argument("Expected one device target per world and drive");
+  }
+  DeviceScope scope(p.device);
+  check_device_pointer(targets.data(), p.device);
+  auto *flag = &p.failure->solve;
+  check(cudaMemsetAsync(flag, 0, sizeof(int), stream), "Clear target status");
+  detail::articulated::targets(targets.data(), p.worlds, targets.size(),
+                               p.targets, flag, stream);
+  check(cudaGetLastError(), "Launch device target validation and packing");
+  int invalid = 0;
+  check(cudaMemcpyAsync(&invalid, flag, sizeof(int), cudaMemcpyDeviceToHost,
+                        stream), "Read target status");
+  check(cudaStreamSynchronize(stream), "Finish device targets");
+  if (invalid) throw std::invalid_argument("Nonfinite drive target");
 }
 
 void BatchSimulator::set_forces(std::span<const Forces> forces) {

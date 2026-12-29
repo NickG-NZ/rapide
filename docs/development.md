@@ -132,6 +132,81 @@ If any world produces a nonfinite state or exhausts solve retries, every world
 keeps its previous state, time and solve report. An optional constructor device
 index selects the GPU; operations restore the caller's active device.
 
+### PyTorch controllers on CUDA
+
+With a CUDA toolkit, C++20 compiler, Eigen 3.4 development headers and CUDA
+PyTorch, install the optional binding from the repository root. The build
+targets the visible GPU by default. For a build host without a GPU, set
+`CUDAARCHS` explicitly (for example `CUDAARCHS='90;120'`).
+
+```sh
+python -m pip install ./python
+python -I python/test_controller.py -v
+python python/anymal_walk.py
+```
+
+The [walking example](../python/anymal_walk.py) passes a PyTorch policy's
+output directly to `step`. Any callable that produces joint position targets
+can use the same loop. This complete example uses a hand-written feedback law
+and a custom arm with one joint.
+
+```python
+import numpy as np
+import torch
+import rapide_cuda as rp
+
+builder = rp.ModelBuilder()
+link = builder.add_body("arm", mass=1.0, inertia=np.eye(3), com=[0.2, 0, 0])
+hinge = builder.add_joint(rp.JointType.REVOLUTE, 0, link)
+sim = rp.Batch(builder.build(), 4096, [rp.Drive(hinge, kp=80, kd=4)])
+command = torch.linspace(-0.5, 0.5, sim.num_envs, device=sim.device)[:, None]
+
+def controller(obs):
+    return command - 0.02 * obs.joint_vel
+
+with torch.inference_mode():
+    for _ in range(500):
+        sim.step(controller(sim.observe()), substeps=20)
+```
+
+The default timestep is 1 ms. Twenty substeps hold each action for 20 ms
+(50 Hz). Use `sim.set_targets(tensor)` and `sim.step()` to update and advance
+separately. A call to `sim.reset()` restores the model's initial state and
+drive targets for all worlds. Reset any controller memory in your own code.
+
+| Tensor | Shape | Convention |
+| --- | --- | --- |
+| `obs.joint_pos`, `obs.joint_vel` | `[worlds, joints]` | Model order, rad or m and their rates. Fixed joints read zero. |
+| `obs.body_pos`, `obs.body_lin_vel` | `[worlds, bodies, 3]` | Body origins and their velocities in world axes |
+| `obs.body_quat` | `[worlds, bodies, 4]` | Body orientation in world axes, xyzw |
+| `obs.body_ang_vel` | `[worlds, bodies, 3]` | Angular velocity in world axes, rad/s |
+| Targets | `[worlds, drives]` | Absolute angles in rad, in `sim.drive_joints` order |
+
+Body 0 is the static world. Use `sim.model.body_names` to identify other
+bodies. The bundled `rp.anymal_c()` returns a model in standing pose and
+its foot spheres. The Python solver uses ABA on forests of fixed, revolute
+and prismatic joints. Drive targets control unbounded implicit PD motors
+on revolute joints with zero target speed. The optional `spheres` argument
+accepts up to 32 spheres on four dynamic bodies against the z=0 plane.
+
+`observe()` returns fresh FP32 CUDA tensors with independent storage from
+the simulator. Fields can be strided views. Targets must be floating-point
+tensors on the simulation device. The binding makes them contiguous FP32
+on that device if necessary. A nonfinite target rejects the batch before
+advancing. Each physics step commits independently. Simulation does not
+propagate gradients. Operations synchronize with the current PyTorch CUDA
+stream and read small status flags on the host. State and actions stay on
+the GPU. Use ordinary PyTorch stream ordering if producing targets on a
+different stream.
+
+C++ callers can select `JointSolver::Articulated`, configure
+`set_joint_drives` and supply their own CUDA buffers and stream to
+`observe_device` and `set_joint_targets_device` without Python. The
+[batch header](../rapide/gpu/batch.hpp) specifies the packed layouts.
+For an existing CUDA CMake build, enable `RAPIDE_WITH_PYTHON`, provide
+`pybind11_DIR` and `Python_EXECUTABLE`, build the `_rapide_cuda` target
+and add the build's `python/` directory to `PYTHONPATH`.
+
 ### Joint solver options
 
 ```cpp

@@ -1,0 +1,13 @@
+find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
+find_package(pybind11 CONFIG REQUIRED)
+
+pybind11_add_module(_rapide_cuda NO_EXTRAS bindings.cpp ../examples/foot_collision.cu)
+target_link_libraries(_rapide_cuda PRIVATE rapide_cuda CUDA::cudart)
+set_target_properties(_rapide_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+configure_file(rapide_cuda.py rapide_cuda.py COPYONLY)
+install(TARGETS _rapide_cuda LIBRARY DESTINATION .)
+install(FILES rapide_cuda.py DESTINATION .)
+foreach(asset anymal_c.txt anymal_c.feet anybotics_anymal_c.LICENSE)
+    configure_file(../examples/models/robots/${asset} rapide_assets/${asset} COPYONLY)
+    install(FILES ../examples/models/robots/${asset} DESTINATION rapide_assets)
+endforeach()

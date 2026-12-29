@@ -5,6 +5,8 @@
 #include <memory>
 #include <span>
 
+struct CUstream_st;
+
 namespace rapide::gpu {
 
 /** Optional CUDA-event stage durations for the last successful step, in ms.
@@ -70,6 +72,19 @@ public:
   void set_joint_drives(std::span<const JointDrive> drives);
   /** One angle per world and drive, world-major in set_joint_drives order. */
   void set_joint_targets(std::span<const double> targets);
+  /** Articulated only. Write a committed snapshot to caller-owned FP32
+   * CUDA buffers in authored order. Contiguous [world, body, 13] contains
+   * origin xyz, quaternion xyzw, origin velocity xyz and angular velocity
+   * xyz, all in world axes, including static body 0. Contiguous
+   * [world, joint, 2] contains position and speed (zero for fixed joints).
+   * Either buffer can be empty. Synchronous on the supplied CUDA stream. */
+  void observe_device(std::span<float> bodies, std::span<float> joints,
+                      CUstream_st *stream = nullptr) const;
+  /** Articulated only. Read contiguous FP32 CUDA [world, drive] targets
+   * in set_joint_drives order on the producer's stream. Synchronous.
+   * A nonfinite entry rejects the whole update and preserves old targets. */
+  void set_joint_targets_device(std::span<const float> targets,
+                                CUstream_st *stream = nullptr);
   /** Advance all worlds with a shared timestep and world gravity.
    *  Numerical failure in any world leaves the entire batch and time unchanged.
    */

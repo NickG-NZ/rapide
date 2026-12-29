@@ -19,7 +19,8 @@ foreach(engine maximal aba)
         target_sources(maximal PRIVATE ${root}/rapide/gpu/contact_kernels6.cu
                                        ${root}/rapide/gpu/kernels6.cu)
     else()
-        target_sources(aba PRIVATE ${root}/rapide/gpu/articulated.cu)
+        target_sources(aba PRIVATE ${root}/rapide/gpu/articulated.cu
+                                   ${root}/rapide/gpu/control.cu)
     endif()
     target_include_directories(${engine} PUBLIC ${root})
     target_link_libraries(${engine} PUBLIC Eigen3::Eigen CUDA::cudart CUDA::cusolver)

@@ -14,6 +14,10 @@ target_include_directories(rapide INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SO
 target_link_libraries(rapide INTERFACE Eigen3::Eigen)
 
 option(RAPIDE_WITH_CUDA "Build the experimental batched CUDA backend" OFF)
+option(RAPIDE_WITH_PYTHON "Build the optional Python CUDA controller interface" OFF)
+if(RAPIDE_WITH_PYTHON AND NOT RAPIDE_WITH_CUDA)
+    message(FATAL_ERROR "RAPIDE_WITH_PYTHON requires RAPIDE_WITH_CUDA")
+endif()
 option(RAPIDE_WITH_NEWTON_CONTACTS "Build the native Newton collision prototype" OFF)
 if(RAPIDE_WITH_NEWTON_CONTACTS AND NOT RAPIDE_WITH_CUDA)
     message(FATAL_ERROR "RAPIDE_WITH_NEWTON_CONTACTS requires RAPIDE_WITH_CUDA")
@@ -29,11 +33,16 @@ if(RAPIDE_WITH_CUDA)
     add_library(rapide_cuda STATIC
         rapide/gpu/articulated.cu
         rapide/gpu/batch.cpp
+        rapide/gpu/control.cu
         rapide/gpu/backend.cpp
         rapide/gpu/contact_kernels.cu
         rapide/gpu/kernels.cu)
     target_link_libraries(rapide_cuda PUBLIC rapide PRIVATE CUDA::cudart CUDA::cusolver)
     set_target_properties(rapide_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+    if(RAPIDE_WITH_PYTHON)
+        set_target_properties(rapide_cuda PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        add_subdirectory(python)
+    endif()
     add_executable(gpu_batch_rollout examples/gpu_batch_rollout.cpp)
     target_link_libraries(gpu_batch_rollout PRIVATE rapide_cuda)
     find_package(Threads REQUIRED)
