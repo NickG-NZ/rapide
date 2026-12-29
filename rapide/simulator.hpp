@@ -49,8 +49,8 @@ public:
     callback_ = std::move(callback);
   }
 
-  /** Install discrete hard-contact queries; maximal assembles the current
-   *  state immediately. Unsupported backends reject the callback. */
+  /** Install discrete hard-contact queries. Maximal assembles immediately.
+   *  ABA validates the query and resolves contacts on the next step. */
   void set_contact_callback(ContactCallback callback) {
     backend_->set_contact_callback(std::move(callback));
   }
@@ -75,7 +75,7 @@ public:
   }
 
   /** Add or retarget an implicit PD servo; see JointDrive. Zero gains and
-   *  armature remove it. Only the maximal backend supports drives. */
+   *  armature remove it. Both CPU backends support drives. */
   void set_joint_drive(JointId joint, double stiffness, double damping,
                        double target, double target_velocity = 0,
                        double armature = 0,

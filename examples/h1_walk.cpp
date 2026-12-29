@@ -1,15 +1,20 @@
 // Unitree H1 walking under the velocity policy published with
-// unitree_rl_gym, on the CPU maximal backend, with every URDF collision shape
+// unitree_rl_gym, on the CPU, with every URDF collision shape
 // in contact with the ground. An optional shove to the torso knocks it over.
 // Prints the base trajectory as CSV.
 #include "examples/models/policy.hpp"
 #include "examples/models/shapes.hpp"
 #include "rapide/simulator.hpp"
 #include <iostream>
+#include <string_view>
 
 using namespace rapide;
 
 int main(int argc, char **argv) try {
+  const bool aba = argc > 1 && std::string_view(argv[argc - 1]) == "--aba";
+  if (aba) {
+    --argc;
+  }
   using Walk = examples::H1Walk;
   const double seconds = argc > 1 ? std::stod(argv[1]) : 5;
   const double dt = argc > 2 ? std::stod(argv[2]) : .001;
@@ -36,7 +41,7 @@ int main(int argc, char **argv) try {
   options.stabilization = ConstraintStabilization::Baumgarte;
   options.baumgarte_joint_factor = options.baumgarte_contact_factor = .2;
   options.contact_margin = .005;
-  Simulator sim(model, options);
+  Simulator sim(model, aba ? Backend::ABA : Backend::Maximal, options);
   sim.set_state(state);
   sim.set_contact_callback([&](const Model &m, const State &s, double margin) {
     return examples::ground_contacts(m, s, shapes, margin, friction);

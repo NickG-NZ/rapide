@@ -15,13 +15,11 @@ struct ContactConstraints {
   }
 };
 
-/** Contact-point normal velocity is J*v in mixed body-angular/world-linear
- *  coordinates. Both bodies use the same point so impulses conserve momentum.
- */
-inline ContactConstraints assemble_contacts(const Model &model,
-                                            const State &state,
-                                            const ContactCallback &callback,
-                                            double margin) {
+/** Shared geometry validation and frames. ABA forms its own Jacobian in
+ *  joint coordinates, without allocating a maximal constraint matrix. */
+inline ContactConstraints query_contacts(const Model &model, const State &state,
+                                          const ContactCallback &callback,
+                                          double margin) {
   std::vector<HardContact> contacts;
   if (callback) {
     for (const auto &c : callback(model, state, margin)) {
@@ -40,19 +38,34 @@ inline ContactConstraints assemble_contacts(const Model &model,
       }
     }
   }
-  ContactConstraints out{contacts,
-                         Eigen::MatrixXd::Zero(contacts.size(), model.nv),
-                         Eigen::VectorXd::Zero(contacts.size()),
-                         Eigen::MatrixXd::Zero(2 * contacts.size(), model.nv),
-                         {}};
-  for (int row = 0; row < static_cast<int>(contacts.size()); ++row) {
-    const auto &c = contacts[row];
+  ContactConstraints out;
+  out.contacts = std::move(contacts);
+  out.gaps.resize(out.contacts.size());
+  for (int row = 0; row < static_cast<int>(out.contacts.size()); ++row) {
+    const auto &c = out.contacts[row];
     out.gaps(row) = c.gap;
     Mat3 frame;
     frame.col(0) = c.normal;
     frame.col(1) = c.normal.unitOrthogonal();
     frame.col(2) = c.normal.cross(frame.col(1));
     out.frames.push_back(frame);
+  }
+  return out;
+}
+
+/** Contact-point normal velocity is J*v in mixed body-angular/world-linear
+ *  coordinates. Both bodies use the same point so impulses conserve momentum.
+ */
+inline ContactConstraints assemble_contacts(const Model &model,
+                                            const State &state,
+                                            const ContactCallback &callback,
+                                            double margin) {
+  auto out = query_contacts(model, state, callback, margin);
+  out.jacobian.setZero(out.contacts.size(), model.nv);
+  out.tangent_jacobian.setZero(2 * out.contacts.size(), model.nv);
+  for (int row = 0; row < static_cast<int>(out.contacts.size()); ++row) {
+    const auto &c = out.contacts[row];
+    const auto &frame = out.frames[row];
     for (int side = 0; side < 2; ++side) {
       const int body = side == 0 ? c.body_a : c.body_b;
       const int offset = model.bodies[body].velocity_offset;

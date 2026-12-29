@@ -1,9 +1,11 @@
 #pragma once
 #include "rapide/aba/configuration.hpp"
+#include "rapide/aba/contact.hpp"
 #include "rapide/aba/dynamics.hpp"
 #include "rapide/aba/kinematics.hpp"
 #include "rapide/backend.hpp"
 #include "rapide/integration/euler.hpp"
+#include <numbers>
 #include <numeric>
 #include <queue>
 
@@ -20,6 +22,10 @@ public:
              const SolverOptions &options) override {
     options.validate();
     model_ = model;
+    options_ = options;
+    callback_ = {};
+    drives_.clear();
+    joint_to_node_.assign(model.joints.size(), -1);
     tolerance_ =
         std::max({options.position_tolerance, options.orientation_tolerance,
                   options.velocity_tolerance, 1e-8});
@@ -117,6 +123,9 @@ public:
           SpatialBody<double>::with_inertia(source.name, source.mass, com,
                                             inertia),
           coordinates, parent < 0 ? 0 : body_to_node_[parent], tree_transform);
+      if (edge >= 0) {
+        joint_to_node_[edge] = node;
+      }
       body_to_node_[body] = node;
       node_to_body_.push_back(body);
     };
@@ -207,9 +216,41 @@ public:
             "ABA initial/body state violates joint constraints");
       }
     }
+    auto current = maximal::query_contacts(model_, reconstructed, callback_,
+                                           options_.contact_margin);
     coordinates_ = std::move(coordinates);
     state_ = reconstructed;
     report_ = {};
+    report_.penetration_error = current.penetration();
+    held_.assign(drives_.size(), 0);
+  }
+
+  void set_contact_callback(ContactCallback callback) override {
+    // Check the query before committing. The ABA state is already on the
+    // joint manifold. Resolve contact on the next velocity step.
+    auto current = maximal::query_contacts(model_, state_, callback,
+                                           options_.contact_margin);
+    callback_ = std::move(callback);
+    report_ = {};
+    report_.penetration_error = current.penetration();
+    held_.assign(drives_.size(), 0);
+  }
+
+  void set_joint_drives(std::vector<JointDrive> drives) override {
+    std::vector<int> held(drives.size(), 0);
+    for (size_t i = 0; i < drives.size(); ++i) {
+      const auto &d = drives[i];
+      validate_drive(model_, d);
+      if (std::isfinite(d.effort_limit)) {
+        for (size_t k = 0; k < drives_.size(); ++k) {
+          if (drives_[k].joint == d.joint) {
+            held[i] = held_[k];
+          }
+        }
+      }
+    }
+    drives_ = std::move(drives);
+    held_ = std::move(held);
   }
 
   /** Shift world-frame COM torques to world-origin spatial wrenches for ABA.
@@ -228,24 +269,121 @@ public:
           force.torque + state_.bodies[body].pose.position.cross(force.force),
           force.force};
     }
-    const Eigen::VectorXd effort = Eigen::VectorXd::Zero(tree_.nv);
-    const auto acceleration =
-        forward_dynamics(tree_, coordinates_, effort, external, gravity);
-    auto next = integration::semi_implicit_euler(
-        coordinates_.q, coordinates_.v, acceleration, dt,
-        [&](const auto &q, const auto &v, double step) {
-          return integrate_joint_configuration(tree_, q, v, step);
-        });
-    JointState<double> coordinates{std::move(next.configuration),
-                                   std::move(next.velocity)};
+    const auto contacts = maximal::query_contacts(model_, state_, callback_,
+                                                  options_.contact_margin);
+    const auto *previous =
+        options_.contact_warm_start ? &report_.contact : nullptr;
+    Eigen::VectorXd velocity;
+    StepReport trial;
+    auto held = held_;
+    if (!options_.contact_warm_start) {
+      std::fill(held.begin(), held.end(), 0);
+    }
+    for (int pass = 0;; ++pass) {
+      Eigen::VectorXd effort = Eigen::VectorXd::Zero(tree_.nv);
+      Eigen::VectorXd inertia =
+          Eigen::VectorXd::Zero(drives_.empty() ? 0 : tree_.nv);
+      for (size_t i = 0; i < drives_.size(); ++i) {
+        const auto &d = drives_[i];
+        const auto [v, sign] = drive_axis(d);
+        const double torque =
+            held[i] ? held[i] * d.effort_limit
+                    : drive_torque(d, sign * coordinates_.v(v), dt);
+        effort(v) += sign * torque;
+        inertia(v) += d.armature;
+        if (!held[i]) {
+          inertia(v) += dt * (d.damping + dt * d.stiffness);
+        }
+      }
+      ArticulatedFactors<double> factors;
+      const auto acceleration =
+          forward_dynamics(tree_, coordinates_, effort, external, gravity,
+                           contacts.contacts.empty() ? nullptr : &factors,
+                           drives_.empty() ? nullptr : &inertia);
+      velocity = integration::advance_linear(coordinates_.v, acceleration, dt);
+      const auto prior = trial.contact.solver;
+      trial = {};
+      if (!contacts.contacts.empty()) {
+        contact::resolve(tree_, factors, body_to_node_, contacts, previous,
+                         options_, coordinates_, dt, velocity, trial);
+      }
+      if (drives_.empty()) {
+        break;
+      }
+      // Count the work of rejected active sets as well as the final one.
+      auto &stats = trial.contact.solver;
+      stats.pgs_sweeps += prior.pgs_sweeps;
+      stats.coupled_iterations += prior.coupled_iterations;
+      stats.newton_attempts += prior.newton_attempts;
+      stats.newton_corrections += prior.newton_corrections;
+      trial.contact.iterations = stats.pgs_sweeps + stats.coupled_iterations;
+      trial.drive_impulses.resize(drives_.size());
+      stats.drive_solves = pass + 1;
+      bool changed = false;
+      for (size_t i = 0; i < drives_.size(); ++i) {
+        const auto &d = drives_[i];
+        const auto [v, sign] = drive_axis(d);
+        const double torque = drive_torque(d, sign * velocity(v), dt);
+        const double limit = d.effort_limit;
+        const int active = torque > limit ? 1 : torque < -limit ? -1 : 0;
+        changed |= held[i] != active;
+        held[i] = active;
+        stats.saturated_drives += active != 0;
+        trial.drive_impulses(i) =
+            dt * std::clamp(torque, -limit, limit) -
+            d.armature * sign * (velocity(v) - coordinates_.v(v));
+      }
+      if (!changed) {
+        break;
+      }
+      if (pass >= options_.drive_limit_passes) {
+        throw std::runtime_error("ABA drive limits did not settle");
+      }
+    }
+    auto q = integrate_joint_configuration(tree_, coordinates_.q, velocity, dt);
+    JointState<double> coordinates{std::move(q), std::move(velocity)};
     auto state = body_state(coordinates);
     model_.validate_state(state);
+    if (callback_) {
+      const auto end = maximal::query_contacts(model_, state, callback_,
+                                               options_.contact_margin);
+      trial.penetration_error = end.penetration();
+      for (const auto &c : end.contacts) {
+        auto speed = [&](int id) -> Vec3 {
+          const auto &body = state.bodies[id];
+          return body.velocity + (body.pose.orientation * body.omega)
+                                     .cross(c.point - body.pose.position);
+        };
+        const double closing = c.normal.dot(speed(c.body_a) - speed(c.body_b));
+        trial.contact_velocity_error = std::max(
+            trial.contact_velocity_error,
+            closing - std::max(c.gap - options_.position_tolerance, 0.) / dt);
+      }
+    }
     coordinates_ = std::move(coordinates);
     state_ = std::move(state);
+    report_ = std::move(trial);
+    held_ = std::move(held);
     return report_;
   }
 
 private:
+  // A tree edge can run opposite the authored joint direction.
+  std::pair<int, double> drive_axis(const JointDrive &d) const {
+    const int node = joint_to_node_[d.joint];
+    return {tree_.v_idx[node - 1],
+            node_to_body_[node] == model_.joints[d.joint].b ? 1. : -1.};
+  }
+
+  double drive_torque(const JointDrive &d, double speed, double dt) const {
+    double error = d.target - joint_position(model_, state_, d.joint);
+    if (model_.joints[d.joint].type == JointType::Revolute) {
+      error = std::remainder(error, 2 * std::numbers::pi);
+    }
+    return d.stiffness * (error - dt * speed) +
+           d.damping * (d.target_velocity - speed);
+  }
+
   static SE3<double> transform(const Pose &pose) {
     return {pose.orientation.toRotationMatrix(), pose.position};
   }
@@ -277,6 +415,10 @@ private:
     return result;
   }
 
+  SolverOptions options_;
+  ContactCallback callback_;
+  std::vector<JointDrive> drives_;
+  std::vector<int> joint_to_node_, held_;
   rapide::Model model_;
   TreeData<double> tree_;
   JointState<double> coordinates_;

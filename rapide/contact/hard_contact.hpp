@@ -29,6 +29,8 @@ struct ContactSolveStats {
   int newton_attempts = 0, newton_corrections = 0;
   int restarts = 0, drive_solves = 0, saturated_drives = 0;
   double penalty = 0;
+  // CPU ABA uses block PGS, with a coupled solve on stalled supports.
+  int pgs_sweeps = 0, coupled_iterations = 0;
 };
 
 struct ContactReport {

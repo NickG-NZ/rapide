@@ -519,7 +519,7 @@ TEST_CASE("Prismatic drives damp sliding and conserve momentum") {
     REQUIRE_THROWS(sim.set_joint_drive(rail, -1, 1, 0));
     REQUIRE_THROWS(sim.set_joint_drive(
         rail, 1, 1, std::numeric_limits<double>::quiet_NaN()));
-    REQUIRE_THROWS(Simulator(b.build(), Backend::ABA).set_joint_drive(rail, 1, 1, 0));
+    REQUIRE_THROWS(Simulator(b.build(), Backend::ABA)); // Ball joint.
   }
   // Without the ball the pair floats, so the damper is an internal wrench.
   ModelBuilder pair;
