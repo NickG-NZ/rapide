@@ -199,6 +199,18 @@ stream and read small status flags on the host. State and actions stay on
 the GPU. Use ordinary PyTorch stream ordering if producing targets on a
 different stream.
 
+`Batch` defaults to `precision="fp64", tolerance=1e-8`. To experiment
+with lower-precision dynamics, pass `precision="fp32"` and an explicit
+`tolerance` appropriate for the problem. The precision setting controls
+the solver. Both modes use the same FP32 PyTorch interface.
+
+```python
+sim = rp.Batch(model, 4096, drives, spheres=feet, precision="fp32", tolerance=1e-4)
+```
+
+Choose the tolerance against a reference run on your own model. A looser
+threshold changes when the solver accepts a step.
+
 C++ callers can select `JointSolver::Articulated`, configure
 `set_joint_drives` and supply their own CUDA buffers and stream to
 `observe_device` and `set_joint_targets_device` without Python. The
@@ -236,8 +248,9 @@ six. Every solver checks all original constraints against
 
 Eigen, Direct and PCG support up to 32 rows. MixedDirect uses the sparse
 schedule from 33 through 128 rows. If a sparse FP64 solve fails, the
-whole step rolls back. The coupled `step_with_contacts` solve stays in
-FP64 regardless of the joint-only solver selection.
+whole step rolls back. These maximal joint-only selections leave the
+coupled contact solver unchanged. The [articulated options](#articulated-trees-with-contact)
+apply to both stepping methods.
 
 Only worlds that fail validation advance to the next solver. In a 20-row
 batch, if two worlds fail MixedDirect and one also fails Direct, only that last
@@ -345,11 +358,22 @@ ABA eliminates tree joints at the current pose. For trees with at most 32
 bodies and 32 independent speeds (six per floating root, one per movable
 joint), contact buffers with capacity 2 through 8 use a cached solver.
 It factors independent branches in parallel, assembles the contact
-mobility in FP64, and reuses it during PGS. Other contact buffers use
+mobility once per step, and reuses it during PGS. Other contact buffers use
 matrix-free propagation along ancestor paths. Both modes process PGS
 points in input order and support self-contact. Storage grows linearly
 with bodies and contact capacity. The maximal solver's row limits do
 not apply.
+
+The experimental `JointSolver::ArticulatedFP32` uses single precision for
+the articulated factorization, independent speeds, contact responses,
+cached iterations and velocity recovery. Poses, prediction, joint geometry,
+drive inputs, stored impulse history, final checks and integration retain
+the FP64 interface. The original `Articulated` path uses FP64 throughout.
+For FP32, set `JointSolverOptions::velocity_tolerance` for `step` and
+`ContactSolverOptions::tolerance` for `step_with_contacts`. Both retain
+the same default of 1e-8, which can be tighter than FP32 roundoff. Both
+solvers reject failed steps without silently relaxing the requested
+tolerance or switching precision.
 
 Use `step` for joint-only motion. For `step_with_contacts`, use Coulomb
 friction and set `joint_baumgarte`, `contact_baumgarte`, `position_slop`,

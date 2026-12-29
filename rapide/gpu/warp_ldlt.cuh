@@ -7,28 +7,28 @@ namespace rapide::gpu::detail {
 // Eliminate one column per shuffle sweep, keeping each lane's trailing
 // row in registers. Store the unit-lower factor off diagonal and D^-1
 // on the diagonal so repeated right hand sides need no divisions.
-template <int capacity>
-__device__ __forceinline__ bool warp_ldlt(const double *h, double *l, int n,
-                                          int stride, int pitch, double shift,
+template <int capacity, class Real>
+__device__ __forceinline__ bool warp_ldlt(const Real *h, Real *l, int n,
+                                          int stride, int pitch, Real shift,
                                           unsigned active) {
   const int lane = threadIdx.x;
-  double row[capacity];
+  Real row[capacity];
 #pragma unroll
   for (int j = 0; j < capacity; ++j) {
-    row[j] = lane < n && j < n ? h[j * stride + lane] : 0.;
+    row[j] = lane < n && j < n ? h[j * stride + lane] : Real(0);
     if (j == lane) {
-      row[j] += lane < n ? shift : 1.;
+      row[j] += lane < n ? shift : Real(1);
     }
   }
   bool valid = true;
 #pragma unroll
   for (int k = 0; k < capacity; ++k) {
-    const double column = row[k];
-    const double pivot = __shfl_sync(0xffffffffu, column, k);
+    const Real column = row[k];
+    const Real pivot = __shfl_sync(0xffffffffu, column, k);
     // Zero inverse skips the update and forces this variable to zero
     // in both substitutions, solving the active principal submatrix.
-    const double inverse = (active & (1u << k)) ? 1. / pivot : 0.;
-    const double factor = column * inverse;
+    const Real inverse = (active & (1u << k)) ? Real(1) / pivot : Real(0);
+    const Real factor = column * inverse;
     valid = valid && pivot > 0 && finite(inverse) && finite(factor);
     l[lane * pitch + k] = lane == k ? inverse : factor;
 #pragma unroll
@@ -41,12 +41,13 @@ __device__ __forceinline__ bool warp_ldlt(const double *h, double *l, int n,
 }
 
 // Solve L D L^T x = v with a scalar per lane.
-__device__ inline double warp_solve(double v, const double *l, int n,
+template <class Real>
+__device__ inline Real warp_solve(Real v, const Real *l, int n,
                                     int pitch) {
   const int lane = threadIdx.x;
 #pragma unroll 4
   for (int k = 0; k < n; ++k) {
-    const double pivot = __shfl_sync(0xffffffffu, v, k);
+    const Real pivot = __shfl_sync(0xffffffffu, v, k);
     if (lane > k && lane < n) {
       v -= l[lane * pitch + k] * pivot;
     }
@@ -56,7 +57,7 @@ __device__ inline double warp_solve(double v, const double *l, int n,
   }
 #pragma unroll 4
   for (int k = n - 1; k >= 0; --k) {
-    const double pivot = __shfl_sync(0xffffffffu, v, k);
+    const Real pivot = __shfl_sync(0xffffffffu, v, k);
     if (lane < k) {
       v -= l[k * pitch + lane] * pivot;
     }

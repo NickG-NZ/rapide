@@ -12,41 +12,48 @@ namespace rapide::gpu::detail {
 
 // Plain device-compatible values; no Eigen objects or host allocations in
 // kernels.
-struct Vector {
-  double x = 0, y = 0, z = 0;
+template <class Real> struct BasicVector {
+  Real x = 0, y = 0, z = 0;
 
-  RAPIDE_GPU_HD Vector operator+(Vector b) const {
+  template <class U> RAPIDE_GPU_HD BasicVector<U> cast() const {
+    return {U(x), U(y), U(z)};
+  }
+
+  RAPIDE_GPU_HD BasicVector operator+(BasicVector b) const {
     return {x + b.x, y + b.y, z + b.z};
   }
 
-  RAPIDE_GPU_HD Vector operator-(Vector b) const {
+  RAPIDE_GPU_HD BasicVector operator-(BasicVector b) const {
     return {x - b.x, y - b.y, z - b.z};
   }
 
-  RAPIDE_GPU_HD Vector operator*(double s) const {
+  RAPIDE_GPU_HD BasicVector operator*(Real s) const {
     return {x * s, y * s, z * s};
   }
 
-  RAPIDE_GPU_HD Vector cross(Vector b) const {
+  RAPIDE_GPU_HD BasicVector cross(BasicVector b) const {
     return {y * b.z - z * b.y, z * b.x - x * b.z, x * b.y - y * b.x};
   }
 
-  RAPIDE_GPU_HD double squared_norm() const { return x * x + y * y + z * z; }
+  RAPIDE_GPU_HD Real squared_norm() const { return x * x + y * y + z * z; }
 };
 
-RAPIDE_GPU_HD inline Vector cone(Vector value, double mu) {
-  const double tangent = ::hypot(value.y, value.z);
+using Vector = BasicVector<double>;
+
+template <class Real>
+RAPIDE_GPU_HD inline BasicVector<Real> cone(BasicVector<Real> value, Real mu) {
+  const Real tangent = ::hypot(value.y, value.z);
   if (mu == 0) {
-    return {::fmax(0., value.x), 0, 0};
+    return {::fmax(Real(0), value.x), 0, 0};
   }
   if (value.x >= 0 && tangent <= mu * value.x) {
     return value;
   }
-  const double normal = (value.x + mu * tangent) / (1 + mu * mu);
+  const Real normal = (value.x + mu * tangent) / (1 + mu * mu);
   if (normal <= 0) {
     return {};
   }
-  const double k = mu * normal / tangent;
+  const Real k = mu * normal / tangent;
   return {normal, k * value.y, k * value.z};
 }
 
@@ -107,7 +114,8 @@ RAPIDE_GPU_HD inline bool finite(double x) {
 #endif
 }
 
-RAPIDE_GPU_HD inline bool finite(Vector v) {
+template <class Real>
+RAPIDE_GPU_HD inline bool finite(BasicVector<Real> v) {
   return finite(v.x) && finite(v.y) && finite(v.z);
 }
 

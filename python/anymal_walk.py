@@ -66,11 +66,12 @@ class Walk:
         return self.stance + .5 * self.last.index_select(1, self.inverse)
 
 
-def simulation(num_envs, device="cuda"):
+def simulation(num_envs, device="cuda", *, precision="fp64", tolerance=1e-8):
     model, spheres = rp.anymal_c()
     drives = [rp.Drive(j, kp=150, kd=5, target=q, armature=.06)
               for j, q in enumerate(STANCE)]
-    return rp.Batch(model, num_envs, drives, device=device, spheres=spheres)
+    return rp.Batch(model, num_envs, drives, device=device, spheres=spheres,
+                    precision=precision, tolerance=tolerance)
 
 
 @torch.inference_mode()

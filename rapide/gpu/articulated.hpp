@@ -36,40 +36,46 @@ struct Node {
   int joint_id = -1;
 };
 
-struct Spatial {
-  Vector angular, linear;
+template <class Real> struct SpatialT {
+  BasicVector<Real> angular, linear;
 
-  RAPIDE_ABA_HD Spatial operator+(Spatial b) const {
+  RAPIDE_ABA_HD SpatialT<Real> operator+(SpatialT<Real> b) const {
     return {angular + b.angular, linear + b.linear};
   }
 
-  RAPIDE_ABA_HD Spatial operator-(Spatial b) const {
+  RAPIDE_ABA_HD SpatialT<Real> operator-(SpatialT<Real> b) const {
     return {angular - b.angular, linear - b.linear};
   }
 
-  RAPIDE_ABA_HD Spatial operator*(double k) const {
+  RAPIDE_ABA_HD SpatialT<Real> operator*(Real k) const {
     return {angular * k, linear * k};
   }
 };
 
-RAPIDE_ABA_HD inline double inner(Spatial a, Spatial b) {
+template <class Real>
+RAPIDE_ABA_HD inline Real inner(SpatialT<Real> a, SpatialT<Real> b) {
   return dot(a.angular, b.angular) + dot(a.linear, b.linear);
 }
 
-RAPIDE_ABA_HD inline Spatial motion(Spatial parent, Vector offset) {
+template <class Real>
+RAPIDE_ABA_HD inline SpatialT<Real> motion(SpatialT<Real> parent, BasicVector<Real> offset) {
   return {parent.angular, parent.linear + parent.angular.cross(offset)};
 }
 
-RAPIDE_ABA_HD inline Spatial transpose(Spatial f, Vector offset) {
+template <class Real>
+RAPIDE_ABA_HD inline SpatialT<Real> transpose(SpatialT<Real> f, BasicVector<Real> offset) {
   return {f.angular + offset.cross(f.linear), f.linear};
 }
 
-RAPIDE_ABA_HD inline Spatial unit(int i) { return {basis(i), basis(i - 3)}; }
+template <class Real>
+RAPIDE_ABA_HD inline SpatialT<Real> unit(int i) {
+  return {basis(i).cast<Real>(), basis(i - 3).cast<Real>()};
+}
 
-struct Inertia {
-  Spatial columns[6];
+template <class Real> struct InertiaT {
+  SpatialT<Real> columns[6];
 
-  RAPIDE_ABA_HD Spatial apply(Spatial v) const {
+  RAPIDE_ABA_HD SpatialT<Real> apply(SpatialT<Real> v) const {
     return columns[0] * v.angular.x + columns[1] * v.angular.y +
            columns[2] * v.angular.z + columns[3] * v.linear.x +
            columns[4] * v.linear.y + columns[5] * v.linear.z;
@@ -84,8 +90,8 @@ struct Inertia {
 #pragma unroll
 #endif
     for (int i = 0; i < 6; ++i) {
-      const auto e = unit(i);
-      const double pivot = inner(columns[i], e);
+      const auto e = unit<Real>(i);
+      const Real pivot = inner(columns[i], e);
       if (!(pivot > 0) || !finite(pivot)) {
         return false;
       }
@@ -95,7 +101,7 @@ struct Inertia {
 #endif
       for (int j = 0; j < 6; ++j) {
         if (i != j) {
-          const double k = inner(columns[j], e);
+          const Real k = inner(columns[j], e);
           columns[j] = (columns[j] - e * k) - columns[i] * k;
         }
       }
@@ -104,18 +110,21 @@ struct Inertia {
   }
 };
 
-struct Link {
-  Vector offset;
-  Spatial axis, bias;
-  Spatial gain; // U / D, including any implicit drive in D
-  double inverse = 0, speed = 0;
+template <class Real> struct LinkT {
+  BasicVector<Real> offset;
+  SpatialT<Real> axis, bias;
+  SpatialT<Real> gain; // U / D, including any implicit drive in D
+  Real inverse = 0, speed = 0;
 };
 
-struct BodyWork {
-  Inertia inertia;
-  Spatial momentum, velocity;
-  Link link;
+template <class Real> struct BodyWorkT {
+  InertiaT<Real> inertia;
+  SpatialT<Real> momentum, velocity;
+  LinkT<Real> link;
 };
+
+using Link = LinkT<double>;
+using BodyWork = BodyWorkT<double>;
 
 // Parameterize Jv = -beta phi/dt exactly even for off-manifold uploads.
 // The hinge axis is the null direction of the two angular log rows.
@@ -163,20 +172,22 @@ RAPIDE_ABA_HD inline ContactFrame frame(const DeviceContact &c, double dt,
   return {n, t, n.cross(t), bias};
 }
 
-struct Response {
-  double velocity = 0, mobility = 0;
+template <class Real> struct ResponseT {
+  Real velocity = 0, mobility = 0;
 };
 
 // Symmetric diagonal block of the contact mobility, in (n,t,u) order.
-struct Mobility {
-  double nn, nt, nu, tt, tu, uu;
+template <class Real> struct MobilityT {
+  using Vector = BasicVector<Real>;
+  static constexpr Real eps = std::is_same_v<Real, float> ? 1e-6f : 1e-12;
+  Real nn, nt, nu, tt, tu, uu;
 
   // Solve one contact with all others held fixed. v includes the current
   // impulse p and normal bias. For sliding, the slip velocity is -shift*p_t
   // for a nonnegative scalar shift. Eliminate the normal row, then solve
   // (S + shift I) p_t = (y,z), with S the tangent Schur complement.
-  RAPIDE_ABA_HD Vector update(Vector p, Vector v, double mu) const {
-    const double normal = nn > 0 ? ::fmax(0., p.x - v.x / nn) : 0;
+  RAPIDE_ABA_HD Vector update(Vector p, Vector v, Real mu) const {
+    const Real normal = nn > 0 ? ::fmax(Real(0), p.x - v.x / nn) : 0;
     if (mu == 0 || !(nn > 0) || !(tt + uu > 0)) {
       return {normal, 0, 0};
     }
@@ -185,47 +196,47 @@ struct Mobility {
     if (rhs.x <= 0) {
       return {};
     }
-    const double inv = 1 / nn;
-    const double A = tt - nt * nt * inv, B = tu - nt * nu * inv,
+    const Real inv = 1 / nn;
+    const Real A = tt - nt * nt * inv, B = tu - nt * nu * inv,
                  D = uu - nu * nu * inv;
-    const double det = A * D - B * B;
-    if (A > 0 && D > 0 && det > 1e-12 * tt * uu) {
-      const double y = rhs.y - nt * inv * rhs.x, z = rhs.z - nu * inv * rhs.x;
-      const double y0 = D * y - B * z, z0 = A * z - B * y;
+    const Real det = A * D - B * B;
+    if (A > 0 && D > 0 && det > eps * tt * uu) {
+      const Real y = rhs.y - nt * inv * rhs.x, z = rhs.z - nu * inv * rhs.x;
+      const Real y0 = D * y - B * z, z0 = A * z - B * y;
       // Multiply ||p_t|| = mu p_n by det(S + shift I). The left
       // side is the length of an affine vector, the right a quadratic.
-      const double alpha = mu * inv;
-      const double k = alpha * rhs.x,
+      const Real alpha = mu * inv;
+      const Real k = alpha * rhs.x,
                    l = alpha * (rhs.x * (A + D) - nt * y - nu * z);
-      const double m = alpha * (rhs.x * det - nt * y0 - nu * z0);
-      const double norm0 = ::hypot(y0, z0);
+      const Real m = alpha * (rhs.x * det - nt * y0 - nu * z0);
+      const Real norm0 = ::hypot(y0, z0);
       if (norm0 <= m) {
-        const double t = y0 / det, u = z0 / det;
+        const Real t = y0 / det, u = z0 / det;
         return {(rhs.x - nt * t - nu * u) * inv, t, u};
       }
       // The triangle inequality gives an upper bound for the positive
       // root. Start Newton there, using the stable quadratic formula.
-      const double r = ::hypot(y, z) - l;
-      const double disc = ::sqrt(r * r + 4 * k * (norm0 - m));
-      double shift =
+      const Real r = ::hypot(y, z) - l;
+      const Real disc = ::sqrt(r * r + 4 * k * (norm0 - m));
+      Real shift =
           r >= 0 ? (disc + r) / (2 * k) : 2 * (norm0 - m) / (disc - r);
       for (int j = 0; j < 8 && finite(shift) && shift >= 0; ++j) {
-        const double y1 = y0 + shift * y, z1 = z0 + shift * z,
+        const Real y1 = y0 + shift * y, z1 = z0 + shift * z,
                      norm = ::hypot(y1, z1);
-        const double error = (k * shift + l) * shift + m - norm;
+        const Real error = (k * shift + l) * shift + m - norm;
         if (!(norm > 0)) {
           break;
         }
-        if (::fabs(error) <= 1e-12 * norm) {
-          const double scale = 1 / ((A + shift) * (D + shift) - B * B);
-          const double n = (rhs.x - (nt * y1 + nu * z1) * scale) * inv;
+        if (::fabs(error) <= eps * norm) {
+          const Real scale = 1 / ((A + shift) * (D + shift) - B * B);
+          const Real n = (rhs.x - (nt * y1 + nu * z1) * scale) * inv;
           if (n > 0 && finite(n)) {
-            const double radius = mu * n / norm;
+            const Real radius = mu * n / norm;
             return {n, y1 * radius, z1 * radius};
           }
           break;
         }
-        const double deriv = 2 * k * shift + l - (y * y1 + z * z1) / norm;
+        const Real deriv = 2 * k * shift + l - (y * y1 + z * z1) / norm;
         if (!(deriv > 0)) {
           break;
         }
@@ -234,11 +245,11 @@ struct Mobility {
     }
     // Rank-deficient blocks and ill-conditioned slides retain the bounded
     // projected tangent step. Only full-sweep residuals decide acceptance.
-    const double dn = normal - p.x;
-    const double t = p.y - (v.y + nt * dn) / (tt + uu);
-    const double u = p.z - (v.z + nu * dn) / (tt + uu);
-    const double norm = ::hypot(t, u);
-    const double scale = norm > mu * normal ? mu * normal / norm : 1.;
+    const Real dn = normal - p.x;
+    const Real t = p.y - (v.y + nt * dn) / (tt + uu);
+    const Real u = p.z - (v.z + nu * dn) / (tt + uu);
+    const Real norm = ::hypot(t, u);
+    const Real scale = norm > mu * normal ? mu * normal / norm : Real(1);
     return {normal, t * scale, u * scale};
   }
 };
@@ -251,21 +262,27 @@ struct HingeDrive {
   double stiffness = 0, damping = 0, armature = 0;
 };
 
-struct Step {
+// State and authored geometry use the public FP64 layout. Narrow only
+// differences (e.g. contact lever arms), never absolute world positions.
+template <class Real> struct StepT {
+  using Spatial = SpatialT<Real>;
+  using Inertia = InertiaT<Real>;
+  using V = BasicVector<Real>;
+
   const Node *nodes;
   const BodyProperties *properties;
   int bodies;
   std::size_t worlds, world;
   const double *current, *forces;
   double *candidate;
-  BodyWork *work;
+  BodyWorkT<Real> *work;
   double dt;
   Vector gravity;
   const HingeDrive *drives = nullptr;
 
   RAPIDE_ABA_HD std::size_t index(int i) const { return i * worlds + world; }
 
-  RAPIDE_ABA_HD BodyWork &body(int i) const { return work[index(i)]; }
+  RAPIDE_ABA_HD BodyWorkT<Real> &body(int i) const { return work[index(i)]; }
 
   RAPIDE_ABA_HD PackedBodyState state(int i) const {
     return load_state(current, bodies * worlds, index(i));
@@ -275,8 +292,8 @@ struct Step {
   // hinge coordinate. This also handles a reversed edge, angular drift
   // and the particular velocity chosen by geometry() for stabilization.
   RAPIDE_ABA_HD bool drive_terms(int child, const JointGeometry &g,
-                                 const Link &link, double &d,
-                                 double &load) const {
+                                 const Link &link, Real &d,
+                                 Real &load) const {
     const auto &drive = drives[child];
     if (nodes[child].kind != Kind::Hinge || !(drive.stiffness >= 0) ||
         !(drive.damping >= 0) || !(drive.armature >= 0)) {
@@ -325,16 +342,17 @@ struct Step {
           predict(p, state(i), load_force(forces, bodies * worlds, index(i)),
                   gravity, dt);
       const auto q = s.orientation;
-      const double mass = 1 / p.inverse_mass;
+      const Real mass = Real(1 / p.inverse_mass);
       for (int j = 0; j < 3; ++j) {
         const auto e = basis(j);
         auto &angular = inertia.columns[j].angular;
-        angular = angular + q.rotate(p.inertia * q.conjugate().rotate(e));
+        angular = angular + q.rotate(p.inertia * q.conjugate().rotate(e)).template cast<Real>();
         auto &linear = inertia.columns[j + 3].linear;
-        linear = linear + e * mass;
+        linear = linear + e.template cast<Real>() * mass;
       }
       momentum =
-          momentum + Spatial{q.rotate(p.inertia * s.omega), s.velocity * mass};
+          momentum + Spatial{q.rotate(p.inertia * s.omega).template cast<Real>(),
+                               s.velocity.template cast<Real>() * mass};
       auto &out = body(i);
       if (node.kind == Kind::Floating) {
         if (!inertia.invert()) {
@@ -346,11 +364,27 @@ struct Step {
       }
       const auto &j = node.joint;
       const auto g = joint_geometry(j, state(j.a), state(j.b), true);
-      auto l = geometry(node, i, g, beta_dt);
+      auto joint = geometry(node, i, g, beta_dt);
+      if constexpr (std::is_same_v<Real, float>) {
+        // c + S*q is unchanged by translating c along S and shifting q.
+        // Remove free hinge angle / slider travel from the particular
+        // solution before rounding. Otherwise a bent joint can subtract
+        // two O(beta * angle / dt) terms to recover a near-zero speed.
+        // Shift the entire twist, including the hinge's moment arm. Drive
+        // projection below must see the same shifted particular solution.
+        const double shift = node.kind == Kind::Hinge
+            ? dot(joint.axis.angular, joint.bias.angular)
+            : dot(joint.axis.linear, joint.bias.linear);
+        joint.bias = joint.bias - joint.axis * shift;
+      }
+      LinkT<Real> l{joint.offset.template cast<Real>(),
+                    {joint.axis.angular.template cast<Real>(), joint.axis.linear.template cast<Real>()},
+                    {joint.bias.angular.template cast<Real>(), joint.bias.linear.template cast<Real>()},
+                    {}};
       const auto u = inertia.apply(l.axis);
-      double load = 0;
-      double d = inner(l.axis, u);
-      if (drives && drives[i].targets && !drive_terms(i, g, l, d, load)) {
+      Real load = 0;
+      Real d = inner(l.axis, u);
+      if (drives && drives[i].targets && !drive_terms(i, g, joint, d, load)) {
         return false;
       }
       if (node.kind != Kind::Fixed) {
@@ -372,11 +406,11 @@ struct Step {
       // X' (IA - U U' / D) X. First apply X' on the left, then
       // translate the three angular columns on the right.
       for (int col = 0; col < 6; ++col) {
-        const auto f = inertia.columns[col] - u * inner(l.gain, unit(col));
+        const auto f = inertia.columns[col] - u * inner(l.gain, unit<Real>(col));
         inertia.columns[col] = transpose(f, l.offset);
       }
       for (int col = 0; col < 3; ++col) {
-        const auto arm = basis(col).cross(l.offset);
+        const auto arm = basis(col).template cast<Real>().cross(l.offset);
         inertia.columns[col] =
             inertia.columns[col] + inertia.columns[3] * arm.x +
             inertia.columns[4] * arm.y + inertia.columns[5] * arm.z;
@@ -404,12 +438,13 @@ struct Step {
   // mobility. This includes the cross term for self-contact. In the ABA
   // basis the scalar speeds and floating roots have independent inertia.
   template <bool apply, class Columns = std::nullptr_t>
-  RAPIDE_ABA_HD Response visit(const DeviceContact &c, Vector direction,
+  RAPIDE_ABA_HD ResponseT<Real> visit(const DeviceContact &c, Vector direction,
                                Columns columns = nullptr) const {
     int a = c.a, b = c.b;
-    Spatial fa{(state(a).position - c.point).cross(direction), direction * -1};
-    Spatial fb{(c.point - state(b).position).cross(direction), direction};
-    Response result;
+    const V fdir = direction.template cast<Real>();
+    Spatial fa{(state(a).position - c.point).template cast<Real>().cross(fdir), fdir * -1};
+    Spatial fb{(c.point - state(b).position).template cast<Real>().cross(fdir), fdir};
+    ResponseT<Real> result;
     while (a >= 0 || b >= 0) {
       if (a == b) {
         fa = fa + fb;
@@ -430,13 +465,13 @@ struct Step {
             result.mobility += inner(f, dv);
           } else {
             for (int j = 0; j < 6; ++j) {
-              columns.set(node.dof + j, inner(f, unit(j)), inner(dv, unit(j)));
+              columns.set(node.dof + j, inner(f, unit<Real>(j)), inner(dv, unit<Real>(j)));
             }
           }
         }
       } else if (node.kind != Kind::Static) {
         auto &l = w.link;
-        const double s = inner(f, l.axis);
+        const Real s = inner(f, l.axis);
         f = f - l.gain * s;
         if constexpr (apply) {
           l.speed += s * l.inverse;
@@ -475,23 +510,24 @@ struct Step {
         !finite(f.bias)) {
       return false;
     }
-    const double vn = normal.velocity + f.bias;
+    const Real vn = normal.velocity + Real(f.bias);
     Vector next{};
     if (normal.mobility > 0 && (p.x > 0 || vn < 0)) {
       if (c.friction == 0) {
         next.x = ::fmax(0., p.x - vn / normal.mobility);
       } else {
         const auto t = visit<false>(c, f.t), u = visit<false>(c, f.u);
-        const Mobility block{normal.mobility,
-                             .5 * (visit<false>(c, f.n + f.t).mobility -
+        const MobilityT<Real> block{normal.mobility,
+                             Real(.5) * (visit<false>(c, f.n + f.t).mobility -
                                    normal.mobility - t.mobility),
-                             .5 * (visit<false>(c, f.n + f.u).mobility -
+                             Real(.5) * (visit<false>(c, f.n + f.u).mobility -
                                    normal.mobility - u.mobility),
                              t.mobility,
-                             .5 * (visit<false>(c, f.t + f.u).mobility -
+                             Real(.5) * (visit<false>(c, f.t + f.u).mobility -
                                    t.mobility - u.mobility),
                              u.mobility};
-        next = block.update(p, {vn, t.velocity, u.velocity}, c.friction);
+        next = block.update(p.template cast<Real>(), {vn, t.velocity, u.velocity},
+                            Real(c.friction)).template cast<double>();
       }
     }
     if (!finite(next)) {
@@ -507,7 +543,8 @@ struct Step {
 
   RAPIDE_ABA_HD Vector point_velocity(int i, Vector point) const {
     const auto v = body(i).velocity;
-    return v.linear + v.angular.cross(point - state(i).position);
+    return v.linear.template cast<double>() +
+           v.angular.template cast<double>().cross(point - state(i).position);
   }
 
   // Check the actual reconstructed velocities after a complete sweep.
@@ -520,14 +557,15 @@ struct Step {
     return residual(p, v, c.friction, r);
   }
 
-  RAPIDE_ABA_HD static bool residual(Vector p, Vector v, double mu,
-                                     ArticulatedSolveReport &r) {
+  template <class T, class Report>
+  RAPIDE_ABA_HD static bool residual(BasicVector<T> p, BasicVector<T> v, T mu,
+                                     Report &r) {
     if (!finite(v)) {
       return false;
     }
     r.feasibility_error = ::fmax(r.feasibility_error, -v.x);
     v.x += mu * ::hypot(v.y, v.z);
-    const double complementarity = ::fabs(dot(p, v));
+    const T complementarity = ::fabs(dot(p, v));
     if (!finite(complementarity)) {
       return false;
     }
@@ -562,7 +600,8 @@ struct Step {
       const auto a = state(j.a), b = state(j.b);
       const auto g = joint_geometry(j, a, b, true);
       const auto va = body(j.a).velocity, vb = body(j.b).velocity;
-      const auto wa = g.a.to_body(va.angular), wb = g.b.to_body(vb.angular);
+      const auto wa = g.a.to_body(va.angular.template cast<double>());
+      const auto wb = g.b.to_body(vb.angular.template cast<double>());
       const int linear = j.prismatic ? 2 : 3;
       const int rows = node.kind == Kind::Fixed ? 6 : 5;
       for (int k = 0; k < rows; ++k) {
@@ -571,7 +610,8 @@ struct Step {
         const auto row = assemble_row(j, g);
         const double error =
             ::fabs(dot(wa, row.angular_a) + dot(wb, row.angular_b) +
-                   dot(va.linear, row.linear_a) + dot(vb.linear, row.linear_b) +
+                   dot(va.linear.template cast<double>(), row.linear_a) +
+                   dot(vb.linear.template cast<double>(), row.linear_b) +
                    beta_dt * row.residual);
         if (!finite(error) || error > tolerance) {
           return false;
@@ -581,8 +621,9 @@ struct Step {
     }
     auto s = state(i);
     if (node.kind != Kind::Static) {
-      s.omega = s.orientation.conjugate().rotate(body(i).velocity.angular);
-      s.velocity = body(i).velocity.linear;
+      s.omega = s.orientation.conjugate().rotate(
+          body(i).velocity.angular.template cast<double>());
+      s.velocity = body(i).velocity.linear.template cast<double>();
       s = retract(s, dt);
       if (!finite(s)) {
         return false;
@@ -662,6 +703,7 @@ struct Step {
     return integrate_checked(beta_dt, options.tolerance, r);
   }
 };
+using Step = StepT<double>;
 } // namespace detail::articulated
 } // namespace rapide::gpu
 

@@ -12,9 +12,10 @@ using namespace pybind11::literals;
 using namespace rapide;
 
 namespace {
-gpu::JointSolverOptions articulated() {
+gpu::JointSolverOptions articulated(bool fp32, double tolerance) {
   gpu::JointSolverOptions config;
-  config.solver = gpu::JointSolver::Articulated;
+  config.solver = fp32 ? gpu::JointSolver::ArticulatedFP32 : gpu::JointSolver::Articulated;
+  config.velocity_tolerance = tolerance;
   config.baumgarte_factor = .2;
   return config;
 }
@@ -32,12 +33,14 @@ struct Batch {
   gpu::BatchSimulator sim;
   std::unique_ptr<examples::Ground> ground;
   std::vector<JointDrive> drives;
-  double dt;
+  double dt, tolerance;
 
   Batch(const Model &model, int count, int device, double timestep,
         const std::vector<JointDrive> &motors,
-        const std::vector<examples::FootSphere> &spheres, double margin, double friction)
-      : sim(model, count, device, articulated()), drives(motors), dt(timestep) {
+        const std::vector<examples::FootSphere> &spheres, double margin, double friction,
+        bool fp32, double tol)
+      : sim(model, count, device, articulated(fp32, tol)), drives(motors),
+        dt(timestep), tolerance(tol) {
     if (!std::isfinite(dt) || dt <= 0 || !std::isfinite(margin) || margin < 0 ||
         !std::isfinite(friction) || friction < 0) {
       throw std::invalid_argument("Invalid timestep, margin or friction");
@@ -71,6 +74,7 @@ struct Batch {
 
   void step(int substeps) {
     gpu::ContactSolverOptions opts;
+    opts.tolerance = tolerance;
     opts.joint_baumgarte = opts.contact_baumgarte = .2;
     for (int i = 0; i < substeps; ++i) {
       if (ground) sim.step_with_contacts(dt, ground->detect(sim), opts);
@@ -134,7 +138,7 @@ PYBIND11_MODULE(_rapide_cuda, m) {
   m.def("_anymal_c", &anymal);
   py::class_<Batch>(m, "_Batch")
       .def(py::init<const Model &, int, int, double, const std::vector<JointDrive> &,
-                    const std::vector<examples::FootSphere> &, double, double>())
+                    const std::vector<examples::FootSphere> &, double, double, bool, double>())
       .def("observe", &Batch::observe)
       .def("targets", &Batch::targets)
       .def("reset", &Batch::reset)

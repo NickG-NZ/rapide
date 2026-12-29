@@ -65,6 +65,28 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(sim.observe().joint_vel.shape, (1, 0))
         self.assertLess(sim.observe().body_lin_vel[0, 1, 2].item(), 0)
 
+    def test_precision_selection(self):
+        model, feet = rp.anymal_c()
+        with self.assertRaises(ValueError):
+            rp.Batch(model, 2, precision="half")
+        with self.assertRaises(ValueError):
+            rp.Batch(model, 2, precision="fp32", tolerance=0)
+        drives = [rp.Drive(i, kp=150, kd=5, armature=.06) for i in range(12)]
+        sim = rp.Batch(model, 17, drives, spheres=feet, precision="fp32", tolerance=1e-5)
+        ref = rp.Batch(model, 17, drives, spheres=feet)
+        angles = ref.observe().joint_pos + .01
+        strict = rp.Batch(model, 17, drives, spheres=feet, precision="fp32",
+                          tolerance=1e-14)
+        before = strict.observe()
+        with self.assertRaisesRegex(RuntimeError, "not committed"):
+            strict.step(angles)
+        for actual, expected in zip(strict.observe(), before):
+            self.assertTrue(torch.equal(actual, expected))
+        for batch in (sim, ref):
+            batch.step(angles, substeps=20)
+        for a, b in zip(sim.observe(), ref.observe()):
+            torch.testing.assert_close(a, b, rtol=1e-3, atol=5e-4)
+
     def test_neural_policy(self):
         model, spheres = rp.anymal_c()
         drives = [rp.Drive(j, kp=150, kd=5, armature=.06) for j in range(12)]

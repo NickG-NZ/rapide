@@ -30,7 +30,7 @@ bool cuda_available() noexcept;
  * use. Maximal solvers support up to 128 bilateral joint rows.
  * Uploads do not project poses or velocities. All solvers support velocity-
  * level Baumgarte stabilization.
- * JointSolver::Articulated bypasses the maximal row limits for fixed, revolute
+ * Articulated and ArticulatedFP32 bypass the maximal row limits for fixed, revolute
  * and prismatic forests with Standard integration. Use articulated_reports()
  * in place of joint_reports() and contact_reports() for this solver. */
 class BatchSimulator {
@@ -66,13 +66,13 @@ public:
                                  std::size_t destination_entries) const;
   /** Persistent world forces and COM torques; initially zero. */
   void set_forces(std::span<const Forces> forces);
-  /** Articulated only. Replace all unbounded implicit revolute drives.
+  /** Both articulated solvers. Replace all unbounded implicit revolute drives.
    * Zero target velocity is required. An empty span restores passive joints.
    * Both step variants use the resident targets. */
   void set_joint_drives(std::span<const JointDrive> drives);
   /** One angle per world and drive, world-major in set_joint_drives order. */
   void set_joint_targets(std::span<const double> targets);
-  /** Articulated only. Write a committed snapshot to caller-owned FP32
+  /** Both articulated solvers. Write a committed snapshot to caller-owned FP32
    * CUDA buffers in authored order. Contiguous [world, body, 13] contains
    * origin xyz, quaternion xyzw, origin velocity xyz and angular velocity
    * xyz, all in world axes, including static body 0. Contiguous
@@ -80,7 +80,7 @@ public:
    * Either buffer can be empty. Synchronous on the supplied CUDA stream. */
   void observe_device(std::span<float> bodies, std::span<float> joints,
                       CUstream_st *stream = nullptr) const;
-  /** Articulated only. Read contiguous FP32 CUDA [world, drive] targets
+  /** Both articulated solvers. Read contiguous FP32 CUDA [world, drive] targets
    * in set_joint_drives order on the producer's stream. Synchronous.
    * A nonfinite entry rejects the whole update and preserves old targets. */
   void set_joint_targets_device(std::span<const float> targets,

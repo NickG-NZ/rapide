@@ -100,10 +100,12 @@ struct BatchSimulator::Impl {
   detail::JointWorkspace ws;
   detail::HingeTree tree;
   double *pgs_matrix = nullptr;
+  float *pgs_matrix32 = nullptr;
   int dofs = 0;
   std::vector<int> chain_levels;
   detail::articulated::Node *nodes = nullptr;
   detail::articulated::BodyWork *body_work = nullptr;
+  detail::articulated::BodyWorkT<float> *body_work32 = nullptr;
   detail::articulated::HingeDrive *drives = nullptr;
   double *targets = nullptr;
   std::size_t drive_count = 0;
@@ -149,12 +151,14 @@ struct BatchSimulator::Impl {
          options.solver != JointSolver::MixedDirect &&
          options.solver != JointSolver::SparseDirect &&
          options.solver != JointSolver::Articulated &&
+         options.solver != JointSolver::ArticulatedFP32 &&
          options.solver != JointSolver::Auto) ||
         options.pcg_max_iterations < 1 || options.pcg_max_iterations > 10000) {
       throw std::invalid_argument(
           "Invalid CUDA joint solver selection or PCG limit");
     }
-    const bool articulated = options.solver == JointSolver::Articulated;
+    const bool articulated = options.solver == JointSolver::Articulated ||
+                             options.solver == JointSolver::ArticulatedFP32;
     std::vector<detail::articulated::Node> forest;
     std::vector<detail::JointRow> packed_joints;
     if (articulated) {
@@ -293,7 +297,11 @@ struct BatchSimulator::Impl {
       allocate(failure, std::max(stream_count, contact_streams));
       if (articulated) {
         allocate(nodes, forest.size());
-        allocate(body_work, count);
+        if (options.solver == JointSolver::ArticulatedFP32) {
+          allocate(body_work32, count);
+        } else {
+          allocate(body_work, count);
+        }
         allocate(scratch.reports, worlds);
         allocate(committed.reports, worlds);
         check(cudaMemcpyAsync(nodes, forest.data(),
@@ -673,10 +681,11 @@ struct BatchSimulator::Impl {
     if (config.friction_model != ContactFrictionModel::Coulomb) {
       throw std::invalid_argument("CUDA ABA/PGS requires Coulomb friction");
     }
-    if (!pgs_matrix && input.capacity >= 2 && input.capacity <= 4 &&
+    if (!pgs_matrix && !pgs_matrix32 && input.capacity >= 2 && input.capacity <= 4 &&
         dofs <= 32 && model.bodies.size() <= 32) {
-      allocate(pgs_matrix,
-               detail::checked_product(worlds, detail::articulated::tile_size));
+      const auto entries = detail::checked_product(worlds, detail::articulated::tile_size);
+      if (body_work32) allocate(pgs_matrix32, entries);
+      else allocate(pgs_matrix, entries);
     }
     if (scratch.capacity < input.capacity) {
       detail::Vector *next = nullptr;
@@ -688,11 +697,15 @@ struct BatchSimulator::Impl {
     check(cudaMemsetAsync(failure, 0, sizeof(*failure), stream),
           "Clear ABA status");
     mark(0);
-    detail::articulated::launch(
-        {nodes, properties, int(model.bodies.size()), worlds, 0, current,
-         forces, candidate, body_work, dt, gravity, drives},
-        input, config, scratch, committed, dofs, chain_levels.data(),
-        int(chain_levels.size()) - 1, pgs_matrix, &failure->solve, stream);
+    const auto run = [&](auto *work, auto *tile) {
+      detail::articulated::launch(
+          {nodes, properties, int(model.bodies.size()), worlds, 0, current,
+           forces, candidate, work, dt, gravity, drives},
+          input, config, scratch, committed, dofs, chain_levels.data(),
+          int(chain_levels.size()) - 1, tile, &failure->solve, stream);
+    };
+    if (body_work32) run(body_work32, pgs_matrix32);
+    else run(body_work, pgs_matrix);
     check(cudaGetLastError(), "Launch ABA/PGS");
     mark(1);
     int failed = 0;
@@ -814,6 +827,8 @@ struct BatchSimulator::Impl {
     cudaFree(nodes);
     cudaFree(drives);
     cudaFree(targets);
+    cudaFree(body_work32);
+    cudaFree(pgs_matrix32);
     cudaFree(body_work);
     cudaFree(pgs_matrix);
     cudaFree(scratch.reports);

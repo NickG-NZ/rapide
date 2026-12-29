@@ -17,8 +17,9 @@ void observe(const Node *nodes, const double *state, std::size_t worlds,
 void targets(const float *input, std::size_t worlds, std::size_t count,
              double *output, int *invalid, cudaStream_t stream);
 
-void launch(Step step, DeviceContactBatch contacts,
+template <class Real>
+void launch(StepT<Real> step, DeviceContactBatch contacts,
             ContactSolverOptions options, Results scratch, Results previous,
-            int dofs, const int *levels, int depth, double *matrix,
+            int dofs, const int *levels, int depth, Real *matrix,
             int *failure, cudaStream_t stream);
 } // namespace rapide::gpu::detail::articulated

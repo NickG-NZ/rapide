@@ -1563,7 +1563,7 @@ TEST_CASE("CUDA driven G1 agrees with host ABA for distinct world targets") {
   namespace packed = gpu::detail;
   namespace tree = packed::articulated;
   constexpr int worlds = 65;
-  const int capacity = GENERATE(1, 4); // matrix-free and cached contact paths
+  const int capacity = GENERATE(1, 4, 8); // matrix-free, compact and warp
   const auto m = examples::robot_model("g1");
   const int bodies = int(m.bodies.size());
   auto nodes = tree::plan(m);
@@ -1611,7 +1611,10 @@ TEST_CASE("CUDA driven G1 agrees with host ABA for distinct world targets") {
   }
 
   gpu::JointSolverOptions config;
-  config.solver = gpu::JointSolver::Articulated;
+  const bool fp32 = GENERATE(false, true);
+  config.solver = fp32 ? gpu::JointSolver::ArticulatedFP32
+                       : gpu::JointSolver::Articulated;
+  if (fp32) options.tolerance = 1e-5;
   gpu::BatchSimulator batch(m, worlds, 0, config);
   batch.set_states(states);
   batch.set_joint_drives(commands);
@@ -1635,7 +1638,13 @@ TEST_CASE("CUDA driven G1 agrees with host ABA for distinct world targets") {
   const auto n = static_cast<Eigen::Index>(actual.size());
   REQUIRE((Eigen::Map<const Eigen::VectorXd>(actual.data(), n) -
            Eigen::Map<Eigen::VectorXd>(expected.data(), n))
-              .lpNorm<Eigen::Infinity>() < 1e-9);
+              .lpNorm<Eigen::Infinity>() < (fp32 ? 2e-4 : 1e-9));
+  for (const auto &report : batch.articulated_reports()) {
+    CHECK(report.solve.joint_error <= options.tolerance);
+    CHECK(report.solve.feasibility_error <= options.tolerance);
+    CHECK(report.solve.complementarity_error <= options.tolerance);
+    CHECK(report.solve.friction_error <= options.tolerance);
+  }
 }
 
 TEST_CASE("CUDA ABA matches maximal on a floating robot with contact") {

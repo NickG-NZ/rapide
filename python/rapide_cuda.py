@@ -41,7 +41,10 @@ class Batch:
     """
 
     def __init__(self, model: Model, num_envs: int, drives=(), *, device="cuda",
-                 dt=0.001, spheres=(), friction=0.75, margin=0.005):
+                 dt=0.001, spheres=(), friction=0.75, margin=0.005,
+                 precision="fp64", tolerance=1e-8):
+        if precision not in ("fp32", "fp64"):
+            raise ValueError("precision must be 'fp32' or 'fp64'")
         if not isinstance(num_envs, int) or not 0 < num_envs <= (2**31 - 1) // 32:
             raise ValueError("Expected a positive batch size within CUDA index limits")
         device = torch.device(device)
@@ -56,7 +59,7 @@ class Batch:
         self.drive_joints = tuple(d.joint for d in drives)
         with torch.cuda.device(device):
             self._sim = _Batch(model, num_envs, device.index, dt, drives, tuple(spheres),
-                               margin, friction)
+                               margin, friction, precision == "fp32", tolerance)
 
     def reset(self):
         """Restore initial states and drive targets in all worlds."""
