@@ -13,6 +13,25 @@ import warp as wp
 from steel_robots import build
 
 
+def contact_solver(engine, m, n):
+    steel = engine.startswith("steel")
+    if steel:
+        from newton.solvers import SolverSteel
+        solver = SolverSteel(m, iterations=int(engine[5:]), reuse_kinematics=True,
+                             enable_restitution=False, baumgarte=.2, drive_mode="augmented")
+    else:
+        from newton.solvers import SolverMuJoCo
+        print("MuJoCo Warp", version("mujoco-warp"), "MuJoCo", version("mujoco-core"), flush=True)
+        count = int(engine[3:])
+        solver = SolverMuJoCo(m, use_mujoco_cpu=False, use_mujoco_contacts=False,
+                              iterations=count, ls_iterations=min(50, count),
+                              cone="elliptic", njmax=64, nconmax=8)
+    pipe = newton.CollisionPipeline(m, broad_phase="explicit", reduce_contacts=False,
+                                    rigid_contact_max=8 * n)
+    contacts = pipe.contacts()
+    return solver, pipe, contacts
+
+
 def setup(engine, n, stance, height):
     root = Path(__file__).resolve().parents[1] / "models/robots"
     feet = np.loadtxt(root / "anymal_c.feet", skiprows=1)
@@ -30,20 +49,7 @@ def setup(engine, n, stance, height):
     for arr, val in ((m.joint_armature, .06), (m.joint_target_ke, 150.), (m.joint_target_kd, 5.)):
         assert np.allclose(arr.numpy().reshape(n, -1)[:, -12:], val)
     steel = engine.startswith("steel")
-    if steel:
-        from newton.solvers import SolverSteel
-        solver = SolverSteel(m, iterations=int(engine[5:]), reuse_kinematics=True,
-                             enable_restitution=False, baumgarte=.2, drive_mode="augmented")
-    else:
-        from newton.solvers import SolverMuJoCo
-        print("MuJoCo Warp", version("mujoco-warp"), "MuJoCo", version("mujoco-core"), flush=True)
-        count = int(engine[3:])
-        solver = SolverMuJoCo(m, use_mujoco_cpu=False, use_mujoco_contacts=False,
-                              iterations=count, ls_iterations=min(50, count),
-                              cone="elliptic", njmax=64, nconmax=8)
-    pipe = newton.CollisionPipeline(m, broad_phase="explicit", reduce_contacts=False,
-                                    rigid_contact_max=8 * n)
-    contacts = pipe.contacts()
+    solver, pipe, contacts = contact_solver(engine, m, n)
     a, b = m.state(), m.state()
 
     def reset():

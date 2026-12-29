@@ -34,6 +34,7 @@ Our hypothesis is that parallel elimination within a mechanism and reuse of its 
 - [6. Benchmark results](#6--benchmark-results)
 - [7. Ablation studies and discussion](#7--ablation-studies-and-discussion)
 - [A. Measurement protocol and evidence](#a--measurement-protocol-and-evidence)
+- [B. Controlling roundoff in articulated joints](#b--controlling-roundoff-in-articulated-joints)
 
 ---
 
@@ -337,3 +338,33 @@ Paths are relative to `.notes/validation/`. The paired studies use CUDA 12.8.1, 
 [9] [**Mixed contact elimination.**](../validation/mixed-contact-rtx/protocol.md) `mixed-contact-rtx/protocol.md` describes the incremental solve in `c0fcbdd` and eligibility on RTX PRO 6000.
 
 [10] [**Workload selection.**](../validation/homogeneous-steel/protocol.md) `homogeneous-steel/protocol.md` distinguishes these matched trials from Skild’s published suites. Model provenance is in `examples/models/robots/SOURCES.md`.
+
+---
+
+# B | Controlling roundoff in articulated joints
+
+The experiments in Sections 1–7 use maximal coordinates. This appendix describes a separate implementation for trees. It uses the articulated-body algorithm (ABA) and projected Gauss–Seidel contact iterations. The change below applies to its single-precision solve. We have not yet reviewed the prior literature on this parameterization and make no claim of novelty.
+
+## A stationary knee
+
+A hinge can have a large angle with zero velocity and perfectly aligned pivots. Constructing a particular velocity from the full rotation error introduces a term along the free hinge axis. If the angle is 0.8 rad, the stabilization factor is 0.2 and the timestep is 1 ms, the magnitude is $0.2 \times 0.8 / 0.001 = 160$ rad/s. The free joint speed must cancel this term even at rest. Adjacent FP32 values at this magnitude differ by $2^{-16} \approx 1.53 \times 10^{-5}$ rad/s. Rounding before cancellation can therefore obscure a small physical velocity.
+
+## Changing the origin of the free speed
+
+Write the child twist as $v_c = X v_p + c + S u$, where $X$ transports the parent twist, $c$ is one solution of the stabilized joint equations, $S$ spans the permitted motion and $u$ is a scalar speed. For any scalar $\alpha$,
+
+$$
+c' = c - S\alpha, \qquad u' = u + \alpha, \qquad c' + S u' = c + S u .
+$$
+
+For a hinge we choose $\alpha = S_\omega^T c_\omega$ using the unit angular axis. For a slider we use the unit linear axis and the linear part of $c$. We subtract the entire six-dimensional twist $S\alpha$ in FP64 before casting to FP32. This also removes the associated linear velocity at the hinge moment arm.
+
+An implicit drive must use the same coordinates. If its authored rate is $a u + b$, the transformed rate is $a u' + (b - a\alpha)$. Rapide evaluates the drive with the shifted bias. In exact arithmetic the allowed body velocities and the physical drive law are unchanged.
+
+## Numerical check
+
+In a 17-world ANYmal C hold with a 0.01 rad target offset and a $10^{-5}$ acceptance tolerance, the original FP32 solve rejected step 9. After the shift, all 20 steps passed. The largest final joint-angle difference from the FP64 reference at $10^{-8}$ was $1.19 \times 10^{-7}$ rad.
+
+In separate 10,000-step controlled walks, the original FP32 implementation rejected a step on each GPU at $10^{-4}$. The shifted implementation completed on H100 and RTX PRO 6000 at that tolerance. Both still rejected steps at $10^{-5}$. The result depends on the trajectory and the precision of the rest of the solve. State integration and the independent acceptance checks remain in FP64.
+
+*Evidence.* [Precision protocol, before and after traces](../validation/aba-precision/protocol.md) · [Articulated solver](../../rapide/gpu/articulated.hpp) at revision `f12789a` · [Contact accuracy follow-up](contact-accuracy.md).

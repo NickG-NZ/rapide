@@ -1,7 +1,8 @@
 # Single-precision articulated solves with double-precision state
 
 29 December 2026 · `f12789a` · [Protocol](../validation/aba-precision/protocol.md) ·
-[Walks](../validation/aba-precision/walks.csv) · [Holds](../validation/aba-precision/holds.csv)
+[Walks](../validation/aba-precision/walks.csv) · [Holds](../validation/aba-precision/holds.csv) ·
+[Contact accuracy follow-up](contact-accuracy.md) · [Derivation in Appendix B](rapide.md#b--controlling-roundoff-in-articulated-joints)
 
 **The experimental FP32 solve improved sustained ANYmal walking throughput
 including control by 43% on RTX PRO 6000 and 10% on H100 at a matched
