@@ -13,17 +13,7 @@ import warp as wp
 from steel_robots import build
 
 
-def run(engine, n, steps):
-    wp.config.quiet = True
-    wp.init()
-    wp.set_device("cuda:0")
-    policy = ct.CDLL("build/Release/libwalk_policy.so")
-    policy.init_walk.argtypes = [ct.c_int, ct.c_void_p]
-    policy.init_walk.restype = ct.c_double
-    policy.observe_walk.argtypes = [ct.c_int, ct.c_void_p, ct.c_void_p, ct.c_void_p,
-                                    ct.c_double, ct.c_double]
-    stance = np.empty(12, dtype=np.float32)
-    height = policy.init_walk(n, stance.ctypes.data)
+def setup(engine, n, stance, height):
     root = Path(__file__).resolve().parents[1] / "models/robots"
     feet = np.loadtxt(root / "anymal_c.feet", skiprows=1)
     m, links = build(root / "anymal_c.txt", n, feet=feet, at_rest=True,
@@ -35,7 +25,6 @@ def run(engine, n, steps):
     m.joint_q.assign(q.ravel())
     control = m.control()
     targets = control.joint_target_q.numpy().copy().reshape(n, -1)
-    out = np.empty((n, 12), dtype=np.float32)
     targets[:, -12:] = stance
     control.joint_target_q.assign(targets.ravel())
     for arr, val in ((m.joint_armature, .06), (m.joint_target_ke, 150.), (m.joint_target_kd, 5.)):
@@ -68,6 +57,37 @@ def run(engine, n, steps):
         pipe.collide(src, contacts)
         solver.step(src, dst, control, contacts, .001)
 
+    reset()
+    step(a, b)
+    step(b, a)
+    wp.synchronize()
+    graphs = []
+    for src, dst in ((a, b), (b, a)):
+        with wp.ScopedCapture() as capture:
+            step(src, dst)
+        graphs.append(capture.graph)
+    reset()
+    wp.synchronize()
+    # Captured kernels still need the original device allocations.
+    return a, b, control, solver, graphs, (m, pipe, contacts)
+
+
+def run(engine, n, steps):
+    wp.config.quiet = True
+    wp.init()
+    wp.set_device("cuda:0")
+    policy = ct.CDLL("build/Release/libwalk_policy.so")
+    policy.init_walk.argtypes = [ct.c_int, ct.c_void_p]
+    policy.init_walk.restype = ct.c_double
+    policy.observe_walk.argtypes = [ct.c_int, ct.c_void_p, ct.c_void_p, ct.c_void_p,
+                                    ct.c_double, ct.c_double]
+    stance = np.empty(12, dtype=np.float32)
+    height = policy.init_walk(n, stance.ctypes.data)
+    a, b, control, solver, graphs, keepalive = setup(engine, n, stance, height)
+    steel = engine.startswith("steel")
+    targets = control.joint_target_q.numpy().copy().reshape(n, -1)
+    out = np.empty((n, 12), dtype=np.float32)
+
     profile = "WALK_PROFILE" in os.environ
     geometry = "WALK_GEOMETRY" in os.environ
     read = upload = 0.
@@ -96,17 +116,6 @@ def run(engine, n, steps):
         elif profile:
             print("transfer", k, read, upload, sep=",", flush=True)
 
-    reset()
-    step(a, b)
-    step(b, a)
-    wp.synchronize()
-    graphs = []
-    for src, dst in ((a, b), (b, a)):
-        with wp.ScopedCapture() as capture:
-            step(src, dst)
-        graphs.append(capture.graph)
-    reset()
-    wp.synchronize()
     physics = controller = 0.
     for k in range(steps):
         if k % 20 == 0:

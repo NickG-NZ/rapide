@@ -42,7 +42,8 @@ the median time for all five controller updates on H100 was 274 ms
 for ABA, 160 ms for Steel 8 and 147 ms for MuJoCo Warp 100/50. The engines
 share the network implementation but differ in state transfers, conversion
 and uploads. The timers do not separate these costs from inference or
-host scheduling. A GPU-resident controller remains unmeasured.
+host scheduling. The [GPU controller follow-up](device-control.md) compares
+all five configurations with the same PyTorch policy on CUDA.
 
 ## Full 10-second walk
 
