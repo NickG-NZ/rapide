@@ -123,16 +123,6 @@ p + p { margin-top: 16px; }
   align-items: center;
   padding: 32px 0 46px;
 }
-.comparisons {
-  grid-column: 1 / -1;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4%;
-  border-top: 1px solid var(--line);
-  margin-top: 27px;
-  padding-top: 24px;
-}
-.comparisons p { margin: 0; }
 #trot {
   grid-area: 1 / 2;
   width: 110%;
@@ -271,7 +261,6 @@ dialog video { aspect-ratio: 1; background: #191c21; }
 @media(max-width: 920px) {
   #abstract { display: block; font-size: 16px; }
   #trot { float: right; width: 46%; margin: 0 -4% 0 2%; }
-  .comparisons { clear: right; }
   .gallery { grid-template-columns: repeat(2,minmax(0,1fr)); }
   dialog[open] { grid-template-columns: 1fr; width: min(440px, 92vw); }
   .details { padding: 24px; }
@@ -287,7 +276,6 @@ dialog video { aspect-ratio: 1; background: #191c21; }
   .forthcoming { width: 100%; }
   #abstract { display: flex; flex-direction: column; padding: 0 1% 32px; }
   #trot { width: min(110%, 455px); margin: 0 auto 20px; }
-  .comparisons { grid-template-columns: 1fr; border: 0; padding: 0; margin-top: 16px; gap: 16px; }
   h2 { font-size: 29px; margin-bottom: 15px; }
   .paper { margin: 54px auto; font-size: 16px; }
   .paper h3 { margin-top: 38px; }
