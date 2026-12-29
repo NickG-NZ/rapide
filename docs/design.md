@@ -647,9 +647,16 @@ rapide/
 Runnable programs are in `examples/` (described in [examples.md](examples.md)),
 with shared models in `examples/models/`. The Newton contact benchmark and
 Steel reference scripts live in `examples/newton_contacts/`. Catch2 tests
-are in `test/`. Meshcat playback and cloth rendering are in `tools/viewer/`,
-GAUGE textile replay in `tools/gauge/`, the CUDA Modal runner in
-`tools/modal_cuda.py`, and documentation figure scripts in `tools/docs/`.
+are in `test/`.
+
+The benchmark suites cover [cross-engine accuracy](development.md#rollout-accuracy)
+in `benchmarks/accuracy/`, [measured cloth motion](examples.md#measured-cloth-motion)
+in `benchmarks/gauge/` and [GPU throughput](development.md#comparing-passing-presets-on-one-gpu)
+in `benchmarks/throughput/`.
+
+Use `tools/viewer/` for playback and rendering, `tools/assets/` to regenerate
+robot fixtures and policies, `tools/gpu/` for contact sizing and CUDA validation,
+and `tools/docs/` to regenerate the figures in the solver guides.
 
 ### Internal ABA tree convention
 

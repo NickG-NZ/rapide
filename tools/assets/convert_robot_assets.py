@@ -11,7 +11,7 @@ import numpy as np
 
 REVISION = "aec0b5b63528862ffb39235b5c6784d0d2f66ef4"
 BASE = f"https://raw.githubusercontent.com/newton-physics/newton-assets/{REVISION}"
-OUTPUT = Path(__file__).resolve().parents[1] / "examples/models/robots"
+OUTPUT = Path(__file__).resolve().parents[2] / "examples/models/robots"
 # Name, asset, URDF, floating base.
 ROBOTS = [
     ("fr3", "franka_emika_panda", "fr3", False),

@@ -7,7 +7,7 @@
 namespace rapide::examples {
 
 /** Affine layers separated by ELU, optionally after one LSTM layer, as
- *  written by tools/export_policy.py. */
+ *  written by tools/assets/export_policy.py. */
 struct Policy {
   struct Layer {
     Eigen::MatrixXf weight;

@@ -1867,7 +1867,7 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
           if (frictional > max_contact_solver_rows) {
             message << ", and this build allows " << max_contact_solver_rows
                     << "; rebuild with a larger RAPIDE_GPU_CONTACT_ROWS "
-                       "(see tools/contact_rows.py)";
+                       "(see tools/gpu/contact_rows.py)";
           } else {
             message << ", and the contact buffer's capacity reserves "
                     << p.contact_ws.stride;

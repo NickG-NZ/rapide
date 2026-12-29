@@ -3,7 +3,7 @@
 Every metric is computed from link poses and twists alone, with the same code
 for every engine, so no engine grades itself with its own diagnostics.
 
-    python tools/accuracy/compare.py build/accuracy/scenarios build/accuracy/gpu --output build/accuracy/report
+    python benchmarks/accuracy/compare.py build/accuracy/scenarios build/accuracy/gpu --output build/accuracy/report
 """
 
 from __future__ import annotations

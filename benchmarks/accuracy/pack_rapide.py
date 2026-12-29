@@ -1,6 +1,6 @@
 """Convert accuracy_rollout's .bin/.meta/.csv output into the .npz layout compare.py reads.
 
-    python tools/accuracy/pack_rapide.py build/accuracy/cpu build/accuracy/gpu rapide-cpu
+    python benchmarks/accuracy/pack_rapide.py build/accuracy/cpu build/accuracy/gpu rapide-cpu
 """
 
 import sys

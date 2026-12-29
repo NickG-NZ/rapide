@@ -1,65 +1,34 @@
 """Run accuracy scenarios on one Modal GPU with Rapide's CUDA backend and Newton's solvers.
 
-    uv run --locked --group modal modal run -m tools.accuracy.modal_accuracy \
+    uv run --locked --group modal modal run -m benchmarks.accuracy.modal_accuracy \
         --scenarios build/accuracy/scenarios --output build/accuracy/gpu
 
 Each scenario runs in its own container. Engines run sequentially on that
 container's GPU and write one compressed trajectory each.
 """
 
-import io
-import os
 import subprocess
 from pathlib import Path
 
 import modal
 
-ROOT = Path(__file__).resolve().parents[2]
-REMOTE = "/workspace/rapide"
-UV = "uv run --locked --only-group build"
+from tools.gpu.modal_build import REMOTE, ROOT, build_cuda, cuda_dependencies, with_sources
+
 NEWTON = "31c3d9bbfee3068c5315f74d7f3b11084db5fd22"  # Matches pyproject.toml.
 
-os.environ.setdefault("MODAL_IMAGE_BUILDER_VERSION", "2025.06")
-
 app = modal.App("rapide-accuracy")
-image = (
-    modal.Image.from_registry("nvidia/cuda:12.8.1-devel-ubuntu24.04", add_python="3.12")
-    .entrypoint([])
-    .apt_install("g++", "git", "ca-certificates")
-    .uv_pip_install("uv==0.9.7")
-    .env({"UV_DEFAULT_INDEX": "https://pypi.org/simple"})
-    .workdir(REMOTE)
-)
-for name in ("pyproject.toml", "uv.lock", ".python-version"):
-    image = image.add_local_file(ROOT / name, f"{REMOTE}/{name}", copy=True)
-image = image.run_commands(
-    "uv sync --locked --only-group build",
+image = cuda_dependencies(tests=False).run_commands(
     "uv venv /opt/newton --python 3.12",
     f"uv pip install --python /opt/newton/bin/python "
     f"'newton[sim] @ git+https://github.com/newton-physics/newton.git@{NEWTON}' warp-lang==1.20.0 'numpy<3'",
 )
-for name in ("conanfile.py", "conan.lock"):
-    image = image.add_local_file(ROOT / name, f"{REMOTE}/{name}", copy=True)
-image = image.add_local_dir(ROOT / "conan/profiles", f"{REMOTE}/conan/profiles", copy=True).run_commands(
-    f"{UV} conan profile detect --force",
-    f"{UV} conan install . -pr:h=conan/profiles/release -pr:b=default "
-    "-o '&:with_coal=False' -o '&:with_tests=False' --build=missing",
+image = build_cuda(
+    with_sources(image, tests=False), "accuracy_rollout_cuda accuracy_rollout",
+    tests=False, architectures="80;89;120",
+).add_local_dir(
+    ROOT / "benchmarks/accuracy", f"{REMOTE}/benchmarks/accuracy",
+    copy=True, ignore=["__pycache__", "*.pyc", "_probe.py"],
 )
-image = image.add_local_file(ROOT / "CMakeLists.txt", f"{REMOTE}/CMakeLists.txt", copy=True)
-# The root CMakeLists.txt declares this target, so its source must exist.
-image = image.add_local_file(ROOT / "tools/gauge/replay.cpp", f"{REMOTE}/tools/gauge/replay.cpp", copy=True)
-for directory in ("rapide", "examples"):
-    image = image.add_local_dir(
-        ROOT / directory, f"{REMOTE}/{directory}", copy=True,
-        ignore=lambda p: "__pycache__" in p.parts or p.suffix == ".pyc" or "newton_contacts" in p.parts,
-    )
-image = image.run_commands(
-    f"{UV} cmake -S . -B build/Release -G Ninja "
-    "-DCMAKE_TOOLCHAIN_FILE=build/Release/generators/conan_toolchain.cmake "
-    "-DCMAKE_BUILD_TYPE=Release -DRAPIDE_WITH_CUDA=ON -DBUILD_TESTING=OFF "
-    "'-DCMAKE_CUDA_ARCHITECTURES=80;89;120'",
-    f"{UV} cmake --build build/Release --parallel 2 --target accuracy_rollout_cuda accuracy_rollout",
-).add_local_dir(ROOT / "tools/accuracy", f"{REMOTE}/tools/accuracy", copy=True, ignore=["__pycache__", "*.pyc", "_probe.py"])
 
 
 @app.function(image=image, gpu="L4", cpu=4, memory=16384, timeout=5400, max_containers=12)
@@ -87,12 +56,12 @@ def rollout(job: tuple[str, str, list[str]]) -> dict[str, bytes]:
                                         capture_output=True, text=True, timeout=5000)
                 log = result.stdout + result.stderr
                 result.check_returncode()
-                subprocess.run(["/opt/newton/bin/python", f"{REMOTE}/tools/accuracy/pack_rapide.py", str(raw),
+                subprocess.run(["/opt/newton/bin/python", f"{REMOTE}/benchmarks/accuracy/pack_rapide.py", str(raw),
                                 str(work), label], check=True, capture_output=True)
                 artifacts[f"{name}.{label}.npz"] = (work / f"{name}.{label}.npz").read_bytes()
             else:
                 output = work / f"{name}.{label}.npz"
-                command = ["/opt/newton/bin/python", f"{REMOTE}/tools/accuracy/newton_rollout.py", str(scenario), kind,
+                command = ["/opt/newton/bin/python", f"{REMOTE}/benchmarks/accuracy/newton_rollout.py", str(scenario), kind,
                            str(output), "--device", "cuda:0"]
                 if options:
                     command += ["--option", options[0]]

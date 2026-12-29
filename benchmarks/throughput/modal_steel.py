@@ -6,12 +6,11 @@ from pathlib import Path
 
 import modal
 
+from benchmarks.throughput.homogeneous import revision
+
 os.environ.setdefault("MODAL_IMAGE_BUILDER_VERSION", "2025.06")
-root = Path(__file__).resolve().parents[1]
+root = Path(__file__).resolve().parents[2]
 app = modal.App("rapide-steel-reference")
-# Match github.com/skild-ai/steel/blob/v0.4.0/examples/pyproject.toml.
-# Isolate the fork from the Newton source used to generate Rapide's kernels.
-revision = "4616e85f4b6e24d8fd5205cd7a706e3e2fe0ad8b"
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("git", "ca-certificates")
@@ -23,7 +22,7 @@ image = (
         f"uv pip install 'newton @ git+https://github.com/skild-ai/newton.git@{revision}' "
         "warp-lang==1.20.0 numpy==2.5.5",
     )
-).add_local_file(
+).add_local_python_source("benchmarks.throughput.homogeneous").add_local_file(
     root / "examples/newton_contacts/steel_benchmark.py", "/benchmark/newton_contacts/steel_benchmark.py"
 ).add_local_file(
     root / "examples/newton_contacts/steel_robots.py", "/benchmark/newton_contacts/steel_robots.py"

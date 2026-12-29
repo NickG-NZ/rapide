@@ -12,7 +12,7 @@ import sys
 import numpy as np
 
 
-MODELS = Path(__file__).resolve().parents[1] / "examples/models/robots"
+MODELS = Path(__file__).resolve().parents[2] / "examples/models/robots"
 TREES = ("fr3", "anymal_c", "g1_arms", "h1", "g1")
 LOOPS = ("payload", "inline_four")
 FOOT = ("g1", "anymal_c", "h1")

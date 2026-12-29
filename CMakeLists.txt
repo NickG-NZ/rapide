@@ -43,7 +43,7 @@ if(RAPIDE_WITH_CUDA)
         rapide/gpu/matrix_free_contact_kernels.cu)
     target_link_libraries(rapide_cuda PUBLIC rapide PRIVATE CUDA::cudart CUDA::cusolver)
     set(RAPIDE_GPU_CONTACT_ROWS 224 CACHE STRING
-        "Rows per world in the CUDA contact solve: a multiple of 32 from 224 to 1024 (see tools/contact_rows.py)")
+        "Rows per world in the CUDA contact solve: a multiple of 32 from 224 to 1024 (see tools/gpu/contact_rows.py)")
     math(EXPR contact_rows_remainder "${RAPIDE_GPU_CONTACT_ROWS} % 32")
     if(NOT RAPIDE_GPU_CONTACT_ROWS MATCHES "^[0-9]+$" OR contact_rows_remainder
        OR RAPIDE_GPU_CONTACT_ROWS LESS 224 OR RAPIDE_GPU_CONTACT_ROWS GREATER 1024)
@@ -125,8 +125,8 @@ target_link_libraries(bike_rollout PRIVATE rapide)
 target_compile_options(bike_rollout PRIVATE -Wall -Wextra)
 
 # The CUDA build image contains only the library, examples and tests.
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/gauge/replay.cpp")
-    add_executable(gauge_cloth EXCLUDE_FROM_ALL tools/gauge/replay.cpp)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/gauge/replay.cpp")
+    add_executable(gauge_cloth EXCLUDE_FROM_ALL benchmarks/gauge/replay.cpp)
     target_link_libraries(gauge_cloth PRIVATE rapide)
     target_compile_options(gauge_cloth PRIVATE -Wall -Wextra -O2)
 endif()

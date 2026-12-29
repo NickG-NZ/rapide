@@ -4,9 +4,9 @@ Rapide sets the CUDA contact row limit at compile time. A world uses its joint
 rows plus one row per point if all contacts are frictionless, or three per
 point if any contact has friction. Use the smallest limit that fits.
 
-    uv run --locked python tools/contact_rows.py --robot anymal_c --contacts 100
-    uv run --locked python tools/contact_rows.py --hinges 12 --contacts 100 --build
-    uv run --locked python tools/contact_rows.py --contacts 300 --build gpu_contact_capacity
+    uv run --locked python tools/gpu/contact_rows.py --robot anymal_c --contacts 100
+    uv run --locked python tools/gpu/contact_rows.py --hinges 12 --contacts 100 --build
+    uv run --locked python tools/gpu/contact_rows.py --contacts 300 --build gpu_contact_capacity
 
 Run from the repository root. See docs/development.md.
 """
@@ -16,7 +16,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 DEFAULT, MAXIMUM, MAX_JOINT_ROWS = 224, 1024, 128
 REDUCED_CONTACTS = 32  # Above this, a world with eliminated joints uses the full solve.
 
@@ -104,7 +104,7 @@ def main() -> int:
         print("  uv run --locked " + " ".join(configure))
         print("  uv run --locked " + " ".join(build))
         print("or add --build to this command. On Modal:")
-        print(f"  RAPIDE_GPU_CONTACT_ROWS={limit} uv run --locked --group modal modal run tools/modal_cuda.py")
+        print(f"  RAPIDE_GPU_CONTACT_ROWS={limit} uv run --locked --group modal modal run tools/gpu/modal_cuda.py")
         return 0
     for command in (configure, build):
         print("\n$ " + " ".join(command), flush=True)

@@ -1,4 +1,4 @@
-// Roll out an engine-neutral accuracy scenario (tools/accuracy/scenarios.py)
+// Roll out an engine-neutral accuracy scenario (benchmarks/accuracy/scenarios.py)
 // and record every link's pose and twist for comparison with Newton solvers.
 // Built for the CPU maximal backend by default and for the batched CUDA
 // backend when RAPIDE_ACCURACY_CUDA is defined.

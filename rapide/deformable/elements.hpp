@@ -297,8 +297,8 @@ inline Vec12 dihedral_angle_gradient(const Vec3 &x0, const Vec3 &x1,
 
 /** Discrete-shell hinge energy stiffness (theta - rest_angle)^2, where
  *  stiffness = D |e|^2 / (2 (A1 + A2)) from the rest mesh. On equilateral
- *  meshes this reproduces Kirchhoff cylindrical bending D/2 k^2 per area;
- *  see .notes/deformable-plan.md for the normalization. */
+ *  meshes this reproduces Kirchhoff cylindrical bending D/2 k^2 per area.
+ *  See section 3 of docs/deformable-shells.md for the normalization. */
 struct HingeRest {
   double rest_angle = 0;
   double stiffness = 0;

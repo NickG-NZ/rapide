@@ -10,7 +10,7 @@ namespace rapide::gpu {
 // threads. The default fits 128 joint rows and 32 frictional contacts.
 // Set RAPIDE_GPU_CONTACT_ROWS in CMake for the whole build. Every translation
 // unit must see the same value because it sizes ContactSolveReport.
-// tools/contact_rows.py picks the smallest limit that fits a scene.
+// tools/gpu/contact_rows.py picks the smallest limit that fits a scene.
 #ifndef RAPIDE_GPU_CONTACT_ROWS
 #define RAPIDE_GPU_CONTACT_ROWS 224
 #endif

@@ -2,9 +2,9 @@
 examples/models/policy.hpp.
 
 ANYmal C, from Newton Assets (ONNX multilayer perceptron):
-    uv run --no-project --with onnx python tools/export_policy.py anymal_c
+    uv run --no-project --with onnx python tools/assets/export_policy.py anymal_c
 Unitree H1, from unitree_rl_gym (TorchScript LSTM with a perceptron head):
-    uv run --no-project --with torch==2.6.0 --with numpy python tools/export_policy.py h1
+    uv run --no-project --with torch==2.6.0 --with numpy python tools/assets/export_policy.py h1
 """
 
 import io
@@ -12,7 +12,7 @@ from pathlib import Path
 import sys
 import urllib.request
 
-ROBOTS = Path(__file__).resolve().parents[1] / "examples/models/robots"
+ROBOTS = Path(__file__).resolve().parents[2] / "examples/models/robots"
 ANYMAL = ("https://raw.githubusercontent.com/newton-physics/newton-assets/"
           "aec0b5b63528862ffb39235b5c6784d0d2f66ef4/"
           "anybotics_anymal_c/rl_policies/anymal_walking_policy_physx.onnx")

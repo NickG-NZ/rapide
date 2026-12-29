@@ -5,7 +5,9 @@ from pathlib import Path
 import re
 import subprocess
 
-from tools.modal_homogeneous import ROOT, revision, run_benchmarks, save_results
+from benchmarks.throughput.homogeneous import revision, run_benchmarks, save_results
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def main():

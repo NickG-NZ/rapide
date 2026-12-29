@@ -202,7 +202,7 @@ physical drop recording for an accuracy score.
 
 ### Measured cloth motion
 
-[`tools/gauge`](../tools/gauge/) replays measured rod motion to test the
+[`benchmarks/gauge`](../benchmarks/gauge/) replays measured rod motion to test the
 free cloth against motion capture. Build the optional `gauge_cloth` target
 explicitly. The example below uses the Oxford air fit from trial 1 and
 reports **trial 2** separately. The first command after the build uses
@@ -210,12 +210,12 @@ reports **trial 2** separately. The first command after the build uses
 
 ```bash
 uv run --locked cmake --build --preset conan-release --target gauge_cloth
-uv run --locked --group viewer python tools/gauge/fetch.py build/gauge \
+uv run --locked --group viewer python benchmarks/gauge/fetch.py build/gauge \
   --task flinging --fabric oxford --trials 2
-uv run --locked --group viewer python tools/gauge/run.py build/gauge build/oxford \
+uv run --locked --group viewer python benchmarks/gauge/run.py build/gauge build/oxford \
   --task flinging --fabric oxford --trials 2 --measured-shear \
   --drag 4.8 --added-mass-ratio 1 --normal-damping-rate 3
-uv run --locked --group viewer python tools/gauge/report.py build/oxford --first-trial 2
+uv run --locked --group viewer python benchmarks/gauge/report.py build/oxford --first-trial 2
 ```
 
 `run.py` needs a fresh output directory for each configuration. It writes
@@ -238,7 +238,30 @@ and eight cells across 400 mm give a 50 mm mesh.
   seconds. Use separate runs for fabrics with different air coefficients.
 
 After building `gauge_cloth`, run the measurement and replay tests with
-`uv run --locked --group viewer python -m unittest discover -s tools/gauge`.
+`uv run --locked --group viewer python -m unittest discover -s benchmarks/gauge`.
+
+## Peg insertion on CUDA
+
+The [Python driver](../examples/contact_insertion.py) uses Newton to find
+contacts between a round peg and a hole with 0.1 mm diametral clearance.
+The [C++ solver](../examples/contact_insertion.cpp) advances the peg in each
+world and returns the poses for the next collision query.
+
+On an NVIDIA host, [configure CUDA](development.md#optional-cuda-backend)
+and run one insertion case from the repository root.
+
+```bash
+uv run --locked cmake --build --preset conan-release --target contact_insertion
+uv run --no-project --python 3.12 \
+  --with 'newton[sim] @ git+https://github.com/newton-physics/newton.git@31c3d9bbfee3068c5315f74d7f3b11084db5fd22' \
+  --with warp-lang==1.20.0 --with 'numpy<3' \
+  python examples/contact_insertion.py ./build/Release/contact_insertion build/insertion peg insert
+```
+
+The final `RESULT` line reports how many worlds finished within 0.5 mm of
+the target depth. The driver saves poses and solver diagnostics in a compressed
+NumPy file under `build/insertion/`. Replace `peg insert` with `peg hold` to
+measure drift under a sustained lateral load.
 
 ## Meshcat playback
 

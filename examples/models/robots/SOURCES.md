@@ -13,7 +13,7 @@ Each license is included alongside the data.
 | g1 | unitree_g1/urdf/g1_23dof.urdf | [Unitree](unitree_g1.LICENSE) | Floating |
 
 Regenerate from the repository root with
-`uv run --locked --group viewer python tools/convert_robot_assets.py`.
+`uv run --locked --group viewer python tools/assets/convert_robot_assets.py`.
 Use `--source <checkout>` to read a local copy of the pinned revision.
 
 Each line of a dynamics `.txt` file represents one moving body in parent-first order, in SI units.

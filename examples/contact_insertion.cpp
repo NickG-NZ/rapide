@@ -1,5 +1,5 @@
 // Step one free body per world with contacts supplied by another process.
-// tools/insertion/insertion.py computes the contacts with Newton's mesh/SDF
+// examples/contact_insertion.py computes the contacts with Newton's mesh/SDF
 // collision from the poses returned here. Binary little-endian protocol on
 // stdin/stdout, float64 unless noted:
 //   start: worlds * 13 state (position, quaternion xyzw, velocity, body omega)

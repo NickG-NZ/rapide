@@ -1,4 +1,4 @@
-"""Steel side of tools/modal_homogeneous.py. One mechanism per batch."""
+"""Steel side of benchmarks/throughput/modal_homogeneous.py. One mechanism per batch."""
 
 import csv
 from pathlib import Path

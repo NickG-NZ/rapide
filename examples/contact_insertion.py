@@ -1,6 +1,6 @@
 """Insertion and hold tests: Newton mesh/SDF contacts, Rapide's CUDA contact solver.
 
-    python insertion.py <contact_insertion binary> <output dir> <part> <phase> [option=value ...]
+    python examples/contact_insertion.py <contact_insertion binary> <output dir> <part> <phase> [option=value ...]
 
 Each step computes contacts from Rapide's committed poses, keeps at most `cap`
 per world, and sends them to the solver process. Parts: peg (10 mm round peg,
@@ -244,6 +244,7 @@ def t_settled(k):
 
 
 def main(binary, output, part, phase, **options):
+    Path(output).mkdir(parents=True, exist_ok=True)
     o = dict(cap=32, worlds=32, resolution=512, tolerance=1e-8, iterations=2000, fallback=1e-3, penalty=.03,
              baumgarte=.2, mu=.5, seconds=1.2, freeze=0, sticky=0, reduce=1, persist=0, evict=1e-5, segments=96, engine="rapide",
              option="", ke=1e7, kd=1e4, capture=0)

@@ -94,17 +94,17 @@ Choose a multiple of 32 from 224 (the default) to 1024. The joint block
 still has a separate limit of 128 rows. A larger block can slow smaller
 scenes, so use the smallest limit that fits.
 
-`tools/contact_rows.py` works out the value for a scene, estimates the device
+`tools/gpu/contact_rows.py` works out the value for a scene, estimates the device
 memory of the contact workspace, and can configure and build with it:
 
 ```sh
-uv run --locked python tools/contact_rows.py --robot anymal_c --contacts 100
-uv run --locked python tools/contact_rows.py --hinges 12 --contacts 100 --build
+uv run --locked python tools/gpu/contact_rows.py --robot anymal_c --contacts 100
+uv run --locked python tools/gpu/contact_rows.py --hinges 12 --contacts 100 --build
 ```
 
 A step whose world needs more rows than the build allows is rejected, and the
 error names the row count it needs. On Modal, set the environment variable
-`RAPIDE_GPU_CONTACT_ROWS` before `modal run tools/modal_cuda.py`; add
+`RAPIDE_GPU_CONTACT_ROWS` before `modal run tools/gpu/modal_cuda.py`; add
 `--capacity` to run `gpu_contact_capacity`, which steps stacked boxes up to the
 limit of the build.
 
@@ -451,7 +451,7 @@ explicit transfer control.
 
 ## CUDA validation on Modal
 
-`tools/modal_cuda.py` builds and runs the CUDA backend on a remote NVIDIA GPU
+`tools/gpu/modal_cuda.py` builds and runs the CUDA backend on a remote NVIDIA GPU
 from any host, including an Apple Silicon Mac. Install the optional launcher
 and authenticate once:
 
@@ -463,8 +463,8 @@ uv run --locked --group modal modal setup
 Run the packing tests, CUDA parity/rollback tests, and 1,024-world example:
 
 ```bash
-uv run --locked --group modal modal run tools/modal_cuda.py
-uv run --locked --group modal modal run tools/modal_cuda.py --gpu RTX-PRO-6000 --output-dir build/modal-rtx
+uv run --locked --group modal modal run tools/gpu/modal_cuda.py
+uv run --locked --group modal modal run tools/gpu/modal_cuda.py --gpu RTX-PRO-6000 --output-dir build/modal-rtx
 ```
 
 The default GPU is an L4. The script uses an NVIDIA CUDA 12.8.1 development
@@ -485,7 +485,7 @@ not a performance benchmark. Runs incur Modal compute charges.
 For a reusable deployment of the same `validate` function:
 
 ```bash
-uv run --locked --group modal modal deploy tools/modal_cuda.py
+uv run --locked --group modal modal deploy tools/gpu/modal_cuda.py
 ```
 
 Deployment registers the function and builds its image; it does not execute the
@@ -495,14 +495,40 @@ are copied into the image; local environments and repository metadata are not
 uploaded. The container needs network access during image construction to fetch
 Python, Conan dependencies, and build tools.
 
+## Rollout accuracy
+
+The scripts in [benchmarks/accuracy](../benchmarks/accuracy/) generate one
+set of initial conditions for Rapide and Newton. The comparison uses recorded
+body poses and velocities to measure joint drift, penetration and trajectory
+separation. Start with a sliding brick on the CPU.
+
+```bash
+uv run --locked cmake --build --preset conan-release --target accuracy_rollout
+uv run --locked --group viewer python benchmarks/accuracy/scenarios.py build/accuracy/scenarios
+mkdir -p build/accuracy/cpu
+./build/Release/accuracy_rollout build/accuracy/scenarios/brick_slide.txt build/accuracy/cpu/brick_slide
+uv run --locked --group viewer python benchmarks/accuracy/pack_rapide.py build/accuracy/cpu build/accuracy/results rapide-cpu
+uv run --locked --group viewer python benchmarks/accuracy/compare.py build/accuracy/scenarios build/accuracy/results --output build/accuracy/report
+```
+
+Check `completion.csv` for the simulated duration and any failures, then
+inspect `invariants.csv` for the stopping distance error. To compare the
+same case across solvers, run the following after [setting up Modal](#cuda-validation-on-modal).
+Repeat the comparison command above to populate `pairs.csv`.
+
+```bash
+uv run --locked --group modal modal run -m benchmarks.accuracy.modal_accuracy \
+  --only brick_slide --engines rapide,steel --output build/accuracy/results
+```
+
 ## GPU joint benchmark
 
 Build `gpu_joint_benchmark` with CUDA enabled, or run the complete tests and
 benchmark remotely:
 
 ```bash
-uv run --locked --group modal modal run tools/modal_cuda.py --benchmark --output-dir build/modal-benchmark-l4
-uv run --locked --group modal modal run tools/modal_cuda.py --benchmark --gpu A100 --output-dir build/modal-benchmark-a100
+uv run --locked --group modal modal run tools/gpu/modal_cuda.py --benchmark --output-dir build/modal-benchmark-l4
+uv run --locked --group modal modal run tools/gpu/modal_cuda.py --benchmark --gpu A100 --output-dir build/modal-benchmark-a100
 ```
 
 The benchmark steps spatial four-bars (20 rows, rank 17) at 1 ms, sweeping
@@ -553,11 +579,11 @@ a factor of 0.2. The default preset keeps the library defaults.
 For L4 comparisons, run Rapide and Steel in separate environments.
 
 ```bash
-uv run --locked --group modal modal run tools/modal_cuda.py --robots --large --output-dir build/rapide-l4
-uv run --locked --group modal modal run tools/modal_steel.py --robots --output-dir build/steel-robots
-uv run --locked --group modal modal run tools/modal_steel.py --large --output-dir build/steel-four-bar
-uv run --locked --group modal modal run tools/modal_steel.py --robots --large --output-dir build/steel-g1
-python3 tools/compare_robot_poses.py build/rapide-l4/poses.csv build/steel-robots/poses.csv
+uv run --locked --group modal modal run tools/gpu/modal_cuda.py --robots --large --output-dir build/rapide-l4
+uv run --locked --group modal modal run benchmarks/throughput/modal_steel.py --robots --output-dir build/steel-robots
+uv run --locked --group modal modal run benchmarks/throughput/modal_steel.py --large --output-dir build/steel-four-bar
+uv run --locked --group modal modal run benchmarks/throughput/modal_steel.py --robots --large --output-dir build/steel-g1
+python3 benchmarks/throughput/compare_robot_poses.py build/rapide-l4/poses.csv build/steel-robots/poses.csv
 ```
 
 The pose comparison reports the maximum displacement in metres and angular
@@ -572,9 +598,9 @@ Run the full preset sweep on the same GPU for both engines. Select
 The final two commands use NumPy.
 
 ```bash
-uv run --locked --group modal modal run -m tools.modal_homogeneous --gpu L4 --study best --worlds 4096
-uv run --locked --group viewer python tools/compare_homogeneous.py build/homogeneous/best --all-pairs > build/pairs.csv
-uv run --locked --group viewer python tools/compare_homogeneous.py build/homogeneous/best --best > build/best.csv
+uv run --locked --group modal modal run -m benchmarks.throughput.modal_homogeneous --gpu L4 --study best --worlds 4096
+uv run --locked --group viewer python benchmarks/throughput/compare_homogeneous.py build/homogeneous/best --all-pairs > build/pairs.csv
+uv run --locked --group viewer python benchmarks/throughput/compare_homogeneous.py build/homogeneous/best --best > build/best.csv
 ```
 
 The sweep adds the `mixed` preset for the four-bar and all seven joint-only
@@ -600,8 +626,8 @@ uv venv --python 3.12 build/steel-env
 uv pip install --python build/steel-env/bin/python \
   'newton @ git+https://github.com/skild-ai/newton.git@4616e85f4b6e24d8fd5205cd7a706e3e2fe0ad8b' \
   warp-lang==1.20.0 numpy==2.5.5
-uv run --locked --group modal python -m tools.local_homogeneous --steel-python build/steel-env/bin/python
-uv run --locked --group viewer python tools/compare_homogeneous.py build/homogeneous/sparse --best
+uv run --locked python -m benchmarks.throughput.local_homogeneous --steel-python build/steel-env/bin/python
+uv run --locked --group viewer python benchmarks/throughput/compare_homogeneous.py build/homogeneous/sparse --best
 ```
 
 `--all-pairs` compares the measured presets for each task. `--best`
@@ -621,8 +647,8 @@ build/Release/gpu_foot_benchmark > build/feet.csv
 build/Release/gpu_foot_benchmark --extended > build/feet-extended.csv
 build/Release/gpu_foot_benchmark --distinct-heights > build/feet-distinct.csv
 build/Release/gpu_foot_benchmark --manifold 32 32 4096 > build/feet-mixed.csv
-uv run --locked --group modal modal run tools/modal_cuda.py --feet --output-dir build/rapide-feet
-uv run --locked --group modal modal run tools/modal_steel.py --feet --output-dir build/steel-feet
+uv run --locked --group modal modal run tools/gpu/modal_cuda.py --feet --output-dir build/rapide-feet
+uv run --locked --group modal modal run benchmarks/throughput/modal_steel.py --feet --output-dir build/steel-feet
 ```
 
 Both runs use 4,096 worlds of G1, ANYmal C and H1 with the same
@@ -639,7 +665,7 @@ The optional `--extended` run exercises later contact transitions over
 drift as the passive robots fall. The standard 50-step run uses 0.01.
 Both use the same timestep, physical tolerances and iteration limit.
 Use the standard run for the matched Steel comparison.
-On Modal, pass `--extended-feet` to `tools/modal_cuda.py` to save
+On Modal, pass `--extended-feet` to `tools/gpu/modal_cuda.py` to save
 `feet-extended.csv`. Combine it with `--feet` to measure both on one GPU.
 
 Use `--distinct-heights` with the executable or the Rapide Modal runner
@@ -666,8 +692,9 @@ Run viewer scripts with `uv run --locked --group viewer python ...`; no environm
 activation is needed. To change dependencies, use `uv add --group build PACKAGE`
 or `uv add --group viewer PACKAGE` and commit both `pyproject.toml` and `uv.lock`.
 Use `uv lock --upgrade` to deliberately refresh Python dependency versions.
-The collision-library experiment keeps its separate requirements and environment
-because it needs an independently patched PyBullet build.
+The local throughput launcher uses only the Python standard library. The
+CUDA validation and accuracy runners share their Modal build configuration
+in [tools/gpu/modal_build.py](../tools/gpu/modal_build.py).
 
 ## C++ formatting
 
@@ -677,8 +704,8 @@ The configuration requires clang-format 15 or newer.
 
 ```bash
 # Apply formatting (requires ripgrep).
-rg --files -0 rapide examples test -g '*.hpp' -g '*.cpp' | xargs -0 clang-format -i
+rg --files -0 rapide examples test benchmarks -g '*.hpp' -g '*.cpp' | xargs -0 clang-format -i
 
 # Check formatting without changing files.
-rg --files -0 rapide examples test -g '*.hpp' -g '*.cpp' | xargs -0 clang-format --dry-run --Werror
+rg --files -0 rapide examples test benchmarks -g '*.hpp' -g '*.cpp' | xargs -0 clang-format --dry-run --Werror
 ```

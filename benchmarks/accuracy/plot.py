@@ -1,6 +1,6 @@
 """Plot root trajectories and cross-engine separation for the accuracy scenarios.
 
-    python tools/accuracy/plot.py build/accuracy/scenarios build/accuracy/gpu --output build/accuracy/report
+    python benchmarks/accuracy/plot.py build/accuracy/scenarios build/accuracy/gpu --output build/accuracy/report
 """
 
 from __future__ import annotations
