@@ -869,8 +869,11 @@ recover_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
     report.feasibility_error = f;
     report.complementarity_error = c;
     report.friction_error = fr;
-    if (bad || f > options.tolerance || c > options.tolerance ||
-        fr > options.tolerance) {
+    const double limit = (!predict_delta && report.accepted_fallback &&
+                          options.fallback_tolerance > options.tolerance)
+                             ? options.fallback_tolerance
+                             : options.tolerance;
+    if (bad || f > limit || c > limit || fr > limit) {
       report.status = 3;
       reject_contact(report, failure);
     } else {

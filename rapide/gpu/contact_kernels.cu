@@ -302,6 +302,7 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     }
     report.cones = report.eliminated_joints = false;
     report.used_mixed_precision = report.used_fallback = false;
+    report.accepted_fallback = false;
     report.saturated_drives = false;
     report.primal_error = report.dual_error = report.feasibility_error = 0;
     report.complementarity_error = report.friction_error = report.penalty = 0;
@@ -807,30 +808,30 @@ struct ContactHistory {
 // diagonal shift regularizes redundant rows. Sliding supports need a
 // larger shift than grazing impacts, since the slip derivative is
 // nonsymmetric and a tiny shift then amplifies the null directions.
+template <bool damped>
 __device__ __noinline__ bool
-refine_grazing(const double *h, double *work, int n, int pitch, double rhs,
-               double mu, double rho, double shift, double &x, double *z,
-               double *dual) {
+refine_grazing(const double *h, double *work, int n, int stride, int pitch,
+               double rhs, double mu, double rho, double shift, double &x,
+               double *z, double *dual) {
   const int lane = threadIdx.x;
   const int first = lane < n ? lane / 3 * 3 : 0;
   const bool normal = lane == first;
   const double friction = __shfl_sync(full_warp, mu, first);
   double p = z[lane];
   constexpr double sigma = .01;
-  for (int attempt = 0; attempt < 12; ++attempt) {
-    double g = -rhs;
+  auto eval = [&](double pv, double &g_out, double &err_out, double &pn_out,
+                  double &u1_out, double &u2_out, double &t_out,
+                  double &mag_out, bool &active_out, bool &slip_out) {
+    double gv = -rhs;
     for (int j = 0; j < n; ++j) {
-      const double pj = __shfl_sync(full_warp, p, j);
+      const double pj = __shfl_sync(full_warp, pv, j);
       if (lane < n) {
-        g += h[j * n + lane] * pj;
+        gv += h[j * stride + lane] * pj;
       }
     }
-    // Enforce zero impulse for separation and zero normal velocity
-    // for contact. For sticking require zero tangent velocity. During
-    // slip the tangent impulse lies on the friction disk boundary.
-    const double pn = __shfl_sync(full_warp, p, first);
-    const double gn = __shfl_sync(full_warp, g, first);
-    const double v = p - g / sigma;
+    const double pn = __shfl_sync(full_warp, pv, first);
+    const double gn = __shfl_sync(full_warp, gv, first);
+    const double v = pv - gv / sigma;
     const double b = __shfl_sync(full_warp, v, first + 1);
     const double c = __shfl_sync(full_warp, v, first + 2);
     const double mag = hypot(b, c);
@@ -839,8 +840,21 @@ refine_grazing(const double *h, double *work, int n, int pitch, double rhs,
     const double u1 = mag > 0. ? b / mag : 0.;
     const double u2 = mag > 0. ? c / mag : 0.;
     const double t = lane == first + 1 ? u1 : u2;
-    const double error =
-        !active ? p : (normal || !slip ? g : p - friction * pn * t);
+    g_out = gv;
+    err_out = !active ? pv : (normal || !slip ? gv : pv - friction * pn * t);
+    pn_out = pn;
+    u1_out = u1;
+    u2_out = u2;
+    t_out = t;
+    mag_out = mag;
+    active_out = active;
+    slip_out = slip;
+  };
+  constexpr int max_steps = damped ? 20 : 12;
+  double g = 0., error = 0., pn = 0., u1 = 0., u2 = 0., t = 0., mag = 0.;
+  bool active = false, slip = false;
+  eval(p, g, error, pn, u1, u2, t, mag, active, slip);
+  for (int attempt = 0; attempt <= max_steps; ++attempt) {
     if (!__all_sync(full_warp, finite(error) && finite(p) && finite(g))) {
       return false;
     }
@@ -856,10 +870,13 @@ refine_grazing(const double *h, double *work, int n, int pitch, double rhs,
       __syncwarp();
       return true;
     }
+    if (attempt == max_steps) {
+      break;
+    }
     // Differentiate the disk projection using du = (I - u u') dv / |v|.
     // A small diagonal shift stabilizes redundant rows in this guess.
     for (int j = 0; j < n; ++j) {
-      const double w = lane < n ? h[j * n + lane] : 0.;
+      const double w = lane < n ? h[j * stride + lane] : 0.;
       const double id = lane == j ? 1. : 0.;
       const double dv = id - w / sigma;
       const double dotv = u1 * __shfl_sync(full_warp, dv, first + 1) +
@@ -896,8 +913,43 @@ refine_grazing(const double *h, double *work, int n, int pitch, double rhs,
         work[k * pitch + lane] = lane == j ? val : val - col * upper;
       }
     }
-    if (lane < n) {
-      p += delta;
+    if (!__all_sync(full_warp, lane >= n || finite(delta))) {
+      return false;
+    }
+    if constexpr (!damped) {
+      if (lane < n) {
+        p += delta;
+      }
+      eval(p, g, error, pn, u1, u2, t, mag, active, slip);
+    } else {
+      const double cur_n2 = warp_sum(lane < n ? error * error : 0.);
+      double alpha = 1.;
+      double p_next = p, g_next = g, e_next = error;
+      double pn_next = pn, u1_next = u1, u2_next = u2, t_next = t,
+             mag_next = mag;
+      bool act_next = active, slip_next = slip;
+      for (int ls = 0; ls < 6; ++ls) {
+        const double pt = lane < n ? p + alpha * delta : 0.;
+        eval(pt, g_next, e_next, pn_next, u1_next, u2_next, t_next, mag_next,
+             act_next, slip_next);
+        p_next = pt;
+        const double try_n2 = warp_sum(lane < n ? e_next * e_next : 0.);
+        if (__all_sync(full_warp, finite(e_next) && finite(g_next)) &&
+            try_n2 < (1. - 1e-4 * alpha) * cur_n2) {
+          break;
+        }
+        alpha *= .5;
+      }
+      p = p_next;
+      g = g_next;
+      error = e_next;
+      pn = pn_next;
+      u1 = u1_next;
+      u2 = u2_next;
+      t = t_next;
+      mag = mag_next;
+      active = act_next;
+      slip = slip_next;
     }
   }
   return false;
@@ -907,6 +959,7 @@ refine_grazing(const double *h, double *work, int n, int pitch, double rhs,
 // lane across the block. The Jacobian and its right-hand side take the
 // retired factor's shared storage, n * (n + 1) entries. p and g are shared
 // scratch of the block width.
+template <bool damped>
 __device__ __noinline__ bool
 refine_sliding(const double *h, double *work, int n, int stride, double rhs,
                double mu, double rho, double shift, double &x, double *z,
@@ -916,13 +969,25 @@ refine_sliding(const double *h, double *work, int n, int stride, double rhs,
   const bool normal = lane == first;
   const int pitch = n + 1;
   constexpr double sigma = .01;
+  __shared__ double sum_warps[reduced_rows / warp_rows];
+  auto block_sum = [&](double v) {
+    const double s = warp_sum(v);
+    if (lane % warp_rows == 0) {
+      sum_warps[lane / warp_rows] = s;
+    }
+    __syncthreads();
+    const double total = sum_warps[0] + sum_warps[1] + sum_warps[2];
+    __syncthreads();
+    return total;
+  };
   p[lane] = mu;
   __syncthreads();
   const double friction = p[first];
   __syncthreads();
-  double value = z[lane];
-  for (int attempt = 0; attempt < 12; ++attempt) {
-    p[lane] = value;
+  auto eval = [&](double pv, double &g_out, double &err_out, double &pn_out,
+                  double &u1_out, double &u2_out, double &t_out,
+                  double &mag_out, bool &active_out, bool &slip_out) {
+    p[lane] = pv;
     __syncthreads();
     double gradient = -rhs;
     if (lane < n) {
@@ -941,9 +1006,23 @@ refine_sliding(const double *h, double *work, int n, int stride, double rhs,
     const double u1 = mag > 0. ? b / mag : 0.;
     const double u2 = mag > 0. ? c / mag : 0.;
     const double t = lane == first + 1 ? u1 : u2;
-    const double error =
-        !active ? value
-                : (normal || !slip ? gradient : value - friction * pn * t);
+    g_out = gradient;
+    err_out = !active ? pv
+                      : (normal || !slip ? gradient : pv - friction * pn * t);
+    pn_out = pn;
+    u1_out = u1;
+    u2_out = u2;
+    t_out = t;
+    mag_out = mag;
+    active_out = active;
+    slip_out = slip;
+  };
+  constexpr int max_steps = damped ? 20 : 12;
+  double value = z[lane];
+  double gradient = 0., error = 0., pn = 0., u1 = 0., u2 = 0., t = 0., mag = 0.;
+  bool active = false, slip = false;
+  eval(value, gradient, error, pn, u1, u2, t, mag, active, slip);
+  for (int attempt = 0; attempt <= max_steps; ++attempt) {
     if (!__syncthreads_and(finite(error) && finite(value) && finite(gradient))) {
       return false;
     }
@@ -958,6 +1037,9 @@ refine_sliding(const double *h, double *work, int n, int stride, double rhs,
       dual[lane] = u;
       __syncthreads();
       return true;
+    }
+    if (attempt == max_steps) {
+      break;
     }
     if (lane < n) {
       for (int j = 0; j < n; ++j) {
@@ -1001,8 +1083,44 @@ refine_sliding(const double *h, double *work, int n, int stride, double rhs,
       }
       __syncthreads();
     }
-    if (lane < n) {
-      value += work[lane * pitch + n];
+    const double delta = lane < n ? work[lane * pitch + n] : 0.;
+    if (!__syncthreads_and(lane >= n || finite(delta))) {
+      return false;
+    }
+    if constexpr (!damped) {
+      if (lane < n) {
+        value += delta;
+      }
+      eval(value, gradient, error, pn, u1, u2, t, mag, active, slip);
+    } else {
+      const double cur_n2 = block_sum(lane < n ? error * error : 0.);
+      double alpha = 1.;
+      double v_next = value, g_next = gradient, e_next = error;
+      double pn_next = pn, u1_next = u1, u2_next = u2, t_next = t,
+             mag_next = mag;
+      bool act_next = active, slip_next = slip;
+      for (int ls = 0; ls < 6; ++ls) {
+        const double vt = lane < n ? value + alpha * delta : 0.;
+        eval(vt, g_next, e_next, pn_next, u1_next, u2_next, t_next, mag_next,
+             act_next, slip_next);
+        v_next = vt;
+        const double try_n2 = block_sum(lane < n ? e_next * e_next : 0.);
+        if (__syncthreads_and(lane >= n || (finite(e_next) && finite(g_next))) &&
+            try_n2 < (1. - 1e-4 * alpha) * cur_n2) {
+          break;
+        }
+        alpha *= .5;
+      }
+      value = v_next;
+      gradient = g_next;
+      error = e_next;
+      pn = pn_next;
+      u1 = u1_next;
+      u2 = u2_next;
+      t = t_next;
+      mag = mag_next;
+      active = act_next;
+      slip = slip_next;
     }
   }
   return false;
@@ -1212,12 +1330,21 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
   bool grazing = false;
   bool transfer = false;
   bool need_factor = true;
+  double best_z = 0;
+  double best_pe = 0, best_de = 0, best_fe = 0, best_ce = 0, best_fre = 0;
+  __shared__ double best_phys;
+  __shared__ int take_best;
+  if (lane == 0) {
+    best_phys = HUGE_VAL;
+  }
+  __syncthreads();
+  constexpr int passes = predict_delta ? 1 : 2;
   // The penalty schedule below is tuned to finish common contact patterns
   // early, but on redundant supports its restarts can settle into a cycle
   // that no iteration budget ends. A solve that exhausts its budget gets a
   // second one from zero with residual balancing alone, which does converge
   // on those. A rejected FP32 trial is retried in FP64 instead.
-  for (int pass = 0; pass < (predict_delta ? 1 : 2); ++pass) {
+  for (int pass = 0; pass < passes; ++pass) {
   const bool plain = pass > 0;
   if (plain) {
     x = 0;
@@ -1302,7 +1429,11 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
     const bool ready = __syncthreads_and(primal <= options.impulse_tolerance &&
                                          change <= options.tolerance);
     const bool invalid = __syncthreads_or(bad);
-    if (ready || iteration == options.max_iterations || invalid) {
+    const bool sample_best =
+        options.fallback_tolerance > 0. && failure != nullptr &&
+        iteration >= 25 && iteration % 25 == 0;
+    if (ready || sample_best || iteration == options.max_iterations ||
+        invalid) {
       bool bad_residual = false;
       if (lane < n) {
         double r = -rhs;
@@ -1359,6 +1490,42 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
         }
         return;
       }
+      if (options.fallback_tolerance > 0. && failure != nullptr) {
+        if (lane == 0) {
+          const double phys = fmax(fe, fmax(ce, fre));
+          take_best = phys < best_phys ? 1 : 0;
+          if (take_best) {
+            best_phys = phys;
+            best_pe = pe;
+            best_de = de;
+            best_fe = fe;
+            best_ce = ce;
+            best_fre = fre;
+          }
+        }
+        __syncthreads();
+        if (take_best && lane < n) {
+          best_z = z[lane];
+        }
+        if (pass + 1 == passes && iteration == options.max_iterations &&
+            best_phys <= options.fallback_tolerance) {
+          if (lane == 0) {
+            report.status = 0;
+            report.accepted_fallback = true;
+            report.iterations = iteration + pass * options.max_iterations;
+            report.primal_error = best_pe;
+            report.dual_error = best_de;
+            report.feasibility_error = best_fe;
+            report.complementarity_error = best_ce;
+            report.friction_error = best_fre;
+          }
+          if (lane < n) {
+            ws.impulses[base + lane] = scale * best_z;
+            report.impulses[offset + lane] = ws.impulses[base + lane];
+          }
+          return;
+        }
+      }
     }
     // A reduced sticking contact can already have consensus while the
     // impulse is still changing. Balance twice before the usual cadence
@@ -1379,9 +1546,14 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
           need_factor = true;
           bool solved = false;
           for (double shift : {1e-7, 1e-6, 1e-5, 1e-4}) {
-            solved = solved || refine_sliding(h, l, n, stride, rhs, mu, rho,
-                                              shift, x, z, dual, scratch,
-                                              residual);
+            solved = solved ||
+                     refine_sliding<false>(h, l, n, stride, rhs, mu, rho, shift,
+                                           x, z, dual, scratch, residual);
+          }
+          for (double shift : {1e-7, 1e-6}) {
+            solved = solved ||
+                     refine_sliding<true>(h, l, n, stride, rhs, mu, rho, shift,
+                                          x, z, dual, scratch, residual);
           }
           if (solved) {
             continue;
@@ -1433,7 +1605,7 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
         // 25 iterations to find the sliding set, then every 100 from 200.
         // An attempt at 100 disturbs the load transfer of grazing landings.
         const bool sliding =
-            !grazing && offset && cones &&
+            !grazing && (offset || nb == 0) && cones &&
             (iteration == 25 || (iteration >= 200 && iteration % 100 == 0)) &&
             options.friction_model == ContactFrictionModel::Coulomb;
         if ((sliding || (late && iteration % 100 == 0)) &&
@@ -1446,15 +1618,21 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
           // iteration 200: used earlier they pick another of the equivalent
           // load splits on grazing landings, and later steps of those then
           // stall.
-          if ((late && refine_grazing(h, l, n, pitch, rhs, mu, rho, 1e-9, x, z,
-                                      dual)) ||
-              refine_grazing(h, l, n, pitch, rhs, mu, rho, 1e-7, x, z, dual) ||
-              refine_grazing(h, l, n, pitch, rhs, mu, rho, 1e-6, x, z, dual) ||
+          if ((late && refine_grazing<false>(h, l, n, stride, pitch, rhs, mu,
+                                             rho, 1e-9, x, z, dual)) ||
+              refine_grazing<false>(h, l, n, stride, pitch, rhs, mu, rho, 1e-7,
+                                    x, z, dual) ||
+              refine_grazing<false>(h, l, n, stride, pitch, rhs, mu, rho, 1e-6,
+                                    x, z, dual) ||
               (iteration >= 200 &&
-               (refine_grazing(h, l, n, pitch, rhs, mu, rho, 1e-5, x, z,
-                               dual) ||
-                refine_grazing(h, l, n, pitch, rhs, mu, rho, 1e-4, x, z,
-                               dual)))) {
+               (refine_grazing<false>(h, l, n, stride, pitch, rhs, mu, rho,
+                                      1e-5, x, z, dual) ||
+                refine_grazing<false>(h, l, n, stride, pitch, rhs, mu, rho,
+                                      1e-4, x, z, dual) ||
+                refine_grazing<true>(h, l, n, stride, pitch, rhs, mu, rho, 1e-7,
+                                     x, z, dual) ||
+                refine_grazing<true>(h, l, n, stride, pitch, rhs, mu, rho, 1e-6,
+                                     x, z, dual)))) {
             continue;
           }
         }

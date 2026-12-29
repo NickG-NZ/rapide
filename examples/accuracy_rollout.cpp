@@ -225,8 +225,8 @@ struct Options {
   double joint_baumgarte = .2, contact_baumgarte = .2, penalty = .03;
   double tolerance = 1e-8;
   int iterations = 2000;
-  // On a rejected contact step, retry at 10x the tolerance up to this value.
-  double fallback = 0;
+  // Per-world bounded fallback tolerance on CUDA (0 disables fallback).
+  double fallback = 1e-3;
   bool convex = false; // Convex-cone friction instead of the Coulomb NCP.
 };
 
@@ -373,6 +373,7 @@ std::string run(const Scenario &s, const Model &model, Recorder &out,
   options.max_iterations = o.iterations;
   options.friction_model = o.convex ? gpu::ContactFrictionModel::ConvexCone
                                     : gpu::ContactFrictionModel::Coulomb;
+  options.fallback_tolerance = o.fallback;
   gpu::BatchSimulator batch(model, s.worlds, 0, joints);
   std::vector<State> states;
   for (int w = 0; w < s.worlds; ++w) {
@@ -387,6 +388,8 @@ std::string run(const Scenario &s, const Model &model, Recorder &out,
   status.upload(ok);
   std::vector<Forces> forces(s.worlds);
   const int joint_rows = 5 * static_cast<int>(model.joints.size());
+  int per_world_fallbacks = 0;
+  double worst_fallback_residual = 0;
   for (int k = 0; k <= s.steps; ++k) {
     if (k % s.record == 0) {
       out.frame(model, states);
@@ -416,33 +419,31 @@ std::string run(const Scenario &s, const Model &model, Recorder &out,
       } else {
         contacts.upload(host);
         counts.upload(count);
-        auto attempt = options;
-        for (;;) {
-          try {
-            batch.step_with_contacts(
-                s.dt, {contacts.data, counts.data, status.data, capacity},
-                attempt, s.gravity);
-            break;
-          } catch (const std::exception &) {
-            if (attempt.tolerance * 10 > o.fallback * 1.0001) {
-              throw;
-            }
-            attempt.tolerance = attempt.impulse_tolerance =
-                attempt.tolerance * 10;
-          }
-        }
-        if (attempt.tolerance != options.tolerance) {
-          out.relaxed << k << ',' << attempt.tolerance << '\n';
-        }
+        batch.step_with_contacts(
+            s.dt, {contacts.data, counts.data, status.data, capacity}, options,
+            s.gravity);
       }
     } catch (const std::exception &e) {
       return "step " + std::to_string(k) + ": " + e.what();
     }
     states = batch.states();
+    const bool need_reports =
+        !s.spheres.empty() && (k % s.record == 0 || o.fallback > 0);
+    const auto reports = need_reports ? batch.contact_reports()
+                                      : std::vector<gpu::ContactSolveReport>();
+    if (o.fallback > 0 && !reports.empty()) {
+      for (int w = 0; w < s.worlds; ++w) {
+        if (reports[w].accepted_fallback) {
+          ++per_world_fallbacks;
+          const double res = std::max({reports[w].feasibility_error,
+                                       reports[w].friction_error,
+                                       reports[w].complementarity_error});
+          worst_fallback_residual = std::max(worst_fallback_residual, res);
+          out.relaxed << k << ',' << res << '\n';
+        }
+      }
+    }
     if (k % s.record == 0) {
-      const auto reports = s.spheres.empty()
-                               ? std::vector<gpu::ContactSolveReport>()
-                               : batch.contact_reports();
       for (int w = 0; w < s.worlds; ++w) {
         double normal = 0, residual = 0;
         int iterations = 0;
@@ -462,6 +463,10 @@ std::string run(const Scenario &s, const Model &model, Recorder &out,
                   << '\n';
       }
     }
+  }
+  if (o.fallback > 0 && per_world_fallbacks > 0) {
+    std::cout << "[fb=" << per_world_fallbacks
+              << " worst=" << worst_fallback_residual << "] ";
   }
   return {};
 }

@@ -83,6 +83,10 @@ struct ContactSolverOptions {
   bool matrix_free_mixed_precision = false; // FP32 defect-correction inner PCG
   int matrix_free_inner_max_iterations = 256;
   double matrix_free_inner_tolerance = 1e-10;
+  // If positive, a definitive FP64 solve that hits max_iterations accepts its
+  // best per-world iterate when all physical residuals stay <= this bound,
+  // instead of rolling back the whole batch. Set to 0 for strict rollback.
+  double fallback_tolerance = 1e-3;
 };
 
 struct ArticulatedSolveReport {
@@ -107,6 +111,9 @@ struct ContactSolveReport {
   // The accepted elimination used FP32, or a rejected FP32 attempt was
   // retried in FP64. Iterations describe the accepted ADMM solve only.
   bool used_mixed_precision = false, used_fallback = false;
+  // True when a definitive solve accepted its best bounded iterate at
+  // max_iterations under options.fallback_tolerance.
+  bool accepted_fallback = false;
   // A servo of this world holds its effort limit. A drive row's impulse
   // is its servo and armature impulse together.
   bool saturated_drives = false;

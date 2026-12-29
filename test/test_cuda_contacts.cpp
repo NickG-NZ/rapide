@@ -330,6 +330,7 @@ TEST_CASE(
     gpu::ContactSolverOptions options;
     if (kind == 4) {
       options.max_iterations = 1;
+      options.fallback_tolerance = 0;
       contacts.host[2].gap = -.1;
     }
     REQUIRE_THROWS_AS(batch.step_with_contacts(.01, contacts.upload(), options),
@@ -458,6 +459,7 @@ TEST_CASE("GPU contact warm starts recheck contacts and honor rollback") {
     contacts.set(0, 0, {0, body, center, Vec3::UnitZ(), 0, mu});
     options.max_iterations = 1;
     options.tolerance = options.impulse_tolerance = 1e-8;
+    options.fallback_tolerance = 0;
     REQUIRE_THROWS_AS(batch.step_with_contacts(.005, contacts.upload(), options,
                                                Vec3{0, 0, -20}),
                       std::runtime_error);
@@ -547,6 +549,7 @@ TEST_CASE(
     auto reject = options;
     reject.max_iterations = 1;
     reject.tolerance = reject.impulse_tolerance = 1e-14;
+    reject.fallback_tolerance = 0;
     REQUIRE_THROWS_AS(batch.step_with_contacts(.001, input, reject),
                       std::runtime_error);
     REQUIRE(batch.time() == time);
@@ -1964,4 +1967,74 @@ TEST_CASE("CUDA ABA cached sweeps agree with matrix-free impulses after "
   REQUIRE_THROWS_AS(batch.step_with_contacts(.001, small.upload()),
                     std::runtime_error);
   REQUIRE(batch.articulated_reports()[2].impulses == before[2].impulses);
+}
+
+TEST_CASE("GPU per-world contact fallback accepts bounded stalls") {
+  ModelBuilder builder;
+  const Mat3 inertia = Vec3{2. * (.04 + .01) / 12., 2. * (.09 + .01) / 12.,
+                            2. * (.09 + .04) / 12.}
+                           .asDiagonal();
+  const auto body = builder.add_body("brick", 2., inertia);
+  const auto model = builder.build();
+  gpu::BatchSimulator batch(model, 2);
+  Contacts contacts(2, 4);
+  auto states = std::vector<State>(2, model.initial_state);
+  // World 0: clean 1-point contact. World 1: 4-corner sliding brick with
+  // slight spin (rank-6 redundant patch, 12 rows).
+  states[0].bodies[body].pose.position = {0, 0, .05};
+  states[0].bodies[body].velocity = {0, 0, -1e-3};
+  states[1].bodies[body].pose.position = {0, 0, .05};
+  states[1].bodies[body].velocity = {.2, .05, -.15};
+  states[1].bodies[body].omega = {0, 0, .3};
+  contacts.counts[0] = 1;
+  contacts.set(0, 0, {0, body, {0, 0, 0}, Vec3::UnitZ(), 0, 0.});
+  contacts.counts[1] = 4;
+  constexpr double dx = .15, dy = .1;
+  contacts.set(1, 0, {0, body, {-dx, -dy, 0}, Vec3::UnitZ(), 0, .5});
+  contacts.set(1, 1, {0, body, {dx, -dy, 0}, Vec3::UnitZ(), 0, .5});
+  contacts.set(1, 2, {0, body, {dx, dy, 0}, Vec3::UnitZ(), 0, .5});
+  contacts.set(1, 3, {0, body, {-dx, dy, 0}, Vec3::UnitZ(), 0, .5});
+
+  gpu::ContactSolverOptions options;
+  REQUIRE(options.fallback_tolerance == 1e-3);
+
+  // With normal budget, free-body semismooth Newton converges the redundant
+  // sliding patch strictly to 1e-8 with zero fallback.
+  batch.set_states(states);
+  batch.step_with_contacts(.001, contacts.upload(), options);
+  const auto strict_reports = batch.contact_reports();
+  for (int w = 0; w < 2; ++w) {
+    REQUIRE_FALSE(strict_reports[w].accepted_fallback);
+    valid(strict_reports[w], options);
+  }
+
+  // Cap iterations at 24 (before the iter-25 Newton step) so world 1 lands in
+  // (1e-8, 1e-3] while world 0 still converges strictly.
+  auto capped = options;
+  capped.max_iterations = 24;
+  capped.warm_start = false;
+  capped.fallback_tolerance = 0;
+  batch.set_states(states);
+  REQUIRE_THROWS_AS(batch.step_with_contacts(.001, contacts.upload(), capped),
+                    std::runtime_error);
+
+  // Re-enabling default fallback_tolerance = 1e-3 accepts only world 1 via
+  // fallback and keeps world 0 strict.
+  capped.fallback_tolerance = 1e-3;
+  batch.set_states(states);
+  batch.step_with_contacts(.001, contacts.upload(), capped);
+  const auto fb_reports = batch.contact_reports();
+  REQUIRE_FALSE(fb_reports[0].accepted_fallback);
+  valid(fb_reports[0], capped);
+  REQUIRE(fb_reports[1].accepted_fallback);
+  REQUIRE(std::max({fb_reports[1].feasibility_error,
+                    fb_reports[1].complementarity_error,
+                    fb_reports[1].friction_error}) <=
+          capped.fallback_tolerance);
+
+  // Tightening fallback_tolerance below world 1's error still rejects.
+  capped.fallback_tolerance = 1e-12;
+  batch.set_states(states);
+  REQUIRE_THROWS_AS(batch.step_with_contacts(.001, contacts.upload(), capped),
+                    std::runtime_error);
 }
