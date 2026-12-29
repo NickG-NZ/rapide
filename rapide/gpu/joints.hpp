@@ -20,7 +20,16 @@ enum class ImpulseReconstruction { ThreadPerWorld, WarpPerWorld };
 // Auto uses FP64 Direct through 32 rows, with per-world Eigen retry by
 // default, and SparseDirect for larger systems. Select Eigen explicitly
 // for minimum-norm impulses in the diagonally scaled system.
-enum class JointSolver { Eigen, PCG, Direct, MixedDirect, SparseDirect, Auto };
+enum class JointSolver {
+  Eigen,
+  PCG,
+  Direct,
+  MixedDirect,
+  SparseDirect,
+  Auto,
+  MatrixFree
+};
+enum class MatrixFreePreconditioner { Diagonal, BlockJacobi, BlockSSOR };
 inline constexpr int max_joint_rows = 128;
 inline constexpr int warp_joint_rows = 32;
 
@@ -41,6 +50,18 @@ struct JointSolverOptions {
   // Disabling this rejects the entire step on the first failure.
   bool direct_fallback = true;
   HingeIntegration hinge_integration = HingeIntegration::Standard;
+  // MatrixFree solver options. Storage grows linearly with bodies and rows
+  // with no 128-row cap.
+  MatrixFreePreconditioner matrix_free_preconditioner =
+      MatrixFreePreconditioner::BlockJacobi;
+  int matrix_free_max_iterations = 4000;
+  double matrix_free_ssor_omega = 1.0;
+  int matrix_free_block_threads = 0; // 0 selects automatically (warp/128/256)
+  bool matrix_free_mixed_precision = false;
+  // Benchmark-only control: assemble the dense R x R Delassus matrix and run
+  // the identical strided PCG mapping against it to isolate launch mapping
+  // from matrix removal. Never allocated when false.
+  bool matrix_free_assembled_control = false;
 };
 
 struct JointSolveReport {

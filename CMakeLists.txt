@@ -32,7 +32,9 @@ if(RAPIDE_WITH_CUDA)
         rapide/gpu/contact_kernels.cu
         rapide/gpu/contact_kernels6.cu
         rapide/gpu/kernels.cu
-        rapide/gpu/kernels6.cu)
+        rapide/gpu/kernels6.cu
+        rapide/gpu/matrix_free_kernels.cu
+        rapide/gpu/matrix_free_contact_kernels.cu)
     target_link_libraries(rapide_cuda PUBLIC rapide PRIVATE CUDA::cudart CUDA::cusolver)
     set(RAPIDE_GPU_CONTACT_ROWS 224 CACHE STRING
         "Rows per world in the CUDA contact solve: a multiple of 32 from 224 to 1024 (see tools/contact_rows.py)")
@@ -56,6 +58,10 @@ if(RAPIDE_WITH_CUDA)
     target_link_libraries(gpu_contact_capacity PRIVATE rapide_cuda CUDA::cudart)
     add_executable(gpu_joint_benchmark examples/gpu_joint_benchmark.cpp)
     target_link_libraries(gpu_joint_benchmark PRIVATE rapide_cuda Threads::Threads)
+    add_executable(gpu_matrix_free_benchmark examples/gpu_matrix_free_benchmark.cpp
+                   examples/foot_collision.cu)
+    target_link_libraries(gpu_matrix_free_benchmark PRIVATE rapide_cuda CUDA::cudart)
+    set_target_properties(gpu_matrix_free_benchmark PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
     add_executable(accuracy_rollout_cuda examples/accuracy_rollout.cpp)
     target_compile_definitions(accuracy_rollout_cuda PRIVATE RAPIDE_ACCURACY_CUDA)
     target_link_libraries(accuracy_rollout_cuda PRIVATE rapide_cuda CUDA::cudart)
@@ -170,6 +176,7 @@ if(BUILD_TESTING)
             endforeach()
         endif()
         add_executable(test_cuda test/test_cuda.cpp test/test_cuda_contacts.cpp
+                       test/test_cuda_matrix_free.cpp
                        examples/foot_collision.cu)
         set_target_properties(test_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
         target_link_libraries(test_cuda PRIVATE rapide_cuda Catch2::Catch2 CUDA::cudart)

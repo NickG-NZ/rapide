@@ -1,0 +1,16 @@
+{
+  "status": "passed",
+  "gpu": "L4",
+  "tests": true,
+  "bench": false,
+  "worlds": 4096,
+  "steps": 50,
+  "mode": "all",
+  "artifacts": [
+    "gpu.txt",
+    "device.txt",
+    "packing.txt",
+    "ctest.txt",
+    "cuda.txt"
+  ]
+}

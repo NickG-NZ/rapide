@@ -1,0 +1,14 @@
+{
+  "status": "passed",
+  "gpu": "RTX-PRO-6000",
+  "tests": false,
+  "bench": true,
+  "worlds": 32768,
+  "steps": 50,
+  "mode": "robots_fast",
+  "artifacts": [
+    "gpu.txt",
+    "device.txt",
+    "benchmark.csv"
+  ]
+}

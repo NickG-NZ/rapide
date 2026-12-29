@@ -1,6 +1,9 @@
 #include "rapide/gpu/batch.hpp"
 #include "rapide/gpu/contact_kernels.hpp"
 #include "rapide/gpu/kernels.hpp"
+#include "rapide/gpu/matrix_free_contact.hpp"
+#include "rapide/gpu/matrix_free_kernels.hpp"
+#include "rapide/gpu/matrix_free_plan.hpp"
 #include "rapide/gpu/packing.hpp"
 #include "rapide/maximal/hinge_tree.hpp"
 #include <algorithm>
@@ -50,10 +53,69 @@ private:
   int previous_ = 0;
 };
 
-template <typename T> void allocate(T *&out, std::size_t count) {
-  check(cudaMalloc(reinterpret_cast<void **>(&out),
-                   detail::checked_product(count, sizeof(T))),
-        "cudaMalloc");
+template <typename T>
+void allocate(T *&out, std::size_t count, std::size_t &tracked_bytes) {
+  const auto bytes = detail::checked_product(count, sizeof(T));
+  check(cudaMalloc(reinterpret_cast<void **>(&out), bytes), "cudaMalloc");
+  tracked_bytes += bytes;
+}
+
+void release_matrix_free(detail::MatrixFreeWorkspace &ws) {
+  cudaFree(ws.joints);
+  cudaFree(ws.body_offsets);
+  cudaFree(ws.body_endpoints);
+  cudaFree(ws.color_offsets);
+  cudaFree(ws.color_joints);
+  cudaFree(ws.jac_ang_a);
+  cudaFree(ws.jac_ang_b);
+  cudaFree(ws.jac_lin_b);
+  cudaFree(ws.rhs);
+  cudaFree(ws.diag_inv);
+  cudaFree(ws.inv_blocks);
+  cudaFree(ws.diag_inv_f);
+  cudaFree(ws.inv_blocks_f);
+  cudaFree(ws.work_f);
+  cudaFree(ws.assembled_matrix);
+  cudaFree(ws.impulses);
+  cudaFree(ws.work);
+  cudaFree(ws.dv_ang);
+  cudaFree(ws.dv_lin);
+  cudaFree(ws.reports);
+  ws = {};
+}
+
+void release_matrix_free_contacts(detail::MatrixFreeContactWorkspace &ws) {
+  cudaFree(ws.c_a);
+  cudaFree(ws.c_b);
+  cudaFree(ws.c_mu);
+  cudaFree(ws.c_jac_ang_a);
+  cudaFree(ws.c_jac_ang_b);
+  cudaFree(ws.c_jac_lin_b);
+  cudaFree(ws.c_blocks);
+  cudaFree(ws.c_inv_blocks);
+  cudaFree(ws.c_inv_blocks_f);
+  cudaFree(ws.c_body_offsets);
+  cudaFree(ws.c_body_cursor);
+  cudaFree(ws.c_body_endpoints);
+  cudaFree(ws.j_blocks);
+  cudaFree(ws.j_inv_blocks);
+  cudaFree(ws.j_inv_blocks_f);
+  cudaFree(ws.rhs_phys);
+  cudaFree(ws.rhs);
+  cudaFree(ws.scale);
+  cudaFree(ws.diag_h);
+  cudaFree(ws.x);
+  cudaFree(ws.z);
+  cudaFree(ws.dual);
+  cudaFree(ws.pcg_work);
+  cudaFree(ws.pcg_work_f);
+  cudaFree(ws.impulses);
+  if (ws.owns_dv) {
+    cudaFree(ws.dv_ang);
+    cudaFree(ws.dv_lin);
+  }
+  cudaFree(ws.reports);
+  ws = {};
 }
 
 void release_contacts(detail::ContactWorkspace &ws) {
@@ -98,6 +160,9 @@ struct BatchSimulator::Impl {
   double *current = nullptr, *candidate = nullptr, *forces = nullptr;
   detail::StepStatus *failure = nullptr;
   int rows = 0, solver_work_size = 0;
+  bool matrix_free = false;
+  std::size_t allocated_bytes = 0;
+  std::size_t contact_allocated_bytes = 0;
   // Rows per hinge of the kernels in use; see hinge_layout.hpp.
   int hinge_rows = 5;
   // As requested, before Auto and the hinge integration are resolved.
@@ -105,6 +170,8 @@ struct BatchSimulator::Impl {
   JointSolverOptions options;
   detail::JointRow *joints = nullptr;
   detail::JointWorkspace ws;
+  detail::MatrixFreeWorkspace mf_ws;
+  double *mf_committed_impulses = nullptr;
   detail::HingeTree tree;
   JointSolveReport *committed_reports = nullptr;
   double *solver_work = nullptr;
@@ -122,6 +189,10 @@ struct BatchSimulator::Impl {
   std::vector<std::array<cudaEvent_t, detail::max_contact_events>> group_events;
   StepTimings timings;
   detail::ContactWorkspace contact_ws;
+  detail::MatrixFreeContactWorkspace mf_contact_ws;
+  double *mf_committed_contact_impulses = nullptr;
+  int mf_committed_contact_stride = 0;
+  std::size_t mf_committed_contact_bytes = 0;
   ContactSolveReport *committed_contact_reports = nullptr;
   // Drive rows join their joints and are eliminated with them, as if no
   // drive had an effort limit. With limits, every step then checks each
@@ -171,17 +242,49 @@ struct BatchSimulator::Impl {
          options.solver != JointSolver::Direct &&
          options.solver != JointSolver::MixedDirect &&
          options.solver != JointSolver::SparseDirect &&
-         options.solver != JointSolver::Auto) ||
+         options.solver != JointSolver::Auto &&
+         options.solver != JointSolver::MatrixFree) ||
         options.pcg_max_iterations < 1 || options.pcg_max_iterations > 10000) {
       throw std::invalid_argument(
           "Invalid CUDA joint solver selection or PCG limit");
+    }
+    if ((options.matrix_free_preconditioner !=
+             MatrixFreePreconditioner::Diagonal &&
+         options.matrix_free_preconditioner !=
+             MatrixFreePreconditioner::BlockJacobi &&
+         options.matrix_free_preconditioner !=
+             MatrixFreePreconditioner::BlockSSOR) ||
+        options.matrix_free_max_iterations < 1 ||
+        options.matrix_free_max_iterations > 1000000 ||
+        !std::isfinite(options.matrix_free_ssor_omega) ||
+        options.matrix_free_ssor_omega <= 0 ||
+        options.matrix_free_ssor_omega >= 2 ||
+        (options.matrix_free_block_threads != 0 &&
+         (options.matrix_free_block_threads < 32 ||
+          options.matrix_free_block_threads > 1024 ||
+          options.matrix_free_block_threads % 32 != 0))) {
+      throw std::invalid_argument("Invalid CUDA matrix-free solver options");
+    }
+    matrix_free = options.solver == JointSolver::MatrixFree;
+    if (matrix_free && !drives.empty()) {
+      throw std::invalid_argument(
+          "JointSolver::MatrixFree does not support joint drives");
     }
     bool bounded = false;
     for (const auto &drive : drives) {
       bounded |= std::isfinite(drive.effort_limit);
     }
-    const auto driven = detail::pack_drives(model, drives, true, false);
-    const auto &packed_joints = driven.rows;
+    detail::DrivenRows driven;
+    std::vector<detail::JointRow> mf_packed_joints;
+    if (matrix_free) {
+      mf_packed_joints = detail::pack_joints(model, /*enforce_limit=*/false);
+    } else {
+      driven = detail::pack_drives(model, drives, true, false);
+    }
+    const auto &packed_joints = matrix_free ? mf_packed_joints : driven.rows;
+    if (packed_joints.size() > static_cast<std::size_t>(INT_MAX)) {
+      throw std::length_error("CUDA joint row count exceeds index range");
+    }
     rows = static_cast<int>(packed_joints.size());
     if (options.solver == JointSolver::Auto) {
       options.solver = rows > warp_joint_rows ? JointSolver::SparseDirect
@@ -191,28 +294,31 @@ struct BatchSimulator::Impl {
                               rows > warp_joint_rows;
     const bool sparse =
         options.solver == JointSolver::SparseDirect || mixed_sparse;
-    if (rows > warp_joint_rows && !sparse) {
+    if (!matrix_free && rows > warp_joint_rows && !sparse) {
       throw std::invalid_argument(
-          "Use Auto, SparseDirect or MixedDirect above 32 joint rows");
+          "Use Auto, SparseDirect, MixedDirect or MatrixFree above 32 joint rows");
     }
-    if (sparse && worlds > INT_MAX) {
-      throw std::length_error("CUDA sparse batch exceeds grid index range");
+    if ((sparse || matrix_free) && worlds > static_cast<std::size_t>(INT_MAX)) {
+      throw std::length_error("CUDA batch exceeds grid index range");
     }
-    if (!sparse && rows && detail::checked_product(worlds, rows * rows) > INT_MAX) {
+    if (!sparse && !matrix_free && rows &&
+        detail::checked_product(worlds, rows * rows) > INT_MAX) {
       throw std::length_error("CUDA joint batch exceeds cuSOLVER index range");
     }
     const auto packed_model = detail::pack_model(model);
-    // At least three rows per joint. The plan is shared by all worlds.
-    // The hinge kernels need the same layout on every joint: five rigid
-    // rows, or six when every hinge also has one drive row.
-    if (!model.joints.empty() && driven.joint_rows[0] == 6) {
-      hinge_rows = 6;
-    }
-    for (std::size_t j = 0; j < model.joints.size(); ++j) {
-      ws.revolute_only &= model.joints[j].type == JointType::Revolute &&
-                          driven.joint_rows[j] == hinge_rows;
-      const int end = ws.offsets[ws.joint_count] + driven.joint_rows[j];
-      ws.offsets[++ws.joint_count] = end;
+    if (!matrix_free) {
+      // At least three rows per joint. The plan is shared by all worlds.
+      // The hinge kernels need the same layout on every joint: five rigid
+      // rows, or six when every hinge also has one drive row.
+      if (!model.joints.empty() && driven.joint_rows[0] == 6) {
+        hinge_rows = 6;
+      }
+      for (std::size_t j = 0; j < model.joints.size(); ++j) {
+        ws.revolute_only &= model.joints[j].type == JointType::Revolute &&
+                            driven.joint_rows[j] == hinge_rows;
+        const int end = ws.offsets[ws.joint_count] + driven.joint_rows[j];
+        ws.offsets[++ws.joint_count] = end;
+      }
     }
     if (!ws.revolute_only) {
       hinge_rows = 5;
@@ -227,6 +333,10 @@ struct BatchSimulator::Impl {
       if (edges.empty()) {
         options.hinge_integration = HingeIntegration::Standard;
       } else if (options.hinge_integration == HingeIntegration::Projected) {
+        if (edges.size() > max_joint_rows / 5) {
+          throw std::invalid_argument(
+              "HingeIntegration::Projected supports at most 25 grounded hinges");
+        }
         tree.count = static_cast<int>(edges.size());
       }
       for (const auto &e : edges) {
@@ -235,60 +345,69 @@ struct BatchSimulator::Impl {
         tree.reversed[e.joint] = e.reversed;
       }
     }
-    // The 20-row specialization groups consecutive rows into four blocks
-    // of five. Verify the sparsity of the actual model, including any hub
-    // or moving base that might couple non-neighboring blocks.
-    ws.block_tridiagonal = rows == detail::HingeBand::rows && hinge_rows == 5;
+    detail::MatrixFreePlan mf_plan;
     std::vector<int> pairs;
-    for (int i = 0; i < rows; ++i) {
-      const auto &x = packed_joints[i];
-      for (int j = 0; j <= i; ++j) {
-        const auto &y = packed_joints[j];
-        const auto shared = [&](int id) {
-          return (id == y.a || id == y.b) && packed_model[id].inverse_mass > 0;
-        };
-        if (i == j || shared(x.a) || shared(x.b)) {
-          pairs.push_back(i + rows * j);
-          if (i / 5 > j / 5 + 1) {
-            ws.block_tridiagonal = false;
-          }
-        }
-      }
-    }
     detail::SparsePlan plan;
     std::vector<detail::RowCoupling> couplings;
-    if (sparse && rows) {
-      plan = detail::plan_sparse(rows, pairs);
-      detail::plan_forward_paths(rows, plan, hinge_rows);
-      detail::plan_branch_panels(rows, plan, hinge_rows);
-      pairs.swap(plan.pairs);
-      couplings.reserve(pairs.size());
-      for (int pair : pairs) {
-        couplings.push_back(detail::row_coupling(
-            pair % rows, pair / rows, packed_joints, packed_model));
+    bool direct = false;
+    if (matrix_free) {
+      if (rows) {
+        mf_plan = detail::plan_matrix_free(model, packed_model, packed_joints);
       }
-      // The fixed encoding lets a warp recover both indices without
-      // integer division by a runtime row count during elimination.
-      for (int &pair : pairs) {
-        pair = pair % rows + max_joint_rows * (pair / rows);
-      }
-      plan.body_offsets.push_back(0);
-      for (std::size_t body = 0; body < model.bodies.size(); ++body) {
-        for (int r = 0; r < rows; r += ws.revolute_only ? hinge_rows : 1) {
-          const auto &row = packed_joints[r];
-          if (row.a == int(body) || row.b == int(body)) {
-            plan.endpoints.push_back(2 * r + (row.b == int(body)));
+    } else {
+      // The 20-row specialization groups consecutive rows into four blocks
+      // of five. Verify the sparsity of the actual model, including any hub
+      // or moving base that might couple non-neighboring blocks.
+      ws.block_tridiagonal = rows == detail::HingeBand::rows && hinge_rows == 5;
+      for (int i = 0; i < rows; ++i) {
+        const auto &x = packed_joints[i];
+        for (int j = 0; j <= i; ++j) {
+          const auto &y = packed_joints[j];
+          const auto shared = [&](int id) {
+            return (id == y.a || id == y.b) &&
+                   packed_model[id].inverse_mass > 0;
+          };
+          if (i == j || shared(x.a) || shared(x.b)) {
+            pairs.push_back(i + rows * j);
+            if (i / 5 > j / 5 + 1) {
+              ws.block_tridiagonal = false;
+            }
           }
         }
-        plan.body_offsets.push_back(static_cast<int>(plan.endpoints.size()));
       }
+      if (sparse && rows) {
+        plan = detail::plan_sparse(rows, pairs);
+        detail::plan_forward_paths(rows, plan, hinge_rows);
+        detail::plan_branch_panels(rows, plan, hinge_rows);
+        pairs.swap(plan.pairs);
+        couplings.reserve(pairs.size());
+        for (int pair : pairs) {
+          couplings.push_back(detail::row_coupling(
+              pair % rows, pair / rows, packed_joints, packed_model));
+        }
+        // The fixed encoding lets a warp recover both indices without
+        // integer division by a runtime row count during elimination.
+        for (int &pair : pairs) {
+          pair = pair % rows + max_joint_rows * (pair / rows);
+        }
+        plan.body_offsets.push_back(0);
+        for (std::size_t body = 0; body < model.bodies.size(); ++body) {
+          for (int r = 0; r < rows; r += ws.revolute_only ? hinge_rows : 1) {
+            const auto &row = packed_joints[r];
+            if (row.a == int(body) || row.b == int(body)) {
+              plan.endpoints.push_back(2 * r + (row.b == int(body)));
+            }
+          }
+          plan.body_offsets.push_back(static_cast<int>(plan.endpoints.size()));
+        }
+      }
+      ws.pair_count = static_cast<int>(pairs.size());
+      direct = options.solver == JointSolver::Direct ||
+               options.solver == JointSolver::MixedDirect;
+      // A full band makes the order in pairs exactly HingeBand::index.
+      ws.compact_hinges = direct && ws.revolute_only && ws.block_tridiagonal &&
+                          ws.pair_count == detail::HingeBand::entries;
     }
-    ws.pair_count = static_cast<int>(pairs.size());
-    const bool direct = options.solver == JointSolver::Direct ||
-                        options.solver == JointSolver::MixedDirect;
-    // A full band makes the order in pairs exactly HingeBand::index.
-    ws.compact_hinges = direct && ws.revolute_only && ws.block_tridiagonal &&
-                        ws.pair_count == detail::HingeBand::entries;
     const std::vector<State> initial(worlds, model.initial_state);
     const auto packed_state = detail::pack_states(model, initial);
     int devices = 0;
@@ -305,19 +424,119 @@ struct BatchSimulator::Impl {
           check(cudaEventCreate(&event), "Create profiling event");
         }
       }
-      allocate(properties, model.bodies.size());
-      allocate(current, count * detail::state_fields);
-      allocate(candidate, count * detail::state_fields);
-      allocate(forces, count * detail::force_fields);
+      allocate(properties, model.bodies.size(), allocated_bytes);
+      allocate(current, count * detail::state_fields, allocated_bytes);
+      allocate(candidate, count * detail::state_fields, allocated_bytes);
+      allocate(forces, count * detail::force_fields, allocated_bytes);
       queues[0] = stream;
       if (sparse && rows > warp_joint_rows) {
         setup_groups(mixed_sparse);
       }
-      allocate(failure, std::max(stream_count, contact_streams));
-      if (rows) {
+      allocate(failure, std::max(stream_count, contact_streams),
+               allocated_bytes);
+      if (rows && matrix_free) {
         const auto entries = detail::checked_product(worlds, rows);
-        allocate(joints, rows);
-        allocate(ws.pairs, pairs.size());
+        const auto body_entries =
+            detail::checked_product(worlds, model.bodies.size());
+        const auto upload = [&](auto *&device_data, const auto &host) {
+          if (host.empty()) {
+            return;
+          }
+          allocate(device_data, host.size(), allocated_bytes);
+          check(cudaMemcpyAsync(device_data, host.data(),
+                                host.size() * sizeof(*device_data),
+                                cudaMemcpyHostToDevice, stream),
+                "Upload matrix-free plan");
+        };
+        mf_ws.body_count = mf_plan.body_count;
+        mf_ws.joint_count = mf_plan.joint_count;
+        mf_ws.row_count = mf_plan.row_count;
+        mf_ws.block_entries = mf_plan.block_entries;
+        mf_ws.color_count = mf_plan.color_count;
+        mf_ws.revolute_only = mf_plan.revolute_only;
+        const bool uses_warp = detail::mf_bilateral_uses_warp(
+            mf_ws.body_count, mf_ws.row_count, mf_ws.block_entries,
+            mf_ws.revolute_only, options);
+        const std::size_t smem_needed = detail::mf_bilateral_shared_bytes(
+            mf_ws.body_count, mf_ws.row_count, mf_ws.block_entries,
+            mf_ws.revolute_only, options.matrix_free_preconditioner, true);
+        mf_ws.shared_work =
+            !uses_warp && !options.matrix_free_mixed_precision &&
+            !options.matrix_free_assembled_control &&
+            smem_needed <= detail::mf_shared_work_limit;
+
+        allocate(joints, rows, allocated_bytes);
+        check(cudaMemcpyAsync(joints, packed_joints.data(),
+                              rows * sizeof(detail::JointRow),
+                              cudaMemcpyHostToDevice, stream),
+              "Upload joint rows");
+        upload(mf_ws.joints, mf_plan.joints);
+        upload(mf_ws.body_offsets, mf_plan.body_offsets);
+        upload(mf_ws.body_endpoints, mf_plan.body_endpoints);
+        upload(mf_ws.color_offsets, mf_plan.color_offsets);
+        upload(mf_ws.color_joints, mf_plan.color_joints);
+
+        allocate(mf_ws.jac_ang_a, entries, allocated_bytes);
+        allocate(mf_ws.jac_ang_b, entries, allocated_bytes);
+        if (!mf_ws.revolute_only) {
+          allocate(mf_ws.jac_lin_b, entries, allocated_bytes);
+        }
+        allocate(mf_ws.rhs, entries, allocated_bytes);
+        const bool use_f32_precond = options.matrix_free_mixed_precision &&
+                                     !options.matrix_free_assembled_control;
+        if (use_f32_precond) {
+          if (options.matrix_free_preconditioner ==
+              MatrixFreePreconditioner::Diagonal) {
+            allocate(mf_ws.diag_inv_f, entries, allocated_bytes);
+          } else {
+            allocate(mf_ws.inv_blocks_f,
+                     detail::checked_product(worlds, mf_ws.block_entries),
+                     allocated_bytes);
+          }
+          if (!uses_warp) {
+            allocate(mf_ws.work_f, detail::checked_product(entries, 5),
+                     allocated_bytes);
+          }
+        } else {
+          if (options.matrix_free_preconditioner ==
+              MatrixFreePreconditioner::Diagonal) {
+            allocate(mf_ws.diag_inv, entries, allocated_bytes);
+          } else {
+            allocate(mf_ws.inv_blocks,
+                     detail::checked_product(worlds, mf_ws.block_entries),
+                     allocated_bytes);
+          }
+        }
+        if (options.matrix_free_assembled_control) {
+          allocate(mf_ws.assembled_matrix,
+                   detail::checked_product(entries, rows), allocated_bytes);
+        }
+        allocate(mf_ws.impulses, entries, allocated_bytes);
+        allocate(mf_committed_impulses, entries, allocated_bytes);
+        check(cudaMemsetAsync(mf_ws.impulses, 0, entries * sizeof(double),
+                              stream),
+              "Zero scratch matrix-free impulses");
+        check(cudaMemsetAsync(mf_committed_impulses, 0,
+                              entries * sizeof(double), stream),
+              "Zero committed matrix-free impulses");
+        if (!uses_warp && !mf_ws.shared_work) {
+          allocate(mf_ws.work, detail::checked_product(entries, 4),
+                   allocated_bytes);
+        }
+        allocate(mf_ws.dv_ang, body_entries, allocated_bytes);
+        allocate(mf_ws.dv_lin, body_entries, allocated_bytes);
+        allocate(mf_ws.reports, worlds, allocated_bytes);
+        allocate(committed_reports, worlds, allocated_bytes);
+        check(cudaMemsetAsync(mf_ws.reports, 0,
+                              worlds * sizeof(JointSolveReport), stream),
+              "Zero scratch joint reports");
+        check(cudaMemsetAsync(committed_reports, 0,
+                              worlds * sizeof(JointSolveReport), stream),
+              "Zero joint reports");
+      } else if (rows) {
+        const auto entries = detail::checked_product(worlds, rows);
+        allocate(joints, rows, allocated_bytes);
+        allocate(ws.pairs, pairs.size(), allocated_bytes);
         check(cudaMemcpyAsync(ws.pairs, pairs.data(), pairs.size() * sizeof(int),
                               cudaMemcpyHostToDevice, stream),
               "Upload joint sparsity");
@@ -326,7 +545,7 @@ struct BatchSimulator::Impl {
             if (host.empty()) {
               return;
             }
-            allocate(device_data, host.size());
+            allocate(device_data, host.size(), allocated_bytes);
             check(cudaMemcpyAsync(device_data, host.data(),
                                   host.size() * sizeof(*device_data),
                                   cudaMemcpyHostToDevice, stream),
@@ -347,15 +566,17 @@ struct BatchSimulator::Impl {
           upload(ws.sparse.body_offsets, plan.body_offsets);
           upload(ws.sparse.endpoints, plan.endpoints);
           if (mixed_sparse && options.direct_fallback) {
-            allocate(ws.rejected, worlds);
+            allocate(ws.rejected, worlds, allocated_bytes);
           }
           if ((!mixed_sparse || options.direct_fallback) &&
               ws.pair_count + 2 * rows > 48 * 1024 / int(sizeof(double))) {
             allocate(ws.sparse.scratch,
-                     detail::checked_product(worlds, ws.pair_count + rows));
+                     detail::checked_product(worlds, ws.pair_count + rows),
+                     allocated_bytes);
           }
         } else if (options.solver != JointSolver::Eigen && !ws.compact_hinges) {
-          allocate(ws.physical, detail::checked_product(entries, rows));
+          allocate(ws.physical, detail::checked_product(entries, rows),
+                   allocated_bytes);
           check(cudaMemsetAsync(ws.physical, 0, entries * rows * sizeof(double),
                                 stream),
                 "Initialize physical joint matrix");
@@ -363,9 +584,10 @@ struct BatchSimulator::Impl {
         if (ws.compact_hinges || sparse) {
           ws.jacobian.worlds = worlds;
           const int components = ws.revolute_only ? 6 : 9;
-          allocate(ws.jacobian.data, detail::checked_product(entries, components));
+          allocate(ws.jacobian.data, detail::checked_product(entries, components),
+                   allocated_bytes);
         } else {
-          allocate(ws.rows, entries);
+          allocate(ws.rows, entries, allocated_bytes);
         }
         // Compact solves store scaled and physical entries together. Reuse
         // this allocation for dense eigen input only if a retry is needed.
@@ -376,13 +598,14 @@ struct BatchSimulator::Impl {
                                ? 2 * detail::HingeBand::entries
                                : rows * rows;
         allocate(ws.matrix, detail::checked_product(
-                                worlds, sparse ? ws.pair_count : stride));
+                                worlds, sparse ? ws.pair_count : stride),
+                 allocated_bytes);
         ws.clear_prefix = sparse ? 0 : worlds;
-        allocate(ws.rhs, entries);
-        allocate(ws.scale, entries);
-        allocate(ws.impulses, entries);
-        allocate(ws.reports, worlds);
-        allocate(committed_reports, worlds);
+        allocate(ws.rhs, entries, allocated_bytes);
+        allocate(ws.scale, entries, allocated_bytes);
+        allocate(ws.impulses, entries, allocated_bytes);
+        allocate(ws.reports, worlds, allocated_bytes);
+        allocate(committed_reports, worlds, allocated_bytes);
         check(cudaMemsetAsync(ws.reports, 0, worlds * sizeof(JointSolveReport),
                               stream),
               "Zero unused impulse slots");
@@ -415,9 +638,9 @@ struct BatchSimulator::Impl {
           for (const auto &drive : drives) {
             targets.insert(targets.end(), worlds, drive.target);
           }
-          allocate(drive_gains, all.gains.size());
-          allocate(drive_rows, all.map.size());
-          allocate(drive_targets, targets.size());
+          allocate(drive_gains, all.gains.size(), allocated_bytes);
+          allocate(drive_rows, all.map.size(), allocated_bytes);
+          allocate(drive_targets, targets.size(), allocated_bytes);
           check(cudaMemcpyAsync(drive_gains, all.gains.data(),
                                 all.gains.size() * sizeof(detail::DriveGain),
                                 cudaMemcpyHostToDevice, stream),
@@ -433,11 +656,11 @@ struct BatchSimulator::Impl {
           ws.drives = {drive_gains, drive_rows, drive_targets, 0, false};
           if (bounded) {
             bounded_rows = static_cast<int>(limited.rows.size());
-            allocate(bounded_joints, limited.rows.size());
-            allocate(bounded_gains, limited.gains.size());
-            allocate(bounded_drive_rows, limited.map.size());
-            allocate(bounded_map, places.size());
-            allocate(saturated, worlds);
+            allocate(bounded_joints, limited.rows.size(), allocated_bytes);
+            allocate(bounded_gains, limited.gains.size(), allocated_bytes);
+            allocate(bounded_drive_rows, limited.map.size(), allocated_bytes);
+            allocate(bounded_map, places.size(), allocated_bytes);
+            allocate(saturated, worlds, allocated_bytes);
             check(cudaMemcpyAsync(bounded_joints, limited.rows.data(),
                                   limited.rows.size() * sizeof(detail::JointRow),
                                   cudaMemcpyHostToDevice, stream),
@@ -459,10 +682,10 @@ struct BatchSimulator::Impl {
           check(cudaStreamSynchronize(stream), "Finish drive upload");
         }
         if (can_use_eigen) {
-          allocate(ws.eigenvalues, entries);
-          allocate(ws.info, worlds);
+          allocate(ws.eigenvalues, entries, allocated_bytes);
+          allocate(ws.info, worlds, allocated_bytes);
           if (options.solver != JointSolver::Eigen) {
-            allocate(ws.rejected, worlds);
+            allocate(ws.rejected, worlds, allocated_bytes);
           }
           setup_eigen();
         }
@@ -502,7 +725,7 @@ struct BatchSimulator::Impl {
               rows, ws.matrix, rows, ws.eigenvalues, &solver_work_size,
               solver_params, static_cast<int>(worlds)),
           "Size batched eigensolver");
-    allocate(solver_work, solver_work_size);
+    allocate(solver_work, solver_work_size, allocated_bytes);
   }
 
   // Tune sparse joint and contact steps independently on measured devices.
@@ -770,7 +993,12 @@ struct BatchSimulator::Impl {
     contact_ws.older_valid = false;
     std::swap(current, candidate);
     if (rows) {
-      std::swap(committed_reports, ws.reports);
+      if (matrix_free) {
+        std::swap(committed_reports, mf_ws.reports);
+        std::swap(mf_committed_impulses, mf_ws.impulses);
+      } else {
+        std::swap(committed_reports, ws.reports);
+      }
     }
     time += dt;
   }
@@ -779,6 +1007,128 @@ struct BatchSimulator::Impl {
     if (events[index]) {
       check(cudaEventRecord(events[index], stream), "Record profiling event");
     }
+  }
+
+  void reserve_matrix_free_contacts(int capacity, bool need_mixed) {
+    if (capacity > (INT_MAX - rows) / 3) {
+      throw std::length_error(
+          "Matrix-free contact row count exceeds index range");
+    }
+    const int alloc_cap = std::max(1, capacity);
+    const int stride = std::max(1, rows + 3 * alloc_cap);
+    if (mf_contact_ws.reports && mf_contact_ws.capacity >= alloc_cap &&
+        mf_contact_ws.stride >= stride &&
+        (!need_mixed || mf_contact_ws.pcg_work_f != nullptr)) {
+      return;
+    }
+    const int body_count = static_cast<int>(model.bodies.size());
+    const bool keep_mixed = need_mixed || (mf_contact_ws.pcg_work_f != nullptr);
+    detail::MatrixFreeContactWorkspace next;
+    next.capacity = std::max(alloc_cap, mf_contact_ws.capacity);
+    next.stride = std::max(stride, mf_contact_ws.stride);
+    next.body_count = body_count;
+    std::size_t next_bytes = 0;
+    double *next_committed = nullptr;
+    std::size_t next_committed_bytes = 0;
+    try {
+      const auto cap_entries = detail::checked_product(worlds, next.capacity);
+      const auto c_row_entries = detail::checked_product(cap_entries, 3);
+      const auto row_entries = detail::checked_product(worlds, next.stride);
+      allocate(next.c_a, cap_entries, next_bytes);
+      allocate(next.c_b, cap_entries, next_bytes);
+      allocate(next.c_mu, cap_entries, next_bytes);
+      allocate(next.c_jac_ang_a, c_row_entries, next_bytes);
+      allocate(next.c_jac_ang_b, c_row_entries, next_bytes);
+      allocate(next.c_jac_lin_b, c_row_entries, next_bytes);
+      allocate(next.c_blocks, detail::checked_product(cap_entries, 9),
+               next_bytes);
+      allocate(next.c_inv_blocks, detail::checked_product(cap_entries, 9),
+               next_bytes);
+      if (keep_mixed) {
+        allocate(next.c_inv_blocks_f, detail::checked_product(cap_entries, 9),
+                 next_bytes);
+      }
+      allocate(next.c_body_offsets,
+               detail::checked_product(worlds, body_count + 1), next_bytes);
+      allocate(next.c_body_cursor, detail::checked_product(worlds, body_count),
+               next_bytes);
+      allocate(next.c_body_endpoints, detail::checked_product(cap_entries, 2),
+               next_bytes);
+      if (rows > 0) {
+        const auto j_blk = detail::checked_product(worlds, mf_ws.block_entries);
+        allocate(next.j_blocks, j_blk, next_bytes);
+        allocate(next.j_inv_blocks, j_blk, next_bytes);
+        if (keep_mixed) {
+          allocate(next.j_inv_blocks_f, j_blk, next_bytes);
+        }
+      }
+      allocate(next.rhs_phys, row_entries, next_bytes);
+      allocate(next.rhs, row_entries, next_bytes);
+      allocate(next.scale, row_entries, next_bytes);
+      allocate(next.diag_h, row_entries, next_bytes);
+      allocate(next.x, row_entries, next_bytes);
+      allocate(next.z, row_entries, next_bytes);
+      allocate(next.dual, row_entries, next_bytes);
+      allocate(next.pcg_work, detail::checked_product(row_entries, 4),
+               next_bytes);
+      if (keep_mixed) {
+        allocate(next.pcg_work_f, detail::checked_product(row_entries, 5),
+                 next_bytes);
+      }
+      allocate(next.impulses, row_entries, next_bytes);
+      check(cudaMemsetAsync(next.impulses, 0, row_entries * sizeof(double),
+                            stream),
+            "Initialize scratch matrix-free contact impulses");
+      if (mf_ws.dv_ang && mf_ws.dv_lin) {
+        next.dv_ang = mf_ws.dv_ang;
+        next.dv_lin = mf_ws.dv_lin;
+        next.owns_dv = false;
+      } else {
+        const auto body_entries = detail::checked_product(worlds, body_count);
+        allocate(next.dv_ang, body_entries, next_bytes);
+        allocate(next.dv_lin, body_entries, next_bytes);
+        next.owns_dv = true;
+      }
+      allocate(next.reports, worlds, next_bytes);
+      check(cudaMemsetAsync(next.reports, 0,
+                            worlds * sizeof(ContactSolveReport), stream),
+            "Initialize scratch matrix-free contact reports");
+
+      allocate(next_committed, row_entries, next_committed_bytes);
+      check(cudaMemsetAsync(next_committed, 0, row_entries * sizeof(double),
+                            stream),
+            "Initialize committed matrix-free contact impulses");
+      if (mf_committed_contact_impulses && mf_committed_contact_stride > 0) {
+        const std::size_t copy_cols = static_cast<std::size_t>(
+            std::min(mf_committed_contact_stride, next.stride));
+        check(cudaMemcpy2DAsync(
+                  next_committed,
+                  static_cast<std::size_t>(next.stride) * sizeof(double),
+                  mf_committed_contact_impulses,
+                  static_cast<std::size_t>(mf_committed_contact_stride) *
+                      sizeof(double),
+                  copy_cols * sizeof(double), worlds, cudaMemcpyDeviceToDevice,
+                  stream),
+              "Preserve committed matrix-free contact impulses across growth");
+      }
+      if (!committed_contact_reports) {
+        allocate(committed_contact_reports, worlds, allocated_bytes);
+        check(cudaMemsetAsync(committed_contact_reports, 0,
+                              worlds * sizeof(ContactSolveReport), stream),
+              "Initialize contact reports");
+      }
+    } catch (...) {
+      cudaFree(next_committed);
+      release_matrix_free_contacts(next);
+      throw;
+    }
+    cudaFree(mf_committed_contact_impulses);
+    release_matrix_free_contacts(mf_contact_ws);
+    mf_contact_ws = next;
+    mf_committed_contact_impulses = next_committed;
+    mf_committed_contact_stride = next.stride;
+    mf_committed_contact_bytes = next_committed_bytes;
+    contact_allocated_bytes = next_bytes + mf_committed_contact_bytes;
   }
 
   void reserve_contacts(int stride) {
@@ -796,34 +1146,35 @@ struct BatchSimulator::Impl {
       // to 512 if a larger contact reservation outgrows this path.
       next_group_size = stride <= 72 && stride - rows <= 12 ? 768 : 512;
     }
+    std::size_t next_bytes = 0;
     try {
       const auto slots =
           next_group_size ? next_group_size * contact_streams : worlds;
       const auto entries = detail::checked_product(slots, stride);
       const auto matrix_entries = detail::checked_product(entries, stride);
       if (ws.sparse.wave_count && rows > warp_joint_rows) {
-        allocate(next.body_mask, slots);
+        allocate(next.body_mask, slots, next_bytes);
       }
-      allocate(next.ids, entries);
-      allocate(next.rows, entries);
-      allocate(next.matrix, matrix_entries);
+      allocate(next.ids, entries, next_bytes);
+      allocate(next.rows, entries, next_bytes);
+      allocate(next.matrix, matrix_entries, next_bytes);
       if (ws.sparse.wave_count) {
         // Missing joint pairs are permanent zeros. The contact kernel
         // supplies any additional zeros needed for full-system ADMM.
         check(cudaMemsetAsync(next.matrix, 0, matrix_entries * sizeof(double),
                               stream), "Clear contact matrix structural zeros");
       }
-      allocate(next.factor, matrix_entries);
-      allocate(next.rhs, entries);
-      allocate(next.scale, entries);
-      allocate(next.impulses, entries);
-      allocate(next.reports, worlds);
+      allocate(next.factor, matrix_entries, next_bytes);
+      allocate(next.rhs, entries, next_bytes);
+      allocate(next.scale, entries, next_bytes);
+      allocate(next.impulses, entries, next_bytes);
+      allocate(next.reports, worlds, next_bytes);
       // Both buffers can be downloaded after a swap. Kernels write the
       // fields individually, so initialize padding as well at allocation.
       check(cudaMemsetAsync(next.reports, 0, worlds * sizeof(ContactSolveReport),
                             stream), "Initialize scratch contact reports");
       if (!committed_contact_reports) {
-        allocate(committed_contact_reports, worlds);
+        allocate(committed_contact_reports, worlds, allocated_bytes);
         check(cudaMemsetAsync(committed_contact_reports, 0,
                               worlds * sizeof(ContactSolveReport), stream),
               "Initialize contact reports");
@@ -838,6 +1189,7 @@ struct BatchSimulator::Impl {
     }
     release_contacts(contact_ws);
     contact_ws = next;
+    contact_allocated_bytes = next_bytes;
     contact_group_size = next_group_size;
   }
 
@@ -878,6 +1230,10 @@ struct BatchSimulator::Impl {
     }
     cudaFree(solver_work);
     release_contacts(contact_ws);
+    release_matrix_free_contacts(mf_contact_ws);
+    cudaFree(mf_committed_contact_impulses);
+    release_matrix_free(mf_ws);
+    cudaFree(mf_committed_impulses);
     cudaFree(committed_contact_reports);
     cudaFree(committed_reports);
     cudaFree(ws.reports);
@@ -931,6 +1287,14 @@ const Model &BatchSimulator::model() const { return impl_->model; }
 
 std::size_t BatchSimulator::world_count() const { return impl_->worlds; }
 
+std::size_t BatchSimulator::joint_row_count() const {
+  return static_cast<std::size_t>(impl_->rows);
+}
+
+std::size_t BatchSimulator::workspace_bytes() const {
+  return impl_->allocated_bytes + impl_->contact_allocated_bytes;
+}
+
 double BatchSimulator::time() const { return impl_->time; }
 
 StepTimings BatchSimulator::timings() const { return impl_->timings; }
@@ -950,12 +1314,28 @@ void BatchSimulator::set_states(std::span<const State> states) {
     check(cudaMemsetAsync(p.committed_reports, 0,
                           p.worlds * sizeof(JointSolveReport), p.stream),
           "Reset joint reports");
+    if (p.mf_committed_impulses) {
+      check(cudaMemsetAsync(p.mf_committed_impulses, 0,
+                            p.worlds * static_cast<std::size_t>(p.rows) *
+                                sizeof(double),
+                            p.stream),
+            "Reset matrix-free joint impulses");
+    }
   }
   if (p.committed_contact_reports) {
     p.contact_ws.older_valid = false;
     check(cudaMemsetAsync(p.committed_contact_reports, 0,
                           p.worlds * sizeof(ContactSolveReport), p.stream),
           "Reset contact reports");
+    if (p.mf_committed_contact_impulses && p.mf_committed_contact_stride > 0) {
+      check(cudaMemsetAsync(
+                p.mf_committed_contact_impulses, 0,
+                p.worlds *
+                    static_cast<std::size_t>(p.mf_committed_contact_stride) *
+                    sizeof(double),
+                p.stream),
+            "Reset matrix-free contact impulses");
+    }
   }
   check(cudaStreamSynchronize(p.stream), "Finish state upload");
   p.timings = {};
@@ -1040,6 +1420,32 @@ std::vector<JointSolveReport> BatchSimulator::joint_reports() const {
   return reports;
 }
 
+std::vector<double> BatchSimulator::joint_impulses() const {
+  const auto &p = *impl_;
+  if (!p.rows) {
+    return {};
+  }
+  const std::size_t total =
+      detail::checked_product(p.worlds, static_cast<std::size_t>(p.rows));
+  std::vector<double> out(total, 0.);
+  if (p.matrix_free) {
+    DeviceScope scope(p.device);
+    check(cudaMemcpyAsync(out.data(), p.mf_committed_impulses,
+                          total * sizeof(double), cudaMemcpyDeviceToHost,
+                          p.stream),
+          "Download matrix-free joint impulses");
+    check(cudaStreamSynchronize(p.stream),
+          "Finish matrix-free joint impulse download");
+    return out;
+  }
+  const auto reports = joint_reports();
+  for (std::size_t w = 0; w < p.worlds; ++w) {
+    std::copy_n(reports[w].impulses, p.rows,
+                out.data() + w * static_cast<std::size_t>(p.rows));
+  }
+  return out;
+}
+
 std::vector<ContactSolveReport> BatchSimulator::contact_reports() const {
   const auto &p = *impl_;
   std::vector<ContactSolveReport> reports(p.worlds);
@@ -1052,6 +1458,47 @@ std::vector<ContactSolveReport> BatchSimulator::contact_reports() const {
     check(cudaStreamSynchronize(p.stream), "Finish contact report download");
   }
   return reports;
+}
+
+ContactImpulseBatch BatchSimulator::contact_impulses() const {
+  const auto &p = *impl_;
+  const auto reports = contact_reports();
+  ContactImpulseBatch out;
+  out.offsets.reserve(reports.size() + 1);
+  out.offsets.push_back(0);
+  std::size_t total = 0;
+  for (const auto &r : reports) {
+    total += static_cast<std::size_t>(std::max(0, r.rows));
+    out.offsets.push_back(total);
+  }
+  out.values.resize(total, 0.);
+  if (p.matrix_free && p.mf_committed_contact_impulses &&
+      p.mf_committed_contact_stride > 0 && total > 0) {
+    const std::size_t stride =
+        static_cast<std::size_t>(p.mf_committed_contact_stride);
+    std::vector<double> flat(detail::checked_product(p.worlds, stride));
+    DeviceScope scope(p.device);
+    check(cudaMemcpyAsync(flat.data(), p.mf_committed_contact_impulses,
+                          flat.size() * sizeof(double), cudaMemcpyDeviceToHost,
+                          p.stream),
+          "Download matrix-free contact impulses");
+    check(cudaStreamSynchronize(p.stream),
+          "Finish matrix-free contact impulse download");
+    for (std::size_t w = 0; w < reports.size(); ++w) {
+      const std::size_t n =
+          std::min(static_cast<std::size_t>(std::max(0, reports[w].rows)),
+                   stride);
+      std::copy_n(flat.data() + w * stride, n,
+                  out.values.data() + out.offsets[w]);
+    }
+    return out;
+  }
+  for (std::size_t w = 0; w < reports.size(); ++w) {
+    const int n =
+        std::min(std::max(0, reports[w].rows), max_contact_solver_rows);
+    std::copy_n(reports[w].impulses, n, out.values.data() + out.offsets[w]);
+  }
+  return out;
 }
 
 void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
@@ -1080,7 +1527,14 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
       options.position_slop < 0 || options.max_iterations < 1 ||
       options.max_iterations > 1000000 ||
       (options.friction_model != ContactFrictionModel::Coulomb &&
-       options.friction_model != ContactFrictionModel::ConvexCone)) {
+       options.friction_model != ContactFrictionModel::ConvexCone) ||
+      (options.matrix_free_method != MatrixFreeContactMethod::ADMM &&
+       options.matrix_free_method !=
+           MatrixFreeContactMethod::ProjectedTwistSweep) ||
+      options.matrix_free_inner_max_iterations < 1 ||
+      options.matrix_free_inner_max_iterations > 100000 ||
+      !std::isfinite(options.matrix_free_inner_tolerance) ||
+      options.matrix_free_inner_tolerance <= 0) {
     throw std::invalid_argument("Invalid contact ADMM options");
   }
   DeviceScope scope(p.device);
@@ -1088,6 +1542,80 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
   check_device_pointer(contacts.status, p.device);
   if (contacts.capacity) {
     check_device_pointer(contacts.contacts, p.device);
+  }
+  if (p.matrix_free) {
+    p.reserve_matrix_free_contacts(contacts.capacity,
+                                   options.matrix_free_mixed_precision);
+    check(cudaMemsetAsync(p.failure, 0, sizeof(*p.failure), p.stream),
+          "Clear matrix-free contact status");
+    auto cws = p.mf_contact_ws;
+    cws.previous = options.warm_start ? p.committed_contact_reports : nullptr;
+    cws.previous_impulses =
+        options.warm_start ? p.mf_committed_contact_impulses : nullptr;
+    cws.previous_stride = p.mf_committed_contact_stride;
+    int event_count = 0;
+    check(detail::launch_matrix_free_contact_step(
+              p.properties, static_cast<int>(p.model.bodies.size()), p.joints,
+              p.rows, p.current, p.forces, p.candidate, p.worlds,
+              detail::pack_vector(gravity), dt, contacts, options, cws, p.mf_ws,
+              &p.failure->solve, p.stream,
+              p.options.profile ? p.events : nullptr, event_count),
+          "Launch matrix-free contact step");
+    check(cudaGetLastError(), "Launch GPU matrix-free contact solve");
+    detail::StepStatus status{};
+    check(cudaMemcpyAsync(&status, p.failure, sizeof(status),
+                          cudaMemcpyDeviceToHost, p.stream),
+          "Read matrix-free contact status");
+    check(cudaStreamSynchronize(p.stream), "Advance matrix-free contact batch");
+    if (status.solve || status.integration) {
+      std::vector<ContactSolveReport> reports(p.worlds);
+      check(cudaMemcpy(reports.data(), p.mf_contact_ws.reports,
+                       reports.size() * sizeof(ContactSolveReport),
+                       cudaMemcpyDeviceToHost),
+            "Read failed matrix-free contact diagnostics");
+      std::ostringstream message;
+      message << "CUDA contact step was not committed";
+      for (std::size_t w = 0; w < reports.size(); ++w) {
+        const auto &r = reports[w];
+        if (r.status) {
+          message << ": world=" << w << ", status=" << r.status
+                  << ", iterations=" << r.iterations
+                  << ", inner_iterations=" << r.inner_iterations
+                  << ", primal=" << r.primal_error << ", dual=" << r.dual_error
+                  << ", feasibility=" << r.feasibility_error
+                  << ", complementarity=" << r.complementarity_error
+                  << ", friction=" << r.friction_error;
+          break;
+        }
+      }
+      throw std::runtime_error(message.str());
+    }
+    StepTimings timings;
+    if (p.options.profile && event_count >= 6) {
+      check(cudaEventElapsedTime(&timings.rows_ms, p.events[0], p.events[1]),
+            "Read contact assembly timing");
+      check(cudaEventElapsedTime(&timings.matrix_ms, p.events[1], p.events[2]),
+            "Read contact prep timing");
+      check(cudaEventElapsedTime(&timings.decomposition_ms, p.events[2],
+                                 p.events[3]),
+            "Read contact solve timing");
+      check(cudaEventElapsedTime(&timings.reconstruction_ms, p.events[3],
+                                 p.events[4]),
+            "Read contact recovery timing");
+      check(cudaEventElapsedTime(&timings.integration_ms, p.events[4],
+                                 p.events[5]),
+            "Read contact integration timing");
+    }
+    std::swap(p.current, p.candidate);
+    std::swap(p.committed_contact_reports, p.mf_contact_ws.reports);
+    std::swap(p.mf_committed_contact_impulses, p.mf_contact_ws.impulses);
+    if (p.rows) {
+      std::swap(p.committed_reports, p.mf_ws.reports);
+      std::swap(p.mf_committed_impulses, p.mf_ws.impulses);
+    }
+    p.time += dt;
+    p.timings = timings;
+    return;
   }
   // The collision buffer's pitch can be larger than the active manifold.
   // Clamp before multiplication. Assembly checks actual row counts on device.
@@ -1263,6 +1791,60 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
   DeviceScope scope(p.device);
   if (p.group_size) {
     p.commit(dt, p.advance_groups(dt, detail::pack_vector(gravity)));
+    return;
+  }
+  if (p.matrix_free && p.rows) {
+    check(cudaMemsetAsync(p.failure, 0, sizeof(*p.failure), p.stream),
+          "Clear step status");
+    p.mark(0);
+    check(detail::launch_matrix_free_assemble(
+              p.properties, p.joints, p.current, p.forces, p.candidate, p.count,
+              p.worlds, detail::pack_vector(gravity), dt, p.options, p.mf_ws,
+              p.stream, p.events[1]),
+          "Assemble matrix-free joint system");
+    p.mark(2);
+    check(cudaGetLastError(), "Assemble matrix-free joint system");
+    detail::launch_matrix_free_solve(p.properties, p.joints, p.worlds,
+                                     p.options, p.mf_ws, p.failure, p.stream);
+    check(cudaGetLastError(), "Launch matrix-free joint solver");
+    p.mark(3);
+    p.mark(4);
+    detail::launch_matrix_free_apply(p.properties, p.candidate, p.count,
+                                     p.worlds, dt, p.mf_ws, p.failure,
+                                     p.stream);
+    if (p.tree.count) {
+      RAPIDE_HINGE_CALL(p.hinge_rows, launch_hinge_projection)
+      (p.joints, p.tree, p.candidate, p.count, p.worlds, p.worlds, p.failure,
+       p.stream);
+    }
+    p.mark(5);
+    check(cudaGetLastError(), "Launch matrix-free integration");
+    detail::StepStatus failed{};
+    check(cudaMemcpyAsync(&failed, p.failure, sizeof(failed),
+                          cudaMemcpyDeviceToHost, p.stream),
+          "Read matrix-free step status");
+    check(cudaStreamSynchronize(p.stream), "Advance matrix-free CUDA batch");
+    if (failed.solve || failed.integration) {
+      throw std::runtime_error("CUDA integration or joint solve failed; "
+                               "batch step was not committed");
+    }
+    StepTimings timings;
+    if (p.options.profile) {
+      check(cudaEventElapsedTime(&timings.rows_ms, p.events[0], p.events[1]),
+            "Read row timing");
+      check(cudaEventElapsedTime(&timings.matrix_ms, p.events[1], p.events[2]),
+            "Read preconditioner setup timing");
+      check(cudaEventElapsedTime(&timings.decomposition_ms, p.events[2],
+                                 p.events[3]),
+            "Read matrix-free solve timing");
+      check(cudaEventElapsedTime(&timings.reconstruction_ms, p.events[3],
+                                 p.events[4]),
+            "Read reconstruction timing");
+      check(cudaEventElapsedTime(&timings.integration_ms, p.events[4],
+                                 p.events[5]),
+            "Read integration timing");
+    }
+    p.commit(dt, timings);
     return;
   }
   check(cudaMemsetAsync(p.failure, 0, sizeof(*p.failure), p.stream),

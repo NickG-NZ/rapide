@@ -1,0 +1,14 @@
+{
+  "status": "passed",
+  "gpu": "H100",
+  "tests": false,
+  "bench": true,
+  "worlds": 64,
+  "steps": 2000,
+  "mode": "rollout",
+  "artifacts": [
+    "gpu.txt",
+    "device.txt",
+    "benchmark.csv"
+  ]
+}

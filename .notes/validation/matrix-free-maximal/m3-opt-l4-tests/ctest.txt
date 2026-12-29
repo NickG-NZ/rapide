@@ -1,0 +1,29 @@
+   Updating https://github.com/newton-physics/newton.git (31c3d9bbfee3068c5315f74d7f3b11084db5fd22)
+    Updated https://github.com/newton-physics/newton.git (31c3d9bbfee3068c5315f74d7f3b11084db5fd22)
+UpdateCTestConfiguration  from :/workspace/rapide/build/Release/DartConfiguration.tcl
+Parse Config file:/workspace/rapide/build/Release/DartConfiguration.tcl
+Test project /workspace/rapide/build/Release
+Constructing a list of tests
+Done constructing a list of tests
+Updating test list for fixtures
+Added 0 tests to meet fixture requirements
+Checking test dependency graph...
+Checking test dependency graph end
+test 21
+    Start 21: cuda
+
+21: Test command: /workspace/rapide/build/Release/test_cuda
+21: Working Directory: /workspace/rapide/build/Release
+21: Test timeout computed to be: 1500
+21: Randomness seeded to: 2424730471
+21: ===============================================================================
+21: All tests passed (3487980 assertions in 68 test cases)
+21: 
+1/1 Test #21: cuda .............................   Passed   39.09 sec
+
+100% tests passed out of 1
+
+Label Time Summary:
+cuda    =  39.09 sec*proc (1 test)
+
+Total Test time (real) =  39.10 sec

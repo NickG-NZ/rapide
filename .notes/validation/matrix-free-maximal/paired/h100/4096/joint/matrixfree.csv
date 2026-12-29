@@ -1,0 +1,4 @@
+model,case,preset,worlds,trials,steps,workspace_bytes,wall_ms,world_steps_per_second,max_gap,max_angle,min_gap_m,max_residual,mean_iters,fallback_frac
+four_bar,loop,mf_fp64_diag,4096,3,50,21368296,6.481649,31596897.64,4.889205906e-08,3.861794773e-10,0,4.97596196e-09,16.9765625,0
+four_bar,loop,mf_mixed_diag,4096,3,50,21040616,8.669969,23621768.43,4.889191649e-08,3.876552968e-10,0,2.497291193e-09,23.62597656,0
+four_bar,loop,mf_mixed_bjacobi,4096,3,50,22351336,10.37998,19730288.5,4.889174201e-08,3.857487663e-10,0,7.260055981e-09,17.08569336,0

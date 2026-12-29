@@ -1,0 +1,29 @@
+model,solver,worlds,bodies,rows,steps,workspace_bytes,wall_ms,world_steps_per_second,p50_step_ms,p95_step_ms,p99_step_ms,rows_ms,setup_ms,solve_ms,integration_ms,mean_iters,max_iters,mean_inner_iters,fallback_frac,max_residual,max_gap_m,min_contact_gap_m,max_cpu_err
+anymal_c_support,rapide_default,64,14,72,2000,7177928,515.530343,248288.0043,4,4,4,0,0,0,0,1.317073171,2000,0,0,7.705860425e-09,3.221589662e-13,1.000015135e-08,0
+anymal_c_support,mf_admm_mixed,64,14,72,2000,2159084,813.875432,157272.2249,4,4,4,0,0,0,0,1,2000,38.92682927,0,8.708911004e-09,7.465694729e-13,9.930404971e-09,1.158657138e-10
+anymal_c_landing,rapide_default,64,14,72,2000,7177928,518.12859,247042.9204,0,3.902439024,4,0,0,0,0,1,2000,0,0,3.570060914e-15,5.29243524e-11,1.002784827e-08,0
+anymal_c_landing,mf_admm_mixed,64,14,72,2000,2159084,1100.562789,116304.1321,0,3.902439024,4,0,0,0,0,1,2000,63.22560976,0,9.60286678e-09,5.29435662e-11,1.002784913e-08,2.554976881e-11
+anymal_c_locomotion,rapide_default,64,14,72,2000,7177928,612.78605,208882.0397,4,4,4,0,0,0,0,1.317073171,2000,0,0,7.705860431e-09,2.603677829e-08,1.868258212e-08,0
+anymal_c_locomotion,mf_admm_mixed,64,14,72,2000,2159084,1302.56692,98267.50398,4,4,4,0,0,0,0,1,2000,86.73170732,0,1.894878421e-10,2.603677007e-08,1.868255808e-08,1.33981493e-12
+g1_support,rapide_default,64,25,139,2000,22956520,1175.725243,108868.9732,4,6.43902439,8,64,0,0,0,136.5609756,2000,0,0,9.95371683e-09,0.0002549756091,5.557315713e-07,0
+[ROLLOUT FAIL] g1_support mf_admm_mixed at step 75: CUDA contact step was not committed: world=0, status=3, iterations=4000, inner_iterations=569744, primal=5.1278e-10, dual=1.66288e-09, feasibility=5.73052e-08, complementarity=2.4315e-10, friction=8.11823e-09
+g1_support,mf_admm_mixed,64,25,139,75,3775532,4498.123297,1067.1117,8,8,8,0,0,0,0,1,2000,277.5,0,5.838936168e-09,0.0002245606006,9.444018449e-08,1.423002365
+[ROLLOUT FAIL] g1_landing rapide_default at step 1855: CUDA contact step was not committed: world=1, status=3, iterations=4000, primal=2.95396e-10, dual=6.77823e-09, feasibility=1.12306e-09, complementarity=7.68385e-08, friction=7.46173e-09
+g1_landing,rapide_default,64,25,139,1855,22956520,1644.698535,72183.4412,0,5.578947368,8,64,0,0,0,75.50986842,2000,0,0,9.972452644e-09,0.0002641041633,-0.0009907864537,0
+[ROLLOUT FAIL] g1_landing mf_admm_mixed at step 66: CUDA contact step was not committed: world=7, status=3, iterations=4000, inner_iterations=531745, primal=9.83192e-11, dual=2.79651e-10, feasibility=1.0951e-08, complementarity=6.71702e-11, friction=1.53667e-09
+g1_landing,mf_admm_mixed,64,25,139,66,3775532,6537.084537,646.1596108,0,4,8,0,0,0,0,31.0625,2000,1044.6875,0.125,9.960294237e-09,0.0002353399353,9.991038848e-09,2.435880416
+[ROLLOUT FAIL] g1_locomotion rapide_default at step 27: CUDA contact step was not committed: world=0, status=3, iterations=4000, primal=3.42985e-08, dual=1.21729e-06, feasibility=9.46189e-07, complementarity=1.81357e-07, friction=1.29631e-06
+g1_locomotion,rapide_default,64,25,139,27,22956520,47.287569,36542.37332,8,8,8,0,0,0,0,11,2000,0,0,1.401251378e-09,0.0002082220471,-3.75880967e-11,0
+[ROLLOUT FAIL] g1_locomotion mf_admm_mixed at step 17: CUDA contact step was not committed: world=0, status=3, iterations=4000, inner_iterations=450910, primal=2.70985e-09, dual=1.15137e-08, feasibility=1.8645e-07, complementarity=2.16543e-09, friction=2.52861e-08
+g1_locomotion,mf_admm_mixed,64,25,139,17,3775532,2716.588888,400.502264,8,8,8,0,0,0,0,1,2000,181,0,4.827144581e-10,0.0001438975148,-1.015403907e-12,0.00167619649
+[ROLLOUT FAIL] h1_support rapide_default at step 1038: CUDA contact step was not committed: world=0, status=3, iterations=4000, primal=1.08398e-06, dual=5.36362e-11, feasibility=9.88849e-06, complementarity=2.92543e-06, friction=1.14154e-05
+h1_support,rapide_default,64,21,119,1038,17232960,379.936254,174850.3842,8,8,8,0,0,0,0,7.857142857,2000,0,0,9.979801485e-09,4.902506103e-07,8.466803213e-11,0
+[ROLLOUT FAIL] h1_support mf_admm_mixed at step 976: CUDA contact step was not committed: world=0, status=3, iterations=4000, inner_iterations=287968, primal=1.29092e-10, dual=6.09185e-09, feasibility=1.27046e-08, complementarity=7.33451e-10, friction=6.63927e-09
+h1_support,mf_admm_mixed,64,21,119,976,3262204,25341.65422,2464.874608,8,8,8,0,0,0,0,1,2000,185,0,1.470752607e-09,3.75171071e-07,-1.615323543e-10,0.05741820188
+[ROLLOUT FAIL] h1_landing rapide_default at step 1614: CUDA contact step was not committed: world=4, status=3, iterations=4000, primal=2.8196e-06, dual=1.30418e-10, feasibility=2.56417e-05, complementarity=7.33737e-06, friction=2.96518e-05
+h1_landing,rapide_default,64,21,119,1614,17232960,567.488453,182023.0869,0,7.757575758,8,0,0,0,0,1.090909091,2000,0,0,1.694207467e-09,4.746846293e-07,9.969214392e-09,0
+[ROLLOUT FAIL] h1_landing mf_admm_mixed at step 1565: CUDA contact step was not committed: world=7, status=3, iterations=4000, inner_iterations=288819, primal=1.27414e-10, dual=6.256e-09, feasibility=1.24525e-08, complementarity=7.56324e-10, friction=6.76682e-09
+h1_landing,mf_admm_mixed,64,21,119,1565,3262204,28992.5331,3454.682612,0,7.75,8,0,0,0,0,25.92578125,2000,2075.117188,0.01953125,9.946320109e-09,3.834030111e-07,9.686226561e-09,0.04518875734
+h1_locomotion,rapide_default,64,21,119,2000,17232960,1120.013449,114284.342,2,5.951219512,8,64,0,0,0,74.73170732,2000,0,0,9.979801832e-09,0.0001844475482,8.919846532e-06,0
+[ROLLOUT FAIL] h1_locomotion mf_admm_mixed at step 22: CUDA contact step was not committed: world=0, status=3, iterations=4000, inner_iterations=436916, primal=5.71749e-10, dual=1.39605e-08, feasibility=4.77169e-08, complementarity=1.52523e-09, friction=1.08544e-08
+h1_locomotion,mf_admm_mixed,64,21,119,22,3262204,3660.244298,384.6737773,8,8,8,0,0,0,0,1,2000,409,0,2.995875331e-10,8.055731679e-08,-1.129407115e-10,3.288622835

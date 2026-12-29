@@ -1,0 +1,11 @@
+Randomness seeded to: 635880377
+[four_bar R=20 colors=2] mode=0 iters=17 res=4.8462e-11
+[four_bar R=20 colors=2] mode=1 iters=15 res=5.27333e-15
+[four_bar R=20 colors=2] mode=2 iters=8 res=1.0784e-14
+[inline_four R=65 colors=5] mode=0 iters=25 res=3.33103e-09
+[inline_four R=65 colors=5] mode=1 iters=26 res=2.02586e-09
+[inline_four R=65 colors=5] mode=2 iters=12 res=1.04899e-10
+[210-hinge chain (1050 rows)] Diag=1863 (conv=1, res=4.37933e-09) | BlockJacobi=1774 (conv=1, res=4.36436e-09) | BlockSSOR(1.0)=865 (conv=1, res=4.65873e-09) | BlockSSOR(1.4)=1035 (conv=1, res=4.05576e-09)
+===============================================================================
+All tests passed (23172 assertions in 19 test cases)
+
