@@ -172,6 +172,9 @@ struct BatchSimulator::Impl {
   JointSolverOptions options;
   detail::JointRow *joints = nullptr;
   detail::JointWorkspace ws;
+  // Separate sparse joint plan built lazily for contact elimination when
+  // joint-only stepping uses a dense <=32-row solver (Direct/Mixed/PCG/Eigen).
+  detail::JointWorkspace contact_jw;
   detail::MatrixFreeWorkspace mf_ws;
   double *mf_committed_impulses = nullptr;
   detail::HingeTree tree;
@@ -972,6 +975,10 @@ struct BatchSimulator::Impl {
             "Restore drive report layout");
       return;
     }
+    if (!limited && contact_jw.sparse.wave_count) {
+      joint = contact_jw;
+      joint.reports = ws.reports;
+    }
     if (!drives.empty()) {
       joint.drives = {drive_gains, drive_rows, drive_targets + start, dt, false,
                       bounded_rows ? drive_clamps + start : nullptr, worlds};
@@ -1251,10 +1258,128 @@ struct BatchSimulator::Impl {
     commit(dt, result);
   }
 
+  static void release_contact_sparse(detail::JointWorkspace &target) {
+    cudaFree(target.sparse.waves);
+    cudaFree(target.sparse.columns);
+    cudaFree(target.sparse.branches);
+    cudaFree(target.sparse.substitutions);
+    cudaFree(target.sparse.forward_paths);
+    cudaFree(target.sparse.couplings);
+    cudaFree(target.sparse.updates);
+    cudaFree(target.sparse.residual_rows);
+    cudaFree(target.sparse.terms);
+    cudaFree(target.sparse.body_offsets);
+    cudaFree(target.sparse.endpoints);
+    cudaFree(target.sparse.scratch);
+    cudaFree(target.matrix);
+    cudaFree(target.jacobian.data);
+    cudaFree(target.pairs);
+    target = {};
+  }
+
+  void ensure_contact_sparse() {
+    if (!rows || ws.sparse.wave_count || contact_jw.sparse.wave_count ||
+        matrix_free || nodes) {
+      return;
+    }
+    const auto packed_model = detail::pack_model(model);
+    const auto driven = detail::pack_drives(model, drives, true, false);
+    const auto &packed_joints = driven.rows;
+    std::vector<int> pairs;
+    for (int i = 0; i < rows; ++i) {
+      const auto &x = packed_joints[i];
+      for (int j = 0; j <= i; ++j) {
+        const auto &y = packed_joints[j];
+        const auto shared = [&](int id) {
+          return (id == y.a || id == y.b) && packed_model[id].inverse_mass > 0;
+        };
+        if (i == j || shared(x.a) || shared(x.b)) {
+          pairs.push_back(i + rows * j);
+        }
+      }
+    }
+    auto plan = detail::plan_sparse(rows, pairs);
+    detail::plan_forward_paths(rows, plan, hinge_rows);
+    detail::plan_branch_panels(rows, plan, hinge_rows);
+    pairs.swap(plan.pairs);
+    std::vector<detail::RowCoupling> couplings;
+    couplings.reserve(pairs.size());
+    for (int pair : pairs) {
+      couplings.push_back(detail::row_coupling(pair % rows, pair / rows,
+                                               packed_joints, packed_model));
+    }
+    for (int &pair : pairs) {
+      pair = pair % rows + max_joint_rows * (pair / rows);
+    }
+    plan.body_offsets.push_back(0);
+    for (std::size_t body = 0; body < model.bodies.size(); ++body) {
+      for (int r = 0; r < rows; r += ws.revolute_only ? hinge_rows : 1) {
+        const auto &row = packed_joints[r];
+        if (row.a == int(body) || row.b == int(body)) {
+          plan.endpoints.push_back(2 * r + (row.b == int(body)));
+        }
+      }
+      plan.body_offsets.push_back(static_cast<int>(plan.endpoints.size()));
+    }
+    detail::JointWorkspace next{};
+    next.joint_count = ws.joint_count;
+    std::copy_n(ws.offsets, max_joint_rows / 3 + 1, next.offsets);
+    next.revolute_only = ws.revolute_only;
+    next.pair_count = static_cast<int>(pairs.size());
+    next.jacobian.worlds = worlds;
+    next.rhs = ws.rhs;
+    next.scale = ws.scale;
+    next.impulses = ws.impulses;
+    next.reports = ws.reports;
+    std::size_t next_bytes = 0;
+    try {
+      const auto upload = [&](auto *&device_data, const auto &host) {
+        if (host.empty()) {
+          return;
+        }
+        allocate(device_data, host.size(), next_bytes);
+        check(cudaMemcpyAsync(device_data, host.data(),
+                              host.size() * sizeof(*device_data),
+                              cudaMemcpyHostToDevice, stream),
+              "Upload contact sparse joint plan");
+      };
+      upload(next.pairs, pairs);
+      next.sparse.wave_count = static_cast<int>(plan.waves.size());
+      next.sparse.branch_groups =
+          int(plan.branches.size() / detail::max_branches);
+      upload(next.sparse.branches, plan.branches);
+      next.sparse.serial_rows = plan.serial_rows;
+      upload(next.sparse.waves, plan.waves);
+      upload(next.sparse.columns, plan.columns);
+      upload(next.sparse.substitutions, plan.substitutions);
+      upload(next.sparse.forward_paths, plan.forward_paths);
+      upload(next.sparse.couplings, couplings);
+      upload(next.sparse.updates, plan.updates);
+      upload(next.sparse.residual_rows, plan.residual_rows);
+      upload(next.sparse.terms, plan.terms);
+      upload(next.sparse.body_offsets, plan.body_offsets);
+      upload(next.sparse.endpoints, plan.endpoints);
+      const auto entries = detail::checked_product(worlds, rows);
+      const int components = next.revolute_only ? 6 : 9;
+      allocate(next.jacobian.data, detail::checked_product(entries, components),
+               next_bytes);
+      allocate(next.matrix, detail::checked_product(worlds, next.pair_count),
+               next_bytes);
+    } catch (...) {
+      release_contact_sparse(next);
+      throw;
+    }
+    contact_jw = next;
+    allocated_bytes += next_bytes;
+  }
+
   void reserve_contacts(int stride) {
     if (contact_ws.stride >= stride) {
       return;
     }
+    ensure_contact_sparse();
+    const bool has_sparse =
+        ws.sparse.wave_count || contact_jw.sparse.wave_count;
     detail::ContactWorkspace next;
     next.stride = stride;
     next.prefer_deferred = prefer_deferred;
@@ -1272,13 +1397,13 @@ struct BatchSimulator::Impl {
           next_group_size ? next_group_size * contact_streams : worlds;
       const auto entries = detail::checked_product(slots, stride);
       const auto matrix_entries = detail::checked_product(entries, stride);
-      if (ws.sparse.wave_count && rows > warp_joint_rows) {
+      if (has_sparse) {
         allocate(next.body_mask, slots, next_bytes);
       }
       allocate(next.ids, entries, next_bytes);
       allocate(next.rows, entries, next_bytes);
       allocate(next.matrix, matrix_entries, next_bytes);
-      if (ws.sparse.wave_count) {
+      if (has_sparse) {
         // Missing joint pairs are permanent zeros. The contact kernel
         // supplies any additional zeros needed for full-system ADMM.
         check(cudaMemsetAsync(next.matrix, 0, matrix_entries * sizeof(double),
@@ -1360,6 +1485,7 @@ struct BatchSimulator::Impl {
     cudaFree(committed.impulses);
     cudaFree(solver_work);
     release_contacts(contact_ws);
+    release_contact_sparse(contact_jw);
     release_matrix_free_contacts(mf_contact_ws);
     cudaFree(mf_committed_contact_impulses);
     release_matrix_free(mf_ws);

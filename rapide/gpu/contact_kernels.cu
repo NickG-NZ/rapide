@@ -1146,7 +1146,8 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
   constexpr bool small = width == warp_rows;
   constexpr bool wide = width == reduced_rows;
   const int active_width =
-      n <= warp_rows ? warp_rows : (offset ? reduced_rows : lanes);
+      n <= warp_rows ? warp_rows
+                     : (!nb && n <= reduced_rows ? reduced_rows : lanes);
   if (active_width != width || report.status || report.used_mixed_precision) {
     return;
   }
@@ -1282,7 +1283,7 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
   if constexpr (wide) {
     // Evaluate the same fixed-point test across all three warps. Triplets
     // may straddle warp boundaries. Never carry over a stale dual.
-    if (ws.previous && ws.previous[world].eliminated_joints &&
+    if (ws.previous && (!offset || ws.previous[world].eliminated_joints) &&
         ws.previous[world].rows == report.rows &&
         ws.previous[world].cones == cones) {
       const auto &last = ws.previous[world];
@@ -1540,7 +1541,7 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
         // A fallen robot rests on a few sliding points among many that
         // only hover inside the margin, which puts it past a warp. Its
         // redundant sliding pairs trade load too slowly for ADMM alone.
-        if (offset && cones && iteration >= 200 && iteration % 100 == 0 &&
+        if (!nb && cones && iteration >= 200 && iteration % 100 == 0 &&
             iteration < options.max_iterations && n * (n + 1) <= storage &&
             options.friction_model == ContactFrictionModel::Coulomb) {
           need_factor = true;
@@ -1965,7 +1966,7 @@ cudaError_t launch_contact_step(
   const int columns = std::min(ws.stride - joint_rows, warp_rows);
   const auto entries = jw.pair_count + joint_rows * (columns + 1);
   const auto bytes = entries * sizeof(double);
-  const bool eliminate = options.eliminate_joints && joint_rows > warp_rows &&
+  const bool eliminate = options.eliminate_joints && joint_rows > 0 &&
                          jw.sparse.wave_count && bytes <= shared_limit;
   // Use direct columns for small systems. With a 25-row tail the
   // factor kernel checks for a compact contact basis in each world.
@@ -2076,7 +2077,7 @@ cudaError_t launch_contact_step(
   }
   solve_contacts<warp_rows><<<count, warp_rows, 0, stream>>>(
       joint_rows, contacts, options, ws, failure, false, drives);
-  if (eliminate && ws.stride - joint_rows > warp_rows) {
+  if ((eliminate || !joint_rows) && ws.stride - joint_rows > warp_rows) {
     solve_contacts<reduced_rows><<<count, reduced_rows, 0, stream>>>(
         joint_rows, contacts, options, ws, failure);
   }

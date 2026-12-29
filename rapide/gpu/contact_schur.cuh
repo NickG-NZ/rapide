@@ -319,7 +319,7 @@ constexpr int cache_limit = 1024;
 // the original joint matrix. Both launches must choose the same layout.
 bool defer_substitution(int nb, const JointWorkspace &jw,
                         const ContactWorkspace &ws) {
-  return ws.prefer_deferred && jw.sparse.forward_paths &&
+  return nb > warp_rows && ws.prefer_deferred && jw.sparse.forward_paths &&
          (jw.sparse.serial_rows == serial_short ||
           jw.sparse.serial_rows == serial_long) &&
          ws.stride - nb <= warp_rows && jw.pair_count <= cache_limit;

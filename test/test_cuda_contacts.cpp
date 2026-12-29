@@ -1,5 +1,6 @@
 #include "examples/foot_collision.hpp"
 #include "examples/models/feet.hpp"
+#include "examples/models/four_bar.hpp"
 #include "rapide/gpu/articulated_plan.hpp"
 #include "rapide/gpu/batch.hpp"
 #include "rapide/maximal/admm.hpp"
@@ -2037,4 +2038,197 @@ TEST_CASE("GPU per-world contact fallback accepts bounded stalls") {
   batch.set_states(states);
   REQUIRE_THROWS_AS(batch.step_with_contacts(.001, contacts.upload(), capped),
                     std::runtime_error);
+}
+
+TEST_CASE("GPU free-body wide contacts route to reduced_rows and lanes") {
+  ModelBuilder builder;
+  const Mat3 inertia = Vec3{2. * (.04 + .01) / 12., 2. * (.09 + .01) / 12.,
+                            2. * (.09 + .04) / 12.}
+                           .asDiagonal();
+  const auto body = builder.add_body("brick", 2., inertia);
+  const auto model = builder.build();
+  gpu::BatchSimulator batch(model, 3);
+  // Capacity 34 reserves 102 rows so world 0 exercises warp_rows (12 rows),
+  // world 1 exercises reduced_rows + refine_sliding (48 rows, 16 sliding
+  // contacts), and world 2 exceeds reduced_rows and routes to lanes (102 rows).
+  Contacts contacts(3, 34);
+  auto states = std::vector<State>(3, model.initial_state);
+  for (int w = 0; w < 3; ++w) {
+    states[w].bodies[body].pose.position = {0, 0, .05};
+  }
+  states[0].bodies[body].velocity = {.2, .05, -.15};
+  states[0].bodies[body].omega = {0, 0, .3};
+  states[1].bodies[body].velocity = {.25, .08, -.15};
+  states[1].bodies[body].omega = {0, 0, .35};
+  states[2].bodies[body].velocity = {0, 0, -.05};
+
+  auto fill_ring = [&](int world, int count, double friction) {
+    contacts.counts[world] = count;
+    for (int i = 0; i < count; ++i) {
+      const double angle = 6.283185307179586 * i / count;
+      contacts.set(world, i,
+                   {0, body, {.15 * std::cos(angle), .1 * std::sin(angle), 0},
+                    Vec3::UnitZ(), 0, friction});
+    }
+  };
+  fill_ring(0, 4, .5);
+  fill_ring(1, 16, .5);
+  fill_ring(2, 34, .5);
+
+  gpu::ContactSolverOptions options;
+  options.fallback_tolerance = 0;
+  options.warm_start = true;
+  batch.set_states(states);
+  batch.step_with_contacts(.001, contacts.upload(), options);
+  const auto first = batch.contact_reports();
+  REQUIRE(first[0].rows == 12);
+  REQUIRE(first[1].rows == 48);
+  REQUIRE(first[2].rows == 102);
+  for (int w = 0; w < 3; ++w) {
+    REQUIRE_FALSE(first[w].accepted_fallback);
+    valid(first[w], options);
+  }
+
+  // Second step exercises wide warm-start reuse for joint_rows == 0.
+  batch.step_with_contacts(.001, contacts.upload(), options);
+  const auto second = batch.contact_reports();
+  for (int w = 0; w < 3; ++w) {
+    REQUIRE_FALSE(second[w].accepted_fallback);
+    valid(second[w], options);
+  }
+}
+
+TEST_CASE("GPU joint elimination supports small <=32-row arms with wide contacts") {
+  // 4-hinge (20 rows, serial_short) and 6-hinge (30 rows) serial arms both sit
+  // at or below warp_joint_rows. Under Auto (Direct for joint-only steps),
+  // contact steps still eliminate joints via a lazy sparse plan so both small
+  // and wide (16-contact / 48-row) sliding manifolds converge strictly and
+  // match CPU reference, while interleaved joint-only steps stay intact.
+  const int links = GENERATE(4, 6);
+  CAPTURE(links);
+  ModelBuilder builder;
+  int parent = 0;
+  std::vector<int> bodies;
+  for (int i = 0; i < links; ++i) {
+    const auto link = builder.add_body(
+        "link" + std::to_string(i), 1.5,
+        Vec3{.02, .03, .04}.asDiagonal(),
+        {{.2 * (i + .5), 0., .3}, Eigen::Quaterniond::Identity()});
+    // Pitch/roll/yaw hinge axes so the arm has full 3D mobility at the ground.
+    const Vec3 axis_rot = (i % 3 == 0) ? Vec3{1.5707963267948966, 0., 0.}
+                        : (i % 3 == 1) ? Vec3{0., 1.5707963267948966, 0.}
+                                       : Vec3{.3, -.4, .2};
+    const Pose a{{i == 0 ? 0. : .1, 0., i == 0 ? .3 : 0.},
+                 rotation_increment(axis_rot)};
+    const Pose b{{-.1, 0., 0.}, a.orientation};
+    builder.add_joint(JointType::Revolute, parent, link, a, b);
+    bodies.push_back(link);
+    parent = link;
+  }
+  const auto model = builder.build();
+  gpu::JointSolverOptions jopts;
+  jopts.baumgarte_factor = .2;
+  gpu::BatchSimulator batch(model, 2, 0, jopts);
+  Contacts contacts(2, 16);
+  auto states = std::vector<State>(2, model.initial_state);
+  states[0].bodies[parent].velocity = {.1, .05, -.2};
+  states[1].bodies[parent].velocity = {.2, .06, -.15};
+  states[1].bodies[bodies[links - 2]].velocity = {.1, -.04, -.1};
+
+  const Vec3 tip = states[0].bodies[parent].pose.position;
+  const Vec3 prev = states[0].bodies[bodies[links - 2]].pose.position;
+  contacts.counts[0] = 2;
+  contacts.set(0, 0, {0, parent, tip + Vec3{-.05, 0., -.02}, Vec3::UnitZ(), 0., 0.});
+  contacts.set(0, 1, {0, parent, tip + Vec3{.05, 0., -.02}, Vec3::UnitZ(), 0., 0.});
+  contacts.counts[1] = 16;
+  for (int i = 0; i < 8; ++i) {
+    const double angle = 6.283185307179586 * i / 8;
+    const Vec3 off{.06 * std::cos(angle), .05 * std::sin(angle), -.02};
+    contacts.set(1, i, {0, parent, tip + off, Vec3::UnitZ(), 0., .5});
+    contacts.set(1, 8 + i, {0, bodies[links - 2], prev + off, Vec3::UnitZ(), 0., .5});
+  }
+
+  gpu::ContactSolverOptions options;
+  options.joint_baumgarte = .2;
+  options.fallback_tolerance = 0;
+  batch.set_states(states);
+  batch.step_with_contacts(.001, contacts.upload(), options);
+  const auto reports = batch.contact_reports();
+  REQUIRE(reports[0].rows == 5 * links + 2);
+  REQUIRE(reports[1].rows == 5 * links + 48);
+  for (int w = 0; w < 2; ++w) {
+    REQUIRE(reports[w].eliminated_joints);
+    REQUIRE_FALSE(reports[w].accepted_fallback);
+    valid(reports[w], options);
+  }
+  const auto after_contact = batch.states();
+  std::vector<HardContact> w0_contacts{
+      {0, parent, tip + Vec3{-.05, 0., -.02}, Vec3::UnitZ(), 0., 0.},
+      {0, parent, tip + Vec3{.05, 0., -.02}, Vec3::UnitZ(), 0., 0.}};
+
+  // Verify reduced small and wide solves agree with full-system ADMM on GPU.
+  auto full_opts = options;
+  full_opts.eliminate_joints = false;
+  full_opts.fallback_tolerance = 1e-3;
+  batch.set_states(states);
+  batch.step_with_contacts(.001, contacts.upload(), full_opts);
+  REQUIRE_FALSE(batch.contact_reports()[0].eliminated_joints);
+  REQUIRE_FALSE(batch.contact_reports()[1].eliminated_joints);
+  {
+    INFO("world 0 reduced vs full GPU");
+    compare(after_contact[0], batch.states()[0], 1e-6);
+  }
+  {
+    INFO("world 1 wide reduced vs full GPU");
+    compare(after_contact[1], batch.states()[1], 1e-5);
+  }
+  {
+    INFO("world 0 reduced vs CPU reference");
+    compare(after_contact[0],
+            reference(model, states[0], zero_forces(model), w0_contacts, .001,
+                      options),
+            1e-6);
+  }
+
+  // Interleaving a joint-only Direct step still matches CPU reference, and a
+  // second contact step reuses wide warm starts cleanly.
+  batch.set_states(after_contact);
+  batch.step(.001);
+  const auto after_joint = batch.states();
+  {
+    INFO("world 0 interleaved joint-only step vs CPU reference");
+    compare(after_joint[0],
+            reference(model, after_contact[0], zero_forces(model), {}, .001,
+                      options));
+  }
+  batch.step_with_contacts(.001, contacts.upload(), options);
+  for (int w = 0; w < 2; ++w) {
+    REQUIRE(batch.contact_reports()[w].eliminated_joints);
+    REQUIRE_FALSE(batch.contact_reports()[w].accepted_fallback);
+    valid(batch.contact_reports()[w], options);
+  }
+}
+
+TEST_CASE("GPU small-arm joint elimination falls back on rank-deficient four-bar") {
+  const Pose mount{{.2, -.3, .7}, rotation_increment(Vec3{.7, -.2, .3})};
+  const auto mechanism = examples::build_four_bar(.7, mount);
+  const auto &model = mechanism.model;
+  gpu::BatchSimulator batch(model, 1);
+  Contacts contacts(1, 2);
+  contacts.counts[0] = 1;
+  const HardContact point{0, mechanism.coupler,
+                          model.initial_state.bodies[mechanism.coupler].pose.position,
+                          Vec3::UnitZ(), 0., .5};
+  contacts.set(0, 0, point);
+  gpu::ContactSolverOptions options;
+  options.fallback_tolerance = 0;
+  batch.step_with_contacts(.001, contacts.upload(), options);
+  const auto report = batch.contact_reports()[0];
+  // Four-bar has 20 rows of rank 17, so elimination declines and expands back
+  // to full ADMM cleanly.
+  REQUIRE_FALSE(report.eliminated_joints);
+  valid(report, options);
+  compare(batch.states()[0],
+          reference(model, model.initial_state, zero_forces(model), {point},
+                    .001, options));
 }
