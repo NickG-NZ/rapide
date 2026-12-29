@@ -6,7 +6,7 @@
 
 ## What is worth publishing?
 
-**Keep one technical report for now.** Rapide’s maximal solver enforces rigid joint equations at the velocity level. On 13 robot and linkage tasks, its geometric mean throughput exceeded Steel’s at all three tested batch sizes on H100. Steel led on RTX PRO 6000 and L4. The [paired scorecard](scorecard.csv) supports a hardware-specific result. It leaves open which part of the algorithm explains the difference.
+**Two contributions belong at the center of the maximal solver paper.** Rapide schedules sparse elimination of hard joint impulses within a warp, including on redundant loops. It also corrects finite-step hinge drift by changing the velocity target while retaining the same factorization. The first addresses throughput. The second addresses geometric accuracy. The [paired scorecard](scorecard.csv) favors Rapide over Steel on average on H100 and Steel on RTX PRO 6000 and L4. The H100 joint benchmarks predate the drift correction.
 
 The most promising second paper concerns **how to solve the same stabilized body-velocity equations on trees**. Rapide can eliminate joint impulses or parameterize the permitted velocities with the articulated-body algorithm (ABA). This gives a controlled way to study numerical conditioning, especially when a stationary bent joint loses precision. The controller benchmark motivates that question. It cannot answer it on its own.
 
@@ -14,7 +14,8 @@ The most promising second paper concerns **how to solve the same stabilized body
 
 | Proposed contribution | Close precedent | What to report |
 | --- | --- | --- |
-| Sparse GPU scheduling | [Steel](https://skild.ai/blogs/loops-of-steel), [Brüdigam et al.](https://arxiv.org/abs/2302.05979) | Pivot schedule and residuals on all rows |
+| Sparse maximal solve | [Tomcin et al.](https://graphics.rwth-aachen.de/media/papers/cr_paper1263.pdf), [Steel](https://skild.ai/blogs/loops-of-steel) | Warp schedule and checks on redundant rows |
+| Hinge curvature | [Hong et al.](https://graphics.ucdenver.edu/publications/Implicit-Constraint-Enforcement-for-Rigid-Body-Dynamic-Simulation.pdf), [Bender and Schmitt](https://animation.rwth-aachen.de/media/papers/2006-VRIPHYS-FastDynamicSimulation.pdf) | Separate effects on translation and alignment |
 | Contact reduction | [Baraff](https://www.cs.cmu.edu/~baraff/papers/sig96.pdf), [Kamino](https://arxiv.org/html/2603.16536v2) | Cost before and after joint elimination |
 | Articulated dynamics | [Pinocchio](https://github.com/stack-of-tasks/pinocchio), [Steel](https://steel.skild.ai/concepts/stabilization/) | Body state and velocity checks on trees |
 | Joint speed shift | [Null-space kinematics](https://www.diag.uniroma1.it/~labrob/pub/papers/SHOR08_Chp11.pdf) | FP32 failure, remedy and limits |
@@ -26,18 +27,17 @@ The most promising second paper concerns **how to solve the same stabilized body
 - [3. Pinocchio, Steel and ABA](#3--what-pinocchio-and-steel-imply-for-aba)
 - [4. Contact, drives and scheduling](#4--contact-work-drives-and-gpu-scheduling)
 - [5. The FP32 correction](#5--the-fp32-result-worth-investigating)
-- [6. Benchmark interpretation](#6--what-the-comparisons-actually-measure)
-- [7. Publication priorities](#7--what-to-put-in-the-paper)
+- [6. Hinge curvature](#6--curvature-correction-for-grounded-hinges)
+- [7. Benchmark interpretation](#7--what-the-comparisons-actually-measure)
+- [8. Publication priorities](#8--what-to-put-in-the-paper)
 
 ## Scope and sources
 
-This targeted review covers the [report](rapide.md) and implementation at `9950d39`. It follows citations and searches for maximal-coordinate elimination, loop constraints, Delassus operators, GPU tree scheduling, implicit drives, local Coulomb solves and null-space stabilization. It distinguishes papers from preprints, vendor descriptions and implementation evidence. Links lead to the specific sources or archived measurements. Current documentation can describe features absent from a benchmarked release.
-
-The review assesses overlap. It cannot establish priority or exhaust unpublished implementations. All timings come from the existing archives.
+This review covers the [report](rapide.md) and code at `874a11e`, with a new [hinge experiment](../validation/hinge-projection/terms.csv). It compares maximal-coordinate elimination, loop constraints, GPU scheduling, drives, contact, stabilization and finite-step drift. It distinguishes research papers, preprints, vendor accounts and archived measurements. Current documentation can describe features absent from a benchmarked release. A targeted search cannot establish priority.
 
 # 1 | What the maximal solver factors
 
-## Two sparse systems can describe the same robot
+## Which matrix is sparse?
 
 Let $v$ collect the body velocities, $M$ their inertia and $J$ the joint Jacobian. Rapide’s maximal solver works in **joint impulse space**. For hard joint rows the matrix is
 
@@ -45,9 +45,13 @@ $$
 W = J M^{-1} J^\top .
 $$
 
-Rows can couple directly when two joints act on the same moving body. The pose changes the numbers. The joint graph fixes the possible couplings. A [symbolic plan](../../rapide/gpu/sparse_plan.hpp) records fill and schedules compatible pivots. Rapide groups up to four pivots whose destination rows are disjoint. A warp processes a world. Eligible hinge panels keep five successive pivots in registers.
+At block level, a joint is a vertex. Two vertices are adjacent if their joints share a moving body. Joints on the same torso form a clique. Sharing a fixed base alone creates no edge. A [symbolic plan](../../rapide/gpu/sparse_plan.hpp) eliminates scalar rows in minimum-degree order, recording fill. It groups up to four pivots whose active row sets are disjoint, including fill. Even unconnected pivots can update the same torso diagonal. A warp processes a world, keeping five successive pivots in registers for eligible hinge panels.
 
-**Steel is the closest scheduling precedent.** [Sections 4.1–4.2 of Skild’s account of Steel 0.4.0](https://skild.ai/blogs/loops-of-steel) describe parallel branch traversal, construction-time ordering and scheduling, and different kernels for small and large mechanisms. Its direct closure method factors a **generalized velocity** system
+**The closest precedent for the matrix** is [Tomcin, Sibbing and Kobbelt (2014), §§3–6](https://graphics.rwth-aachen.de/media/papers/cr_paper1263.pdf). They form the same maximal-coordinate joint matrix, reuse an approximate minimum-degree ordering and use sparse Cholesky with Tikhonov regularization for redundant constraints. This rules out claiming the first sparse direct solve of this matrix.
+
+Rapide’s mixed joint solver can skip small pivots without adding diagonal compliance. It checks the original unscaled equations in FP64, including skipped rows, and retries rejected worlds separately. The contribution to evaluate is this combination of warp scheduling and hard-row verification on closed chains.
+
+**Steel shares the scheduling idea.** [Steel 0.4.0, §§4.1–4.2](https://skild.ai/blogs/loops-of-steel) describes precomputed ordering and parallel branch traversal. Its direct closure method factors a **generalized velocity** system
 
 $$
 K = \widetilde H + J_{\ell}^{\top} W_{\ell} J_{\ell}.
@@ -57,7 +61,7 @@ Here $\widetilde H$ is the augmented tree inertia, $J_{\ell}$ maps generalized v
 
 ## What predates both implementations
 
-[Baraff (1996)](https://www.cs.cmu.edu/~baraff/papers/sig96.pdf) used a sparse multiplier formulation for tree constraints with auxiliary rows for loops and inequalities. [Tomcin, Sibbing and Kobbelt (2014)](https://graphics.rwth-aachen.de/media/papers/cr_paper1263.pdf) studied hard articulation constraints alongside loops and iterative contact resolution. [Brüdigam et al.](https://arxiv.org/abs/2302.05979) developed graph-based maximal-coordinate solvers for variational integration. [Dojo](https://arxiv.org/abs/2203.00806) combines hard contact and friction with a nonlinear complementarity formulation. The integration and contact algorithms differ, but the graph and hard-joint ideas have clear precedents.
+[Baraff (1996)](https://www.cs.cmu.edu/~baraff/papers/sig96.pdf) retained body variables in a larger sparse system for tree constraints with auxiliary rows for loops and inequalities. [Brüdigam et al.](https://arxiv.org/abs/2302.05979) exploited graph structure in maximal-coordinate variational integration. [Dojo](https://arxiv.org/abs/2203.00806) combines hard contact and friction with nonlinear complementarity.
 
 ## What the timing study establishes
 
@@ -180,7 +184,45 @@ In the [paired precision study](aba-precision.md), the unshifted FP32 hold faile
 
 Sweep bend angle at zero tracking error. Vary timestep and stabilization independently. Compare the original bias, the full shift, direct construction from constrained rows and an FP64 reference. Include reversed edges, deliberate drift, translated sliders and off-center anchors. Measure reconstructed velocities, authored drive rates, maximum physical residual, rejected steps and post-integration drift. A gain over the original bias alone may describe a repair specific to that parameterization.
 
-# 6 | What the comparisons actually measure
+# 6 | Curvature correction for grounded hinges
+
+## From tangent velocity to finite rotation
+
+Two hinge anchors can agree in position and velocity yet separate after a step of length $h$. They travel on different arcs. Rapide estimates the leading displacement missed by a tangent update and changes the target for the existing impulse solve. With pose error $\phi$ and Baumgarte factor $\beta$,
+
+$$
+\begin{aligned}
+Jv^+ &= -\beta\phi/h - hK/2,\\
+K_{\rm anchor} &= \omega_B \times (\omega_B \times r_B)
+                  - \omega_A \times (\omega_A \times r_A),\\
+K_{\rm align} &= T_B(\omega_B \times \omega_A).
+\end{aligned}
+$$
+
+The $r_i$ run from each center of mass to its anchor. The $\omega_i$ are incoming world angular velocities. The first term subtracts the two centripetal accelerations. The second comes from the quadratic term in the composition of the inverse rotation of A with the rotation of B. The two existing angular log rows $T_B$ map that rotation from world coordinates to the constrained axes, leaving twist free.
+
+The [CPU](../../rapide/maximal/hinge_tree.hpp) and [CUDA](../../rapide/gpu/kernels.cu) implementations change only the right-hand side at a given state. The impulses can change. This approximation freezes angular velocities near a compatible hinge. It neither proves second-order integration nor requires post-step projection. The tested path covers joint-only revolute trees with one fixed root per component. Floating systems, loops and contact steps retain the standard update.
+
+## What has precedent?
+
+[Hong et al. (2006)](https://graphics.ucdenver.edu/publications/Implicit-Constraint-Enforcement-for-Rigid-Body-Dynamic-Simulation.pdf) expand end-step constraints in a Taylor series. [Bender and Schmitt (2006)](https://animation.rwth-aachen.de/media/papers/2006-VRIPHYS-FastDynamicSimulation.pdf) predict end-step joint errors and iteratively adjust impulses. Rapide’s specific proposal combines the anchor and rotation terms in a single velocity target. The reviewed sources leave priority for that combination open.
+
+## Which term matters?
+
+| Terms at $\beta=1$ | G1 gap, µm | G1 angle, mrad | FR3 gap, µm | FR3 angle, mrad |
+| --- | ---: | ---: | ---: | ---: |
+| Neither | 35.013 | 1.0117 | 254.29 | 4.3225 |
+| Anchor only | 0.987 | 1.0132 | 19.86 | 4.3381 |
+| Alignment only | 40.007 | 0.0498 | 241.11 | 0.3393 |
+| Both | 0.984 | 0.0499 | 19.90 | 0.3415 |
+
+*Peak absolute constrained components in the [CPU ablation](../validation/hinge-projection/terms.csv). Each case covers eight starts and 1,000 steps at 1 ms. G1 denotes the grounded arms.*
+
+On G1 arms, alignment alone passes both limits (100 µm and 0.1 mrad). Adding the anchor term also reduces translation by a factor of 41 relative to alignment alone. FR3 still crosses the angular limit at step 647 with both terms. In a [separate trajectory check](../validation/hinge-projection/protocol.md), tighter closure coexisted with larger orientation differences from a finer simulation.
+
+In [250-step G1 timings](../validation/hinge-projection/sustained.csv) at $\beta=0.2$ on L4 and RTX PRO 6000, curvature cost 2.4–4.7% of throughput versus 14.3–21.5% with projection added. The standard control failed closure. These timings quantify overhead only.
+
+# 7 | What the comparisons actually measure
 
 ## Why MuJoCo Warp belongs in the paper
 
@@ -200,11 +242,13 @@ A soft contact can produce a larger overlap and a smaller impact peak while supp
 
 The [cross-check](../../tools/driven/check_pinocchio.py) constructs inertias and Jacobians in Pinocchio 3.8.0, adds the same drive terms, builds a dense response with NumPy and calls Pinocchio’s Coulomb PGS solver. The maximum net impulse difference **between these two references** was below $4.01\times10^{-12}$ N·s over [eight starts](../validation/contact-accuracy/pinocchio.csv). It is not a Rapide error bound. Both references use the same geometry and rigid law, and opposite foot errors can cancel.
 
-# 7 | What to put in the paper
+# 8 | What to put in the paper
 
 ## Suggested text for related work
 
-**Maximal coordinates.** [Baraff](https://www.cs.cmu.edu/~baraff/papers/sig96.pdf) separated tree constraints from auxiliary rows, and [Brüdigam et al.](https://arxiv.org/abs/2302.05979) exploited graph structure for maximal-coordinate variational dynamics. [Kamino](https://arxiv.org/html/2603.16536v2) applies proximal ADMM to coupled rigid constraints and contact on GPUs. We use a fixed joint graph to schedule the elimination of joint impulses across a batch. When the joint block permits elimination, we reuse its factors to build a smaller contact problem and recover the impulses. We evaluate the resulting body velocities against the original joint equations.
+**Maximal coordinates.** [Tomcin et al.](https://graphics.rwth-aachen.de/media/papers/cr_paper1263.pdf) use sparse Cholesky for a regularized joint impulse system. We schedule disjoint updates to the maximal-coordinate joint matrix within a warp and check every original row, including redundant loop constraints. When the joint block permits elimination we reuse its factors to reduce the contact problem. [Kamino](https://arxiv.org/html/2603.16536v2) applies proximal ADMM to the coupled system.
+
+**Finite-step geometry.** Prior work predicts constraint error at the end of a step. For grounded hinges we include relative anchor acceleration and the leading rotation commutator in one impulse solve. The two terms independently reduce different components of drift. We measure trajectory error separately.
 
 **Articulated dynamics.** Articulated recursions and sparse constrained dynamics offer alternative ways to apply inverse inertia and construct contact responses. [Steel](https://skild.ai/blogs/loops-of-steel) demonstrates GPU scheduling of branched traversals and sparse closure solves. [Sathya et al.](https://www.ajaysathya.com/assets/pdf/26_matrix-free_delassus.pdf) study matrix-free Delassus operations. In our tree implementation, we retain body poses as state and parameterize admissible velocities at the current pose. We evaluate how the choice of particular velocity affects single-precision solves and measure controller-inclusive throughput separately from passive dynamics.
 
@@ -212,9 +256,11 @@ The [cross-check](../../tools/driven/check_pinocchio.py) constructs inertias and
 
 **1. Isolate the main claim.** Compare a full joint-and-contact solve with bilateral elimination on the same inputs and hardware. Reuse the existing 13-case evidence for context. Select G1 stance and landing for coupled friction, a payload for closure and the cranktrain for rank deficiency. Label cases with no contact or no eligible elimination as controls. Record original-equation residuals and failures alongside time.
 
-**2. Check controller generality.** Run a second driven robot under feedback, including both steady support and impact. Rotate solver order across fresh allocations. Report cold and sustained windows, per-allocation variability, collision and policy costs, completion, slip and impulse errors at multiple settings. Keep native contact defaults visible even if adding a separate rigidity-matched comparison.
+**2. Test both maximal contributions.** Fix layout while varying simultaneous pivots as in Section 1. Separately sweep timestep and angular speed with the four curvature settings in Section 6 at fixed $\beta$. Measure single-step closure from identical poses and long-run errors against an independent fine-step trajectory. Include FR3.
 
-**3. Test the tree argument.** Extend the [existing dense and driven-row checks](../../test/test_articulated.cpp) to random trees, reversed hinges and biased poses. Hold the contact impulse fixed first. Then release it and compare velocities, contact residuals and net impulse, allowing nonunique force distributions. Run the bend-angle test in Section 5 before committing to a separate ABA paper.
+**3. Check controller generality.** Run a second driven robot under feedback through support and impact. Rotate solver order across allocations. Report cold and sustained windows, variability, collision and policy costs, completion, slip and impulse errors. Include native contact defaults.
+
+**4. Test the tree argument.** Extend the [dense and driven-row checks](../../test/test_articulated.cpp) to random trees, reversed hinges and biased poses. Hold the contact impulse fixed first. Then release it and compare velocities, contact residuals and net impulse, allowing nonunique force distributions. Run the bend-angle test in Section 5 before committing to a separate ABA paper.
 
 ## Editorial decision
 

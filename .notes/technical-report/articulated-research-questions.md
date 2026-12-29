@@ -124,7 +124,7 @@ bottleneck.
 
 ## Outstanding work before submission
 
-Use the [proposed tests](literature-review.md#7--what-to-put-in-the-paper)
+Use the [proposed tests](literature-review.md#8--what-to-put-in-the-paper)
 to check the drive and contact assumptions, isolate each change and
 measure the numerical failure boundaries. Loop closure by tree elimination
 plus residual constraints and matrix-free maximal methods remain separate

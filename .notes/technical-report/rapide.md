@@ -8,9 +8,9 @@
 
 ## Abstract
 
-Reduced coordinates describe a robot by its joint positions, but closed kinematic chains need separate treatment. Maximal coordinates describe every rigid body directly and impose all joints, including loop closures, as constraints. The cost is a coupled solve at each timestep.
+Maximal coordinates put every rigid body in the simulation state and treat all joints, including loop closures, as constraints. This simplifies the description of closed chains but requires a coupled solve at each timestep.
 
-We present Rapide, a GPU simulator with two solvers for rigid-body motion. Its maximal-coordinate solver derives a parallel elimination schedule from the joint graph and reuses it across worlds and timesteps. It handles torque limits within this schedule and checks single-precision solves with double-precision residuals. Each world’s joint factorization reduces frictional contact to a small dense problem solved by the proximal alternating direction method of multipliers (ADMM). For trees, a second solver uses the articulated-body algorithm (ABA) to eliminate joint constraints and projected Gauss–Seidel iterations to resolve contact.
+Rapide’s maximal-coordinate GPU solver schedules sparse elimination of joint impulses within a warp. It reuses the schedule across worlds and checks single-precision solutions against every original row in double precision, including redundant loop constraints. The solver handles torque limits and reuses eligible joint factors to reduce frictional contact to a smaller problem solved by the proximal alternating direction method of multipliers (ADMM). In a one-second test on the grounded G1 arms, a hinge curvature correction reduced peak angular drift 20-fold without a second impulse solve. A separate tree solver combines the articulated-body algorithm (ABA) with projected Gauss–Seidel contact iterations.
 
 We compare the maximal solver with Steel 0.4.0 on 13 workloads spanning benchmark robots and two closed-chain mechanisms. On NVIDIA H100, Rapide’s geometric mean throughput relative to Steel was 1.31× at 4,096 worlds, 1.08× at 16,384 and 1.13× at 32,768. Steel led on average on RTX PRO 6000 and L4, where the ratio ranged from 0.59× to 0.94×.
 
@@ -39,6 +39,7 @@ Our hypothesis is that parallel elimination within a mechanism and reuse of its 
 - [A. Measurement protocol and evidence](#a--measurement-protocol-and-evidence)
 - [B. Controlling roundoff in articulated joints](#b--controlling-roundoff-in-articulated-joints)
 - [C. Rigid contact reference and limitations](#c--rigid-contact-reference-and-limitations)
+- [D. Hinge curvature and drift](#d--hinge-curvature-and-drift)
 
 ---
 
@@ -73,6 +74,12 @@ A minimum-degree ordering limits fill. Pivots can share an elimination wave only
 ## Mapping the schedule to CUDA
 
 One warp per world distributes each wave across 32 lanes and traverses the schedule in reverse for substitution. For eligible five-row hinge panels, the mixed solver keeps intermediate values in registers through five pivots. At junctions the solver resumes the general sparse schedule.
+
+## Relation to earlier sparse solvers
+
+[Tomcin, Sibbing and Kobbelt (2014)](https://graphics.rwth-aachen.de/media/papers/cr_paper1263.pdf) factor the same maximal-coordinate joint matrix with sparse Cholesky, using diagonal regularization for redundant constraints. [Steel’s direct closure solver](https://skild.ai/blogs/loops-of-steel) also precomputes a schedule, but its unknowns are generalized velocities. Tree joints are implicit in those coordinates.
+
+Our contribution combines a warp schedule for the explicit joint rows with a check on the original equations. A small pivot can be skipped during factorization while its equation remains binding for acceptance. Section 2 describes this check. Section 7 measures how the benefit of the schedule varies with topology.
 
 ---
 
@@ -166,14 +173,6 @@ $$
 
 The row layout and the elimination are unchanged. After each solve, Rapide evaluates the servo law at the new hinge rates. It holds a free servo that left its limit and releases a held servo that now asks for less. If the set changed in any world, the batch is solved again. A held set carries over to the next step. Worlds that have not settled after four further solves fall back to ADMM on the full system with the limits as bounds.
 
-## Method references
-
-[11] V. Tsounis et al. [Kamino: GPU-based Simulation of Rigid Multi-Body Physics with Kinematic Loops](https://arxiv.org/abs/2603.16536v2). arXiv:2603.16536v2, 2026.
-
-[12] Newton contributors. Kamino [constraint recovery and velocity bias](https://github.com/newton-physics/newton/blob/4430544f8a334879c1e601f16d57ffceda64bc8b/newton/_src/solvers/kamino/_src/dynamics/dual.py) and [proximal ADMM implementation](https://github.com/newton-physics/newton/blob/31c3d9bbfee3068c5315f74d7f3b11084db5fd22/newton/_src/solvers/kamino/_src/solvers/padmm/solver.py). Source revisions 4430544 and 31c3d9b.
-
-[13] J. Carpentier, Q. Le Lidec and L. Montaut. [From Compliant to Rigid Contact Simulation: a Unified and Efficient Approach](https://roboticsproceedings.org/rss20/p108.pdf). Robotics: Science and Systems, 2024, Algorithm 1.
-
 ---
 
 # 4 | Proximal ADMM for Coulomb friction
@@ -211,6 +210,14 @@ Once consensus and dual residuals meet tolerance, we recover joint impulses via 
 
 During steps 15 through 70, fewer than 0.2% of baseline world-steps exceeded 200 iterations, yet 46 of 56 batches contained a world exceeding 1,000. Predicting sticking from prior loads and adjusting the penalty during stalls cut the number of batches exceeding 1,000 iterations from 53 to five over 200 steps. The maximum remained at 1,689.
 
+## Method references
+
+[11] V. Tsounis et al. [Kamino: GPU-based Simulation of Rigid Multi-Body Physics with Kinematic Loops](https://arxiv.org/abs/2603.16536v2). arXiv:2603.16536v2, 2026.
+
+[12] Newton contributors. Kamino [constraint recovery and velocity bias](https://github.com/newton-physics/newton/blob/4430544f8a334879c1e601f16d57ffceda64bc8b/newton/_src/solvers/kamino/_src/dynamics/dual.py) and [proximal ADMM implementation](https://github.com/newton-physics/newton/blob/31c3d9bbfee3068c5315f74d7f3b11084db5fd22/newton/_src/solvers/kamino/_src/solvers/padmm/solver.py). Source revisions 4430544 and 31c3d9b.
+
+[13] J. Carpentier, Q. Le Lidec and L. Montaut. [From Compliant to Rigid Contact Simulation: a Unified and Efficient Approach](https://roboticsproceedings.org/rss20/p108.pdf). Robotics: Science and Systems, 2024, Algorithm 1.
+
 ---
 
 # 5 | Numerical accuracy and joint drift
@@ -221,18 +228,18 @@ A joint can satisfy its velocity equations at every step and still drift apart. 
 
 Across 37.27 million joint-only mixed-precision world-steps [2], the physical residual stayed below 4.51 × 10⁻¹² against a 10⁻⁸ limit. No world needed an FP64 retry. In a 250-step replay of four models, GPU states and impulses agreed with the FP64 CPU solver at every step, even when the hinges drifted apart.
 
-## Finite-step hinge closure
+## Curvature correction in one impulse solve
 
-A rotating point moves on an arc. Matching its velocity to the other side of a hinge matches the tangent at the start of a step. Over a finite interval the two arcs can separate. The CPU and GPU reproduced the same drift on the fixed-base G1 arms.
+A hinge’s two anchors travel on different arcs. Their tangents can agree at the start of a step while the anchors separate by its end. [Bender and Schmitt](https://animation.rwth-aachen.de/media/papers/2006-VRIPHYS-FastDynamicSimulation.pdf) predict end-step joint error and iteratively correct impulses.
 
-For grounded hinge trees, we augment the stabilization target with a curvature estimate $K$. Given timestep $h$, pose error $\phi$ and stabilization factor $\beta$, the modified target is
+For joint-only grounded hinge trees, we change only the target in Eq. (1). With step $h$, pose error $\phi$ and stabilization factor $\beta$, we use
 
 $$
 u = -\frac{\beta}{h} \phi - \frac{h}{2} K
 \tag{8}
 $$
 
-For pivot offset r, each anchor contributes ω × (ω × r) to the relative centripetal acceleration. The angular correction maps $ω_B$ × $ω_A$ through the two hinge alignment rows on body B. This estimates second-order constraint motion with one impulse solve [5].
+Using incoming world angular velocities, $K$ subtracts the anchor accelerations $\omega \times (\omega \times r)$ of A from B, with $r$ measured from each center of mass. The alignment rows on B map $\omega_B \times \omega_A$, the leading correction for composing the two rotations. This estimates second-order constraint motion while leaving the matrix unchanged [5].
 
 | G1 arms update | β | First failed step | Peak angular error |
 | --- | ---: | ---: | ---: |
@@ -241,7 +248,9 @@ For pivot offset r, each anchor contributes ω × (ω × r) to the relative cent
 | Curvature | 0.2 | 475 | 0.231 mrad |
 | Curvature | 1.0 | None in 1,000 | 0.050 mrad |
 
-*Table 1. One-second CPU sweep at 1 ms. A failure occurs when a constrained component exceeds 0.1 mm or 0.1 mrad. Curvature at β = 1 also passed every step on L4 and RTX PRO 6000. Floating systems, loops and contact steps retain the original update.*
+*Table 1. Eight CPU starts, 1 ms steps. Limits are 0.1 mm and 0.1 mrad per constrained component. Curvature at β = 1 also passed on L4 and RTX PRO 6000. Floating systems, loops and contact steps retain the standard update.*
+
+Appendix D isolates both effects at β = 1. The anchor term alone reduced peak translation from 35.0 to 0.99 µm, leaving angular drift near 1 mrad. Alignment alone reduced angular drift to 0.050 mrad but increased translation to 40.0 µm. Together they reduced translation 35.6-fold and angular drift 20.3-fold.
 
 ## Trajectory error relative to a fine-step reference
 
@@ -373,7 +382,7 @@ Appendix B explains how a change of joint velocity coordinates reduces FP32 roun
 
 ## Conclusion
 
-A fixed joint graph exposes parallel work within a mechanism and across replicated worlds. On H100 the maximal solver led Steel in geometric mean throughput at all three batch sizes, although it won only five of thirteen tasks at 16,384 worlds. The articulated solver led both baselines on the H100 walk. The walking results cover one robot and one policy. The two experiments use different workloads and timing windows, so they do not establish when to choose one Rapide solver over the other.
+A fixed joint graph exposes parallel work within a mechanism and across replicated worlds. For grounded trees, correcting the curvature of hinge motion reduces drift while preserving the sparse schedule. FR3 still exceeded the one-second angular limit. On H100 the maximal solver led Steel in geometric mean throughput at all three batch sizes, although it won only five of thirteen tasks at 16,384 worlds. The articulated solver led both baselines on the H100 walk. The walking results cover one robot and one policy. The two experiments use different workloads and timing windows, so they do not establish when to choose one Rapide solver over the other.
 
 ---
 
@@ -406,7 +415,7 @@ Paths are relative to `.notes/validation/`. The paired studies use CUDA 12.8.1, 
 
 [4] [**Contact.**](../validation/forward-paths-l4/steps.csv) `forward-paths-l4/baseline-steps.csv` and `steps.csv` give the H1 traces. The coupled equations and friction checks are specified in `docs/design.md` at repository root.
 
-[5] [**Hinge geometry.**](../validation/hinge-projection/protocol.md) `hinge-projection/rollout.csv` and `protocol.md` document the CPU sweep and 4,099-world GPU replays of the update in `53b3e00`.
+[5] [**Hinge geometry.**](../validation/hinge-projection/protocol.md) See `rollout.csv` and [the component study](../validation/hinge-projection/terms.csv) for CPU sweeps and `precision/` for 4,099-world GPU replays in `hinge-projection/`.
 
 [6] [**Trajectory.**](../validation/fr3-accuracy/protocol.md) `fr3-accuracy/summary.csv` reports RMS over seven links, eight starts and all elapsed steps. The reference uses FP64 joint coordinates and fourth-order Runge-Kutta at 0.0625 ms.
 
@@ -479,3 +488,50 @@ We rebuilt the same model in Pinocchio from the link and joint data. Pinocchio c
 The study reports RMS vector error across eight net impulses and across 104 link velocities. We infer net impulse from total momentum change after removing gravity. Opposing errors at different feet can cancel. Both references share the asset data, contact locations, drive discretization and rigid friction law. Agreement checks the numerical solution on these inputs. It cannot establish uniqueness in general, fidelity to measured ground forces, or long-term stability. A compliant contact model can transfer the same impulse over several steps.
 
 *Evidence.* [Prescribed starts and errors](../validation/contact-accuracy/one-step.csv) · [Pinocchio checks](../validation/contact-accuracy/pinocchio.csv) · [Method and reproduction](../validation/contact-accuracy/protocol.md).
+
+---
+
+# D | Hinge curvature and drift
+
+## Predicting the displacement missed by a tangent
+
+Consider a revolute joint between bodies A and B. Its five constrained components $\phi$ measure the difference between the two anchor positions and the first two components of the relative rotation vector in joint frame A. The third angular component is free. We approximate the end-step error near a compatible hinge by
+
+$$
+\phi_{\rm end} \simeq \phi + h Jv^+ + \tfrac12 h^2 K .
+$$
+
+Setting the predicted error to $(1-\beta)\phi$ gives Eq. (8). The linear term uses the solved velocities. We estimate the quadratic term from the incoming angular velocities so it is available before factorization. This preserves the matrix in Eq. (1) at a given state. The target, impulses and subsequent trajectory can change.
+
+**Anchor motion.** Write $r_i$ for the world vector from body $i$’s center of mass to its anchor and $\omega_i$ for its world angular velocity. Holding $\omega_i$ fixed, differentiating $\dot r_i=\omega_i\times r_i$ gives the centripetal acceleration. Taking the difference gives the first three components
+
+$$
+K_{\rm anchor}=\omega_B\times(\omega_B\times r_B)-
+                 \omega_A\times(\omega_A\times r_A).
+$$
+
+**Axis alignment.** Let $\widehat\omega x=\omega\times x$ and let $\vee$ invert the hat map. The two world rotations compose in the relative frame through the following product. Its logarithm has the expansion
+
+$$
+\log\!\left(\exp(-h\widehat\omega_A)\exp(h\widehat\omega_B)\right)^\vee
+= h(\omega_B-\omega_A)+\tfrac12 h^2(\omega_B\times\omega_A)+O(h^3).
+$$
+
+The order of the cross product follows from inverting A’s rotation first. Let $T_B$ be the two existing angular rows acting on a world rotation of B. They transform the increment to frame A and apply the differential of the rotation logarithm. We use $K_{\rm align}=T_B(\omega_B\times\omega_A)$. This approximation omits higher derivatives of the log map and changes in angular velocity over the step. It does not establish second-order accuracy of the integrator.
+
+## Removing each term separately
+
+| Curvature terms | G1 gap, µm | G1 angle, mrad | FR3 gap, µm | FR3 angle, mrad |
+| --- | ---: | ---: | ---: | ---: |
+| Neither | 35.013 | 1.0117 | 254.29 | 4.3225 |
+| Anchor only | 0.987 | 1.0132 | 19.86 | 4.3381 |
+| Alignment only | 40.007 | 0.0498 | 241.11 | 0.3393 |
+| Both | 0.984 | 0.0499 | 19.90 | 0.3415 |
+
+*Table D1. Peak absolute constrained components for grounded G1 arms and FR3. Each FP64 CPU case uses eight starts, gravity, 1,000 steps at 1 ms, β = 1 and no pose projection. Gaps are individual components. Section 5 also reports Euclidean anchor separation.*
+
+The alignment term alone met both G1 limits. Including anchor motion reduced the remaining translation error by a further factor of 41. On FR3 both terms together reduced each error by roughly 13 times, but angular drift still exceeded 0.1 mrad at step 647. Across all four settings on both robots, the largest velocity residual against the specified target was below $1.2\times10^{-12}$.
+
+In a separate 250-step timing study on G1 arms at β = 0.2, curvature reduced throughput by 2.4–4.7% on L4 and RTX PRO 6000 relative to the standard update, which failed closure. Adding post-step projection cost 14.3–21.5% relative to the same baseline. The H100 results in Table 2 predate both updates.
+
+*Evidence.* [CPU ablation](../validation/hinge-projection/terms.csv) · [GPU timings](../validation/hinge-projection/sustained.csv) · [Protocol and trajectory checks](../validation/hinge-projection/protocol.md).

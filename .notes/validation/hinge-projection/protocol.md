@@ -4,6 +4,52 @@
 [50-step controls and poses](short.csv) · [CPU convergence](convergence.csv) ·
 [One-second CPU sweep](rollout.csv)
 
+## Isolating the two curvature terms, 29 December 2026
+
+The [CPU results](terms.csv) isolate the contributions to the three anchor
+rows and the two angular alignment rows. At revision `874a11e`, the
+[test patch](terms.patch) zeros either set after constructing the bias.
+With neither set enabled the driver runs Standard. With both enabled
+it runs the original Curvature path. No case uses pose projection.
+The production solver remains unchanged.
+
+Each of G1 arms and FR3 used the same eight model starts for all four
+settings at Baumgarte factors 0.2 and 1. Each FP64 CPU run advanced 1,000
+steps at 1 ms with gravity and no other loads or contact. All 128,000
+world-steps contribute to the maxima in the 16 rows. Gap and angle are
+the peak absolute constrained components, in meters and radians. The
+first failed step is one-based, with zero denoting no failure. We continued
+past the first component over 0.1 mm or 0.1 mrad. The final column is
+the peak infinity norm of the velocity residual against that mode's
+biased target, before integration.
+
+At factor 1, alignment alone let G1 arms pass both limits. The anchor
+term cut the remaining peak translation component from 40.007 to 0.984 µm.
+Combined, the terms reduced peak translation and angular drift relative
+to Standard by factors of 35.6 and 20.3 on G1 arms and 12.8 and 12.7 on
+FR3. FR3 still crossed the angular limit at step 647. This experiment
+isolates closure error. It does not measure speed or trajectory fidelity.
+All four G1 arms Standard and Curvature rows match the original
+[one-second sweep](rollout.csv) at the archived precision.
+
+To reproduce, run the commands below from the repository root with
+`EIGEN3` pointing to the directory containing `Eigen/QR`. The temporary
+directory holds the tested revision and the instrumented files. The
+archived run used Apple clang 17.0.0 and Eigen 3.4.0 on arm64.
+
+```sh
+d=.notes/validation/hinge-projection
+t=$(mktemp -d)
+git archive 874a11e rapide examples/models "$d/rollout.cpp" | tar -x -C "$t"
+patch -d "$t" -p1 < "$d/terms.patch"
+c++ -std=c++20 -O3 -DNDEBUG -I"$t" -isystem "$EIGEN3" \
+  "$t/$d/rollout.cpp" -o "$t/terms"
+"$t/terms" > "$t/terms.csv"
+diff -u "$d/terms.csv" "$t/terms.csv"
+```
+
+The original protocol below describes the earlier CPU and GPU studies.
+
 ## Update
 
 The exact linear impulse solve enforces a biased velocity target at the

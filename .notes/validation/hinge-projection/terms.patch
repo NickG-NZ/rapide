@@ -1,0 +1,98 @@
+--- a/rapide/maximal/backend.hpp
++++ b/rapide/maximal/backend.hpp
+@@ -18,6 +18,10 @@
+  * solves use ADMM. State commits only after convergence. */
+ class MaximalBackend final : public SimulationBackend {
+ public:
++  // Test-only switches for the two contributions to the velocity target.
++  bool use_anchor = true;
++  bool use_alignment = true;
++
+   void setup(const Model &model, const SolverOptions &options) override {
+     contact_callback_ = {};
+     drives_.clear();
+@@ -108,6 +112,10 @@
+     const bool close_hinges = !hinges_.empty() && !contact_callback_;
+     if (close_hinges) {
+       constraints.hinge_bias = hinge_curvature_bias(model_, state_, dt);
++      for (int i = 0; i < constraints.hinge_bias.size(); i += 5) {
++        if (!use_anchor) constraints.hinge_bias.segment<3>(i).setZero();
++        if (!use_alignment) constraints.hinge_bias.segment<2>(i + 3).setZero();
++      }
+     }
+     const auto impulse = velocity_solve(constraints, v, dt, baumgarte);
+     v += impulse.delta;
+--- a/.notes/validation/hinge-projection/rollout.cpp
++++ b/.notes/validation/hinge-projection/rollout.cpp
+@@ -9,37 +9,42 @@
+ int main() {
+-  const auto model = examples::robot_model("g1_arms");
+   std::cout << std::setprecision(12)
+-            << "mode,beta,time_ms,peak_gap_m,peak_angle_rad,first_failure_ms\n";
+-  for (auto mode : {HingeIntegration::Standard, HingeIntegration::Curvature,
+-                    HingeIntegration::Projected}) {
++            << "model,anchor,alignment,beta,peak_gap_m,peak_angle_rad,"
++               "first_failed_step,peak_biased_residual\n";
++  for (const auto *name : {"g1_arms", "fr3"}) {
++    const auto model = examples::robot_model(name);
+     for (double beta : {.2, 1.}) {
+-      const auto label = mode == HingeIntegration::Standard ? "control" :
+-                         mode == HingeIntegration::Curvature ? "curvature" : "project";
+-      SolverOptions opts;
+-      opts.stabilization = ConstraintStabilization::Baumgarte;
+-      opts.baumgarte_joint_factor = beta;
+-      opts.hinge_integration = mode;
+-      maximal::MaximalBackend cpu[8];
+-      for (int w = 0; w < 8; ++w) {
+-        cpu[w].setup(model, opts);
+-        cpu[w].set_state(examples::robot_start(model, "g1_arms", w));
+-      }
+-      const auto loads = zero_forces(model);
+-      double gap = 0, angle = 0;
+-      int first = 0;
+-      for (int step = 1; step <= 1000; ++step) {
+-        for (auto &world : cpu) {
+-          const auto r = world.advance(.001, loads, {0, 0, -9.81});
+-          gap = std::max(gap, r.position_error);
+-          angle = std::max(angle, r.orientation_error);
++      for (int mask : {0, 1, 2, 3}) {
++        const bool anchor = mask & 1;
++        const bool alignment = mask & 2;
++        SolverOptions opts;
++        opts.stabilization = ConstraintStabilization::Baumgarte;
++        opts.baumgarte_joint_factor = beta;
++        opts.hinge_integration = mask ? HingeIntegration::Curvature
++                                      : HingeIntegration::Standard;
++        maximal::MaximalBackend cpu[8];
++        for (int w = 0; w < 8; ++w) {
++          cpu[w].setup(model, opts);
++          cpu[w].use_anchor = anchor;
++          cpu[w].use_alignment = alignment;
++          cpu[w].set_state(examples::robot_start(model, name, w));
+         }
+-        if (!first && std::max(gap, angle) > 1e-4) {
+-          first = step;
++        const auto loads = zero_forces(model);
++        double gap = 0, angle = 0, residual = 0;
++        int first = 0;
++        for (int step = 1; step <= 1000; ++step) {
++          for (auto &world : cpu) {
++            const auto r = world.advance(.001, loads, {0, 0, -9.81});
++            gap = std::max(gap, r.position_error);
++            angle = std::max(angle, r.orientation_error);
++            residual = std::max(residual, r.stabilization_error);
++          }
++          if (!first && std::max(gap, angle) > 1e-4) {
++            first = step;
++          }
+         }
+-        if (step == 250 || step == 1000) {
+-          std::cout << label << ',' << beta << ',' << step << ',' << gap << ','
+-                    << angle << ',' << first << std::endl;
+-        }
++        std::cout << name << ',' << anchor << ',' << alignment << ',' << beta
++                  << ',' << gap << ',' << angle << ',' << first << ','
++                  << residual << std::endl;
+       }
+     }
+   }
