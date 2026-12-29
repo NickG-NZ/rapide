@@ -240,6 +240,43 @@ and eight cells across 400 mm give a 50 mm mesh.
 After building `gauge_cloth`, run the measurement and replay tests with
 `uv run --locked --group viewer python -m unittest discover -s benchmarks/gauge`.
 
+## Fine manipulation
+
+The [manipulation example](../examples/manipulation.cpp) uses the CPU
+articulated-body solver with hard contact and Coulomb friction. Run the two
+scenes from the repository root after [configuring the build](development.md#building).
+
+```bash
+uv run --locked cmake --build --preset conan-release --target manipulation
+./build/Release/manipulation pan > build/pan.csv
+./build/Release/manipulation plug > build/plug.csv
+```
+
+Both commands write a CSV at 100 Hz. Each row gives the time in seconds, then
+each body's origin in world coordinates (metres) and orientation as an
+xyzw quaternion. Each run exits with an error if the object misses
+its target or fails to return.
+
+### Franka pan lift
+
+The [FR3 replay](site/pan.mp4) uses joint drives to lower the gripper,
+close the fingers, lift a 320 g pan and set it back on the work surface.
+The pan is a free body. Two independently sprung contact points on each
+finger resist the torque from the pan's offset center of mass. The arm
+and hand receive gravity compensation. The pan carries its full weight.
+
+### Ethernet insertion
+
+In the [insertion replay](site/plug.mp4), a compliant drive pushes a
+rigid plug toward a socket with 0.15 mm clearance on each side. The
+drive starts the insertion 0.6 mm off center. The sloped entrance
+corrects the alignment, and the back wall stops the plug 12 mm inside
+the socket. The drive then withdraws it.
+
+This example models the mechanical fit with contact points on the plug
+and planes on the socket. The rendered jaws illustrate the drive.
+The cable and latch are visual details.
+
 ## Peg insertion on CUDA
 
 The [Python driver](../examples/contact_insertion.py) uses Newton to find

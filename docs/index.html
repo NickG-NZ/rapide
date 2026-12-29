@@ -3,33 +3,34 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Rapide — Robot physics at GPU scale</title>
-  <meta name="description" content="Explore Nick Goodson’s research on simulating robots, closed-loop mechanisms and frictional contact across thousands of parallel worlds on one GPU.">
+  <title>Rapide — Parallel multibody dynamics on the GPU</title>
+  <meta name="description" content="Rapide is a research project on parallel multibody dynamics, sparse joint elimination and frictional contact in robots and closed mechanisms.">
   <meta name="author" content="Nick Goodson">
-  <meta name="theme-color" content="#0b0c0e">
+  <meta name="theme-color" content="#ffffff">
   <link rel="canonical" href="https://nickg-nz.github.io/rapide/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Rapide">
   <meta property="og:url" content="https://nickg-nz.github.io/rapide/">
-  <meta property="og:title" content="Rapide — Robot physics at GPU scale">
-  <meta property="og:description" content="From a trotting quadruped to a robot bike clearing a 35 cm step. Explore six simulations and the physics behind them.">
-  <meta property="og:image" content="https://nickg-nz.github.io/rapide/site/preview.jpg">
+  <meta property="og:title" content="Rapide — Parallel multibody dynamics on the GPU">
+  <meta property="og:description" content="How Rapide reuses the structure of a robot across thousands of simulations while keeping joint constraints rigid.">
+  <meta property="og:image" content="https://nickg-nz.github.io/rapide/site/preview.jpg?v=2">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Rapide. Robot physics at GPU scale. A simulated ANYmal C with orange rings marking foot contacts.">
+  <meta property="og:image:alt" content="Rapide. Parallel multibody dynamics on the GPU. An ANYmal C quadruped in motion.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Rapide — Robot physics at GPU scale">
-  <meta name="twitter:description" content="Explore six simulations and the physics behind them. Research by Nick Goodson.">
-  <meta name="twitter:image" content="https://nickg-nz.github.io/rapide/site/preview.jpg">
+  <meta name="twitter:title" content="Rapide — Parallel multibody dynamics on the GPU">
+  <meta name="twitter:description" content="Sparse joint elimination, frictional contact and articulated-body dynamics for robots and closed mechanisms.">
+  <meta name="twitter:image" content="https://nickg-nz.github.io/rapide/site/preview.jpg?v=2">
   <meta name="twitter:image:alt" content="An ANYmal C quadruped trotting in Rapide with its foot contacts highlighted.">
   <link rel="icon" href="site/mark.svg" type="image/svg+xml">
   <link rel="preload" as="font" href="site/geist-latin.woff2" type="font/woff2" crossorigin>
-  <link rel="preload" as="image" href="site/trot.webp">
-  <link rel="stylesheet" href="site/style.css">
-  <script defer src="site/site.js"></script>
+  <link rel="preload" as="image" href="site/trot.webp?v=2">
+  <link rel="stylesheet" href="site/style.css?v=2">
+  <script defer src="site/site.js?v=2"></script>
 </head>
 <body id="top">
   <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="document" viewBox="0 0 24 24"><path d="M5 2h9l5 5v15H5zM14 2v6h5M9 12h6m-6 4h6"/></symbol>
     <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
     <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
     <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="4" stroke-linecap="butt" d="M8 5v14M16 5v14"/></symbol>
@@ -42,103 +43,137 @@
   <a class="skip" href="#main">Skip to content</a>
   <header class="shell">
     <a class="brand" href="#top" aria-label="Rapide home"><span aria-hidden="true"></span>rapide</a>
+
     <nav aria-label="Main">
-      <a href="#simulations">Simulations</a>
-      <a href="#research">Research</a>
-      <a href="#start">Get started</a>
+      <a href="#abstract">Abstract</a>
+      <a href="#method">Method</a>
+      <a href="#start">Getting started</a>
     </nav>
-    <a class="github" href="https://github.com/NickG-NZ/rapide" aria-label="Rapide on GitHub"><svg><use href="#github"/></svg>GitHub<svg><use href="#external"/></svg></a>
+    <button id="motion" type="button" aria-label="Pause animations" title="Pause animations" hidden>
+      <svg><use href="#pause"/></svg>
+    </button>
   </header>
+
   <main id="main">
-    <section class="hero shell" aria-labelledby="headline">
-      <div class="intro">
-        <p class="eyebrow">Research by Nick Goodson</p>
-        <h1 id="headline">Robot physics<br>at GPU scale<span>.</span></h1>
-        <p class="lead">Rapide simulates thousands of robots on one GPU while keeping joints rigid and contact stable in closed-loop mechanisms.</p>
-        <div class="actions">
-          <a class="primary" href="#simulations">Explore simulations <svg class="down"><use href="#arrow"/></svg></a>
-          <a class="secondary" href="#start">Get started <svg><use href="#arrow"/></svg></a>
-        </div>
+    <div class="title-block">
+      <h1>Rapide</h1>
+      <p>Parallel multibody dynamics on the GPU</p>
+      <div class="references">
+        <span class="forthcoming">Paper forthcoming on arXiv</span>
+        <a href="https://github.com/NickG-NZ/rapide/blob/main/docs/design.md#gpu-backend"><svg><use href="#document"/></svg>Technical details</a>
+        <a href="https://github.com/NickG-NZ/rapide"><svg><use href="#github"/></svg>Code</a>
       </div>
-      <figure class="hero-scene">
-        <video muted loop playsinline preload="none" poster="site/trot.webp" data-src="site/trot.mp4"
-               aria-label="ANYmal C trotting. Orange rings highlight feet at ground level."></video>
-        <figcaption>
-          <button class="circle" type="button" id="hero-toggle" aria-label="Play ANYmal C simulation" hidden>
-            <svg><use href="#play"/></svg>
-          </button>
-          <span>ANYmal C</span><span class="legend">Foot contacts</span>
-        </figcaption>
-      </figure>
-    </section>
+    </div>
 
-    <section id="simulations" class="shell" aria-labelledby="gallery-title">
-      <div class="section-head">
-        <h2 id="gallery-title">Simulations</h2>
-        <button type="button" id="gallery-toggle" hidden><svg><use href="#play"/></svg><span>Play all</span></button>
-      </div>
-      <div class="gallery">
-        <a href="site/anymal_c.mp4" data-guide="python/anymal_walk.py" data-link="Walking policy"
-           data-info="A learned policy sets targets for twelve joints 50 times per simulated second. Watch the diagonal pairs of feet alternate as the quadruped trots forward.">
-          <video muted loop playsinline preload="none" poster="site/anymal_c.webp" aria-hidden="true"></video>
-          <span>ANYmal C</span><svg><use href="#expand"/></svg>
-        </a>
-        <a href="site/h1.mp4" data-guide="examples/h1_walk.cpp" data-link="Walking example"
-           data-info="A recurrent policy controls the legs of this humanoid. As weight shifts from one foot to the other, Rapide solves for the ground forces that support the robot.">
-          <video muted loop playsinline preload="none" poster="site/h1.webp" aria-hidden="true"></video>
-          <span>Unitree H1</span><svg><use href="#expand"/></svg>
-        </a>
-        <a href="site/fr3.mp4" data-guide="docs/design.md#cpu-articulated-contact-and-drives" data-link="Joint drives"
-           data-info="Seven driven joints sweep the gripper through an arc. Moving the elbow changes the load on the shoulder, even when the shoulder’s own target stays fixed.">
-          <video muted loop playsinline preload="none" poster="site/fr3.webp" aria-hidden="true"></video>
-          <span>Franka FR3</span><svg><use href="#expand"/></svg>
-        </a>
-        <a href="site/bike.mp4" data-guide="docs/robot-bicycle.md" data-link="Bicycle model"
-           data-info="Two closed linkages work together in this slowed-down replay. The torso rises as the suspension compresses, then folds back to draw the wheels up over the 35 cm step.">
-          <video muted loop playsinline preload="none" poster="site/bike.webp" aria-hidden="true"></video>
-          <span>Robot bike</span><svg><use href="#expand"/></svg>
-        </a>
-        <a href="site/g1_arms.mp4" data-guide="examples/models/robots/SOURCES.md" data-link="Robot models"
-           data-info="The G1 upper body is fixed at the waist. Independent targets at the shoulders, elbows and wrists coordinate the two arms through a repeating gesture.">
-          <video muted loop playsinline preload="none" poster="site/g1_arms.webp" aria-hidden="true"></video>
-          <span>Unitree G1</span><svg><use href="#expand"/></svg>
-        </a>
-        <a href="site/cloth.mp4" data-guide="docs/deformable-shells.md" data-link="Cloth solver"
-           data-info="A sheet falls edge-first onto a hammock pinned at four corners. This slow-motion replay shows Rapide’s separate CPU cloth solver handling contact between the sheets and inside each fold.">
-          <video muted loop playsinline preload="none" poster="site/cloth.webp" aria-hidden="true"></video>
-          <span>Oxford cloth</span><svg><use href="#expand"/></svg>
-        </a>
-      </div>
-    </section>
-
-    <section id="research" aria-labelledby="research-title">
-      <div class="shell split">
-        <div>
-          <p class="eyebrow">The research</p>
-          <h2 id="research-title">How do you keep <br>a linkage closed?</h2>
-          <p>A robot bike jumps a 35 cm step. One four-bar linkage lifts the torso. Another compresses the rear shock. Every hinge has to stay connected as the tires leave the ground and land again.</p>
-          <p>Rapide gives each rigid body its own position and orientation, then solves for the impulses that keep the joints together. This lets a mechanism close back on itself without cutting a link or adding a spring at the joint.</p>
-          <a class="text-link" href="https://github.com/NickG-NZ/rapide/blob/main/rapide/maximal/README.md">Read about the solver <svg><use href="#external"/></svg></a>
-        </div>
-        <figure>
-          <video controls muted playsinline preload="none" poster="media/robot-bike-step-hop.png"
-                 src="media/robot-bike-step-hop.mp4" aria-label="Robot bike jumping onto a step, turning and hopping back down"></video>
-          <figcaption>Robot bike <span>35 cm step · 3.5 m/s approach</span></figcaption>
-        </figure>
-      </div>
-    </section>
-
-    <section id="start" class="shell split" aria-labelledby="start-title">
+    <section id="abstract" class="shell" aria-labelledby="abstract-title">
       <div>
-        <p class="eyebrow">Get started</p>
-        <h2 id="start-title">4,096 robots. <br>One GPU.</h2>
-        <p>Hold ANYmal C in a standing pose for one simulated second. Newton detects collisions, Rapide solves for joint and contact impulses, and PyTorch reads the resulting poses directly on the GPU.</p>
-        <p>Follow the CUDA setup guide, then install the bindings from the repository root.</p>
-        <div class="resources">
-          <a class="text-link" href="https://github.com/NickG-NZ/rapide/blob/main/docs/development.md#pytorch-controllers-on-cuda">CUDA setup <svg><use href="#external"/></svg></a>
-          <a class="text-link" href="https://github.com/NickG-NZ/rapide/blob/main/docs/design.md#gpu-backend">GPU solver design <svg><use href="#external"/></svg></a>
-        </div>
+        <h2 id="abstract-title">Abstract</h2>
+        <p>Thousands of simulated robots can move differently while sharing exactly the same mechanical structure. Rapide uses that structure to solve the equations of motion in parallel on a GPU.</p>
+        <p>We compute an elimination schedule from the connections between rigid bodies. Each simulated world follows the same schedule with its own joint angles, velocities and contacts. This lets us enforce rigid joints in closed mechanisms and reuse the joint solve when computing frictional contact.</p>
       </div>
+      <video id="trot" muted loop playsinline preload="none" poster="site/trot.webp?v=2" data-src="site/trot.mp4?v=2"
+             aria-label="ANYmal C trotting with its ground contacts highlighted"></video>
+    </section>
+
+    <div class="gallery" role="group" aria-label="Recorded examples">
+      <a href="site/pan.mp4" data-guide="docs/examples.md#franka-pan-lift" data-link="Pan lift example"
+         data-info="A Franka FR3 closes its fingers around a 320 g frying pan, lifts it nearly 24 cm, then sets it down and releases it. Friction at four contact points supports the weight and keeps the pan level.">
+        <video muted loop playsinline preload="none" poster="site/pan.webp" aria-hidden="true"></video>
+        <span>FR3 pan lift</span><svg><use href="#expand"/></svg>
+      </a>
+      <a href="site/plug.mp4" data-guide="docs/examples.md#ethernet-insertion" data-link="Insertion example"
+         data-info="The plug approaches 0.6 mm off center. As the drive pushes forward, the beveled socket guides it into a gap with just 0.15 mm of clearance on each side. The plug seats 12 mm deep before the drive pulls it back out.">
+        <video muted loop playsinline preload="none" poster="site/plug.webp" aria-hidden="true"></video>
+        <span>Ethernet insertion</span><svg><use href="#expand"/></svg>
+      </a>
+      <a href="site/anymal_c.mp4" data-guide="python/anymal_walk.py" data-link="Walking policy"
+         data-info="A learned policy sets targets for twelve joints 50 times per simulated second. Watch the diagonal pairs of feet alternate as the quadruped trots forward.">
+        <video muted loop playsinline preload="none" poster="site/anymal_c.webp" aria-hidden="true"></video>
+        <span>ANYmal C</span><svg><use href="#expand"/></svg>
+      </a>
+      <a href="site/h1.mp4" data-guide="examples/h1_walk.cpp" data-link="Walking example"
+         data-info="A recurrent policy controls the legs of this humanoid. As weight shifts from one foot to the other, Rapide solves for the ground forces that support the robot.">
+        <video muted loop playsinline preload="none" poster="site/h1.webp" aria-hidden="true"></video>
+        <span>Unitree H1</span><svg><use href="#expand"/></svg>
+      </a>
+      <a href="site/fr3.mp4" data-guide="docs/design.md#cpu-articulated-contact-and-drives" data-link="Joint drives"
+         data-info="Seven driven joints on a Franka FR3 sweep the gripper through an arc. Moving the elbow changes the load on the shoulder, even when the shoulder’s own target stays fixed.">
+        <video muted loop playsinline preload="none" poster="site/fr3.webp" aria-hidden="true"></video>
+        <span>FR3 arm sweep</span><svg><use href="#expand"/></svg>
+      </a>
+      <a href="site/bike.mp4?v=2" data-guide="docs/robot-bicycle.md" data-link="Bicycle model"
+         data-info="Two closed linkages work together in this real-time replay. The torso rises as the suspension compresses, then folds back to draw the wheels up over the 35 cm step.">
+        <video muted loop playsinline preload="none" poster="site/bike.webp" aria-hidden="true"></video>
+        <span>Robot bike</span><svg><use href="#expand"/></svg>
+      </a>
+      <a href="site/g1_arms.mp4" data-guide="examples/models/robots/SOURCES.md" data-link="Robot models"
+         data-info="The G1 upper body is fixed at the waist. Independent targets at the shoulders, elbows and wrists coordinate the two arms through a repeating gesture.">
+        <video muted loop playsinline preload="none" poster="site/g1_arms.webp" aria-hidden="true"></video>
+        <span>Unitree G1</span><svg><use href="#expand"/></svg>
+      </a>
+      <a href="site/cloth.mp4" data-guide="docs/deformable-shells.md" data-link="Cloth solver"
+         data-info="A sheet falls edge-first onto a hammock pinned at four corners. This slow-motion replay shows Rapide’s separate CPU cloth solver handling contact between the sheets and inside each fold.">
+        <video muted loop playsinline preload="none" poster="site/cloth.webp" aria-hidden="true"></video>
+        <span>Oxford cloth</span><svg><use href="#expand"/></svg>
+      </a>
+    </div>
+
+    <article id="method" class="paper">
+      <h2>Method</h2>
+      <h3>Representing a closed mechanism</h3>
+      <p>Consider a robot bicycle jumping onto a step. One four-bar linkage raises the torso. A second links the rear wheel to a shock absorber. Each loop gives two paths to the same moving part. Both paths must agree on where that part is, even at the instant a tire hits the step.</p>
+      <p>Rapide’s maximal-coordinate solver gives every body its own position and orientation. A hinge imposes five constraints, leaving one axis free to rotate. The joint that closes a loop enters the equations in exactly the same way as any other hinge. No artificial spring is needed to hold the loop together.</p>
+
+      <figure>
+        <video controls muted playsinline preload="none" poster="media/robot-bike-step-hop.png"
+               src="media/robot-bike-step-hop.mp4?v=2" aria-label="Robot bike jumping onto a step, turning and hopping back down"></video>
+        <figcaption><strong>Figure 1.</strong> The bicycle approaches a 35 cm step at 3.5 m/s. After takeoff, the torso folds to draw the wheels upward. Both wheels land, then the bike turns and hops back down. <a href="https://github.com/NickG-NZ/rapide/blob/main/docs/robot-bicycle.md">Mechanism and controls</a></figcaption>
+      </figure>
+
+      <h3>Finding parallel work inside a robot</h3>
+      <p>Most pairs of joints have no direct interaction. An impulse at one joint immediately affects the bodies on either side. A second joint can feel that change directly only if it shares a moving body with the first. This tells us which blocks of the joint matrix can be nonzero before we know the robot’s pose.</p>
+
+      <figure class="coupling" hidden>
+        <div class="choices" role="group" aria-label="Mechanism">
+          <button type="button" data-model="arm">Serial arm</button>
+          <button type="button" data-model="legs">Quadruped</button>
+          <button type="button" data-model="payload">Shared payload</button>
+        </div>
+        <div class="drawings">
+          <svg class="mechanism" viewBox="0 0 310 224" role="group" aria-label="Numbered joints connected by rigid links"></svg>
+          <svg class="matrix" viewBox="0 0 236 224" role="img" aria-label="Matrix of joint pairs that share a moving body"></svg>
+        </div>
+        <figcaption aria-live="polite"><strong>Figure 2.</strong> <span></span> Each square represents a pair of joints. Orange marks the selected joint’s direct couplings. Select a numbered joint to trace its row and column.</figcaption>
+      </figure>
+
+      <p>Eliminating a joint can create new couplings. Rapide computes where those entries will appear and groups independent updates into parallel steps. A group of 32 GPU threads, called a warp, cooperates on one world’s sparse solve. Thousands of worlds can reuse the plan. Only the numerical values need to change with the pose.</p>
+
+      <h3>Reusing the joint solve for contact</h3>
+      <p>When a foot lands, friction changes how the leg moves. The joints in turn change how the foot responds to the ground. Solving each part in isolation would miss that feedback.</p>
+      <p>For a given step, Rapide factors the joint equations once. It uses those factors to compute how each possible contact impulse would move the mechanism with its joints constrained. The iterative solver can then work on the contacts alone. After recovering the joint impulses, Rapide checks both sets of equations and the Coulomb friction law.</p>
+
+      <aside class="example">
+        <video muted loop playsinline preload="none" poster="site/pan.webp" data-src="site/pan.mp4" aria-label="Franka gripper lifting a frying pan by its handle"></video>
+        <div>
+          <h4>Why the contact points matter</h4>
+          <p>A 320 g pan weighs about 3.1 N. Its center of mass sits 13.8 cm from the grasp, so the fingers must also resist about 0.43 N·m of torque. In this CPU example, two contact points on each finger supply the friction needed to keep the pan level.</p>
+          <a href="https://github.com/NickG-NZ/rapide/blob/main/docs/examples.md#franka-pan-lift">Reproduce the lift</a>
+        </div>
+      </aside>
+
+      <h3>Checking accuracy in the original equations</h3>
+      <p>Some poses are harder to solve than others. As two links approach alignment, a small rounding error can translate into a large error in a joint impulse. A single precision setting for the whole batch can make every world pay the cost of a few difficult poses.</p>
+      <p>Rapide’s mixed-precision joint solver first computes the impulses in single precision. It measures the remaining error in double precision and solves for a correction using the same factors. Worlds that still miss the tolerance can retry in double precision. Worlds that passed keep their solution.</p>
+
+      <h3>When the mechanism is a tree</h3>
+      <p>For open chains such as a quadruped’s legs, Rapide also implements the articulated-body algorithm. It propagates each limb’s inertia toward the trunk and then resolves motion outward toward the feet. Independent branches can run in parallel. The controller sees the same body poses and velocities with either formulation.</p>
+      <p class="reading">Further reading <a href="https://github.com/NickG-NZ/rapide/blob/main/rapide/maximal/README.md">Constraint equations</a> <a href="https://github.com/NickG-NZ/rapide/blob/main/docs/development.md#articulated-trees-with-contact">Articulated dynamics</a></p>
+    </article>
+
+    <section id="start" class="paper" aria-labelledby="start-title">
+      <h2 id="start-title">Getting started</h2>
+      <p>This example holds 4,096 copies of ANYmal C in a standing pose for one simulated second and reports their mean base height in metres. Newton detects collisions on the GPU. Rapide solves for motion, and PyTorch reads the resulting poses directly on the device.</p>
+      <p>Follow the <a href="https://github.com/NickG-NZ/rapide/blob/main/docs/development.md#pytorch-controllers-on-cuda">CUDA setup guide</a>, then install the Python bindings from the repository root.</p>
       <div class="code-sample">
         <div class="code-head">Terminal<button type="button" hidden><svg><use href="#copy"/></svg><span>Copy</span></button></div>
         <pre><code>python -m pip install ./python</code></pre>

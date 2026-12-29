@@ -187,7 +187,7 @@ back.
 ```sh
 mkdir -p build/robot-bike-step
 build/Release/robot_bike_rollout --suspension --jump --jump-torque 1050 --jump-target .66 --speed 3.5 --step 5.25 .35 --duration 7.2 --record build/robot-bike-step/hop.json > build/robot-bike-step/hop.csv
-uv run --locked --group viewer python tools/viewer/render_bike_hop.py build/robot-bike-step/hop.json --output build/robot-bike-step/hop.mp4 --gif build/robot-bike-step/hop.gif --start 0.6 --follow 0
+uv run --locked --group viewer python tools/viewer/render_bike_hop.py build/robot-bike-step/hop.json --output build/robot-bike-step/hop.mp4 --gif build/robot-bike-step/hop.gif --start 0.6 --follow 0 --speed 1
 ```
 
 `render_bike_hop.py` draws the recorded poses with a perspective tracking
