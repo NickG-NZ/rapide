@@ -98,7 +98,7 @@ ShapeContacts::ShapeContacts(std::span<const Shape> shapes,
     : impl_(std::make_unique<Impl>()) {
   constexpr std::size_t limit = 1u << 30;
   if (shapes.empty() || pairs.empty() || !bodies || !worlds || capacity < 1 ||
-      capacity > 1024 || shapes.size() > limit || pairs.size() > limit ||
+      capacity > max_capacity || shapes.size() > limit || pairs.size() > limit ||
       bodies > limit || worlds > limit || !std::isfinite(margin) ||
       margin < 0 || margin >= 1e9) {
     throw std::invalid_argument("Invalid Newton shape query dimensions/margin");

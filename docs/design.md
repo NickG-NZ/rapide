@@ -707,8 +707,11 @@ Gravity is handled by the simulator.
 [Coal](https://github.com/coal-library/coal) supplies CPU broad-phase acceleration
 and primitive/convex geometry queries through `rapide_collision`. On the GPU,
 [Newton](https://github.com/newton-physics/newton) primitive, convex and mesh
-queries read the batch poses and write contacts straight into the contact solve
-(`rapide/collision/newton/`, built with `RAPIDE_WITH_NEWTON_CONTACTS`). Pairs
+queries read the batch poses and write contacts straight into the contact solve.
+`RAPIDE_WITH_NEWTON_CONTACTS` builds the full adapter. `RAPIDE_WITH_PYTHON`
+also builds the shape queries used by the Python binding.
+[BatchContacts](../rapide/collision/newton/batch.hpp) converts shape offsets
+from authored body origins to the COM frames exported by the simulator. Pairs
 are listed explicitly; there is no GPU broad phase yet. Rapide owns
 shapes, self-collision filtering, contact conventions, and contact response.
 Rigid geometry can use hard contacts with Coulomb friction or compliant penalty

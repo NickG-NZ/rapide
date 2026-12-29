@@ -59,6 +59,8 @@ struct ShapePair {
  *  use. */
 class ShapeContacts {
 public:
+  static constexpr int max_capacity = 1024;
+
   /** capacity is the number of contact slots per world. margin is the largest
    *  separation at which a contact is still reported [m]. */
   ShapeContacts(std::span<const Shape> shapes,

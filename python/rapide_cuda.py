@@ -12,8 +12,8 @@ __all__ = ["Batch", "Drive", "JointType", "Model", "ModelBuilder", "Observation"
            "Pose", "Sphere", "anymal_c"]
 
 
-def anymal_c():
-    """Return the standing ANYmal C model and its four foot spheres."""
+def anymal_c() -> Model:
+    """Return ANYmal C with ground contact and 12 drives set to its standing pose."""
     assets = Path(_rapide_cuda.__file__).resolve().parent / "rapide_assets"
     return _rapide_cuda._anymal_c(assets)
 
@@ -36,12 +36,15 @@ class Observation(NamedTuple):
 class Batch:
     """A batch of identical trees. Each environment can receive its own targets.
 
-    Drives are implicit position PD on revolute joints. Optional ground spheres
-    collide against z=0. The default timestep is one millisecond.
+    By default the batch uses the model's joint drives and ground collision
+    spheres. Pass drives or spheres to replace either set, or () to disable it.
+    Newton detects sphere contacts against z=0 on the GPU. Drives use
+    implicit position PD on revolute joints.
+    The default timestep is one millisecond.
     """
 
-    def __init__(self, model: Model, num_envs: int, drives=(), *, device="cuda",
-                 dt=0.001, spheres=(), friction=0.75, margin=0.005,
+    def __init__(self, model: Model, num_envs: int, drives=None, *, device="cuda",
+                 dt=0.001, spheres=None, friction=0.75, margin=0.005,
                  precision="fp64", tolerance=1e-8):
         if precision not in ("fp32", "fp64"):
             raise ValueError("precision must be 'fp32' or 'fp64'")
@@ -52,13 +55,14 @@ class Batch:
             raise ValueError("Rapide requires a CUDA device")
         if device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
-        drives = tuple(drives)
+        drives = model.drives if drives is None else tuple(drives)
+        spheres = model.spheres if spheres is None else tuple(spheres)
         self.device = device
         self.num_envs = num_envs
         self.model = model
         self.drive_joints = tuple(d.joint for d in drives)
         with torch.cuda.device(device):
-            self._sim = _Batch(model, num_envs, device.index, dt, drives, tuple(spheres),
+            self._sim = _Batch(model, num_envs, device.index, dt, drives, spheres,
                                margin, friction, precision == "fp32", tolerance)
 
     def reset(self):

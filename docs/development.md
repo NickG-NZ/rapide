@@ -158,16 +158,37 @@ index selects the GPU; operations restore the caller's active device.
 
 ### PyTorch controllers on CUDA
 
-With a CUDA toolkit, C++20 compiler, Eigen 3.4 development headers and CUDA
-PyTorch, install the optional binding from the repository root. The build
-targets the visible GPU by default. For a build host without a GPU, set
-`CUDAARCHS` explicitly (for example `CUDAARCHS='90;120'`).
+With Python 3.11+, Git, a CUDA toolkit, a C++20 compiler, Eigen 3.4 development
+headers and CUDA PyTorch, install the optional binding from the repository root.
+The build uses pinned versions of Newton and Warp to compile collision detection
+into the extension. It targets the visible GPU by default. On a build host
+without a GPU, set `CUDAARCHS` explicitly (for example `CUDAARCHS='90;120'`).
 
 ```sh
 python -m pip install ./python
 python -I python/test_controller.py -v
 python python/anymal_walk.py
 ```
+
+Simulate 4,096 ANYmal C robots for one second. The model includes ground
+contact at all four feet and 12 joint drives set to the standing pose.
+
+```python
+import rapide_cuda as rp
+
+model = rp.anymal_c()
+sim = rp.Batch(model, num_envs=4096)
+
+stance = sim.observe().joint_pos  # PyTorch CUDA tensor, shape (4096, 12)
+sim.step(stance, substeps=1000)
+
+base = model.body_names.index("base")
+heights = sim.observe().body_pos[:, base, 2]
+print(f"Mean base height: {heights.mean().item():.3f} m")
+```
+
+If you previously unpacked `model, feet = rp.anymal_c()`, use
+`model = rp.anymal_c()` and omit `spheres=feet` when constructing the batch.
 
 The [walking example](../python/anymal_walk.py) passes a PyTorch policy's
 output directly to `step`. Any callable that produces joint position targets
@@ -182,7 +203,8 @@ import rapide_cuda as rp
 builder = rp.ModelBuilder()
 link = builder.add_body("arm", mass=1.0, inertia=np.eye(3), com=[0.2, 0, 0])
 hinge = builder.add_joint(rp.JointType.REVOLUTE, 0, link)
-sim = rp.Batch(builder.build(), 4096, [rp.Drive(hinge, kp=80, kd=4)])
+model = builder.build(drives=[rp.Drive(hinge, kp=80, kd=4)])
+sim = rp.Batch(model, num_envs=4096)
 command = torch.linspace(-0.5, 0.5, sim.num_envs, device=sim.device)[:, None]
 
 def controller(obs):
@@ -195,8 +217,8 @@ with torch.inference_mode():
 
 The default timestep is 1 ms. Twenty substeps hold each action for 20 ms
 (50 Hz). Use `sim.set_targets(tensor)` and `sim.step()` to update and advance
-separately. A call to `sim.reset()` restores the model's initial state and
-drive targets for all worlds. Reset any controller memory in your own code.
+separately. A call to `sim.reset()` restores the initial state and the batch's
+original drive targets for all worlds. Reset any controller memory in your own code.
 
 | Tensor | Shape | Convention |
 | --- | --- | --- |
@@ -207,11 +229,21 @@ drive targets for all worlds. Reset any controller memory in your own code.
 | Targets | `[worlds, drives]` | Absolute angles in rad, in `sim.drive_joints` order |
 
 Body 0 is the static world. Use `sim.model.body_names` to identify other
-bodies. The bundled `rp.anymal_c()` returns a model in standing pose and
-its foot spheres. The Python solver uses ABA on forests of fixed, revolute
+bodies. The Python solver uses ABA on forests of fixed, revolute
 and prismatic joints. Drive targets control unbounded implicit PD motors
-on revolute joints with zero target speed. The optional `spheres` argument
-accepts up to 32 spheres on four dynamic bodies against the z=0 plane.
+on revolute joints with zero target speed.
+
+For custom models, `builder.build(drives=..., spheres=...)` stores the defaults
+on the model. Both lists start empty. Each `rp.Sphere(body, center, radius)`
+defines a collision sphere in the body's local frame. Newton tests each sphere
+against the ground plane at z=0. Rapide uses the resulting contact points,
+normals and gaps to solve for contact impulses and friction. Both operations
+run on the GPU.
+
+Inspect the defaults with `model.drives` and `model.spheres`.
+Passing `drives` or `spheres` to
+`rp.Batch` replaces that list for the batch. For example, `spheres=()`
+disables ground contact while keeping the model's drives.
 
 `observe()` returns fresh FP32 CUDA tensors with independent storage from
 the simulator. Fields can be strided views. Targets must be floating-point
@@ -229,19 +261,22 @@ with lower-precision dynamics, pass `precision="fp32"` and an explicit
 the solver. Both modes use the same FP32 PyTorch interface.
 
 ```python
-sim = rp.Batch(model, 4096, drives, spheres=feet, precision="fp32", tolerance=1e-4)
+sim = rp.Batch(model, num_envs=4096, precision="fp32", tolerance=1e-4)
 ```
 
 Choose the tolerance against a reference run on your own model. A looser
-threshold changes when the solver accepts a step.
+threshold changes when the solver accepts a step. Newton computes contact
+geometry in single precision in both modes.
 
 C++ callers can select `JointSolver::Articulated`, configure
 `set_joint_drives` and supply their own CUDA buffers and stream to
 `observe_device` and `set_joint_targets_device` without Python. The
 [batch header](../rapide/gpu/batch.hpp) specifies the packed layouts.
-For an existing CUDA CMake build, enable `RAPIDE_WITH_PYTHON`, provide
-`pybind11_DIR` and `Python_EXECUTABLE`, build the `_rapide_cuda` target
-and add the build's `python/` directory to `PYTHONPATH`.
+For an existing CUDA CMake build, enable `RAPIDE_WITH_PYTHON` and provide
+`pybind11_DIR` and `Python_EXECUTABLE`. Use a Python environment containing
+the dependencies in the `newton-prototype` group. The binding builds the
+Newton shape kernels automatically. Build the `_rapide_cuda` target and add
+the build's `python/` directory to `PYTHONPATH`.
 
 ### Joint solver options
 

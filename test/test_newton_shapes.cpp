@@ -1,4 +1,4 @@
-#include "rapide/collision/newton/shapes.hpp"
+#include "rapide/collision/newton/batch.hpp"
 #include "rapide/gpu/batch.hpp"
 #include <algorithm>
 #include <cmath>
@@ -279,7 +279,9 @@ void settle() {
   const double drop = .004;
   const auto box = builder.add_body("box", 1, inertia, {{0, 0, .5 + drop}});
   const auto top = builder.add_body("top", 1, inertia, {{0, 0, 1.5 + 2 * drop}});
-  const auto ball = builder.add_body("ball", 1, inertia, {{3, 0, .3 + drop}});
+  // Shape poses use authored origins. The batch exports COM poses.
+  const auto ball = builder.add_body("ball", 1, inertia, {{3, 0, .3 + drop}},
+                                     {0, 0, -.05});
   const auto rod = builder.add_body("rod", 1, inertia, {{6, 0, .2 + drop}});
   const auto drum = builder.add_body("drum", 1, inertia, {{0, 3, .25 + drop}});
   const auto hull = builder.add_body("hull", 1, inertia, {{3, 3, .5 + drop}});
@@ -313,8 +315,7 @@ void settle() {
       }
     }
     batch.set_states(initial);
-    ShapeContacts query(shapes, pairs, bodies, worlds, capacity, .01);
-    Buffer<double> poses(worlds * bodies * 7);
+    BatchContacts query(batch, shapes, pairs, capacity, .01);
     ContactSolverOptions options;
     options.contact_baumgarte = .2;
     options.position_slop = 1e-5;
@@ -322,10 +323,7 @@ void settle() {
     options.max_iterations = 10000;
     int max_iterations = 0, max_contacts = 0;
     for (int step = 0; step < steps; ++step) {
-      batch.copy_poses_to_device(poses.data, poses.size);
-      query.collide(poses.data);
-      check(cudaDeviceSynchronize());
-      batch.step_with_contacts(.005, query.contacts(), options);
+      batch.step_with_contacts(.005, query.detect(), options);
       for (const auto &r : batch.contact_reports()) {
         max_iterations = std::max(max_iterations, r.iterations);
         max_contacts = std::max(max_contacts, r.contacts);
@@ -335,8 +333,8 @@ void settle() {
     for (const auto &state : batch.states()) {
       for (std::size_t body = 1; body < bodies; ++body) {
         const auto &s = state.bodies[body];
-        height_error = std::max(
-            height_error, std::abs(s.pose.position.z() - rest[body - 1]));
+        const auto origin = world_point(model, state, int(body), Vec3::Zero());
+        height_error = std::max(height_error, std::abs(origin.z() - rest[body - 1]));
         normal_speed = std::max(normal_speed, std::abs(s.velocity.z()));
       }
       for (BodyId body : {box, top, hull}) {

@@ -67,10 +67,7 @@ class Walk:
 
 
 def simulation(num_envs, device="cuda", *, precision="fp64", tolerance=1e-8):
-    model, spheres = rp.anymal_c()
-    drives = [rp.Drive(j, kp=150, kd=5, target=q, armature=.06)
-              for j, q in enumerate(STANCE)]
-    return rp.Batch(model, num_envs, drives, device=device, spheres=spheres,
+    return rp.Batch(rp.anymal_c(), num_envs, device=device,
                     precision=precision, tolerance=tolerance)
 
 

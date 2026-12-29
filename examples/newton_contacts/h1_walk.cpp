@@ -11,7 +11,7 @@
 // "limited" bounds each leg servo torque by its URDF effort limit.
 #include "examples/models/policy.hpp"
 #include "examples/models/shapes.hpp"
-#include "rapide/collision/newton/shapes.hpp"
+#include "rapide/collision/newton/batch.hpp"
 #include "rapide/gpu/batch.hpp"
 #include <chrono>
 #include <fstream>
@@ -58,7 +58,6 @@ int main(int argc, char **argv) try {
   for (std::size_t i = 1; i < start.bodies.size(); ++i) {
     start.bodies[i].pose.position.z() -= lowest;
   }
-  // The batch exports centre-of-mass poses, so place each shape from there.
   std::vector<Shape> shapes{{ShapeType::Plane, 0}};
   std::vector<ShapePair> pairs;
   for (const auto &s : links) {
@@ -68,10 +67,7 @@ int main(int argc, char **argv) try {
                                      ? ShapeType::Box
                                      : ShapeType::Cylinder;
     pairs.push_back({0, int(shapes.size()), friction});
-    shapes.push_back({type, s.body,
-                      {s.pose.position - model.bodies[s.body].com,
-                       s.pose.orientation},
-                      s.size});
+    shapes.push_back({type, s.body, s.pose, s.size});
   }
   const std::size_t bodies = model.bodies.size();
   gpu::BatchSimulator batch(model, worlds);
@@ -86,10 +82,7 @@ int main(int argc, char **argv) try {
                           : std::numeric_limits<double>::infinity()});
   }
   batch.set_joint_drives(drives);
-  ShapeContacts query(shapes, pairs, bodies, worlds, capacity, margin);
-  double *poses = nullptr;
-  check(cudaMalloc(reinterpret_cast<void **>(&poses),
-                   worlds * bodies * 7 * sizeof(double)));
+  BatchContacts query(batch, std::move(shapes), pairs, capacity, margin);
   gpu::ContactSolverOptions options;
   options.joint_baumgarte = options.contact_baumgarte = .2;
   const int steps = static_cast<int>(std::lround(seconds / dt));
@@ -161,16 +154,14 @@ int main(int argc, char **argv) try {
       batch.set_forces(forces);
     }
     const auto begin = Clock::now();
-    batch.copy_poses_to_device(poses, worlds * bodies * 7);
-    query.collide(poses);
-    check(cudaDeviceSynchronize());
+    const auto found = query.detect();
     // A refused step leaves the committed states in place. Retry it with a
     // larger iteration budget to tell a slow solve from one that cannot end.
     for (int budget = options.max_iterations;; budget *= 10) {
       auto retry = options;
       retry.max_iterations = budget;
       try {
-        batch.step_with_contacts(dt, query.contacts(), retry);
+        batch.step_with_contacts(dt, found, retry);
         break;
       } catch (const std::exception &e) {
         int failed = 0;
@@ -194,7 +185,6 @@ int main(int argc, char **argv) try {
                       << b.omega.transpose() << ' ' << b.velocity.transpose()
                       << '\n';
           }
-          const auto found = query.contacts();
           int count = 0;
           check(cudaMemcpy(&count, found.counts + w, sizeof(int),
                            cudaMemcpyDeviceToHost));
@@ -263,7 +253,6 @@ int main(int argc, char **argv) try {
       solves = 0;
     }
   }
-  cudaFree(poses);
   return 0;
 } catch (const std::exception &e) {
   std::cerr << e.what() << '\n';

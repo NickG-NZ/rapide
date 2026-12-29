@@ -1,12 +1,9 @@
 #pragma once
 #include "examples/models/robots.hpp"
+#include "rapide/collision/sphere.hpp"
 
 namespace rapide::examples {
-struct FootSphere {
-  BodyId body;
-  Vec3 center;
-  double radius;
-};
+using FootSphere = collision::Sphere;
 
 struct Feet {
   double height;
