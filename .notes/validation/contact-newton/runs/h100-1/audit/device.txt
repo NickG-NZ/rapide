@@ -1,0 +1,3 @@
+name, uuid, driver_version, memory.total [MiB], power.limit [W]
+NVIDIA H100 80GB HBM3, GPU-25b2827c-26f1-1aa1-e706-6c45e40dfd6f, 620.70.10, 81559 MiB, 700.00 W
+a6c6ab1116393ec4dbb1a01103fabdcfbe04448588204c3f3b2d4719b6ae8570  /workspace/rapide/build/Release/gpu_foot_benchmark

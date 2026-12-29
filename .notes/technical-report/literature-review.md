@@ -95,13 +95,13 @@ The [implementation](../../rapide/gpu/contact_schur.cuh) factors $A$ once for th
 
 [Acary, Brémond and Huber, Eqs. (58)–(61)](https://imechanica.egr.uh.edu/sites/default/files/Acary_Bremond_Huber.pdf#page=17) distinguish two friction disk radii. Rapide’s active sliding branch uses the current normal impulse as in Jean–Moreau. [Alart and Curnier](https://www.sciencedirect.com/science/article/pii/004578259190022X) use a projected normal estimate. The residuals can differ away from a solution. [Macklin et al.](https://arxiv.org/abs/1907.04587) already apply nonsmooth Newton methods on GPUs.
 
-The [maximal solver](../../rapide/gpu/contact_kernels.cu) attempts a coupled FP64 correction on the reduced contacts. It borrows the ADMM factor storage, reconstructs the dual on success and requires another ADMM check. This differs from the single-contact Newton iteration in Section 4. The [H1 evidence](../validation/transfer-rtx/protocol.md) supports improved completion on one grid. Priority for the combination remains open.
+The [maximal solver](../../rapide/gpu/contact_kernels.cu) attempts a coupled FP64 correction on the reduced contacts. It borrows the ADMM factor storage, reconstructs the dual on success and requires another ADMM check. This differs from the single-contact Newton iteration in Section 4. On the [H1 grid](../validation/contact-newton/protocol.md), only selective correction completed 200 steps within a single ADMM pass per step. The direct Newton comparison covers this local routine alone. Priority for the combination remains open.
 
 ## Precision and fallback
 
 [Carson and Higham](https://eprints.maths.manchester.ac.uk/2629/) give the numerical background for solving corrections at lower precision than residual evaluation. Their nonsingular-system analysis does not certify skipped pivots. Rapide’s [joint solver](rapide.pdf) evaluates the unscaled FP64 residual with the original Jacobian, including skipped rows. The [mixed contact extension](../validation/mixed-contact-rtx/protocol.md) solves for changes around the previous load while enforcing friction on absolute impulses. Keep this extension separate from the earlier H100 measurements.
 
-**Decisive comparison.** On identical contact snapshots, time the full and condensed systems with identical tolerances. Record response assembly, refactorizations, recovery, failures and peak storage. Comparing with Kamino measures an entire implementation. The internally controlled experiment isolates elimination.
+**Controlled comparison.** The [paired replays](../validation/contact-newton/protocol.md) hold physical tolerances and inputs fixed. Elimination reduces the number of rows and changes the GPU kernel and memory layout. The timings measure those effects together. A comparison with Kamino would also include differences between engines.
 
 # 3 | What Pinocchio and Steel imply for ABA
 
@@ -259,11 +259,11 @@ The [cross-check](../../tools/driven/check_pinocchio.py) constructs inertias and
 
 **Articulated dynamics.** Articulated recursions and sparse constrained dynamics offer alternative ways to apply inverse inertia and construct contact responses. [Steel](https://skild.ai/blogs/loops-of-steel) demonstrates GPU scheduling of branched traversals and sparse closure solves. [Sathya et al.](https://www.ajaysathya.com/assets/pdf/26_matrix-free_delassus.pdf) study matrix-free Delassus operations. In our tree implementation, we retain body poses as state and parameterize admissible velocities at the current pose. We evaluate how the choice of particular velocity affects single-precision solves and measure controller-inclusive throughput separately from passive dynamics.
 
-## Experiments in priority order
+## Experimental evidence and priorities
 
-**1. Isolate the main claim.** Compare a full joint-and-contact solve with bilateral elimination on the same inputs and hardware. Reuse the existing 13-case evidence for context. Select G1 stance and landing for coupled friction, a payload for closure and the cranktrain for rank deficiency. Label cases with no contact or no eligible elimination as controls. Record original-equation residuals and failures alongside time.
+**1. Joint elimination.** The [matched experiment](../validation/contact-newton/protocol.md) found a geometric mean speedup of 75.0× on H100 and 60.8× on RTX PRO 6000 against Rapide’s full ADMM implementation. Both paths passed all 72 pairs. A more competitive full-system baseline would help separate the change in dimension from the GPU implementation.
 
-**2. Isolate the Newton correction.** Replay grazing landings, sliding supports and ordinary steps from identical states. Compare ADMM alone, Newton alone and selective correction at matched physical tolerances. Count attempts, Newton evaluations, refactorizations and failures. Report total wall time and worst batch latency alongside ADMM iterations.
+**2. Newton correction.** On [identical contact inputs](../validation/contact-newton/protocol.md), selective correction helped sliding supports and difficult impacts. Ordinary warm starts needed no correction. At one H1 height, two accepted solutions disagreed on which foot stuck even at $10^{-10}$. Measure how often this happens under feedback and whether it affects subsequent motion.
 
 **3. Test scheduling and curvature.** Fix layout while varying simultaneous pivots as in Section 1. Separately sweep timestep and angular speed with the four curvature settings in Section 6 at fixed $\beta$. Measure single-step closure from identical poses and long-run errors against an independent fine-step trajectory. Include FR3.
 

@@ -1,6 +1,8 @@
 # Does eliminating joints before contact ADMM pay for itself?
 
-**Planned experiment, 29 December 2026.** Based on `59ac84a`. This isolates a choice inside Rapide’s maximal solver. The [articulated walk](device-control.md) uses a different solver and needs its own timing breakdown.
+**Results, 29 December 2026.** [Protocol and findings](../validation/contact-newton/protocol.md) · [Paired timings](../validation/contact-newton/ratios.csv) · [Live runs](../validation/contact-newton/live-ratios.csv). Both paths passed all 72 matched pairs. Elimination was faster in every pair. Selective correction improved completion on the H1 grid and reduced the cost of hard sliding steps. Two accepted solutions sometimes disagreed on which foot stuck. Section 7 of the [report](rapide.md) gives the results. The original design follows.
+
+**Experiment plan, 29 December 2026.** Based on `59ac84a`. This isolates a choice inside Rapide’s maximal solver. The [articulated walk](device-control.md) uses a different solver and needs its own timing breakdown.
 
 ## Hypothesis
 

@@ -1,0 +1,25 @@
+exit=0
+live h1_grid rho=0.03
+live h1_support rho=0.03
+live h1_landing rho=0.03
+live g1_support rho=0.03
+live g1_landing rho=0.03
+live anymal_c_support rho=0.03
+live anymal_c_landing rho=0.03
+live h1_grid rho=1
+live h1_support rho=1
+live h1_landing rho=1
+live g1_support rho=1
+live g1_landing rho=1
+live anymal_c_support rho=1
+live anymal_c_landing rho=1
+h1_grid,admm,-1,9,0.03,CUDA contact step was not committed: world=5768, status=3, iterations=2000, primal=8.09439e-08, dual=2.84046e-07, feasibility=9.74848e-07, complementarity=2.59534e-08, friction=7.168e-07, penalty=0.1
+h1_grid,newton,-1,9,0.03,CUDA contact step was not committed: world=4968, status=5, iterations=0, primal=0, dual=0, feasibility=0, complementarity=0, friction=0, penalty=0
+h1_grid,admm,0,9,0.03,CUDA contact step was not committed: world=5768, status=3, iterations=2000, primal=8.09439e-08, dual=2.84046e-07, feasibility=9.74848e-07, complementarity=2.59534e-08, friction=7.168e-07, penalty=0.1
+h1_grid,newton,0,9,0.03,CUDA contact step was not committed: world=4968, status=5, iterations=0, primal=0, dual=0, feasibility=0, complementarity=0, friction=0, penalty=0
+h1_landing,newton,0,49,0.03,CUDA contact step was not committed: world=0, status=5, iterations=0, primal=0, dual=0, feasibility=0, complementarity=0, friction=0, penalty=0
+h1_grid,admm,-1,9,1,CUDA contact step was not committed: world=5776, status=3, iterations=2000, primal=3.72669e-06, dual=3.54397e-06, feasibility=4.72465e-05, complementarity=2.23239e-06, friction=3.47401e-05, penalty=0.1
+h1_grid,newton,-1,9,1,CUDA contact step was not committed: world=4968, status=5, iterations=0, primal=0, dual=0, feasibility=0, complementarity=0, friction=0, penalty=0
+h1_grid,admm,0,9,1,CUDA contact step was not committed: world=5776, status=3, iterations=2000, primal=3.72669e-06, dual=3.54397e-06, feasibility=4.72465e-05, complementarity=2.23239e-06, friction=3.47401e-05, penalty=0.1
+h1_grid,newton,0,9,1,CUDA contact step was not committed: world=4968, status=5, iterations=0, primal=0, dual=0, feasibility=0, complementarity=0, friction=0, penalty=0
+h1_landing,newton,0,49,1,CUDA contact step was not committed: world=1, status=5, iterations=0, primal=0, dual=0, feasibility=0, complementarity=0, friction=0, penalty=0

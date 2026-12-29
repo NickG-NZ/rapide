@@ -249,7 +249,7 @@ In the [4,096-world pilot](../validation/transfer-rtx/grazing-summary.csv) at pe
 
 *Table 1. RTX PRO 6000, 32,768 distinct H1 heights. The [diagnostic replay](../validation/transfer-rtx/grazing-summary.csv) of revision d0a97e8 raised the cap to count stalls. The [verification runs](../validation/transfer-rtx/heights.csv) completed three mixed-precision trials per setting at $10^{-8}$ tolerances. Wall time includes Newton evaluations. ADMM iteration counts exclude them.*
 
-This test measures completion. The [paired 50-step benchmarks](../validation/transfer-rtx/protocol.md) never reached the original trigger. Later [sliding support tests](../validation/long-rollout-rtx/protocol.md) motivated an attempt at iteration 25, before grazing classification, then every 100 from 200 outside the grazing regime. The current warp solver also tries shifts from $10^{-7}$ to $10^{-4}$, reserving the two largest for iteration 200 onward. A [block implementation](../controllers.md) handles up to 22 frictional contacts. These changes postdate the table.
+This test measures completion. The [paired 50-step benchmarks](../validation/transfer-rtx/protocol.md) never reached the original trigger. Later [sliding support tests](../validation/long-rollout-rtx/protocol.md) motivated an attempt at iteration 25, before grazing classification, then every 100 from 200 outside the grazing regime. The current warp solver also tries shifts from $10^{-7}$ to $10^{-4}$, reserving the two largest for iteration 200 onward. A [block implementation](../controllers.md) handles up to 22 frictional contacts. Section 7 tests the current warp routine.
 
 ## Method references
 
@@ -396,6 +396,38 @@ On L4 and RTX PRO 6000, concurrent CUDA streams reuse temporary storage across g
 In the joint-only solver, assembly and residual evaluation share one Jacobian. Integration reuses the body velocity increments from the final FP64 residual evaluation, stored in the matrix buffer.
 
 At 32,768 worlds these changes increased throughput by 11.0% on RTX PRO 6000 and 7.5% on L4 across four eligible mechanisms [2]. On RTX, fusing row and matrix assembly reduced assembly time but extended concurrent solves. The best fused variant in the second sweep reduced full-step throughput by 5.6%.
+
+## Eliminating joints before contact iteration
+
+We replayed support and two landing steps for H1, G1 and ANYmal C at 4,096 worlds. Each pair used the same poses, velocities and ordered contacts. We disabled warm starts and Newton correction, used FP64 and matched the residual balancing rule, initial penalty (0.03 or 1), tolerances ($10^{-8}$) and budget (2,000 iterations). Timing includes assembly, solution, recovery, checks and integration. Contact detection ran once outside the timer.
+
+| Robot | Full rows | Reduced rows | H100 | RTX PRO 6000 |
+| --- | ---: | ---: | ---: | ---: |
+| ANYmal C | 72 | 12 | 47.6× | 33.0× |
+| H1 | 119 | 24 | 69.2× | 58.3× |
+| G1 | 139 | 24 | 127.9× | 116.6× |
+
+*Table 6a. Full time divided by reduced time for [two paths in Rapide](../validation/contact-newton/protocol.md). We took the median of six synchronized trials per arm and the geometric mean over three steps, two penalties and two allocations per GPU. All 72 pairs passed.*
+
+Elimination lets one warp factor the contact matrix in shared memory. The full path factors the coupled system in device memory. On one H100, a G1 support step at penalty 0.03 took 125.1 ms in the full path and 0.94 ms after elimination. Peak iterations fell from 105 to 25. The ratios reflect both the iteration count and the cost per iteration. They apply to this full-system implementation.
+
+## When does Newton correction help?
+
+We held the reduced matrix, right-hand side and initial impulse fixed across three methods. The Newton-only arm tried the local routine of Section 4 directly, with five shifts and up to twelve evaluations per shift. The hybrid first ran ADMM and invoked that routine selectively. All methods used the same physical checks. We allowed one ADMM pass with no restart from zero.
+
+| Frozen batches | ADMM | Local Newton | Hybrid | H100 | RTX PRO 6000 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ordinary support and landing | 18/18 | 18/18 | 18/18 | 1.00× | 1.00× |
+| H1 and G1 sliding | 5/8 | 4/8 | 8/8 | 9.64× | 10.02× |
+| H1 height grid | 3/10 | 0/10 | 10/10 | 1.08× | 0.99× |
+
+*Table 6b. Accepted batches per allocation at two initial penalties. Counts agreed on all four allocations. The last two columns give geometric mean ADMM time divided by hybrid time on mutually accepted pairs only. The sliding batches replicate one state across 4,096 worlds. Each grid batch contains 32,768 distinct heights.*
+
+The warm start passed in one iteration on ordinary snapshots. The grid required more work. Across 20 grid batches per GPU, the hybrid made 59,892 shift attempts on H100 and 8,820 on RTX PRO 6000. The GPUs use different predictors on first contact. The slowest hybrid trial took 19.9 ms on H100 and 39.5 ms on RTX, above the respective ADMM maxima of 12.6 and 27.8 ms, which include refused batches.
+
+**Live trajectories.** With live detection over 50 steps, the hybrid ran 2% faster than ADMM on H100 and within 1% on RTX PRO 6000. On the live height grid, only the hybrid completed 200 steps. Both alternatives refused the tenth step at both penalties.
+
+**Different contact outcomes.** At grid step 13 and penalty 0.03, 19 worlds had a link velocity difference above 1 mm/s. In the [largest discrepancy](../validation/contact-newton/protocol.md#different-feet-stick), the solvers disagreed on which foot stuck. The velocity difference of 0.0693 m/s persisted at $10^{-10}$ in an isolated replay. On the full snapshot at that tighter tolerance, the hybrid rejected two worlds and ADMM four within 10,000 iterations. Residual checks alone cannot establish equivalent motion.
 
 ---
 

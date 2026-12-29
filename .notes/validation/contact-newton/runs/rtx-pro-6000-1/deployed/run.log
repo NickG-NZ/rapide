@@ -1,0 +1,7 @@
+exit=0
+live h1_support rho=0.03
+live h1_landing rho=0.03
+live g1_support rho=0.03
+live g1_landing rho=0.03
+live anymal_c_support rho=0.03
+live anymal_c_landing rho=0.03

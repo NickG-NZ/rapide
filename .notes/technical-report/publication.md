@@ -1,6 +1,6 @@
 # Rapide maximal solver publication review
 
-**Next experiment, 29 December.** [Compare full-system ADMM with joint elimination](joint-elimination-experiment.md) on identical contact inputs. The paired timing and acceptance protocol is ready to run.
+**Contact ablations, 29 December.** [Evidence and limits](../validation/contact-newton/protocol.md) for Tables 6a and 6b. Joint elimination reduced wall time in all 72 matched pairs against Rapide’s full path. Selective Newton correction improved completion on difficult contacts. Check stick and slip choices under feedback before claiming equivalent motion.
 
 21 December 2026 · Code snapshot `f4d39a1` · [Draft](rapide.md) · [Draft PDF](rapide.pdf) · [Interactive scorecard](scorecard.html) · [All pairs](scorecard.csv)
 
