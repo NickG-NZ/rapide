@@ -1,5 +1,7 @@
 # Rapide maximal solver publication review
 
+**Next experiment, 29 December.** [Compare full-system ADMM with joint elimination](joint-elimination-experiment.md) on identical contact inputs. The paired timing and acceptance protocol is ready to run.
+
 21 December 2026 · Code snapshot `f4d39a1` · [Draft](rapide.md) · [Draft PDF](rapide.pdf) · [Interactive scorecard](scorecard.html) · [All pairs](scorecard.csv)
 
 **Freeze the maximal solver for this report.** The contribution is parallel

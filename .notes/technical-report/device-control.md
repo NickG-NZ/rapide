@@ -33,6 +33,36 @@ combined rate rose from 1.373M to 16.640M on H100 and from 3.038M to
 8.958M on RTX. These comparisons span different allocations, host loads,
 policy implementations and state adapters.
 
+## Where the H100 advantage appears
+
+The [archived timing windows](../validation/device-control/summary.csv) give
+475 control periods over steps 501–10,000. Divide each timer by 475 and
+convert to milliseconds for one policy update and 20 physics steps across
+4,096 worlds. Totals use unrounded inputs.
+
+| H100 | Physics (ms) | Control (ms) | Total (ms) |
+| --- | ---: | ---: | ---: |
+| Rapide ABA, FP64 | 4.522 | 0.401 | 4.923 |
+| Steel 8 | 10.690 | 0.406 | 11.097 |
+| MuJoCo Warp 100/50 | 13.841 | 0.395 | 14.236 |
+
+Physics accounts for 6.169 ms of the 6.173 ms advantage over Steel.
+It includes collision, dynamics, contact, integration, launches and
+synchronization. MuJoCo Warp actually spent slightly less time on control.
+These timers cannot assign a fraction of the lead to any particular kernel.
+
+The [driven FR3 hold](../validation/driven-h100/protocol.md) removed foot
+contacts and the policy. At 4,096 worlds ABA still reached 1.99× Steel on
+H100, but only [0.63× on RTX PRO 6000](driven-rtx.md). This is a separate
+robot and workload. It rules out PGS as a complete explanation across tasks.
+It does not isolate the cause of the ANYmal gap.
+
+To localize the ABA result, repeat the same robot and drive states with
+no contacts, supplied contacts, then live detection. Split prediction,
+factorization, contact response, iteration, integration and synchronization.
+Record predictor hits and sweep counts. Keep the [maximal ADMM
+experiment](joint-elimination-experiment.md) separate.
+
 ## Where the RTX gap remains
 
 Average milliseconds per 20 physics steps and one policy update across
