@@ -72,7 +72,7 @@
         <h2 id="abstract-title">Abstract</h2>
         <p>Large-scale reinforcement learning for robotics requires high-throughput simulation of articulated systems with frictional contact. Maximal coordinates simplify the treatment of closed kinematic chains but require a coupled constraint solve at every timestep. Thousands of parallel rollouts of the same robot share a fixed joint graph even as their poses and contacts diverge.</p>
         <p>We introduce Rapide, a GPU multibody simulator that exploits this shared structure. Its maximal-coordinate solver precomputes a sparse elimination schedule from the joint graph and executes it with one warp per world. Rapide checks the residual on every original constraint row, including redundant loop constraints. It reuses eligible joint factors to reduce the contact problem and solves the reduced system using proximal ADMM, with a selective semismooth Newton correction for difficult impacts and sliding contacts.</p>
-        <p>On a single NVIDIA H100, Rapide’s articulated-body solver ran 4,096 ANYmal C walking simulations at <strong>3.6× real time per robot</strong> after warm-up, including policy inference. That was twice the throughput of the fastest baseline in our comparison with Steel, MuJoCo Warp, and Kamino.</p>
+        <p>At 4,096 worlds on one NVIDIA H100, Rapide’s maximal solver outperformed Steel on all 13 benchmark workloads, with <strong>31% higher geometric mean throughput</strong>. In a separate ANYmal C walk, Rapide sustained 1.51× real time per robot with maximal coordinates and 3.52× with ABA after warm-up, including policy inference. Steel reached 1.81×, MuJoCo Warp 1.40× and Kamino 0.023×.</p>
       </div>
     </section>
 
@@ -176,7 +176,7 @@
 
     <section id="start" class="paper" aria-labelledby="start-title">
       <h2 id="start-title">Getting started</h2>
-      <p>This example tracks a fixed ANYmal C stance across 4,096 worlds for one simulated second. Newton handles collision detection on the GPU. PyTorch reads the resulting base heights directly from device memory.</p>
+      <p>The maximal-coordinate solver tracks a fixed ANYmal C stance across 4,096 worlds for one simulated second. Newton handles collision detection on the GPU. To run the same example with ABA, change the solver argument to <samp>"aba"</samp>.</p>
       <p>Follow the <a href="https://github.com/NickG-NZ/rapide/blob/main/docs/development.md#pytorch-controllers-on-cuda">CUDA setup guide</a>, then install the Python bindings from the repository root.</p>
       <div class="code-sample">
         <div class="code-head">Terminal<button type="button" hidden><svg><use href="#copy"/></svg><span>Copy</span></button></div>
@@ -185,7 +185,7 @@
         <pre><code><b>import</b> rapide_cuda <b>as</b> rp
 
 model = rp.anymal_c()
-sim = rp.Simulator(model, num_envs=<i>4096</i>)
+sim = rp.Simulator(model, num_envs=<i>4096</i>, solver=<em>"maximal"</em>)
 
 stance = sim.observe().joint_pos
 sim.step(stance, substeps=<i>1000</i>)

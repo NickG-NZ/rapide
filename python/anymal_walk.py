@@ -72,8 +72,8 @@ def simulation(num_envs, device="cuda", *, solver="aba", precision="fp64", toler
 
 
 @torch.inference_mode()
-def main():
-    sim = simulation(4096)
+def main(solver="aba"):
+    sim = simulation(4096, solver=solver)
     controller = Walk(sim.num_envs, sim.device)
     for _ in range(500):
         sim.step(controller(sim.observe()), substeps=20)
@@ -81,4 +81,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--solver", choices=("aba", "maximal"), default="aba")
+    main(parser.parse_args().solver)

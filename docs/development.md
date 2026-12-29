@@ -168,6 +168,7 @@ without a GPU, set `CUDAARCHS` explicitly (for example `CUDAARCHS='90;120'`).
 python -m pip install ./python
 python -I python/test_controller.py -v
 python python/anymal_walk.py
+python python/anymal_walk.py --solver maximal
 ```
 
 Simulate 4,096 ANYmal C robots for one second. The model includes ground
