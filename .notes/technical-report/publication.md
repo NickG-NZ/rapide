@@ -107,7 +107,7 @@ workloads. Use the “1,024 rows” study for those comparisons against Steel.
    sections 3–4, 6 and appendix A. The newer RTX path supports compact
    humanoid elimination, predicts changes in support and corrects stalled
    grazing impacts. Add the 16,384-world measurements and replace the two
-   RTX rows in Table 3 and the corresponding 13-case means if using these results. Keep the earlier comparison in the
+   RTX rows in the foot contact table and the corresponding 13-case means if using these results. Keep the earlier comparison in the
    ablations. The chart's “Draft RTX” view reproduces the prior rows.
 
 | RTX PRO 6000 | Rapide M/s | Steel M/s | Contact ratio, draft → later | Faster | All 13, draft → later |

@@ -10,7 +10,7 @@
 
 Maximal coordinates put every rigid body in the simulation state and treat all joints, including loop closures, as constraints. This simplifies the description of closed chains but requires a coupled solve at each timestep.
 
-Rapide’s maximal-coordinate GPU solver schedules sparse elimination of joint impulses within a warp. It reuses the schedule across worlds and checks single-precision solutions against every original row in double precision, including redundant loop constraints. The solver handles torque limits and reuses eligible joint factors to reduce frictional contact to a smaller problem solved by the proximal alternating direction method of multipliers (ADMM). In a one-second test on the grounded G1 arms, a hinge curvature correction reduced peak angular drift 20-fold without a second impulse solve. A separate tree solver combines the articulated-body algorithm (ABA) with projected Gauss–Seidel contact iterations.
+Rapide’s maximal-coordinate GPU solver schedules sparse elimination of joint impulses within a warp. It reuses the schedule across worlds and checks single-precision solutions against every original row in double precision, including redundant loop constraints. The solver handles torque limits and reuses eligible joint factors to reduce the contact problem. It solves this problem by the proximal alternating direction method of multipliers (ADMM), with a selective semismooth Newton correction for difficult impacts and sliding contacts. In a one-second test on the grounded G1 arms, a hinge curvature correction reduced peak angular drift 20-fold without a second impulse solve. A separate tree solver combines the articulated-body algorithm (ABA) with projected Gauss–Seidel contact iterations.
 
 We compare the maximal solver with Steel 0.4.0 on 13 workloads spanning benchmark robots and two closed-chain mechanisms. On NVIDIA H100, Rapide’s geometric mean throughput relative to Steel was 1.31× at 4,096 worlds, 1.08× at 16,384 and 1.13× at 32,768. Steel led on average on RTX PRO 6000 and L4, where the ratio ranged from 0.59× to 0.94×.
 
@@ -31,7 +31,7 @@ Our hypothesis is that parallel elimination within a mechanism and reuse of its 
 - [1. Parallel sparse elimination](#1--parallel-sparse-elimination)
 - [2. Mixed-precision iterative refinement](#2--mixed-precision-iterative-refinement)
 - [3. Joint elimination in frictional contact](#3--joint-elimination-in-frictional-contact)
-- [4. Proximal ADMM for Coulomb friction](#4--proximal-admm-for-coulomb-friction)
+- [4. ADMM and Newton correction](#4--coulomb-contact-with-admm-and-newton-correction)
 - [5. Numerical accuracy and joint drift](#5--numerical-accuracy-and-joint-drift)
 - [6. Benchmark results](#6--benchmark-results)
 - [7. Ablation studies and discussion](#7--ablation-studies-and-discussion)
@@ -147,7 +147,7 @@ $$
 
 For eligible sparse systems, Rapide forms both products in Eq. (3) from forward substitutions alone. A single reverse sweep then recovers the joint impulses under the combined load. If $A$ is rank deficient or the response exceeds available workspace, ADMM operates on the full system with unrestricted joint impulses.
 
-**Mixed-precision extension.** Rounding a sustained support impulse at every step introduces fresh error even at rest. We evaluate the residual at the previous impulses in FP64, then use FP32 elimination to estimate the change in impulse. ADMM enforces friction on the total impulse in FP64. Recovery, physical checks and selective retries also use FP64. Only ANYmal C qualified on RTX PRO 6000 [9]. Table 3 uses the earlier FP64 baseline.
+**Mixed-precision extension.** Rounding a sustained support impulse at every step introduces fresh error even at rest. We evaluate the residual at the previous impulses in FP64, then use FP32 elimination to estimate the change in impulse. ADMM enforces friction on the total impulse in FP64. Recovery, physical checks and selective retries also use FP64. Only ANYmal C qualified on RTX PRO 6000 [9]. Table 4 uses the earlier FP64 baseline.
 
 ## Joint drives and effort limits
 
@@ -175,7 +175,7 @@ The row layout and the elimination are unchanged. After each solve, Rapide evalu
 
 ---
 
-# 4 | Proximal ADMM for Coulomb friction
+# 4 | Coulomb contact with ADMM and Newton correction
 
 Following Carpentier et al. [13], we split the scaled impulse into a coupled dynamics iterate $x$ and a locally feasible iterate $z$. The scaled dual variable $d$ accumulates their discrepancy.
 
@@ -194,7 +194,7 @@ $$
 
 The projection $\Pi_K$ acts independently at each point. To recover Coulomb sliding, the de Saxcé correction $\Gamma$ adds $\mu$ times the estimated tangential speed to the normal velocity. Its tangential components vanish.
 
-The proximal term cancels at convergence and adds no compliance. Rapide reuses the shifted factors until a penalty change, then rescales $d$ to preserve the unscaled multiplier.
+The proximal term cancels at convergence and adds no compliance. Rapide reuses the shifted factors between penalty changes and Newton attempts. When the penalty changes, it rescales $d$ to preserve the unscaled multiplier.
 
 **Warm start.** We predict sticking at previously loaded points and solve for their impulses using the current contact matrix. If a predicted normal impulse is tensile, we drop the most tensile point and solve again. If every point is in compression, we release the tangents that fall outside their cones. After eight attempts we revert to the previous impulses. A projection test on all points screens the estimate, including any newly loaded contacts.
 
@@ -210,6 +210,47 @@ Once consensus and dual residuals meet tolerance, we recover joint impulses via 
 
 During steps 15 through 70, fewer than 0.2% of baseline world-steps exceeded 200 iterations, yet 46 of 56 batches contained a world exceeding 1,000. Predicting sticking from prior loads and adjusting the penalty during stalls cut the number of batches exceeding 1,000 iterations from 53 to five over 200 steps. The maximum remained at 1,689.
 
+## When the foot grazes the ground
+
+At a shallow landing the foot moves rapidly along the ground while barely closing the gap. Points on the sole can exchange load for thousands of iterations, delaying the whole batch. On a grid of 32,768 H1 landing heights, seven worlds exceeded 2,000 iterations at penalty 0.03. Forcing FP64 also failed.
+
+We use the ADMM impulse to predict which points separate, stick or slide. A semismooth Newton step corrects their impulses together. ADMM then verifies the candidate.
+
+## A coupled Newton correction after joint elimination
+
+Initialize $p$ with the projected impulse $z$. Write $g=C'p-c'$ for the scaled velocity residual before the de Saxcé correction and set $v=p-g/\sigma$ with $\sigma=0.01$. Subscripts $n$ and $t$ denote the normal and two tangential components of point $i$. Reclassify each point at every evaluation and seek a zero of
+
+$$
+F_i(p)=
+\begin{cases}
+p_i & v_n \leq 0 \quad\text{(separating)},\\
+(g_n,p_t-\mu p_n v_t/\|v_t\|) & v_n>0,\ \|v_t\|>\max(0,\mu p_n) \quad\text{(sliding)},\\
+(g_n,g_t) & \text{otherwise (sticking)}.
+\end{cases}
+\tag{7a}
+$$
+
+For sliding, the current normal impulse sets the friction disk radius, as in the Jean–Moreau formulation [16]. Differentiating $u=v_t/\|v_t\|$ gives $\partial u/\partial v_t=(I-uu^\top)/\|v_t\|$. The matrix $C'$ couples the points. The Jacobian $J_F$ is generally nonsymmetric. We solve $(J_F+\delta I)\Delta p=-F$ and update $p$ by $\Delta p$. The shift $\delta$ stabilizes the search direction for redundant rows. It never enters the contact law or acceptance tests.
+
+**GPU execution.** For up to 32 reduced rows, [the CUDA routine](../../rapide/gpu/contact_kernels.cu) assigns one row to each warp lane. It reuses the ADMM factor storage for Gauss–Jordan elimination in FP64. Each shift gets up to 12 residual evaluations. A failed attempt leaves the ADMM iterates intact. If every component of $F$ falls below $10^{-11}$ in magnitude, we set $x=z=p$ and reconstruct $\rho d=-g-\Gamma(g)$ using the tangential speed in $g$. We rebuild the ADMM factor after an attempt and leave at least one iteration for verification.
+
+## H1 landing stress test
+
+At iteration 200, the warp checks whether every point has $c'_n>0$ and $\mu\|c'_t\|>10c'_n$. A previous reduced solve lasting at least 200 iterations also triggers the grazing schedule with warm starts enabled. The original correction in `768b866` ran at iteration 600 and every 100 thereafter while this schedule persisted, with $\delta=10^{-9}$.
+
+In the [4,096-world pilot](../validation/transfer-rtx/grazing-summary.csv) at penalty 0.03, the control reproduced all seven over-budget impacts. The selected correction brought all seven within budget. The full grid below tests both initial penalties.
+
+| Initial penalty | Correction | Steps | ADMM cap | Worlds over 2,000 | Peak ADMM iterations |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 0.03 | Off | 24 | 10,000 | 7 | 4,738 |
+| 0.03 | On | 200 | 2,000 | 0 | 1,501 |
+| 1 | Off | 24 | 10,000 | 3 | 4,537 |
+| 1 | On | 200 | 2,000 | 0 | 1,401 |
+
+*Table 1. RTX PRO 6000, 32,768 distinct H1 heights. The [diagnostic replay](../validation/transfer-rtx/grazing-summary.csv) of revision d0a97e8 raised the cap to count stalls. The [verification runs](../validation/transfer-rtx/heights.csv) completed three mixed-precision trials per setting at $10^{-8}$ tolerances. Wall time includes Newton evaluations. ADMM iteration counts exclude them.*
+
+This test measures completion. The [paired 50-step benchmarks](../validation/transfer-rtx/protocol.md) never reached the original trigger. Later [sliding support tests](../validation/long-rollout-rtx/protocol.md) motivated an attempt at iteration 25, before grazing classification, then every 100 from 200 outside the grazing regime. The current warp solver also tries shifts from $10^{-7}$ to $10^{-4}$, reserving the two largest for iteration 200 onward. A [block implementation](../controllers.md) handles up to 22 frictional contacts. These changes postdate the table.
+
 ## Method references
 
 [11] V. Tsounis et al. [Kamino: GPU-based Simulation of Rigid Multi-Body Physics with Kinematic Loops](https://arxiv.org/abs/2603.16536v2). arXiv:2603.16536v2, 2026.
@@ -217,6 +258,8 @@ During steps 15 through 70, fewer than 0.2% of baseline world-steps exceeded 200
 [12] Newton contributors. Kamino [constraint recovery and velocity bias](https://github.com/newton-physics/newton/blob/4430544f8a334879c1e601f16d57ffceda64bc8b/newton/_src/solvers/kamino/_src/dynamics/dual.py) and [proximal ADMM implementation](https://github.com/newton-physics/newton/blob/31c3d9bbfee3068c5315f74d7f3b11084db5fd22/newton/_src/solvers/kamino/_src/solvers/padmm/solver.py). Source revisions 4430544 and 31c3d9b.
 
 [13] J. Carpentier, Q. Le Lidec and L. Montaut. [From Compliant to Rigid Contact Simulation: a Unified and Efficient Approach](https://roboticsproceedings.org/rss20/p108.pdf). Robotics: Science and Systems, 2024, Algorithm 1.
+
+[16] V. Acary, M. Brémond and O. Huber. [On solving frictional contact problems](https://imechanica.egr.uh.edu/sites/default/files/Acary_Bremond_Huber.pdf#page=17), Eqs. (58)–(61) and §5.2.
 
 ---
 
@@ -248,7 +291,7 @@ Using incoming world angular velocities, $K$ subtracts the anchor accelerations 
 | Curvature | 0.2 | 475 | 0.231 mrad |
 | Curvature | 1.0 | None in 1,000 | 0.050 mrad |
 
-*Table 1. Eight CPU starts, 1 ms steps. Limits are 0.1 mm and 0.1 mrad per constrained component. Curvature at β = 1 also passed on L4 and RTX PRO 6000. Floating systems, loops and contact steps retain the standard update.*
+*Table 2. Eight CPU starts, 1 ms steps. Limits are 0.1 mm and 0.1 mrad per constrained component. Curvature at β = 1 also passed on L4 and RTX PRO 6000. Floating systems, loops and contact steps retain the standard update.*
 
 Appendix D isolates both effects at β = 1. The anchor term alone reduced peak translation from 35.0 to 0.99 µm, leaving angular drift near 1 mrad. Alignment alone reduced angular drift to 0.050 mrad but increased translation to 40.0 µm. Together they reduced translation 35.6-fold and angular drift 20.3-fold.
 
@@ -288,7 +331,7 @@ On H100 at 4,096 worlds the bimanual payload reached 17.20 million world-steps/s
 | L4 | 16,384 | 5.67 | 6.73 | 0.84× | 1 of 7 |
 | L4 | 32,768 | 5.72 | 5.30 | 1.08× | 5 of 7 |
 
-*Table 2. Geometric means in millions of synchronized world-steps per second. Ratios divide Rapide throughput by Steel throughput. The H100 run used an earlier build. The later FP32 hinge assembly runs only on L4 and RTX PRO 6000.*
+*Table 3. Geometric means in millions of synchronized world-steps per second. Ratios divide Rapide throughput by Steel throughput. The H100 run used an earlier build. The later FP32 hinge assembly runs only on L4 and RTX PRO 6000.*
 
 ## Foot support and landing
 
@@ -306,7 +349,7 @@ G1, H1 and ANYmal C each start in support or land obliquely. The timer includes 
 | L4 | 16,384 | 1.26 | 2.01 | 0.62× | 0 of 6 |
 | L4 | 32,768 | 1.14 | 1.81 | 0.63× | 0 of 6 |
 
-*Table 3. Units and aggregation follow Table 2. Both tables use the fastest compatible presets measured under the specified checks. Only four of six H100 contact pairs at 4,096 worlds also met the tighter joint-suite limits. The RTX PRO 6000 rows at 4,096 and 32,768 worlds and all rows at 16,384 come from later builds [15].*
+*Table 4. Units and aggregation follow Table 3. Both tables use the fastest compatible presets measured under the specified checks. Only four of six H100 contact pairs at 4,096 worlds also met the tighter joint-suite limits. The RTX PRO 6000 rows at 4,096 and 32,768 worlds and all rows at 16,384 come from later builds [15].*
 
 ---
 
@@ -328,7 +371,7 @@ The four branched trees gained 42% to 48% in throughput. The serial FR3 gained 6
 | Bimanual payload | 76 | 76 | 1.128 to 0.768 | +17.8% |
 | Inline-four | 65 | 53 | 1.066 to 0.755 | +16.1% |
 
-*Table 4. Solve times come from a separate CUDA event replay. Gains use synchronized full steps. Changes in memory access also contributed to the observed gains, including on the serial arm.*
+*Table 5. Solve times come from a separate CUDA event replay. Gains use synchronized full steps. Changes in memory access also contributed to the observed gains, including on the serial arm.*
 
 The bimanual payload illustrates the distinction between total speedup and the contribution of one optimization. Each wrist connects to the same 1 kg load through a spherical joint. Parallel elimination increased throughput by 17.8% in the paired L4 experiment. The 1.80× H100 result compares complete engines and includes differences in the treatment of loop closure.
 
@@ -342,7 +385,7 @@ ANYmal C tracks velocity commands under a learned policy that sets twelve joint 
 | 4,096 worlds | 40 N m | 53% | stalled at 2.9 s | 3.53 | 1.23 |
 | 4,096 worlds | 80 N m | 0% | 1.62 | 4.10 | 1.04 |
 
-*Table 5. Throughput in millions of world-steps per second on RTX PRO 6000, including contact detection and excluding policy evaluation on the host. The share of worlds at a limit is sampled every 100 steps. Each batch holds eight distinct velocity commands.*
+*Table 6. Throughput in millions of world-steps per second on RTX PRO 6000, including contact detection and excluding policy evaluation on the host. The share of worlds at a limit is sampled every 100 steps. Each batch holds eight distinct velocity commands.*
 
 No world fell and no step was rejected with held servos. At 80 N m the base positions match the earlier run to six digits. At 40 N m the distance walked after 5 s differs by 0.1%. With half the worlds at a limit, throughput was 14% below the 80 N m run. The batches repeat eight commands, so worlds change their held sets on the same steps. Batches of distinct worlds may need more solves per step.
 
@@ -374,7 +417,7 @@ We ran 4,096 ANYmal C worlds for 10,000 steps at 1 ms on flat ground. Every 20 s
 | RTX PRO 6000, FP64 | 8.958 | 10.185 | 9.275 | 0.88× | 0.97× |
 | RTX PRO 6000, FP32 | 13.347 | 10.354 | 9.315 | 1.29× | 1.43× |
 
-*Table 6. Sustained throughput in millions of world-steps per second over steps 501–10,000. Each row compares engines on one allocation. Steel used eight iterations. MuJoCo Warp used limits of 100 solver and 50 line-search iterations. Both ran through Newton. Rapide used a tolerance of $10^{-8}$ in the [FP64 runs](../validation/device-control/protocol.md) and $10^{-4}$ in the [FP32 run](../validation/contact-accuracy/protocol.md).*
+*Table 7. Sustained throughput in millions of world-steps per second over steps 501–10,000. Each row compares engines on one allocation. Steel used eight iterations. MuJoCo Warp used limits of 100 solver and 50 line-search iterations. Both ran through Newton. Rapide used a tolerance of $10^{-8}$ in the [FP64 runs](../validation/device-control/protocol.md) and $10^{-4}$ in the [FP32 run](../validation/contact-accuracy/protocol.md).*
 
 The RTX results depend on precision and the timing window. On the FP32 allocation, an FP64 solve at the same $10^{-4}$ tolerance reached 9.279 million world-steps/s. Including the first 500 steps reduced the FP32 rate to 6.69 million, behind MuJoCo Warp at 8.55 million. A [run-order check](device-control.md) found large first-use costs on this GPU.
 
@@ -382,7 +425,9 @@ Appendix B explains how a change of joint velocity coordinates reduces FP32 roun
 
 ## Conclusion
 
-A fixed joint graph exposes parallel work within a mechanism and across replicated worlds. For grounded trees, correcting the curvature of hinge motion reduces drift while preserving the sparse schedule. FR3 still exceeded the one-second angular limit. On H100 the maximal solver led Steel in geometric mean throughput at all three batch sizes, although it won only five of thirteen tasks at 16,384 worlds. The articulated solver led both baselines on the H100 walk. The walking results cover one robot and one policy. The two experiments use different workloads and timing windows, so they do not establish when to choose one Rapide solver over the other.
+A fixed joint graph exposes parallel work within a mechanism and across replicated worlds. For grounded trees, correcting the curvature of hinge motion reduces drift while preserving the sparse schedule. FR3 still exceeded the one-second angular limit. For grazing contacts, selective Newton correction kept every H1 landing in the dense height grid within the ADMM budget. Its effect on sustained throughput under feedback remains open.
+
+On H100 the maximal solver led Steel in geometric mean throughput at all three batch sizes, although it won only five of thirteen tasks at 16,384 worlds. The articulated solver led both baselines on the H100 walk. The walking results cover one robot and one policy. The two experiments use different workloads and timing windows, so they do not establish when to choose one Rapide solver over the other.
 
 ---
 
@@ -392,7 +437,7 @@ A fixed joint graph exposes parallel work within a mechanism and across replicat
 
 We use robot families from Steel’s benchmarks with Newton Assets models and custom workloads, including a bimanual payload and an inline-four cranktrain [10]. We time one mechanism per batch on the same GPU for each pair. After ten warmup steps, we reset before each of three 50-step trials at 1 ms. Throughput is 50 times the world count divided by median wall time, including per-step synchronization. Setup, transfers, profiling, rendering and control are excluded.
 
-We select the fastest passing Steel preset, then the fastest compatible Rapide preset at 10⁻⁸ solver tolerances. The suite ratio is the geometric mean of 13 per-task throughput ratios from Tables 2 and 3, with equal weight for each task. The suites use separate builds and endpoint limits. Rapide uses a dedicated sphere-plane detector and Steel uses Newton collision detection.
+We select the fastest passing Steel preset, then the fastest compatible Rapide preset at 10⁻⁸ solver tolerances. The suite ratio is the geometric mean of 13 per-task throughput ratios from Tables 3 and 4, with equal weight for each task. The suites use separate builds and endpoint limits. Rapide uses a dedicated sphere-plane detector and Steel uses Newton collision detection.
 
 | Endpoint criterion at 50 ms | Joint-only | Foot contact |
 | --- | ---: | ---: |
@@ -419,7 +464,7 @@ Paths are relative to `.notes/validation/`. The paired studies use CUDA 12.8.1, 
 
 [6] [**Trajectory.**](../validation/fr3-accuracy/protocol.md) `fr3-accuracy/summary.csv` reports RMS over seven links, eight starts and all elapsed steps. The reference uses FP64 joint coordinates and fourth-order Runge-Kutta at 0.0625 ms.
 
-[7] [**H100 joints.**](../validation/hinge-refinement/protocol.md) `hinge-refinement/tight.csv`, paired run of `1ae2d33`. Table 2 predates the curvature update. The longer rollouts in Section 5 were measured separately.
+[7] [**H100 joints.**](../validation/hinge-refinement/protocol.md) `hinge-refinement/tight.csv`, paired run of `1ae2d33`. Table 3 predates the curvature update. The longer rollouts in Section 5 were measured separately.
 
 [8] [**Foot comparisons.**](../validation/contact-throughput/protocol.md) `contact-throughput/best.csv`, confirmation runs of `c85ec65`. The Steel presets cover the fastest passing settings from an earlier, broader sweep. See `contact-throughput/protocol.md`.
 
@@ -429,7 +474,7 @@ Paths are relative to `.notes/validation/`. The paired studies use CUDA 12.8.1, 
 
 [14] [**Effort limits.**](../validation/limits-clamp-rtx/walk-4096-40.csv) `limits-clamp-rtx/` holds the walks with held servos and `limits-rtx/` those with the full-system fallback at `59d480c`. The policy is `anymal_walking_policy_physx.onnx` from Newton Assets `aec0b5b`. See `.notes/controllers.md` at repository root.
 
-[15] [**Later foot comparisons.**](../validation/foot-16k/protocol.md) `foot-16k/best.csv` gives all three GPUs at 16,384 worlds on `f4d39a1`. `transfer-rtx/final/best.csv` gives RTX PRO 6000 at 4,096 and 32,768 worlds on `920d108`. The [scorecard](scorecard.csv) lists every pair behind Tables 2 and 3.
+[15] [**Later foot comparisons.**](../validation/foot-16k/protocol.md) `foot-16k/best.csv` gives all three GPUs at 16,384 worlds on `f4d39a1`. `transfer-rtx/final/best.csv` gives RTX PRO 6000 at 4,096 and 32,768 worlds on `920d108`. The [scorecard](scorecard.csv) lists every pair behind Tables 3 and 4.
 
 ---
 
@@ -532,6 +577,6 @@ The order of the cross product follows from inverting A’s rotation first. Let 
 
 The alignment term alone met both G1 limits. Including anchor motion reduced the remaining translation error by a further factor of 41. On FR3 both terms together reduced each error by roughly 13 times, but angular drift still exceeded 0.1 mrad at step 647. Across all four settings on both robots, the largest velocity residual against the specified target was below $1.2\times10^{-12}$.
 
-In a separate 250-step timing study on G1 arms at β = 0.2, curvature reduced throughput by 2.4–4.7% on L4 and RTX PRO 6000 relative to the standard update, which failed closure. Adding post-step projection cost 14.3–21.5% relative to the same baseline. The H100 results in Table 2 predate both updates.
+In a separate 250-step timing study on G1 arms at β = 0.2, curvature reduced throughput by 2.4–4.7% on L4 and RTX PRO 6000 relative to the standard update, which failed closure. Adding post-step projection cost 14.3–21.5% relative to the same baseline. The H100 results in Table 3 predate both updates.
 
 *Evidence.* [CPU ablation](../validation/hinge-projection/terms.csv) · [GPU timings](../validation/hinge-projection/sustained.csv) · [Protocol and trajectory checks](../validation/hinge-projection/protocol.md).

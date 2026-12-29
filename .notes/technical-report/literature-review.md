@@ -6,7 +6,7 @@
 
 ## What is worth publishing?
 
-**Two contributions belong at the center of the maximal solver paper.** Rapide schedules sparse elimination of hard joint impulses within a warp, including on redundant loops. It also corrects finite-step hinge drift by changing the velocity target while retaining the same factorization. The first addresses throughput. The second addresses geometric accuracy. The [paired scorecard](scorecard.csv) favors Rapide over Steel on average on H100 and Steel on RTX PRO 6000 and L4. The H100 joint benchmarks predate the drift correction.
+**The maximal solver addresses three distinct problems.** It schedules sparse elimination of hard joint impulses within a warp, including on redundant loops. A curvature correction reduces finite-step hinge drift without changing the matrix. A selective semismooth Newton correction helps stalled contact solves finish within the ADMM budget. These contributions concern throughput, geometry and convergence respectively. The [paired scorecard](scorecard.csv) favors Rapide over Steel on average on H100 and Steel on RTX PRO 6000 and L4. The H100 joint benchmarks predate the drift correction.
 
 The most promising second paper concerns **how to solve the same stabilized body-velocity equations on trees**. Rapide can eliminate joint impulses or parameterize the permitted velocities with the articulated-body algorithm (ABA). This gives a controlled way to study numerical conditioning, especially when a stationary bent joint loses precision. The controller benchmark motivates that question. It cannot answer it on its own.
 
@@ -17,6 +17,7 @@ The most promising second paper concerns **how to solve the same stabilized body
 | Sparse maximal solve | [Tomcin et al.](https://graphics.rwth-aachen.de/media/papers/cr_paper1263.pdf), [Steel](https://skild.ai/blogs/loops-of-steel) | Warp schedule and checks on redundant rows |
 | Hinge curvature | [Hong et al.](https://graphics.ucdenver.edu/publications/Implicit-Constraint-Enforcement-for-Rigid-Body-Dynamic-Simulation.pdf), [Bender and Schmitt](https://animation.rwth-aachen.de/media/papers/2006-VRIPHYS-FastDynamicSimulation.pdf) | Separate effects on translation and alignment |
 | Contact reduction | [Baraff](https://www.cs.cmu.edu/~baraff/papers/sig96.pdf), [Kamino](https://arxiv.org/html/2603.16536v2) | Cost before and after joint elimination |
+| Newton correction | [Acary et al.](https://imechanica.egr.uh.edu/sites/default/files/Acary_Bremond_Huber.pdf#page=17), [Macklin et al.](https://arxiv.org/abs/1907.04587) | Stalls, extra work and physical checks |
 | Articulated dynamics | [Pinocchio](https://github.com/stack-of-tasks/pinocchio), [Steel](https://steel.skild.ai/concepts/stabilization/) | Body state and velocity checks on trees |
 | Joint speed shift | [Null-space kinematics](https://www.diag.uniroma1.it/~labrob/pub/papers/SHOR08_Chp11.pdf) | FP32 failure, remedy and limits |
 
@@ -33,7 +34,7 @@ The most promising second paper concerns **how to solve the same stabilized body
 
 ## Scope and sources
 
-This review covers the [report](rapide.md) and code at `874a11e`, with a new [hinge experiment](../validation/hinge-projection/terms.csv). It compares maximal-coordinate elimination, loop constraints, GPU scheduling, drives, contact, stabilization and finite-step drift. It distinguishes research papers, preprints, vendor accounts and archived measurements. Current documentation can describe features absent from a benchmarked release. A targeted search cannot establish priority.
+This review covers the [report](rapide.md) and code at `0520d95`, including the [hinge experiment](../validation/hinge-projection/terms.csv) and [H1 landing trials](../validation/transfer-rtx/protocol.md). It compares maximal-coordinate elimination, loop constraints, GPU scheduling, drives, contact, stabilization and finite-step drift. It distinguishes research papers, preprints, vendor accounts and archived measurements. Current documentation can describe features absent from a benchmarked release. A targeted search cannot establish priority.
 
 # 1 | What the maximal solver factors
 
@@ -89,6 +90,12 @@ The [implementation](../../rapide/gpu/contact_schur.cuh) factors $A$ once for th
 [Peiret et al. (2019)](https://profs.etsmtl.ca/sandrews/publication/substructuring/) apply Schur complements to contact between subsystems. [Steel’s closure documentation](https://steel.skild.ai/concepts/loop-closures/) also describes pre-elimination of certain bilateral rows, regularized and retained in the sweep. The algebra of eliminating bilateral rows therefore cannot support a priority claim. The open performance question is how much the extra elimination saves in a batched maximal solver with the same contact law and stopping rules.
 
 [Carpentier, Montaut and Le Lidec (2024)](https://arxiv.org/html/2405.17020v1) derive proximal ADMM for compliant and rigid contact, including the nonlinear friction correction and penalty updates. Attribute these ideas explicitly. The correction for Coulomb slip, the proximal shift that cancels at convergence and physical drive compliance serve different purposes. Convergence claims must specify which problem and which residual they cover.
+
+## Selective Newton correction for stalled ADMM
+
+[Acary, Brémond and Huber, Eqs. (58)–(61)](https://imechanica.egr.uh.edu/sites/default/files/Acary_Bremond_Huber.pdf#page=17) distinguish two friction disk radii. Rapide’s active sliding branch uses the current normal impulse as in Jean–Moreau. [Alart and Curnier](https://www.sciencedirect.com/science/article/pii/004578259190022X) use a projected normal estimate. The residuals can differ away from a solution. [Macklin et al.](https://arxiv.org/abs/1907.04587) already apply nonsmooth Newton methods on GPUs.
+
+The [maximal solver](../../rapide/gpu/contact_kernels.cu) attempts a coupled FP64 correction on the reduced contacts. It borrows the ADMM factor storage, reconstructs the dual on success and requires another ADMM check. This differs from the single-contact Newton iteration in Section 4. The [H1 evidence](../validation/transfer-rtx/protocol.md) supports improved completion on one grid. Priority for the combination remains open.
 
 ## Precision and fallback
 
@@ -256,11 +263,13 @@ The [cross-check](../../tools/driven/check_pinocchio.py) constructs inertias and
 
 **1. Isolate the main claim.** Compare a full joint-and-contact solve with bilateral elimination on the same inputs and hardware. Reuse the existing 13-case evidence for context. Select G1 stance and landing for coupled friction, a payload for closure and the cranktrain for rank deficiency. Label cases with no contact or no eligible elimination as controls. Record original-equation residuals and failures alongside time.
 
-**2. Test both maximal contributions.** Fix layout while varying simultaneous pivots as in Section 1. Separately sweep timestep and angular speed with the four curvature settings in Section 6 at fixed $\beta$. Measure single-step closure from identical poses and long-run errors against an independent fine-step trajectory. Include FR3.
+**2. Isolate the Newton correction.** Replay grazing landings, sliding supports and ordinary steps from identical states. Compare ADMM alone, Newton alone and selective correction at matched physical tolerances. Count attempts, Newton evaluations, refactorizations and failures. Report total wall time and worst batch latency alongside ADMM iterations.
 
-**3. Check controller generality.** Run a second driven robot under feedback through support and impact. Rotate solver order across allocations. Report cold and sustained windows, variability, collision and policy costs, completion, slip and impulse errors. Include native contact defaults.
+**3. Test scheduling and curvature.** Fix layout while varying simultaneous pivots as in Section 1. Separately sweep timestep and angular speed with the four curvature settings in Section 6 at fixed $\beta$. Measure single-step closure from identical poses and long-run errors against an independent fine-step trajectory. Include FR3.
 
-**4. Test the tree argument.** Extend the [dense and driven-row checks](../../test/test_articulated.cpp) to random trees, reversed hinges and biased poses. Hold the contact impulse fixed first. Then release it and compare velocities, contact residuals and net impulse, allowing nonunique force distributions. Run the bend-angle test in Section 5 before committing to a separate ABA paper.
+**4. Check controller generality.** Run a second driven robot under feedback through support and impact. Rotate solver order across allocations. Report cold and sustained windows, variability, collision and policy costs, completion, slip and impulse errors. Include native contact defaults.
+
+**5. Test the tree argument.** Extend the [dense and driven-row checks](../../test/test_articulated.cpp) to random trees, reversed hinges and biased poses. Hold the contact impulse fixed first. Then release it and compare velocities, contact residuals and net impulse, allowing nonunique force distributions. Run the bend-angle test in Section 5 before committing to a separate ABA paper.
 
 ## Editorial decision
 

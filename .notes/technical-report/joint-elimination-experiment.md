@@ -15,6 +15,14 @@ For example, passive G1 with eight frictional points has 115 joint rows and 24 c
 3. Replay identical saved poses, twists, external loads, ordered contact arrays, gaps, friction and active counts in both arms. Reset before each replay outside the timer. Use a 1 ms step, Coulomb friction, both Baumgarte factors 0.01, both tolerances $10^{-8}$ and a 2,000 iteration budget. Pair each arm at starting penalties 0.03 and 1. Record penalty changes. Never loosen a tolerance after rejection to obtain a time.
 4. Verify dispatch per world and step with `ContactSolveReport::eliminated_joints`. Log row counts, actual precision, retries, failure status and iteration counts. Report any full-system fallbacks separately. A request for elimination does not guarantee that the [kernel](../../rapide/gpu/contact_kernels.cu) used it. The joint-only payload and rank-deficient cranktrain are controls for the joint solver. Neither is a positive example of contact reduction without adding contact.
 
+## Separate joint elimination from Newton correction
+
+The reduced path can call `refine_grazing` and `refine_sliding` after joint elimination. The full path cannot. For the primary comparison, disable both corrections in the benchmark build and verify zero attempts. Match the penalty schedule and restart budget across arms. Repeat with the deployed settings and report that comparison separately.
+
+To isolate the correction itself, hold the reduced matrix, right-hand side and initial impulse fixed. Compare ADMM alone, Newton from the initial impulse and ADMM with selective Newton correction. Use the same physical acceptance checks in every arm. Include the [seven H1 impacts](../validation/transfer-rtx/protocol.md#denser-height-grid), [sliding supports](../validation/long-rollout-rtx/protocol.md#newton-correction-on-sliding-supports) and ordinary steps where the correction stays idle. Use the full height grid for confirmation after choosing settings on the pilot cases.
+
+Report ADMM iterations, Newton residual evaluations, shift attempts, refactorizations and failures separately. Measure synchronized wall time, including failed attempts, and the slowest batch. The [archived trials](../validation/transfer-rtx/heights.csv) establish completion at the tested budget. They do not time all three algorithms.
+
 ## Timing and decision
 
 Warm each arm for ten steps. Alternate which arm runs first over at least five paired trials on each of two fresh allocations per GPU. Time unprofiled synchronized steps. For each allocation report median full time divided by median reduced time and the absolute difference in milliseconds per batch. Use a separate CUDA event replay to split assembly, joint factorization, response construction, ADMM, recovery and validation, and integration. Split combined stages with extra instrumentation if necessary. Record peak workspace. Overlapping event times need not sum to wall time.
