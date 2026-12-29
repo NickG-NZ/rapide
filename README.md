@@ -12,6 +12,15 @@
   <img alt="Conan 2" src="https://img.shields.io/badge/deps-Conan%202-blue.svg">
 </p>
 
+<p align="center">
+  <img width="100%" src="docs/media/rapide-showcase.gif" alt="Rapide simulations of ANYmal C trotting, a Unitree H1 walking, a Franka FR3 reaching, a robot bike hopping onto a step, a Unitree G1 moving its arms and Oxford cloth folding onto a hammock.">
+</p>
+
+<p align="center">
+  <a href="docs/media/robot-bike-step-hop.mp4">Robot bike video</a> ·
+  <a href="docs/media/oxford-hammock-drop.mp4">Oxford cloth video</a>
+</p>
+
 ## Overview
 
 **rapide** is a massively parallel multibody simulator for robots and
@@ -48,22 +57,6 @@ collide.
 - **Deformable objects.** Cloth and thin shells that stretch, bend and never pass through
   themselves, built on IPC and solved implicitly by Newton's method with a direct or multigrid solver;
   see [model and algorithms](docs/deformable-shells.md).
-
-<p align="center">
-  <a href="docs/media/robot-bike-step-hop.mp4">
-    <img height="300" alt="A robot bicycle with linkage rear suspension and a telescopic fork hops onto a 35 cm step, countersteers into a U-turn and hops back off" src="docs/media/robot-bike-step-hop-turn.gif">
-  </a>
-  <br>
-  <em>A robot bicycle with linkage rear suspension and a telescopic fork hops onto a 35 cm step.</em>
-</p>
-
-<p align="center">
-  <a href="docs/media/oxford-hammock-drop.mp4">
-    <img height="300" alt="A cloth sheet dropped upright onto a hammock pinned at four corners buckles, folds and settles without passing through itself" src="docs/media/oxford-hammock-drop.gif">
-  </a>
-  <br>
-  <em>A cloth sheet dropped onto a hammock folds and settles without passing through itself.</em>
-</p>
 
 ## Quick look
 
