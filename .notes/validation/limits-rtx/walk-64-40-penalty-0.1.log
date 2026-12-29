@@ -1,0 +1,15 @@
+exit=1
+walk stalled at step 3980: CUDA contact step was not committed: world=7, status=3, iterations=4000, primal=2.06273e-07, dual=0.000119426, feasibility=0.000114312, complementarity=7.11624e-07, friction=7.03955e-06, penalty=0.5
+walk retry same: CUDA contact step was not committed: world=7, status=3, iterations=4000, primal=2.06273e-07, dual=0.000119426, feasibility=0.000114312, complementarity=7.11624e-07, friction=7.03955e-06, penalty=0.5
+walk retry iterations_20000: converged, max_iterations=3221, residual=9.98176e-09
+walk retry iterations_200000: converged, max_iterations=3221, residual=9.98176e-09
+walk retry tolerance_1e-6: CUDA contact step was not committed: world=7, status=3, iterations=4000, primal=2.06273e-07, dual=0.000119426, feasibility=0.000114312, complementarity=7.11624e-07, friction=7.03955e-06, penalty=0.5
+walk retry tolerance_1e-5: converged, max_iterations=1464, residual=9.9725e-06
+walk retry cold: CUDA contact step was not committed: world=7, status=3, iterations=4000, primal=2.06273e-07, dual=0.000119426, feasibility=0.000114312, complementarity=7.11624e-07, friction=7.03955e-06, penalty=0.5
+walk retry fp64_elimination: CUDA contact step was not committed: world=7, status=3, iterations=4000, primal=2.06273e-07, dual=0.000119426, feasibility=0.000114312, complementarity=7.11624e-07, friction=7.03955e-06, penalty=0.5
+walk retry no_elimination: CUDA contact step was not committed: world=0, status=2, iterations=0, primal=0, dual=0, feasibility=0, complementarity=0, friction=0, penalty=0
+walk retry penalty_0.03: CUDA contact step was not committed: world=7, status=3, iterations=4000, primal=2.06273e-07, dual=0.000119426, feasibility=0.000114312, complementarity=7.11624e-07, friction=7.03955e-06, penalty=0.5
+walk retry penalty_0.1: CUDA contact step was not committed: world=7, status=3, iterations=4000, primal=2.06273e-07, dual=0.000119426, feasibility=0.000114312, complementarity=7.11624e-07, friction=7.03955e-06, penalty=0.5
+walk retry penalty_10: CUDA contact step was not committed: world=7, status=3, iterations=4000, primal=2.06273e-07, dual=0.000119426, feasibility=0.000114312, complementarity=7.11624e-07, friction=7.03955e-06, penalty=0.5
+walk retry cone: converged, max_iterations=318, residual=9.96657e-09
+walk retry joint_baumgarte_0.01: converged, max_iterations=1051, residual=9.99413e-09

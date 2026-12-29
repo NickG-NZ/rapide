@@ -89,6 +89,66 @@ of armature and limit. All 58 cases pass, and the
 [200-step foot rates](validation/walk-rtx/feet-extended.csv) of the
 five-row build are unchanged.
 
+## H1 walking and falling on whole-body contacts
+
+2026-12-23. Raw results: [validation/h1-walk-rtx](validation/h1-walk-rtx).
+
+**Policy.** `deploy/pre_train/h1/motion.pt` from
+[unitree_rl_gym](https://github.com/unitreerobotics/unitree_rl_gym/tree/276801e46c5d433564f24658bac64f254b7d2d4b)
+(BSD-3-Clause, copied beside the fixture). An LSTM of 64 units and two
+affine layers, 41 observations, ten leg targets at 50 Hz, gains and
+defaults from its MuJoCo deploy configuration, armature 0.01. It was
+trained with the torso and arms welded. Here drives of 300 N m/rad
+(torso) and 100 N m/rad (arms) hold them at zero, so all 19 hinges are
+driven and the batch uses the six-row kernels.
+`tools/export_policy.py h1` writes `h1.policy`.
+
+**Contacts.** `tools/convert_robot_assets.py` now writes the URDF's
+primitive collision shapes to `<robot>.shapes` (H1: 20 shapes, one per
+link). On the CPU `examples/models/shapes.hpp` tests them against the
+ground plane. On the GPU they go to `ShapeContacts`, with friction 0.8
+and a 5 mm margin. There is no self-collision and Rapide has no joint
+limits, so a fallen robot's limbs can pass through each other and fold
+past their range.
+
+**CPU** (`h1_walk`, 1 ms): 10 s at a 0.5 m/s command covers 4.25 m,
+upright throughout, mean 767 ADMM iterations per step. With a 500 N
+shove on the torso for 0.2 s at 2 s it is down by 2.8 s and thrashes
+under the policy to 6 s; every step solves, deepest point 3.2 mm.
+
+**GPU** (`gpu_h1_walk`, RTX PRO 6000, 1 ms, world w commanded
+0.3 + 0.1 ((w / 8) % 4) m/s):
+
+| Run | Result |
+| --- | --- |
+| [4,096 worlds, 10 s](validation/h1-walk-rtx/walk-4096.csv), 224-row build | none fell, one iteration per step, mean 2.65 million world-steps/s including collision; the policy on the host adds 1.6 ms per step |
+| [64 worlds, 8 s](validation/h1-walk-rtx/fall-64-rows512.csv), 512-row build, shoved with 100 (w % 8) N at 3 s | 33 fell and thrashed to the end, 31 kept walking, at most 13 contacts per world; 14 steps missed the 2,000-iteration budget and 3 of those the 20,000 one |
+
+The 4,096-world run predates the second pass and the wider correction
+below. The harness retries a refused step with ten times the budget;
+without that the fall stops at step 4,327.
+
+**Solver changes this needed.** Each was found by replaying a refused
+step on the CPU.
+
+1. Step 1,192 of the walk, one foot rolling onto its toe edge while
+   the other lands: eight points, reduced matrix of rank 12 in 24.
+   2,000, 20,000 and 200,000 iterations ended at the same residual.
+   The Newton correction solves it with a shift of 1e-4. That shift is
+   now tried from iteration 200. Tried at iteration 25 it broke the
+   oblique H1 landing test.
+2. A solve that exhausts its budget now gets a second budget from zero
+   with residual balancing only, because a plain ADMM converges on
+   steps where the tuned schedule cycles.
+3. A fallen robot with 11 points (33 rows) is past the 32-row path,
+   which alone had the Newton correction. `refine_sliding` is the same
+   correction for reduced systems of up to 22 contacts.
+4. An arm resting on two rim points of each of two cylinders needs a
+   shift of 1e-5, now also tried from iteration 200.
+
+All 58 `test_cuda` cases pass with these. The working shift differed
+on every sample (1e-4, 1e-6, 1e-5), so the fixed ladder is a stopgap.
+
 ## Next
 
 1. Eliminate effort-limited rows as interior rows, then check the
@@ -96,4 +156,41 @@ five-row build are unchanged.
    Kamino's effort-limit condensation does.
 2. Run the policy on the device and vary heading and lateral commands.
 3. Run the same policy in the Steel and Kamino harnesses and compare.
-4. Add body-ground collision or a fall test for long runs.
+4. Replace the ladder of Newton shifts with an adaptive
+   regularization, so a fall needs no retries.
+5. Joint limits and self-collision.
+
+## Effort limits: unbounded first, bounded only where a drive saturates
+
+Limited drives no longer force every world onto the full ADMM solve. Each
+step solves all worlds on the eliminated path as if no drive had a limit. A
+check kernel then computes every limited servo's impulse from the candidate
+velocities and flags the worlds outside a limit. Only those worlds are solved
+again with every joint row in ADMM and the limits as bounds
+(`ContactWorkspace::only` masks the rest). The report of such a world is put
+back into the usual row order and has `saturated_drives` set. The bounded
+solve starts cold at `ContactSolverOptions::drive_limit_penalty`.
+
+ANYmal C policy walk, 5 s, 1 ms steps, RTX PRO 6000 (raw files in
+`validation/limits-rtx/`):
+
+| Limit | Worlds | Bounded-solve penalty | Outcome | Mean world-steps/s |
+| --- | ---: | ---: | --- | ---: |
+| 80 N m | 64 | 0.3 | completes (stalled at step 577 before) | |
+| 80 N m | 4,096 | 0.3 | completes, no sampled world saturated | 1.62 M |
+| 40 N m | 4,096 | 0.3 | stalls at step 2,939; converges in 2,107 iterations with a larger budget | |
+| 40 N m | 64 | 0.03 | completes, 155 mean iterations | 2,806 |
+| 40 N m | 64 | 0.1 | stalls at step 3,980, 198 mean iterations | 2,313 |
+| 40 N m | 64 | 0.3, 1, 3 | stall at step 2,613 (at step 175 before), 340 to 390 mean iterations | about 1,300 |
+
+So the default penalty is 0.03. At 40 N m more than half the sampled worlds
+saturate, and each of them pays for a full 84-row ADMM solve of hundreds of
+iterations, so heavy saturation is still about a thousand times slower than
+the fast path. The CUDA suite passes (58, 16 and 6 cases); the one-hinge
+drive test checks the flag and the bounded impulse against the analytic servo
+update.
+
+Open: penalties below 0.03, the 4,096-world 40 N m walk at 0.03, H1 with leg
+limits (limiting all 19 drives with armature needs 133 joint rows, over the
+128 cap), G1, and keeping saturated worlds on the eliminated path by clamping
+the saturated drives instead of solving all rows.

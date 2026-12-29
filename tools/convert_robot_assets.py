@@ -60,13 +60,30 @@ def convert(source, floating):
         roots.remove(child)
         children[joint.find("parent").get("link")].append((joint, child))
     root, = roots
-    records, feet = [], []
+    records, feet, shapes = [], [], []
+    meshes = 0
     poses = [np.eye(4)]
 
     def group(name, parent, frame, basis):
-        parts, edges, spheres = [], [], []
+        parts, edges, spheres, solids = [], [], [], []
 
         def collect(link, T):
+            nonlocal meshes
+            for shape in links[link].findall("collision"):
+                pose = T @ origin(shape)
+                kind, = shape.find("geometry")
+                if kind.tag == "sphere":
+                    size = [float(kind.get("radius")), 0, 0]
+                elif kind.tag == "cylinder":
+                    size = [float(kind.get("radius")), float(kind.get("length")) / 2, 0]
+                elif kind.tag == "box":
+                    size = np.fromstring(kind.get("size"), sep=" ") / 2
+                else:
+                    meshes += 1
+                    continue
+                # URDFs mark sensor frames with millimetre spheres.
+                if max(size) > .002:
+                    solids.append((kind.tag, *pose[:3, 3], *quaternion(pose[:3, :3]), *size))
             if link.endswith(("_FOOT", "_ankle_roll_link", "_ankle_link")):
                 for shape in links[link].findall("collision"):
                     pose = T @ origin(shape)
@@ -124,6 +141,7 @@ def convert(source, floating):
             records.append(f"{name} {parent} " + " ".join(f"{x:.15g}" for x in data))
             index = len(records)
             poses.append(poses[max(0, parent)] @ frame)
+            shapes.extend((index, *solid) for solid in solids)
             for center, radius in spheres:
                 sole = (poses[index] @ [*center, 1])[2] - radius
                 feet.append((index, *center, radius, sole))
@@ -131,7 +149,8 @@ def convert(source, floating):
             group(child, index, attachment, axes)
 
     group(root, -1, np.eye(4), np.eye(3))
-    return "\n".join(records) + "\n", feet
+    # Mesh collision geometry is not exported, so such a robot has no shape file.
+    return "\n".join(records) + "\n", feet, [] if meshes else shapes
 
 
 def main():
@@ -148,8 +167,13 @@ def main():
     OUTPUT.mkdir(exist_ok=True, parents=True)
     for name, asset, stem, floating in ROBOTS:
         uri = f"{asset}/urdf/{stem}.urdf"
-        dynamics, feet = convert(read(uri), floating)
+        dynamics, feet, shapes = convert(read(uri), floating)
         (OUTPUT / f"{name}.txt").write_text(dynamics)
+        if floating and shapes:
+            # Link index, shape, then its pose in the link frame and its size.
+            (OUTPUT / f"{name}.shapes").write_text("".join(
+                f"{row[0]} {row[1]} " + " ".join(f"{v:.15g}" for v in row[2:]) + "\n"
+                for row in shapes))
         if floating:
             # Initial root height, then link index, local center and radius.
             lines = [f"{-min(row[-1] for row in feet):.15g}"]

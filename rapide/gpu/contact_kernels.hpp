@@ -23,6 +23,9 @@ struct ContactWorkspace {
   const ContactSolveReport *previous = nullptr; // non-owning, per step
   // On entry, reports can still contain the step before previous.
   bool older_valid = false;
+  // When set, solve only worlds with a nonzero entry and leave the
+  // candidate states and reports of all others untouched.
+  const int *only = nullptr;
 };
 
 // Six timestamps for a normal step. The optional predictor records
@@ -36,7 +39,15 @@ inline constexpr int max_contact_events = 9;
       std::size_t worlds, Vector gravity, double dt,                           \
       DeviceContactBatch contacts, ContactSolverOptions options,               \
       ContactWorkspace ws, JointWorkspace jw, int *failure,                    \
-      cudaStream_t stream, cudaEvent_t *events, int &event_count)
+      cudaStream_t stream, cudaEvent_t *events, int &event_count);             \
+  cudaError_t launch_drive_limits(                                             \
+      const JointRow *rows, int count, DriveInput drives, int body_count,      \
+      const double *state, const double *next, std::size_t worlds,             \
+      std::size_t active, ContactWorkspace ws, int *flags, int *saturated,     \
+      cudaStream_t stream);                                                    \
+  cudaError_t launch_drive_layout(const int *map, int bounded, int fast,       \
+                                  std::size_t active, ContactWorkspace ws,     \
+                                  cudaStream_t stream)
 namespace hinge5 {
 RAPIDE_CONTACT_LAUNCHER;
 } // namespace hinge5

@@ -70,9 +70,12 @@ public:
    *  armature in every world; see JointDrive. Each world starts at the
    *  drive's target and target velocities are zero. Replaces all drives.
    *  Only step_with_contacts applies them. Hard joint rows plus drive
-   *  rows must fit 128. A servo with both an effort limit and armature
-   *  uses two rows. Any effort limit keeps every joint row in the ADMM
-   *  solve. This call rebuilds the device plan and resets solve reports. */
+   *  rows must fit 128, where a servo with both an effort limit and
+   *  armature counts two. Each step first solves all worlds without the
+   *  limits. A world whose servo ends outside a limit is solved again with
+   *  every joint row in ADMM and the limits as bounds; see
+   *  ContactSolveReport::saturated_drives. This call rebuilds the device
+   *  plan and resets solve reports. */
   void set_joint_drives(std::span<const JointDrive> drives);
   /** One position target per world and drive: targets[world * drives + i]. */
   void set_joint_targets(std::span<const double> targets);

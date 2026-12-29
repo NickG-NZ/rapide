@@ -85,7 +85,7 @@ newton_image = newton_image.run_commands(
     "-DRAPIDE_WITH_NEWTON_CONTACTS=ON "
     f"-DPython3_EXECUTABLE={REMOTE}/.venv/bin/python",
     "uv run --locked --group newton-prototype cmake --build build/Release "
-    "--parallel 2 --target " + " ".join(f"test_newton_{test}" for test in NEWTON_TESTS) + " gpu_contact_benchmark",
+    "--parallel 2 --target " + " ".join(f"test_newton_{test}" for test in NEWTON_TESTS) + " gpu_contact_benchmark gpu_h1_walk",
 )
 
 
@@ -124,6 +124,20 @@ def validate_newton(benchmark: bool = False, warm_start: bool = False) -> dict[s
         result.check_returncode()
         artifacts["contact-benchmark.csv"] = result.stdout
     return artifacts
+
+
+@app.function(image=newton_image, gpu="L4", cpu=4, memory=16384, timeout=3600)
+def h1_walk(arguments: list[str]) -> dict[str, str]:
+    """Unitree H1 walking and falling with whole-body ground contact."""
+    poses = Path("/tmp/h1-walk.poses")
+    proc = subprocess.run(
+        [f"{REMOTE}/build/Release/examples/newton_contacts/gpu_h1_walk", *arguments[:4],
+         str(poses), *arguments[4:]],
+        capture_output=True, text=True)
+    print(proc.stdout[-4000:], proc.stderr[-4000:], flush=True)
+    return {"h1-walk.csv": proc.stdout,
+            "h1-walk.log": f"exit={proc.returncode}\n" + proc.stderr,
+            **({"h1-walk.poses": poses.read_text()} if poses.exists() else {})}
 
 
 @app.function(image=image, gpu="L4", cpu=2, memory=8192, timeout=1200)
@@ -199,7 +213,7 @@ def validate(benchmark: bool = False, robots: bool = False, large: bool = False,
 def main(output_dir: str = "build/modal", gpu: str = "L4", benchmark: bool = False,
          newton: bool = False, warm_start: bool = False, robots: bool = False,
          large: bool = False, feet: bool = False, extended_feet: bool = False,
-         distinct_heights: bool = False, capacity: bool = False):
+         distinct_heights: bool = False, capacity: bool = False, h1_walk_args: str = ""):
     """Run validation on a selected GPU and download its artifacts."""
     if gpu not in ("L4", "A100", "H100", "RTX-PRO-6000"):
         raise ValueError("Supported GPU choices are L4, A100, H100 and RTX-PRO-6000")
@@ -209,7 +223,11 @@ def main(output_dir: str = "build/modal", gpu: str = "L4", benchmark: bool = Fal
         raise ValueError("Run robot, scaling and foot benchmarks separately from --newton")
     if warm_start and not (newton and benchmark):
         raise ValueError("--warm-start requires --newton --benchmark")
-    if newton:
+    if h1_walk_args:
+        # Seconds, worlds, shove time, contact slots and optionally
+        # "limited" for servo effort limits: "10 64 3 64".
+        artifacts = h1_walk.with_options(gpu=request).remote(h1_walk_args.split())
+    elif newton:
         artifacts = validate_newton.with_options(gpu=request).remote(
             benchmark=benchmark, warm_start=warm_start
         )
@@ -228,6 +246,7 @@ def main(output_dir: str = "build/modal", gpu: str = "L4", benchmark: bool = Fal
                     "capacity": capacity, "newton": newton, "benchmark": benchmark,
                     "robots": robots, "large": large, "feet": feet, "extended_feet": extended_feet,
                     "distinct_heights": distinct_heights, "warm_start": warm_start,
+                    "h1_walk_args": h1_walk_args,
                     "artifacts": list(artifacts)}, indent=2)
         + "\n"
     )

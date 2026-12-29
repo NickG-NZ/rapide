@@ -37,3 +37,10 @@ uses all four URDF spheres per foot. ANYmal C uses one URDF sphere per
 foot, transformed into the shank frame during fixed-link aggregation.
 H1 uses four 5 mm spheres tangent to the bottom corners of each URDF sole
 box. Both benchmark engines use the same points and omit other shapes.
+
+The `.shapes` fixtures list every primitive URDF collision shape of a
+floating robot whose collision geometry has no meshes. Each line gives a
+body index, the shape, its position and xyzw quaternion in that link
+frame, and its size: sphere radius; cylinder radius and half-height
+about local Z; box half-extents. Sensor markers of 2 mm or less are
+omitted.

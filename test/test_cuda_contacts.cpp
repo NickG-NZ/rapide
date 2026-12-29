@@ -1568,7 +1568,9 @@ TEST_CASE(
 }
 
 TEST_CASE("GPU joint drives match the implicit servo update of one hinge") {
-  // Armature and an effort limit together use two rows on the hinge axis.
+  // Every world is first solved as if the limit were absent. Worlds
+  // outside it are solved again with the servo impulse bounded, and still
+  // report one drive row.
   const double armature = GENERATE(0., .06);
   const double limit = GENERATE(std::numeric_limits<double>::infinity(), 3.);
   constexpr int worlds = 4;
@@ -1591,7 +1593,7 @@ TEST_CASE("GPU joint drives match the implicit servo update of one hinge") {
   REQUIRE_THROWS_AS(batch.step(dt), std::logic_error);
   Contacts contacts(worlds, 1);
   const auto input = contacts.upload();
-  const int rows = 5 + (armature > 0 && std::isfinite(limit) ? 2 : 1);
+  constexpr int rows = 6;
   int saturated = 0;
   // Keep the anchor gap small: it shifts the bar's lever arm.
   gpu::ContactSolverOptions options;
@@ -1609,6 +1611,9 @@ TEST_CASE("GPU joint drives match the implicit servo update of one hinge") {
       const double next = rate + dt * std::clamp(torque, -limit, limit) / inertia;
       saturated += std::abs(torque) > limit;
       REQUIRE(reports[w].rows == rows);
+      if (std::abs(std::abs(torque) - limit) > .01 * limit) {
+        REQUIRE(reports[w].saturated_drives == (std::abs(torque) > limit));
+      }
       double impulse = 0;
       for (int r = 5; r < rows; ++r) {
         impulse += reports[w].impulses[r];

@@ -1,2 +1,4 @@
 add_executable(gpu_contact_benchmark benchmark.cpp)
 target_link_libraries(gpu_contact_benchmark PRIVATE rapide_newton_complex rapide_cuda)
+add_executable(gpu_h1_walk h1_walk.cpp)
+target_link_libraries(gpu_h1_walk PRIVATE rapide_newton_complex rapide_cuda)

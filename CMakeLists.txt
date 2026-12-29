@@ -142,6 +142,9 @@ target_compile_options(accuracy_rollout PRIVATE -Wall -Wextra -O2)
 add_executable(anymal_walk examples/anymal_walk.cpp)
 target_link_libraries(anymal_walk PRIVATE rapide)
 target_compile_options(anymal_walk PRIVATE -Wall -Wextra)
+add_executable(h1_walk examples/h1_walk.cpp)
+target_link_libraries(h1_walk PRIVATE rapide)
+target_compile_options(h1_walk PRIVATE -Wall -Wextra)
 
 # Tests
 include(CTest)

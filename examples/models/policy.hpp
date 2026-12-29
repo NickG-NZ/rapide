@@ -6,13 +6,26 @@
 
 namespace rapide::examples {
 
-/** Affine layers separated by ELU, as written by tools/export_policy.py. */
+/** Affine layers separated by ELU, optionally after one LSTM layer, as
+ *  written by tools/export_policy.py. */
 struct Policy {
   struct Layer {
     Eigen::MatrixXf weight;
     Eigen::VectorXf bias;
   };
+  /** Hidden and cell state of the LSTM, one per robot. */
+  struct Memory {
+    Eigen::VectorXf hidden, cell;
+  };
+  // LSTM gates stacked as input, forget, cell, output. Empty without one.
+  Layer input;
+  Eigen::MatrixXf recurrent;
   std::vector<Layer> layers;
+
+  Memory memory() const {
+    const auto n = recurrent.cols();
+    return {Eigen::VectorXf::Zero(n), Eigen::VectorXf::Zero(n)};
+  }
 
   Eigen::VectorXf operator()(Eigen::VectorXf x) const {
     for (std::size_t i = 0; i < layers.size(); ++i) {
@@ -23,29 +36,54 @@ struct Policy {
     }
     return x;
   }
+
+  /** Advance the LSTM state by one observation, then apply the layers. */
+  Eigen::VectorXf operator()(const Eigen::VectorXf &x, Memory &m) const {
+    const auto n = recurrent.cols();
+    const Eigen::VectorXf g = input.weight * x + recurrent * m.hidden + input.bias;
+    const auto gate = [](float v) { return 1 / (1 + std::exp(-v)); };
+    const auto squash = [](float v) { return std::tanh(v); };
+    m.cell = g.segment(n, n).unaryExpr(gate).cwiseProduct(m.cell) +
+             g.head(n).unaryExpr(gate).cwiseProduct(
+                 g.segment(2 * n, n).unaryExpr(squash));
+    m.hidden = g.tail(n).unaryExpr(gate).cwiseProduct(m.cell.unaryExpr(squash));
+    return (*this)(m.hidden);
+  }
 };
 
 inline Policy robot_policy(const std::string &name) {
   const auto file = std::filesystem::path(__FILE__).parent_path() / "robots" /
                     (name + ".policy");
   std::ifstream input(file);
+  const auto read = [&](Eigen::MatrixXf &matrix, int rows, int cols) {
+    matrix.resize(rows, cols);
+    for (int r = 0; r < rows; ++r) {
+      for (int c = 0; c < cols; ++c) {
+        input >> matrix(r, c);
+      }
+    }
+  };
+  Policy policy;
+  if (input.peek() == 'l') {
+    std::string tag;
+    int inputs = 0, hidden = 0;
+    input >> tag >> inputs >> hidden;
+    Eigen::MatrixXf bias;
+    read(policy.input.weight, 4 * hidden, inputs);
+    read(policy.recurrent, 4 * hidden, hidden);
+    read(bias, 4 * hidden, 1);
+    policy.input.bias = bias;
+  }
   int count = 0;
   input >> count;
-  Policy policy;
   for (int i = 0; i < count; ++i) {
     int rows = 0, cols = 0;
     input >> rows >> cols;
     auto &layer = policy.layers.emplace_back();
-    layer.weight.resize(rows, cols);
-    layer.bias.resize(rows);
-    for (int r = 0; r < rows; ++r) {
-      for (int c = 0; c < cols; ++c) {
-        input >> layer.weight(r, c);
-      }
-    }
-    for (int r = 0; r < rows; ++r) {
-      input >> layer.bias(r);
-    }
+    Eigen::MatrixXf bias;
+    read(layer.weight, rows, cols);
+    read(bias, rows, 1);
+    layer.bias = bias;
   }
   if (!input || policy.layers.empty()) {
     throw std::runtime_error("Cannot read " + file.string());
@@ -113,6 +151,60 @@ struct AnymalWalk {
     std::array<double, joints> out{};
     for (int k = 0; k < joints; ++k) {
       out[order[k]] = stance[order[k]] + action_scale * action(k);
+    }
+    return out;
+  }
+};
+
+/** Interface of the Unitree H1 velocity policy published with
+ *  unitree_rl_gym: 41 observations into an LSTM, ten leg position targets at
+ *  50 Hz. Policy and model both order a leg as hip yaw, hip roll, hip pitch,
+ *  knee, ankle, left leg first. The policy was trained with the torso and
+ *  arm joints welded; here stiff drives hold them at zero. */
+struct H1Walk {
+  static constexpr int joints = 19, legs = 10;
+  static constexpr double action_scale = .25, period = .02, gait = .8;
+  static constexpr double armature = .01;
+  // Per model joint: legs, then torso, then four joints of each arm.
+  static constexpr std::array<double, joints> stiffness{
+      150, 150, 150, 200, 40,  150, 150, 150, 200, 40,
+      300, 100, 100, 100, 100, 100, 100, 100, 100};
+  static constexpr std::array<double, joints> damping{
+      2, 2, 2, 4, 2, 2, 2, 2, 4, 2, 10, 5, 5, 5, 5, 5, 5, 5, 5};
+  // URDF effort limits [N m].
+  static constexpr std::array<double, joints> effort{
+      200, 200, 200, 300, 40, 200, 200, 200, 300, 40,
+      200, 40,  40,  18,  18, 40,  40,  18,  18};
+  static constexpr std::array<double, joints> stance{
+      0, 0, -.1, .3, -.2, 0, 0, -.1, .3, -.2};
+
+  static Eigen::VectorXf observe(const Model &model, const State &state,
+                                 const Vec3 &command,
+                                 const Eigen::VectorXf &last_action,
+                                 double time) {
+    const auto &base = state.bodies[1];
+    Eigen::VectorXf obs(41);
+    obs.segment<3>(0) = (.25 * base.omega).cast<float>();
+    obs.segment<3>(3) =
+        (base.pose.orientation.conjugate() * Vec3{0, 0, -1}).cast<float>();
+    obs.segment<3>(6) =
+        Vec3{2 * command.x(), 2 * command.y(), .25 * command.z()}.cast<float>();
+    for (int j = 0; j < legs; ++j) {
+      obs(9 + j) = static_cast<float>(joint_position(model, state, j) - stance[j]);
+      obs(19 + j) = static_cast<float>(.05 * joint_velocity(model, state, j));
+    }
+    obs.segment<legs>(29) = last_action;
+    const double phase = 2 * std::numbers::pi * std::fmod(time, gait) / gait;
+    obs(39) = static_cast<float>(std::sin(phase));
+    obs(40) = static_cast<float>(std::cos(phase));
+    return obs;
+  }
+
+  /** Position target of each model joint. */
+  static std::array<double, joints> targets(const Eigen::VectorXf &action) {
+    std::array<double, joints> out = stance;
+    for (int j = 0; j < legs; ++j) {
+      out[j] += action_scale * action(j);
     }
     return out;
   }

@@ -64,6 +64,10 @@ struct ContactSolverOptions {
   // ADMM and the original physical checks stay in FP64. Cold and
   // rejected worlds use FP64 elimination and the full iteration budget.
   bool mixed_elimination = true;
+  // Starting penalty of the bounded solve that a world gets when one of
+  // its drives reaches an effort limit. On a 40 N m ANYmal C walk 0.03
+  // needed fewer than half the iterations of 0.3 and above.
+  double drive_limit_penalty = .03;
 };
 
 struct ContactSolveReport {
@@ -75,6 +79,10 @@ struct ContactSolveReport {
   // The accepted elimination used FP32, or a rejected FP32 attempt was
   // retried in FP64. Iterations describe the accepted ADMM solve only.
   bool used_mixed_precision = false, used_fallback = false;
+  // A drive reached its effort limit, so this world was solved again with
+  // the limits as bounds. Impulses keep the usual row order; a drive row
+  // holds its servo and armature impulse together.
+  bool saturated_drives = false;
   double primal_error = 0, dual_error = 0, feasibility_error = 0;
   double complementarity_error = 0, friction_error = 0, penalty = 0;
   // Joint rows first, then normal-only rows if all mu=0, otherwise n,t1,t2.

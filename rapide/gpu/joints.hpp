@@ -101,7 +101,7 @@ struct DriveInput {
   const int *rows = nullptr;
   const double *targets = nullptr;
   double dt = 0;
-  // Some row has an effort limit. Every bilateral row then stays in ADMM.
+  // Rows carry effort limits. Every bilateral row then stays in ADMM.
   bool bounded = false;
 
   RAPIDE_JOINT_HD int find(int row) const { return rows ? rows[row] : -1; }

@@ -340,6 +340,9 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
   const std::size_t world = blockIdx.x, base = world * ws.stride;
   const int thread = threadIdx.x;
   const std::size_t state_count = worlds * body_count;
+  if (ws.only && !ws.only[world]) {
+    return;
+  }
   __shared__ int invalid, nc, n, cones, longest;
   __shared__ double scale[threads];
   extern __shared__ ContactResponse moving[];
@@ -373,6 +376,7 @@ assemble_contacts(const BodyProperties *bodies, int body_count,
     }
     report.cones = report.eliminated_joints = false;
     report.used_mixed_precision = report.used_fallback = false;
+    report.saturated_drives = false;
     report.primal_error = report.dual_error = report.feasibility_error = 0;
     report.complementarity_error = report.friction_error = report.penalty = 0;
   }
@@ -972,6 +976,111 @@ refine_grazing(const double *h, double *work, int n, int pitch, double rhs,
   return false;
 }
 
+// The same correction for a reduced system wider than a warp, one row per
+// lane across the block. The Jacobian and its right-hand side take the
+// retired factor's shared storage, n * (n + 1) entries. p and g are shared
+// scratch of the block width.
+__device__ __noinline__ bool
+refine_sliding(const double *h, double *work, int n, int stride, double rhs,
+               double mu, double rho, double shift, double &x, double *z,
+               double *dual, double *p, double *g) {
+  const int lane = threadIdx.x;
+  const int first = lane < n ? lane / 3 * 3 : 0;
+  const bool normal = lane == first;
+  const int pitch = n + 1;
+  constexpr double sigma = .01;
+  p[lane] = mu;
+  __syncthreads();
+  const double friction = p[first];
+  __syncthreads();
+  double value = z[lane];
+  for (int attempt = 0; attempt < 12; ++attempt) {
+    p[lane] = value;
+    __syncthreads();
+    double gradient = -rhs;
+    if (lane < n) {
+      for (int j = 0; j < n; ++j) {
+        gradient += h[lane * stride + j] * p[j];
+      }
+    }
+    g[lane] = gradient;
+    __syncthreads();
+    const double pn = p[first], gn = g[first];
+    const double b = p[first + 1] - g[first + 1] / sigma;
+    const double c = p[first + 2] - g[first + 2] / sigma;
+    const double mag = hypot(b, c);
+    const bool active = pn > gn / sigma;
+    const bool slip = mag > friction * pn && mag > 0.;
+    const double u1 = mag > 0. ? b / mag : 0.;
+    const double u2 = mag > 0. ? c / mag : 0.;
+    const double t = lane == first + 1 ? u1 : u2;
+    const double error =
+        !active ? value
+                : (normal || !slip ? gradient : value - friction * pn * t);
+    if (!__syncthreads_and(finite(error) && finite(value) && finite(gradient))) {
+      return false;
+    }
+    if (__syncthreads_and(lane >= n || fabs(error) < 1e-11)) {
+      const double u =
+          -(gradient + (normal ? mu * hypot(g[first + 1], g[first + 2]) : 0.)) /
+          rho;
+      if (!__syncthreads_and(finite(u))) {
+        return false;
+      }
+      x = z[lane] = value;
+      dual[lane] = u;
+      __syncthreads();
+      return true;
+    }
+    if (lane < n) {
+      for (int j = 0; j < n; ++j) {
+        const double w = h[lane * stride + j];
+        const double id = lane == j ? 1. : 0.;
+        double entry = active ? w : id;
+        if (active && !normal && slip) {
+          const double dv = id - w / sigma;
+          const double dotv =
+              u1 * ((first + 1 == j ? 1. : 0.) -
+                    h[(first + 1) * stride + j] / sigma) +
+              u2 * ((first + 2 == j ? 1. : 0.) -
+                    h[(first + 2) * stride + j] / sigma);
+          entry = id - friction * ((j == first ? t : 0.) +
+                                   pn * (dv - t * dotv) / mag);
+        }
+        work[lane * pitch + j] = entry + id * shift;
+      }
+      work[lane * pitch + n] = -error;
+    }
+    __syncthreads();
+    // Unpivoted Gauss-Jordan. Lane j scales its row, then every other
+    // row eliminates column j. A singular pivot abandons the attempt.
+    for (int j = 0; j < n; ++j) {
+      bool usable = true;
+      if (lane == j) {
+        const double inv = 1. / work[j * pitch + j];
+        usable = finite(inv);
+        for (int k = j + 1; k <= n; ++k) {
+          work[j * pitch + k] *= inv;
+        }
+      }
+      if (!__syncthreads_and(usable)) {
+        return false;
+      }
+      if (lane != j && lane < n) {
+        const double factor = work[lane * pitch + j];
+        for (int k = j + 1; k <= n; ++k) {
+          work[lane * pitch + k] -= factor * work[j * pitch + k];
+        }
+      }
+      __syncthreads();
+    }
+    if (lane < n) {
+      value += work[lane * pitch + n];
+    }
+  }
+  return false;
+}
+
 // Route by active rows on the device. A world reserving 96 rows may only
 // need a handful this step. Each specialization owns disjoint worlds.
 template <int width, bool predict_delta = false>
@@ -981,6 +1090,9 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
                DriveInput drives = {}) {
   const std::size_t world = blockIdx.x;
   const int lane = threadIdx.x;
+  if (ws.only && !ws.only[world]) {
+    return;
+  }
   auto &report = ws.reports[world];
   const int offset = report.eliminated_joints ? nb : 0;
   const auto base = world * ws.stride + offset;
@@ -1173,6 +1285,21 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
   bool grazing = false;
   bool transfer = false;
   bool need_factor = true;
+  // The penalty schedule below is tuned to finish common contact patterns
+  // early, but on redundant supports its restarts can settle into a cycle
+  // that no iteration budget ends. A solve that exhausts its budget gets a
+  // second one from zero with residual balancing alone, which does converge
+  // on those. A rejected FP32 trial is retried in FP64 instead.
+  for (int pass = 0; pass < (predict_delta ? 1 : 2); ++pass) {
+  const bool plain = pass > 0;
+  if (plain) {
+    x = 0;
+    rho = 1;
+    z[lane] = dual[lane] = 0;
+    seeded = grazing = transfer = false;
+    need_factor = true;
+    __syncthreads();
+  }
   for (int iteration = 1; iteration <= options.max_iterations; ++iteration) {
     // With the stationarity dual above, x = z already solves the first
     // shifted system. Project and check it before spending time factoring.
@@ -1279,7 +1406,7 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
                    ce = maximum<width>(complementarity, scratch);
       const double fre = maximum<width>(friction, scratch);
       if (lane == 0) {
-        report.iterations = iteration;
+        report.iterations = iteration + pass * options.max_iterations;
         report.penalty = rho;
         report.primal_error = pe;
         report.dual_error = de;
@@ -1309,11 +1436,38 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
     // A reduced sticking contact can already have consensus while the
     // impulse is still changing. Balance twice before the usual cadence
     // so a large initial shift does not dominate these short solves.
-    const bool early = offset && cones && (iteration == 4 || iteration == 8);
+    const bool early =
+        !plain && offset && cones && (iteration == 4 || iteration == 8);
     if (early || iteration % 25 == 0) {
       const double rp = maximum<width>(fabs(diff), scratch),
                    rd = maximum<width>(fabs(delta), scratch);
       const double old = rho;
+      if constexpr (wide && !predict_delta) {
+        // A fallen robot rests on a few sliding points among many that
+        // only hover inside the margin, which puts it past a warp. Its
+        // redundant sliding pairs trade load too slowly for ADMM alone.
+        if (offset && cones && iteration >= 200 && iteration % 100 == 0 &&
+            iteration < options.max_iterations && n * (n + 1) <= storage &&
+            options.friction_model == ContactFrictionModel::Coulomb) {
+          need_factor = true;
+          bool solved = false;
+          for (double shift : {1e-7, 1e-6, 1e-5, 1e-4}) {
+            solved = solved || refine_sliding(h, l, n, stride, rhs, mu, rho,
+                                              shift, x, z, dual, scratch,
+                                              residual);
+          }
+          if (solved) {
+            continue;
+          }
+        }
+      }
+      if (plain) {
+        if (rp > 10 * rd) {
+          rho = fmin(2 * rho, 1e8);
+        } else if (rd > 10 * rp) {
+          rho = fmax(rho / 2, 1e-8);
+        }
+      } else {
       // Give an already loaded contact set one early interval to move
       // load between points. A first impact can have similar residuals
       // but still needs the ordinary penalty to establish contact.
@@ -1358,11 +1512,22 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
         if ((sliding || (late && iteration % 100 == 0)) &&
             iteration < options.max_iterations) {
           need_factor = true;
-          // Neither larger shift suits every support, so try both.
+          // No one shift suits every support, so try each in turn. A flat
+          // foot rolling onto its edge while the other lands leaves half
+          // the reduced rows redundant and needs the largest. An arm lying
+          // on two rim points needs the one below it. Hold both back until
+          // iteration 200: used earlier they pick another of the equivalent
+          // load splits on grazing landings, and later steps of those then
+          // stall.
           if ((late && refine_grazing(h, l, n, pitch, rhs, mu, rho, 1e-9, x, z,
                                       dual)) ||
               refine_grazing(h, l, n, pitch, rhs, mu, rho, 1e-7, x, z, dual) ||
-              refine_grazing(h, l, n, pitch, rhs, mu, rho, 1e-6, x, z, dual)) {
+              refine_grazing(h, l, n, pitch, rhs, mu, rho, 1e-6, x, z, dual) ||
+              (iteration >= 200 &&
+               (refine_grazing(h, l, n, pitch, rhs, mu, rho, 1e-5, x, z,
+                               dual) ||
+                refine_grazing(h, l, n, pitch, rhs, mu, rho, 1e-4, x, z,
+                               dual)))) {
             continue;
           }
         }
@@ -1396,6 +1561,7 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
       } else if (rd > 10 * rp) {
         rho = fmax(rho / (early ? 4. : 2.), 1e-8);
       }
+      }
       if (rho != old) {
         if (lane < n) {
           dual[lane] *= old / rho;
@@ -1404,6 +1570,7 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
         need_factor = true;
       }
     }
+  }
   }
   if (lane == 0) {
     reject_contact(report, failure);
@@ -1427,6 +1594,9 @@ __global__ void apply_contacts(const BodyProperties *bodies, int body_count,
     const auto body = grouped ? blockIdx.y : id / worlds;
     const auto world = grouped ? id : id % worlds, base = world * ws.stride;
     const auto i = grouped ? body * worlds + world : id;
+    if (ws.only && !ws.only[world]) {
+      continue;
+    }
     auto &report = ws.reports[world];
     auto result = prepared ? load_state(next, count, i)
                            : predict(bodies[body], load_state(state, count, i),
@@ -1491,6 +1661,86 @@ __global__ void apply_contacts(const BodyProperties *bodies, int body_count,
   }
 }
 
+// Flag worlds where a drive that was solved without its effort limit ended
+// outside it. rows and drives use the bounded layout, whose limited rows
+// have no armature, so the servo impulse follows from the candidate rate.
+__global__ void check_drive_limits(const JointRow *rows, int count,
+                                   DriveInput drives, int body_count,
+                                   const double *state, const double *next,
+                                   std::size_t worlds, std::size_t active,
+                                   ContactWorkspace ws, int *flags,
+                                   int *saturated) {
+  const std::size_t world = blockIdx.x;
+  const std::size_t state_count = worlds * body_count;
+  bool over = false;
+  for (int r = threadIdx.x; r < count; r += blockDim.x) {
+    const int entry = drives.find(r);
+    if (entry < 0 || !finite(drives.gains[entry].limit)) {
+      continue;
+    }
+    const auto &g = drives.gains[entry];
+    const auto &id = rows[r];
+    const auto ia = id.a * worlds + world, ib = id.b * worlds + world;
+    const auto row = assemble_row(id, load_state(state, state_count, ia),
+                                  load_state(state, state_count, ib));
+    const double rate =
+        dot(row.angular_a, load_state(next, state_count, ia).omega) +
+        dot(row.angular_b, load_state(next, state_count, ib).omega);
+    const double error =
+        ::remainder(row.residual - drives.targets[g.drive * worlds + world],
+                    6.283185307179586);
+    const double impulse =
+        -drives.dt * (g.stiffness * error +
+                      (drives.dt * g.stiffness + g.damping) * rate);
+    over |= !(fabs(impulse) <= drives.dt * g.limit);
+  }
+  // A world that already failed stays failed. It needs no second solve.
+  const bool any = __syncthreads_or(over) && world < active &&
+                   !ws.reports[world].status;
+  if (threadIdx.x == 0) {
+    // Also keep how the unbounded pass laid out this world's report.
+    flags[world] = any ? 1 | (ws.reports[world].eliminated_joints ? 2 : 0) : 0;
+    if (any) {
+      atomicAdd(saturated, 1);
+    }
+  }
+}
+
+// Return a bounded solve's report to the row order of the unbounded pass,
+// so later steps and the host read one layout. map gives the place of each
+// bounded joint row among the fast joint rows.
+__global__ void restore_drive_layout(const int *map, int bounded, int fast,
+                                     ContactWorkspace ws) {
+  const std::size_t world = blockIdx.x;
+  auto &report = ws.reports[world];
+  if (!ws.only[world] || report.status) {
+    return;
+  }
+  __shared__ double moved[max_contact_solver_rows];
+  const int thread = threadIdx.x, n = report.rows;
+  for (int r = thread; r < max_contact_solver_rows; r += blockDim.x) {
+    moved[r] = 0;
+  }
+  __syncthreads();
+  if (thread == 0) {
+    for (int r = 0; r < bounded; ++r) {
+      moved[map[r]] += report.impulses[r];
+    }
+  }
+  for (int r = bounded + thread; r < n; r += blockDim.x) {
+    moved[r - bounded + fast] = report.impulses[r];
+  }
+  __syncthreads();
+  for (int r = thread; r < max_contact_solver_rows; r += blockDim.x) {
+    report.impulses[r] = moved[r];
+  }
+  if (thread == 0) {
+    report.rows = n - bounded + fast;
+    report.eliminated_joints = (ws.only[world] & 2) != 0;
+    report.saturated_drives = true;
+  }
+}
+
 // Use one lane per active row. For a small contact set, assembly also
 // needs a whole final warp disjoint from the joint rows. The allocation
 // stride accounts for full manifolds, even when the active count changes.
@@ -1547,6 +1797,26 @@ void launch_responses(unsigned count, int rows, JointWorkspace jw,
   }
 }
 } // namespace
+
+cudaError_t launch_drive_limits(const JointRow *rows, int count,
+                                DriveInput drives, int body_count,
+                                const double *state, const double *next,
+                                std::size_t worlds, std::size_t active,
+                                ContactWorkspace ws, int *flags, int *saturated,
+                                cudaStream_t stream) {
+  check_drive_limits<<<static_cast<unsigned>(active), 128, 0, stream>>>(
+      rows, count, drives, body_count, state, next, worlds, active, ws, flags,
+      saturated);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_drive_layout(const int *map, int bounded, int fast,
+                                std::size_t active, ContactWorkspace ws,
+                                cudaStream_t stream) {
+  restore_drive_layout<<<static_cast<unsigned>(active), 128, 0, stream>>>(
+      map, bounded, fast, ws);
+  return cudaGetLastError();
+}
 
 cudaError_t launch_contact_step(
     const BodyProperties *bodies, int body_count, const JointRow *joints,

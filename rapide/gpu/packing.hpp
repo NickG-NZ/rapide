@@ -91,7 +91,8 @@ inline std::vector<JointRow> pack_joints(const Model &model) {
 // Joint rows with one or two rows per drive; see DriveGain. Interleaved
 // drive rows follow their own joint's hard rows, so the joint solver can
 // eliminate them. Otherwise they follow every hard row. The map gives
-// each row's entry of gains, or -1.
+// each row's entry of gains, or -1. Without limits every drive is one
+// unbounded row, the layout of a step that assumes no drive saturates.
 struct DrivenRows {
   std::vector<JointRow> rows;
   std::vector<DriveGain> gains;
@@ -102,7 +103,7 @@ struct DrivenRows {
 
 inline DrivenRows pack_drives(const Model &model,
                               std::span<const JointDrive> drives,
-                              bool interleave) {
+                              bool interleave, bool limits = true) {
   const auto hard = pack_joints(model);
   DrivenRows out;
   const auto add = [&](int id) {
@@ -128,7 +129,9 @@ inline DrivenRows pack_drives(const Model &model,
       out.rows.push_back(row);
       out.gains.push_back(gain);
     };
-    if (std::isfinite(drive.effort_limit) && drive.armature > 0) {
+    if (!limits) {
+      push({drive.stiffness, drive.damping, drive.armature, unbounded, id});
+    } else if (std::isfinite(drive.effort_limit) && drive.armature > 0) {
       // Bound the servo impulse only, not the rotor's reaction.
       push({0, 0, drive.armature, unbounded, id});
       push({drive.stiffness, drive.damping, 0, drive.effort_limit, id});

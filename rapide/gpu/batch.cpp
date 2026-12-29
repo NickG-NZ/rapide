@@ -123,20 +123,29 @@ struct BatchSimulator::Impl {
   StepTimings timings;
   detail::ContactWorkspace contact_ws;
   ContactSolveReport *committed_contact_reports = nullptr;
-  // Drives without an effort limit add rows to joints and are eliminated
-  // with them. A limit keeps every row in ADMM: bounded_joints then holds
-  // the hard rows followed by the drive rows.
+  // Drive rows join their joints and are eliminated with them, as if no
+  // drive had an effort limit. With limits, every step then checks each
+  // world's servo impulses. Only worlds outside a limit are solved again
+  // with every row in ADMM: bounded_joints holds the hard rows followed
+  // by the drive rows of that layout, and bounded_map each row's place
+  // in the first layout.
   std::vector<JointDrive> drives;
   detail::JointRow *bounded_joints = nullptr;
-  detail::DriveGain *drive_gains = nullptr;
-  int *drive_rows = nullptr;
+  detail::DriveGain *drive_gains = nullptr, *bounded_gains = nullptr;
+  int *drive_rows = nullptr, *bounded_drive_rows = nullptr;
+  int *bounded_map = nullptr, *saturated = nullptr;
   double *drive_targets = nullptr;
   int bounded_rows = 0;
+  std::array<detail::StepStatus, max_streams> group_results{};
 
   void release_drives() {
     cudaFree(bounded_joints);
     cudaFree(drive_gains);
+    cudaFree(bounded_gains);
     cudaFree(drive_rows);
+    cudaFree(bounded_drive_rows);
+    cudaFree(bounded_map);
+    cudaFree(saturated);
     cudaFree(drive_targets);
   }
 
@@ -171,8 +180,7 @@ struct BatchSimulator::Impl {
     for (const auto &drive : drives) {
       bounded |= std::isfinite(drive.effort_limit);
     }
-    const auto driven = detail::pack_drives(
-        model, bounded ? std::span<const JointDrive>{} : drives, true);
+    const auto driven = detail::pack_drives(model, drives, true, false);
     const auto &packed_joints = driven.rows;
     rows = static_cast<int>(packed_joints.size());
     if (options.solver == JointSolver::Auto) {
@@ -386,8 +394,23 @@ struct BatchSimulator::Impl {
                               cudaMemcpyHostToDevice, stream),
               "Upload joint rows");
         if (!drives.empty()) {
-          const auto &all =
-              bounded ? detail::pack_drives(model, drives, false) : driven;
+          const auto &all = driven;
+          const auto limited = bounded ? detail::pack_drives(model, drives, false)
+                                       : detail::DrivenRows{};
+          // Place of every bounded row in the interleaved layout. The
+          // armature and servo rows of one drive share a row there.
+          std::vector<int> places;
+          std::vector<int> drive_place(drives.size(), -1);
+          for (std::size_t r = 0; r < all.map.size(); ++r) {
+            if (all.map[r] >= 0) {
+              drive_place[all.gains[all.map[r]].drive] = static_cast<int>(r);
+            } else {
+              places.push_back(static_cast<int>(r));
+            }
+          }
+          for (std::size_t r = places.size(); r < limited.map.size(); ++r) {
+            places.push_back(drive_place[limited.gains[limited.map[r]].drive]);
+          }
           std::vector<double> targets;
           for (const auto &drive : drives) {
             targets.insert(targets.end(), worlds, drive.target);
@@ -407,15 +430,30 @@ struct BatchSimulator::Impl {
                                 targets.size() * sizeof(double),
                                 cudaMemcpyHostToDevice, stream),
                 "Upload drive targets");
+          ws.drives = {drive_gains, drive_rows, drive_targets, 0, false};
           if (bounded) {
-            bounded_rows = static_cast<int>(all.rows.size());
-            allocate(bounded_joints, all.rows.size());
-            check(cudaMemcpyAsync(bounded_joints, all.rows.data(),
-                                  all.rows.size() * sizeof(detail::JointRow),
+            bounded_rows = static_cast<int>(limited.rows.size());
+            allocate(bounded_joints, limited.rows.size());
+            allocate(bounded_gains, limited.gains.size());
+            allocate(bounded_drive_rows, limited.map.size());
+            allocate(bounded_map, places.size());
+            allocate(saturated, worlds);
+            check(cudaMemcpyAsync(bounded_joints, limited.rows.data(),
+                                  limited.rows.size() * sizeof(detail::JointRow),
                                   cudaMemcpyHostToDevice, stream),
                   "Upload bounded drive rows");
-          } else {
-            ws.drives = {drive_gains, drive_rows, drive_targets, 0, false};
+            check(cudaMemcpyAsync(bounded_gains, limited.gains.data(),
+                                  limited.gains.size() * sizeof(detail::DriveGain),
+                                  cudaMemcpyHostToDevice, stream),
+                  "Upload bounded drive gains");
+            check(cudaMemcpyAsync(bounded_drive_rows, limited.map.data(),
+                                  limited.map.size() * sizeof(int),
+                                  cudaMemcpyHostToDevice, stream),
+                  "Upload bounded drive row map");
+            check(cudaMemcpyAsync(bounded_map, places.data(),
+                                  places.size() * sizeof(int),
+                                  cudaMemcpyHostToDevice, stream),
+                  "Upload bounded row places");
           }
           // The host vectors must outlive these asynchronous copies.
           check(cudaStreamSynchronize(stream), "Finish drive upload");
@@ -587,9 +625,12 @@ struct BatchSimulator::Impl {
     record(4);
   }
 
+  // The first pass solves every world with unbounded drives and flags the
+  // worlds that left an effort limit. The limited pass solves only those.
   void submit_contacts(std::size_t start, detail::Vector gravity, double dt,
                        DeviceContactBatch input, ContactSolverOptions config,
-                       bool older_valid, int &event_count) {
+                       bool older_valid, int &event_count,
+                       bool limited = false) {
     const auto group = contact_group_size ? start / contact_group_size : 0;
     const auto slot = group % contact_streams;
     const auto queue = queues[slot];
@@ -597,7 +638,9 @@ struct BatchSimulator::Impl {
     contacts.older_valid = older_valid;
     auto joint = ws;
     auto *markers = events;
+    std::size_t active = worlds;
     if (contact_group_size) {
+      active = std::min(contact_group_size, worlds - start);
       const auto offset = slot * contact_group_size;
       joint = joint_slice(start, offset,
                           std::min(contact_group_size, worlds - start));
@@ -629,24 +672,50 @@ struct BatchSimulator::Impl {
       check(cudaMemsetAsync(status, 0, sizeof(*status), queue),
             "Clear contact status");
     }
+    const int body_count = static_cast<int>(model.bodies.size());
+    const detail::DriveInput bounds{bounded_gains, bounded_drive_rows,
+                                    drive_targets + start, dt, true};
+    if (limited) {
+      // The bounded rows have another layout, so this solve starts cold.
+      // No kernel of the full solve depends on the hinge layout.
+      joint.drives = bounds;
+      contacts.previous = nullptr;
+      contacts.only = saturated + start;
+      config.penalty = config.drive_limit_penalty;
+      int unused = 0;
+      check(detail::hinge5::launch_contact_step(
+                properties, body_count, bounded_joints, bounded_rows,
+                current + start, forces + start, candidate + start, worlds,
+                gravity, dt, input, config, contacts, joint, &status->solve,
+                queue, nullptr, unused),
+            "Launch limited drive solve");
+      check(detail::hinge5::launch_drive_layout(bounded_map, bounded_rows, rows,
+                                                active, contacts, queue),
+            "Restore drive report layout");
+      return;
+    }
     if (!drives.empty()) {
-      joint.drives = {drive_gains, drive_rows, drive_targets + start, dt,
-                      bounded_rows != 0};
+      joint.drives = {drive_gains, drive_rows, drive_targets + start, dt, false};
     }
     check(RAPIDE_HINGE_CALL(hinge_rows, launch_contact_step)(
-              properties, static_cast<int>(model.bodies.size()),
-              bounded_rows ? bounded_joints : joints,
-              bounded_rows ? bounded_rows : rows, current + start,
+              properties, body_count, joints, rows, current + start,
               forces + start, candidate + start, worlds, gravity, dt, input,
               config, contacts, joint, &status->solve, queue,
               options.profile ? markers : nullptr, event_count),
           "Record contact step events");
     check(cudaGetLastError(), "Launch GPU contact ADMM");
+    if (bounded_rows) {
+      check(detail::hinge5::launch_drive_limits(
+                bounded_joints, bounded_rows, bounds, body_count,
+                current + start, candidate + start, worlds, active, contacts,
+                saturated + start, &status->saturated, queue),
+            "Check drive effort limits");
+    }
   }
 
   template <class Submit>
   bool run_groups(std::size_t size, int streams, Submit submit) {
-    std::array<detail::StepStatus, max_streams> results;
+    auto &results = group_results;
     try {
       for (std::size_t start = 0; start < worlds; start += size) {
         submit(start);
@@ -1005,7 +1074,9 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
     }
   }
   if (!std::isfinite(options.penalty) || options.penalty < 1e-8 ||
-      options.penalty > 1e8 || !std::isfinite(options.position_slop) ||
+      options.penalty > 1e8 || !std::isfinite(options.drive_limit_penalty) ||
+      options.drive_limit_penalty < 1e-8 || options.drive_limit_penalty > 1e8 ||
+      !std::isfinite(options.position_slop) ||
       options.position_slop < 0 || options.max_iterations < 1 ||
       options.max_iterations > 1000000 ||
       (options.friction_model != ContactFrictionModel::Coulomb &&
@@ -1031,10 +1102,21 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
   // Scratch reports stop being valid history as soon as any group
   // writes. A failed submission must never seed a later attempt.
   const bool older_valid = std::exchange(p.contact_ws.older_valid, false);
-  const bool success = p.run_groups(size, p.contact_streams, [&](std::size_t start) {
+  bool success = p.run_groups(size, p.contact_streams, [&](std::size_t start) {
     p.submit_contacts(start, detail::pack_vector(gravity), dt, contacts, options,
                       older_valid, event_count);
   });
+  int saturated = 0;
+  for (int i = 0; i < p.contact_streams; ++i) {
+    saturated += p.group_results[i].saturated;
+  }
+  if (success && saturated) {
+    int unused = 0;
+    success = p.run_groups(size, p.contact_streams, [&](std::size_t start) {
+      p.submit_contacts(start, detail::pack_vector(gravity), dt, contacts,
+                        options, false, unused, true);
+    });
+  }
   if (!success) {
     std::vector<ContactSolveReport> reports(p.worlds);
     check(cudaMemcpy(reports.data(), p.contact_ws.reports,

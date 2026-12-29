@@ -1,0 +1,15 @@
+exit=1
+walk stalled at step 2613: CUDA contact step was not committed: world=0, status=3, iterations=4000, primal=7.05345e-11, dual=1.32492e-08, feasibility=1.2567e-08, complementarity=1.70451e-10, friction=8.57322e-10, penalty=0.25
+walk retry same: CUDA contact step was not committed: world=0, status=3, iterations=4000, primal=7.05345e-11, dual=1.32492e-08, feasibility=1.2567e-08, complementarity=1.70451e-10, friction=8.57322e-10, penalty=0.25
+walk retry iterations_20000: converged, max_iterations=3005, residual=9.93199e-09
+walk retry iterations_200000: converged, max_iterations=3005, residual=9.93199e-09
+walk retry tolerance_1e-6: converged, max_iterations=3406, residual=9.82856e-07
+walk retry tolerance_1e-5: converged, max_iterations=1616, residual=9.80352e-06
+walk retry cold: CUDA contact step was not committed: world=0, status=3, iterations=4000, primal=7.05345e-11, dual=1.32492e-08, feasibility=1.2567e-08, complementarity=1.70451e-10, friction=8.57322e-10, penalty=0.25
+walk retry fp64_elimination: CUDA contact step was not committed: world=0, status=3, iterations=4000, primal=7.05345e-11, dual=1.32492e-08, feasibility=1.2567e-08, complementarity=1.70451e-10, friction=8.57322e-10, penalty=0.25
+walk retry no_elimination: CUDA contact step was not committed: world=0, status=2, iterations=0, primal=0, dual=0, feasibility=0, complementarity=0, friction=0, penalty=0
+walk retry penalty_0.03: CUDA contact step was not committed: world=0, status=3, iterations=4000, primal=7.05345e-11, dual=1.32492e-08, feasibility=1.2567e-08, complementarity=1.70451e-10, friction=8.57322e-10, penalty=0.25
+walk retry penalty_0.1: CUDA contact step was not committed: world=0, status=3, iterations=4000, primal=7.05345e-11, dual=1.32492e-08, feasibility=1.2567e-08, complementarity=1.70451e-10, friction=8.57322e-10, penalty=0.25
+walk retry penalty_10: CUDA contact step was not committed: world=0, status=3, iterations=4000, primal=7.05345e-11, dual=1.32492e-08, feasibility=1.2567e-08, complementarity=1.70451e-10, friction=8.57322e-10, penalty=0.25
+walk retry cone: converged, max_iterations=714, residual=9.84546e-09
+walk retry joint_baumgarte_0.01: CUDA contact step was not committed: world=0, status=3, iterations=4000, primal=8.15247e-11, dual=1.52585e-08, feasibility=1.44883e-08, complementarity=1.99926e-10, friction=9.89435e-10, penalty=0.25

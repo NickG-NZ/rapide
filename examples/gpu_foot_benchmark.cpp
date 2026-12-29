@@ -423,7 +423,7 @@ void replay(const std::string &path, std::string_view preset) {
 // The policy runs on the host at 50 Hz. World w is commanded to walk at
 // 0.4 + 0.1 * (w % 8) m/s. Prints batch statistics every 100 ms.
 void walk(double seconds, int worlds, double limit, bool profile,
-          bool mixed) {
+          bool mixed, double limit_penalty) {
   using Walk = examples::AnymalWalk;
   const auto model = examples::robot_model("anymal_c");
   const auto feet = examples::robot_feet("anymal_c");
@@ -456,6 +456,7 @@ void walk(double seconds, int worlds, double limit, bool profile,
   gpu::ContactSolverOptions options;
   options.joint_baumgarte = options.contact_baumgarte = .2;
   options.mixed_elimination = mixed;
+  options.drive_limit_penalty = limit_penalty;
   const int steps = static_cast<int>(std::lround(seconds / dt));
   const int hold = static_cast<int>(std::lround(Walk::period / dt));
   std::vector<Eigen::VectorXf> actions(worlds,
@@ -464,7 +465,7 @@ void walk(double seconds, int worlds, double limit, bool profile,
   std::cout << "time,mean_x,mean_speed_error,min_up,fallen,mean_iterations,"
                "max_iterations,step_ms,policy_ms,world_steps_per_second,"
                "assembly_ms,eliminate_ms,admm_ms,recover_ms,integrate_ms,"
-               "mixed_fraction,retry_fraction\n";
+               "mixed_fraction,retry_fraction,saturated_fraction\n";
   // Step time and rate cover the last 100 steps.
   double step_ms = 0, policy_ms = 0, last_ms = 0;
   for (int k = 0; k < steps; ++k) {
@@ -514,12 +515,13 @@ void walk(double seconds, int worlds, double limit, bool profile,
         up = std::min(up, tilt);
         fallen += tilt < .7 || base.pose.position.z() < .3;
       }
-      double accepted = 0, retried = 0;
+      double accepted = 0, retried = 0, saturated = 0;
       for (const auto &r : batch.contact_reports()) {
         iterations += double(r.iterations) / worlds;
         peak = std::max(peak, r.iterations);
         accepted += double(r.used_mixed_precision) / worlds;
         retried += double(r.used_fallback) / worlds;
+        saturated += double(r.saturated_drives) / worlds;
       }
       std::cout << (k + 1) * dt << ',' << x << ',' << error << ',' << up << ','
                 << fallen << ',' << iterations << ',' << peak << ','
@@ -529,7 +531,8 @@ void walk(double seconds, int worlds, double limit, bool profile,
         std::cout << ',' << stage / 100;
         stage = 0;
       }
-      std::cout << ',' << accepted << ',' << retried << std::endl;
+      std::cout << ',' << accepted << ',' << retried << ',' << saturated
+                << std::endl;
       last_ms = step_ms;
     }
   }
@@ -537,15 +540,18 @@ void walk(double seconds, int worlds, double limit, bool profile,
 } // namespace
 
 int main(int argc, char **argv) try {
-  if (argc >= 4 && argc <= 6 && std::string_view(argv[1]) == "--walk") {
+  if (argc >= 4 && argc <= 7 && std::string_view(argv[1]) == "--walk") {
     // Seconds, worlds, an optional servo torque limit [N m], then
-    // "profile" for stage times or "fp64" to skip the FP32 elimination.
+    // "profile" for stage times or "fp64" to skip the FP32 elimination,
+    // then the starting penalty of a saturated world's bounded solve.
     std::cout << std::setprecision(6);
-    const std::string_view mode = argc == 6 ? argv[5] : "";
+    const std::string_view mode = argc >= 6 ? argv[5] : "";
     walk(std::stod(argv[2]), std::stoi(argv[3]),
          argc >= 5 ? std::stod(argv[4])
                    : std::numeric_limits<double>::infinity(),
-         mode == "profile", mode != "fp64");
+         mode == "profile", mode != "fp64",
+         argc == 7 ? std::stod(argv[6])
+                   : gpu::ContactSolverOptions{}.drive_limit_penalty);
     return 0;
   }
   if (argc == 4 && std::string_view(argv[1]) == "--replay") {
