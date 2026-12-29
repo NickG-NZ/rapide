@@ -71,11 +71,11 @@
       <div>
         <h2 id="abstract-title">Abstract</h2>
         <p>Maximal coordinates put every rigid body in the simulation state and treat all joints, including loop closures, as constraints. This simplifies the description of closed chains but requires a coupled solve at each timestep.</p>
-        <p>Rapide’s maximal-coordinate GPU solver schedules sparse elimination of joint impulses within a warp. It reuses the schedule across worlds and checks single-precision solutions against every original row in double precision, including redundant loop constraints. The solver handles torque limits and reuses eligible joint factors to reduce the contact problem. It solves this problem by the proximal alternating direction method of multipliers (ADMM), with a selective semismooth Newton correction for difficult impacts and sliding contacts. In a one-second test on the grounded G1 arms, a hinge curvature correction reduced peak angular drift 20-fold without a second impulse solve. A separate tree solver combines the articulated-body algorithm (ABA) with projected Gauss–Seidel contact iterations.</p>
+        <p>Rapide’s maximal-coordinate GPU solver schedules sparse elimination of joint impulses within a warp. It reuses the schedule across worlds and checks the residual on every original row, including redundant loop constraints. The solver handles torque limits and reuses eligible joint factors to reduce the contact problem. It solves the reduced system using proximal ADMM, with a selective semismooth Newton correction for difficult impacts and sliding contacts.</p>
       </div>
       <div class="comparisons">
         <p>We compare Rapide with three state-of-the-art GPU solvers—MuJoCo Warp, Steel, and Kamino. We benchmark the maximal solver against Steel 0.4.0 on 13 workloads spanning robots and two closed-chain mechanisms. On NVIDIA H100, Rapide’s geometric mean throughput relative to Steel was 1.31× at 4,096 worlds, 1.08× at 16,384 and 1.13× at 32,768. Steel led on average on RTX PRO 6000 and L4, where the ratio ranged from 0.59× to 0.94×.</p>
-        <p>In a separate ANYmal C walk with 4,096 worlds on H100, Rapide’s FP64 ABA solver sustained 2.25× the throughput of Steel and 2.89× that of MuJoCo Warp, including GPU policy evaluation. On RTX PRO 6000, both engines outpaced FP64 but trailed Rapide’s FP32 solve at a looser tolerance. For a Unitree G1 fall, we compare trajectories from Rapide’s maximal solver and all three baselines.</p>
+        <p>In a separate ANYmal C walk with 4,096 worlds on H100, Rapide’s articulated-body solver sustained 2.25× the throughput of Steel and 2.89× that of MuJoCo Warp, including GPU policy evaluation. On RTX PRO 6000, Rapide trailed both engines in the same configuration and led both in a separate run with a looser solver tolerance. For a Unitree G1 fall, we compare trajectories from Rapide’s maximal solver and all three baselines.</p>
       </div>
     </section>
 
@@ -151,7 +151,7 @@
       </figure>
 
       <p>Two pivots can run concurrently only if their updates touch disjoint sets of rows. Even pivots on separate limbs can conflict if both update the same diagonal block. Rapide groups up to four independent pivots per wave and reuses the schedule across worlds.</p>
-      <p>One warp per world executes the waves in order and traverses them in reverse for back substitution. On eligible hinge chains, the mixed-precision solver keeps each five-row panel in registers across all five pivots, then resumes the general schedule at branch junctions.</p>
+      <p>One warp per world executes the waves in order and traverses them in reverse for back substitution. On eligible hinge chains, the solver can keep each five-row panel in registers across all five pivots, then resume the general schedule at branch junctions.</p>
 
       <h3>Joint elimination in frictional contact</h3>
       <p>Rapide factors the full-rank joint block <i>A</i> once per solve. Given joint–contact coupling <i>B</i> and contact block <i>C</i>, it uses these factors to form the Schur complement <span class="math"><i>C</i> − <i>B</i><sup>T</sup><i>A</i><sup>−1</sup><i>B</i></span>. On eligible sparse systems, forward substitution suffices to assemble both the reduced matrix and the right-hand side.</p>
@@ -166,8 +166,8 @@
         </div>
       </aside>
 
-      <h3>Mixed-precision refinement and selective recovery</h3>
-      <p>The mixed solver factors the scaled joint matrix in FP32 and evaluates the unscaled residual <span class="math"><i>r</i> = <i>b</i> − <i>Wp</i></span> in FP64. It reuses the FP32 factors for the correction and accumulates the impulse update in FP64. Only worlds that fail the residual test enter the FP64 retry queue.</p>
+      <h3>Iterative refinement and selective recovery</h3>
+      <p>Rapide evaluates the unscaled residual <span class="math"><i>r</i> = <i>b</i> − <i>Wp</i></span> and reuses the joint factors to solve for an impulse correction. If the corrected residual still exceeds tolerance, the GPU queues only the affected worlds for a fresh factorization.</p>
 
       <h3>Hinge drift at finite timesteps</h3>
       <p>Even a small velocity residual can coexist with substantial pose drift. For grounded hinge trees without contact, Rapide estimates second-order motion of the hinge anchors and axes from the incoming angular velocities. The correction changes only the right-hand side, preserving the factorization and the single impulse solve.</p>
