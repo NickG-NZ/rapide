@@ -8,11 +8,11 @@
 
 ## Abstract
 
-Maximal coordinates simplify closed-chain modeling but require a coupled constraint solve at every timestep. We exploit the block sparsity of the constraint matrix to parallelize elimination on GPUs, making maximal-coordinate simulation competitive with specialized articulated solvers.
+Reduced coordinates describe a mechanism by its joint positions and are a common choice for GPU simulation of robots, though closed kinematic chains need separate treatment. Maximal coordinates describe every rigid body directly and impose all joints, including loop closures, as constraints. The cost is a coupled constraint solve at each timestep. We show that the structure of this solve can be exploited on a GPU. Its matrix is block sparse, and its sparsity pattern depends only on the joint graph, so it is the same for every world in a batch and every step of a rollout.
 
-We present Rapide, a GPU simulator that represents each rigid body by its pose and twist. Rapide derives a parallel elimination schedule from the joint graph and reuses each world's joint factorization across contacts. We solve the reduced friction problem with the proximal alternating direction method of multipliers (ADMM). We evaluate mixed-precision joint elimination with double-precision residuals.
+We present Rapide, a GPU simulator in maximal coordinates. Rapide derives a parallel elimination schedule from the joint graph and applies it across the batch. It reuses the resulting joint factorization to reduce frictional contact to a small dense problem in each world, which it solves with the proximal alternating direction method of multipliers (ADMM). Elimination runs in single precision where residuals evaluated in double precision confirm the solution. Joints remain rigid, and actuators with torque limits are handled within the same factorization.
 
-Our 13 workloads combine robot families from Steel’s benchmarks with custom closed-chain mechanisms. On NVIDIA H100, Rapide’s geometric mean speedup over Steel 0.4.0 was 1.31× at 4,096 worlds and 1.13× at 32,768. The largest gains at 4,096 worlds were for two arms carrying a shared payload (1.80×) and the Unitree G1 in stance (1.60×). Steel led in aggregate on L4 and RTX PRO 6000.
+We compare Rapide with Steel 0.4.0, a GPU simulator in reduced coordinates, on 13 workloads drawn from Steel’s benchmark robots and two closed-chain mechanisms. On an NVIDIA H100, Rapide’s geometric mean throughput relative to Steel was 1.31× at 4,096 worlds, 1.08× at 16,384 and 1.13× at 32,768. The largest gains at 4,096 worlds were for two arms carrying a shared payload (1.80×) and the Unitree G1 in stance (1.60×). Steel was faster on average on RTX PRO 6000 and L4, where the ratio ranged from 0.59× to 0.94×.
 
 ![Joint coupling patterns for a serial arm, a quadruped, a bimanual grasp and an inline-four cranktrain](figures/structure.png)
 
@@ -248,7 +248,7 @@ Over the full second, RMS position error increased to 42.68 mm for Rapide and 15
 
 # 6 | Benchmark results
 
-**On H100, Rapide led Steel 0.4.0 on 13 of 13 workloads at 4,096 worlds and 9 of 13 at 32,768.** At these two batch sizes, the geometric mean throughput ratios across all 13 cases were 1.31× and 1.13× on H100, 0.80× and 0.57× on RTX PRO 6000, and 0.59× and 0.84× on L4.
+**On H100, Rapide led Steel 0.4.0 on 13 of 13 workloads at 4,096 worlds, 5 of 13 at 16,384 and 9 of 13 at 32,768.** At these three batch sizes, the geometric mean throughput ratios across all 13 cases were 1.31×, 1.08× and 1.13× on H100, 0.94×, 0.70× and 0.68× on RTX PRO 6000, and 0.59×, 0.73× and 0.84× on L4.
 
 ## Joint-only stepping
 
@@ -275,13 +275,16 @@ G1, H1 and ANYmal C each start in support or land obliquely. The timer includes 
 | GPU | Worlds | Rapide | Steel | Ratio | Rapide faster |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | H100 | 4,096 | 6.34 | 4.67 | 1.36× | 6 of 6 |
+| H100 | 16,384 | 8.76 | 7.26 | 1.21× | 4 of 6 |
 | H100 | 32,768 | 8.01 | 7.18 | 1.11× | 4 of 6 |
-| RTX PRO 6000 | 4,096 | 4.26 | 6.54 | 0.65× | 0 of 6 |
-| RTX PRO 6000 | 32,768 | 4.72 | 10.47 | 0.45× | 0 of 6 |
+| RTX PRO 6000 | 4,096 | 5.89 | 6.53 | 0.90× | 2 of 6 |
+| RTX PRO 6000 | 16,384 | 6.56 | 9.55 | 0.69× | 0 of 6 |
+| RTX PRO 6000 | 32,768 | 6.98 | 10.52 | 0.66× | 0 of 6 |
 | L4 | 4,096 | 1.13 | 2.21 | 0.51× | 0 of 6 |
+| L4 | 16,384 | 1.26 | 2.01 | 0.62× | 0 of 6 |
 | L4 | 32,768 | 1.14 | 1.81 | 0.63× | 0 of 6 |
 
-*Table 3. Units and aggregation follow Table 2. Both tables use the fastest compatible presets measured under the specified checks. Only four of six H100 contact pairs at 4,096 worlds also met the tighter joint-suite limits.*
+*Table 3. Units and aggregation follow Table 2. Both tables use the fastest compatible presets measured under the specified checks. Only four of six H100 contact pairs at 4,096 worlds also met the tighter joint-suite limits. The RTX PRO 6000 rows at 4,096 and 32,768 worlds and all rows at 16,384 come from later builds [15].*
 
 ---
 
@@ -377,3 +380,5 @@ Paths are relative to `.notes/validation/`. The paired studies use CUDA 12.8.1, 
 [10] [**Workload selection.**](../validation/homogeneous-steel/protocol.md) `homogeneous-steel/protocol.md` distinguishes these matched trials from Skild’s published suites. Model provenance is in `examples/models/robots/SOURCES.md`.
 
 [14] [**Effort limits.**](../validation/limits-clamp-rtx/) `limits-clamp-rtx/` holds the walks with held servos and `limits-rtx/` those with the full-system fallback at `59d480c`. The policy is `anymal_walking_policy_physx.onnx` from Newton Assets `aec0b5b`. See `.notes/controllers.md` at repository root.
+
+[15] [**Later foot comparisons.**](../validation/foot-16k/protocol.md) `foot-16k/best.csv` gives all three GPUs at 16,384 worlds on `f4d39a1`. `transfer-rtx/final/best.csv` gives RTX PRO 6000 at 4,096 and 32,768 worlds on `920d108`. `.notes/technical-report/scorecard.csv` lists every pair behind Tables 2 and 3.
