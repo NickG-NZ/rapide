@@ -8,8 +8,8 @@ from _rapide_cuda import (
     _Batch, Drive, JointType, Model, ModelBuilder, Pose, Sphere,
 )
 
-__all__ = ["Batch", "Drive", "JointType", "Model", "ModelBuilder", "Observation",
-           "Pose", "Sphere", "anymal_c"]
+__all__ = ["Drive", "JointType", "Model", "ModelBuilder", "Observation",
+           "Pose", "Simulator", "Sphere", "anymal_c"]
 
 
 def anymal_c() -> Model:
@@ -33,10 +33,10 @@ class Observation(NamedTuple):
     body_ang_vel: torch.Tensor
 
 
-class Batch:
-    """A batch of identical trees. Each environment can receive its own targets.
+class Simulator:
+    """Simulate independent copies of a model on CUDA, each with its own targets.
 
-    By default the batch uses the model's joint drives and ground collision
+    By default the simulator uses the model's joint drives and ground collision
     spheres. Pass drives or spheres to replace either set, or () to disable it.
     Newton detects sphere contacts against z=0 on the GPU. Drives use
     implicit position PD on revolute joints.
@@ -98,3 +98,7 @@ class Batch:
             self.set_targets(targets)
         with torch.cuda.device(self.device):
             self._sim.step(substeps)
+
+
+# Compatibility for existing controllers.
+Batch = Simulator

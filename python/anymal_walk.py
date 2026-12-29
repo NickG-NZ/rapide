@@ -67,8 +67,8 @@ class Walk:
 
 
 def simulation(num_envs, device="cuda", *, precision="fp64", tolerance=1e-8):
-    return rp.Batch(rp.anymal_c(), num_envs, device=device,
-                    precision=precision, tolerance=tolerance)
+    return rp.Simulator(rp.anymal_c(), num_envs, device=device,
+                        precision=precision, tolerance=tolerance)
 
 
 @torch.inference_mode()

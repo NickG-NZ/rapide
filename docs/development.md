@@ -177,7 +177,7 @@ contact at all four feet and 12 joint drives set to the standing pose.
 import rapide_cuda as rp
 
 model = rp.anymal_c()
-sim = rp.Batch(model, num_envs=4096)
+sim = rp.Simulator(model, num_envs=4096)
 
 stance = sim.observe().joint_pos  # PyTorch CUDA tensor, shape (4096, 12)
 sim.step(stance, substeps=1000)
@@ -188,7 +188,7 @@ print(f"Mean base height: {heights.mean().item():.3f} m")
 ```
 
 If you previously unpacked `model, feet = rp.anymal_c()`, use
-`model = rp.anymal_c()` and omit `spheres=feet` when constructing the batch.
+`model = rp.anymal_c()` and omit `spheres=feet` when constructing the simulator.
 
 The [walking example](../python/anymal_walk.py) passes a PyTorch policy's
 output directly to `step`. Any callable that produces joint position targets
@@ -204,7 +204,7 @@ builder = rp.ModelBuilder()
 link = builder.add_body("arm", mass=1.0, inertia=np.eye(3), com=[0.2, 0, 0])
 hinge = builder.add_joint(rp.JointType.REVOLUTE, 0, link)
 model = builder.build(drives=[rp.Drive(hinge, kp=80, kd=4)])
-sim = rp.Batch(model, num_envs=4096)
+sim = rp.Simulator(model, num_envs=4096)
 command = torch.linspace(-0.5, 0.5, sim.num_envs, device=sim.device)[:, None]
 
 def controller(obs):
@@ -217,7 +217,7 @@ with torch.inference_mode():
 
 The default timestep is 1 ms. Twenty substeps hold each action for 20 ms
 (50 Hz). Use `sim.set_targets(tensor)` and `sim.step()` to update and advance
-separately. A call to `sim.reset()` restores the initial state and the batch's
+separately. A call to `sim.reset()` restores the initial state and the simulator's
 original drive targets for all worlds. Reset any controller memory in your own code.
 
 | Tensor | Shape | Convention |
@@ -241,8 +241,8 @@ normals and gaps to solve for contact impulses and friction. Both operations
 run on the GPU.
 
 Inspect the defaults with `model.drives` and `model.spheres`.
-Passing `drives` or `spheres` to
-`rp.Batch` replaces that list for the batch. For example, `spheres=()`
+Passing `drives` or `spheres` to `rp.Simulator` overrides the corresponding
+list for that simulator. For example, `spheres=()`
 disables ground contact while keeping the model's drives.
 
 `observe()` returns fresh FP32 CUDA tensors with independent storage from
@@ -255,13 +255,13 @@ stream and read small status flags on the host. State and actions stay on
 the GPU. Use ordinary PyTorch stream ordering if producing targets on a
 different stream.
 
-`Batch` defaults to `precision="fp64", tolerance=1e-8`. To experiment
+`Simulator` defaults to `precision="fp64", tolerance=1e-8`. To experiment
 with lower-precision dynamics, pass `precision="fp32"` and an explicit
 `tolerance` appropriate for the problem. The precision setting controls
 the solver. Both modes use the same FP32 PyTorch interface.
 
 ```python
-sim = rp.Batch(model, num_envs=4096, precision="fp32", tolerance=1e-4)
+sim = rp.Simulator(model, num_envs=4096, precision="fp32", tolerance=1e-4)
 ```
 
 Choose the tolerance against a reference run on your own model. A looser

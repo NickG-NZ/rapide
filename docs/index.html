@@ -188,7 +188,7 @@
         <pre><code><b>import</b> rapide_cuda <b>as</b> rp
 
 model = rp.anymal_c()
-sim = rp.Batch(model, num_envs=<i>4096</i>)
+sim = rp.Simulator(model, num_envs=<i>4096</i>)
 
 stance = sim.observe().joint_pos
 sim.step(stance, substeps=<i>1000</i>)

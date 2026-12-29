@@ -9,7 +9,7 @@ def arm():
     builder = rp.ModelBuilder()
     link = builder.add_body("arm", mass=1.0, inertia=[[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]])
     joint = builder.add_joint(rp.JointType.REVOLUTE, 0, link)
-    return rp.Batch(builder.build(), 33, [rp.Drive(joint, kp=80, kd=4)])
+    return rp.Simulator(builder.build(), 33, [rp.Drive(joint, kp=80, kd=4)])
 
 
 class ModelTests(unittest.TestCase):
@@ -44,14 +44,14 @@ class ControllerTests(unittest.TestCase):
             body = builder.add_body(str(i), 1., [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
                                     pose=rp.Pose([i, 0., .1]), com=[0., 0., .05])
             spheres.append(rp.Sphere(body, [0., 0., 0.], .1))
-        sim = rp.Batch(builder.build(spheres=spheres), 3)
+        sim = rp.Simulator(builder.build(spheres=spheres), 3)
         sim.step(substeps=100)
         heights = sim.observe().body_pos[:, 1:, 2]
         torch.testing.assert_close(heights, torch.full_like(heights, .1), rtol=0, atol=1e-5)
 
     def test_anymal_defaults_and_overrides(self):
         model = rp.anymal_c()
-        sim = rp.Batch(model, 3)
+        sim = rp.Simulator(model, 3)
         self.assertEqual(sim.drive_joints, tuple(range(12)))
         stance = sim.observe().joint_pos
         sim.step(stance, substeps=100)
@@ -61,13 +61,13 @@ class ControllerTests(unittest.TestCase):
         torch.testing.assert_close(sim.observe().joint_pos, supported.joint_pos,
                                    atol=1e-5, rtol=0)
 
-        free = rp.Batch(model, 3, spheres=())
+        free = rp.Simulator(model, 3, spheres=())
         self.assertEqual(free.drive_joints, sim.drive_joints)
         free.step(substeps=100)
         base = model.body_names.index("base")
         drop = supported.body_pos[:, base, 2] - free.observe().body_pos[:, base, 2]
         self.assertTrue((drop > .01).all())
-        self.assertEqual(rp.Batch(model, 3, drives=()).drive_joints, ())
+        self.assertEqual(rp.Simulator(model, 3, drives=()).drive_joints, ())
 
     def test_user_policy(self):
         stream = torch.cuda.Stream()
@@ -116,7 +116,7 @@ class ControllerTests(unittest.TestCase):
         builder = rp.ModelBuilder()
         builder.add_body("base", 1., [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
                          pose=rp.Pose([0., 0., 1.]))
-        sim = rp.Batch(builder.build(), 1)
+        sim = rp.Simulator(builder.build(), 1)
         sim.step()
         self.assertEqual(sim.observe().joint_vel.shape, (1, 0))
         self.assertLess(sim.observe().body_lin_vel[0, 1, 2].item(), 0)
@@ -124,13 +124,13 @@ class ControllerTests(unittest.TestCase):
     def test_precision_selection(self):
         model = rp.anymal_c()
         with self.assertRaises(ValueError):
-            rp.Batch(model, 2, precision="half")
+            rp.Simulator(model, 2, precision="half")
         with self.assertRaises(ValueError):
-            rp.Batch(model, 2, precision="fp32", tolerance=0)
-        sim = rp.Batch(model, 17, precision="fp32", tolerance=1e-5)
-        ref = rp.Batch(model, 17)
+            rp.Simulator(model, 2, precision="fp32", tolerance=0)
+        sim = rp.Simulator(model, 17, precision="fp32", tolerance=1e-5)
+        ref = rp.Simulator(model, 17)
         angles = ref.observe().joint_pos + .01
-        strict = rp.Batch(model, 17, precision="fp32", tolerance=1e-14)
+        strict = rp.Simulator(model, 17, precision="fp32", tolerance=1e-14)
         before = strict.observe()
         with self.assertRaisesRegex(RuntimeError, "not committed"):
             strict.step(angles)
@@ -142,7 +142,7 @@ class ControllerTests(unittest.TestCase):
             torch.testing.assert_close(a, b, rtol=1e-3, atol=5e-4)
 
     def test_neural_policy(self):
-        sim = rp.Batch(rp.anymal_c(), 9)
+        sim = rp.Simulator(rp.anymal_c(), 9)
         policy = torch.nn.Linear(24, 12, device=sim.device)
         obs = sim.observe()
         features = torch.cat([obs.joint_pos, obs.joint_vel], dim=-1)

@@ -75,7 +75,7 @@ python -m pip install ./python
 import rapide_cuda as rp
 
 model = rp.anymal_c()
-sim = rp.Batch(model, num_envs=4096)
+sim = rp.Simulator(model, num_envs=4096)
 
 stance = sim.observe().joint_pos  # PyTorch CUDA tensor, shape (4096, 12)
 sim.step(stance, substeps=1000)
