@@ -1,0 +1,10 @@
+fp64 1e-08 ok
+max diff [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+fp64 1e-05 ok
+max diff [1.1920928955078125e-07, 5.0514936447143555e-06, 5.960464477539063e-08, 5.960464477539063e-08, 1.4917459338903427e-06, 4.8959627747535706e-06]
+fp64 0.0001 ok
+max diff [1.4988472685217857e-06, 7.074326276779175e-05, 3.8743019104003906e-07, 9.238719940185547e-07, 2.133217640221119e-05, 7.590372115373611e-05]
+fp32 1e-08 rejected at 1 rollback ok CUDA ABA/PGS step was not committed: world=0, contacts=4, iterations=0, redistribution=0, feasibility=3.66148e-06, complementarity=1.72683e-07, friction=5.17321e-06
+fp32 1e-05 rejected at 9 rollback ok CUDA ABA/PGS step was not committed: world=0, contacts=4, iterations=2, redistribution=0, feasibility=4.03171e-06, complementarity=5.10534e-07, friction=1.21953e-05
+fp32 0.0001 ok
+max diff [3.5762786865234375e-07, 3.981590270996094e-05, 5.960464477539063e-08, 1.1920928955078125e-07, 5.446374416351318e-06, 2.810359001159668e-05]

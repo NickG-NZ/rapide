@@ -1,0 +1,2 @@
+name, compute_cap, driver_version, memory.total [MiB], power.limit [W]
+NVIDIA H100 80GB HBM3, 9.0, 620.70.10, 81559 MiB, 700.00 W

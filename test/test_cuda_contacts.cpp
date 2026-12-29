@@ -1,5 +1,6 @@
 #include "examples/foot_collision.hpp"
 #include "examples/models/feet.hpp"
+#include "rapide/gpu/articulated_plan.hpp"
 #include "rapide/gpu/batch.hpp"
 #include "rapide/maximal/admm.hpp"
 #include "rapide/maximal/constraints.hpp"
@@ -1627,4 +1628,340 @@ TEST_CASE("GPU joint drives match the implicit servo update of one hinge") {
   for (int w = 0; w < worlds; ++w) {
     REQUIRE(std::abs(joint_position(model, after[w], hinge) - targets[w]) < 1e-3);
   }
+}
+
+TEST_CASE("CUDA controller snapshots and targets follow authored order") {
+  ModelBuilder builder;
+  const auto add = [&]() {
+    return builder.add_body("link", 1, Mat3::Identity(), {}, {.1, .2, .3});
+  };
+  const auto a = add(), b = add(), c = add(), d = add();
+  builder.add_joint(JointType::Revolute, b, a);
+  builder.add_joint(JointType::Fixed, c, d);
+  builder.add_joint(JointType::Revolute, 0, a);
+  builder.add_joint(JointType::Prismatic, b, c);
+  const auto model = builder.build();
+  constexpr int n = 65;
+  gpu::JointSolverOptions options;
+  options.solver = gpu::JointSolver::Articulated;
+  gpu::BatchSimulator cpu_targets(model, n, 0, options), sim(model, n, 0, options);
+  std::vector<State> states(n, model.initial_state);
+  std::vector<float> targets(n * 2);
+  for (int i = 0; i < n; ++i) {
+    states[i].bodies[a].pose.orientation = Eigen::AngleAxisd(.01 * i, Vec3::UnitZ());
+    states[i].bodies[a].omega = {.1, .2, -.3};
+    states[i].bodies[b].omega = {.3, .4, .5};
+    states[i].bodies[c].pose.position += Vec3(.2, .3, .4);
+    states[i].bodies[c].velocity.z() = .1 * i;
+    targets[i * 2] = .002f * i;
+    targets[i * 2 + 1] = -.003f * i;
+  }
+  const std::vector<JointDrive> drives{{2, 50, 5}, {0, 60, 4}};
+  for (auto *batch : {&cpu_targets, &sim}) {
+    batch->set_states(states);
+    batch->set_joint_drives(drives);
+  }
+  cudaStream_t stream;
+  checked(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  std::vector<float> bodies(13 * 5 * n), joints(2 * 4 * n);
+  Device<float> db(bodies.size()), dj(joints.size()), dt(targets.size());
+  REQUIRE_THROWS(sim.observe_device(bodies, {}));
+  REQUIRE_THROWS(sim.observe_device({}, {dj.data, 1}));
+  sim.observe_device({db.data, bodies.size()}, {dj.data, joints.size()}, stream);
+  checked(cudaMemcpy(bodies.data(), db.data, bodies.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  checked(cudaMemcpy(joints.data(), dj.data, joints.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  for (int i = 0; i < n; ++i) {
+    for (int j = 0; j < 5; ++j) {
+      auto *p = bodies.data() + 13 * (5 * i + j);
+      const auto &s = states[i].bodies[j];
+      const auto vec = [](float *v) { return Vec3(v[0], v[1], v[2]); };
+      CHECK((vec(p) - world_point(model, states[i], j, Vec3::Zero())).norm() < 1e-6);
+      CHECK((vec(p + 3) - s.pose.orientation.vec()).norm() < 1e-6);
+      CHECK(std::abs(p[6] - s.pose.orientation.w()) < 1e-6);
+      CHECK((vec(p + 7) - point_velocity(model, states[i], j, Vec3::Zero())).norm() < 1e-6);
+      CHECK((vec(p + 10) - s.pose.orientation * s.omega).norm() < 1e-6);
+    }
+    for (int j = 0; j < 4; ++j) {
+      const auto *p = joints.data() + 2 * (4 * i + j);
+      CHECK(std::abs(p[0] - (j == 1 ? 0 : joint_position(model, states[i], j))) < 1e-6);
+      CHECK(std::abs(p[1] - (j == 1 ? 0 : joint_velocity(model, states[i], j))) < 1e-6);
+    }
+  }
+  cpu_targets.set_joint_targets(std::vector<double>(targets.begin(), targets.end()));
+  REQUIRE_THROWS(sim.set_joint_targets_device(targets));
+  REQUIRE_THROWS(sim.set_joint_targets_device({dt.data, 1}));
+  dt.upload(targets);
+  sim.set_joint_targets_device({dt.data, targets.size()}, stream);
+  targets[0] = -4;
+  targets.back() = std::numeric_limits<float>::quiet_NaN();
+  dt.upload(targets);
+  REQUIRE_THROWS(sim.set_joint_targets_device({dt.data, targets.size()}, stream));
+  checked(cudaStreamDestroy(stream));
+  for (auto *batch : {&cpu_targets, &sim}) batch->step(.001);
+  const auto expected = cpu_targets.states(), actual = sim.states();
+  for (int i = 0; i < n; ++i) {
+    for (int j = 1; j < 5; ++j) {
+      CHECK((expected[i].bodies[j].omega - actual[i].bodies[j].omega).norm() < 1e-11);
+    }
+  }
+}
+
+TEST_CASE("CUDA driven G1 agrees with host ABA for distinct world targets") {
+  namespace packed = gpu::detail;
+  namespace tree = packed::articulated;
+  constexpr int worlds = 65;
+  const int capacity = GENERATE(1, 4, 8); // matrix-free, compact and warp
+  const auto m = examples::robot_model("g1");
+  const int bodies = int(m.bodies.size());
+  auto nodes = tree::plan(m);
+  const auto properties = packed::pack_model(m);
+  std::vector<State> states(worlds, m.initial_state);
+  std::vector<double> targets(m.joints.size() * worlds);
+  Contacts contacts(worlds, capacity);
+  for (int w = 0; w < worlds; ++w) {
+    for (int i = 1; i < bodies; ++i) {
+      states[w].bodies[i].velocity = {.2, .1, -1};
+    }
+    for (std::size_t j = 0; j < m.joints.size(); ++j) {
+      targets[j * worlds + w] = .02 * std::sin(.13 * w + j);
+    }
+    contacts.counts[w] = w % 3 != 0;
+    contacts.set(w, 0, {0, bodies - 1, states[w].bodies.back().pose.position,
+                        Vec3::UnitZ(), 0, .4});
+  }
+  const auto input = packed::pack_states(m, states);
+  const auto loads = packed::pack_forces(
+      m, std::vector<Forces>(worlds, zero_forces(m)));
+  std::vector<tree::HingeDrive> drives(bodies);
+  std::vector<JointDrive> commands;
+  for (int j = 0; j < int(m.joints.size()); ++j) {
+    drives[m.joints[j].b] = {targets.data() + j * worlds, 200., 4., .005};
+    commands.push_back({j, 200., 4., 0, 0, .005});
+  }
+  gpu::ContactSolverOptions options;
+  options.warm_start = false;
+  std::vector<tree::BodyWork> work(bodies * worlds);
+  std::vector<packed::Vector> impulses(capacity * worlds);
+  std::vector<double> expected(input.size());
+  tree::Step step{nodes.data(), properties.data(), bodies, worlds, 0,
+                  input.data(), loads.data(), expected.data(), work.data(),
+                  .001, {0, 0, -9.81}, drives.data()};
+  for (int w = 0; w < worlds; ++w) {
+    step.world = w;
+    gpu::ArticulatedSolveReport report;
+    REQUIRE(step.solve({contacts.host.data(), contacts.counts.data(),
+                        contacts.status.data(), capacity},
+                       options, impulses.data(), report));
+    if (contacts.counts[w]) {
+      REQUIRE(impulses[w].x > 0);
+    }
+  }
+
+  gpu::JointSolverOptions config;
+  const bool fp32 = GENERATE(false, true);
+  config.solver = fp32 ? gpu::JointSolver::ArticulatedFP32
+                       : gpu::JointSolver::Articulated;
+  if (fp32) options.tolerance = 1e-5;
+  gpu::BatchSimulator batch(m, worlds, 0, config);
+  batch.set_states(states);
+  const auto base_bytes = batch.workspace_bytes();
+  batch.set_joint_drives(commands);
+  const auto driven_bytes = batch.workspace_bytes();
+  REQUIRE(driven_bytes > base_bytes);
+  batch.set_joint_drives({});
+  REQUIRE(batch.workspace_bytes() == base_bytes);
+  batch.set_joint_drives(commands);
+  REQUIRE(batch.workspace_bytes() == driven_bytes);
+  std::vector<double> angles(targets.size());
+  for (int w = 0; w < worlds; ++w) {
+    for (std::size_t j = 0; j < commands.size(); ++j) {
+      angles[w * commands.size() + j] = targets[j * worlds + w];
+    }
+  }
+  batch.set_joint_targets(angles);
+  // Bad replacements must leave the previously uploaded drives intact.
+  REQUIRE_THROWS_AS(batch.set_joint_targets({}), std::invalid_argument);
+  angles.back() = std::numeric_limits<double>::quiet_NaN();
+  REQUIRE_THROWS_AS(batch.set_joint_targets(angles), std::invalid_argument);
+  commands.back().effort_limit = 42;
+  REQUIRE_THROWS_AS(batch.set_joint_drives(commands), std::invalid_argument);
+  commands.back() = commands.front();
+  REQUIRE_THROWS_AS(batch.set_joint_drives(commands), std::invalid_argument);
+  REQUIRE(batch.workspace_bytes() == driven_bytes);
+  batch.step_with_contacts(step.dt, contacts.upload(), options);
+  REQUIRE(batch.workspace_bytes() > driven_bytes);
+  const auto actual = packed::pack_states(m, batch.states());
+  const auto n = static_cast<Eigen::Index>(actual.size());
+  REQUIRE((Eigen::Map<const Eigen::VectorXd>(actual.data(), n) -
+           Eigen::Map<Eigen::VectorXd>(expected.data(), n))
+              .lpNorm<Eigen::Infinity>() < (fp32 ? 2e-4 : 1e-9));
+  for (const auto &report : batch.articulated_reports()) {
+    CHECK(report.solve.joint_error <= options.tolerance);
+    CHECK(report.solve.feasibility_error <= options.tolerance);
+    CHECK(report.solve.complementarity_error <= options.tolerance);
+    CHECK(report.solve.friction_error <= options.tolerance);
+  }
+}
+
+TEST_CASE("CUDA ABA matches maximal on a floating robot with contact") {
+  const auto m = examples::robot_model("anymal_c");
+  const auto feet = examples::robot_feet("anymal_c");
+  constexpr int worlds = 65;
+  gpu::JointSolverOptions options;
+  options.solver = gpu::JointSolver::Articulated;
+  gpu::BatchSimulator batch(m, worlds, 0, options);
+  gpu::BatchSimulator maximal_batch(m, worlds);
+  std::vector<State> initial(worlds, examples::foot_start(m, feet, false, 0));
+  Contacts contacts(worlds, 1);
+  for (int w = 0; w < worlds; ++w) {
+    const auto &foot = feet.spheres[w % feet.spheres.size()];
+    Vec3 point = world_point(m, initial[w], foot.body, foot.center);
+    point.z() -= foot.radius;
+    contacts.counts[w] = w % 3 != 1;
+    contacts.set(w, 0, {0, foot.body, point, Vec3::UnitZ(), point.z(), .6});
+  }
+  const auto input = contacts.upload();
+  batch.set_states(initial);
+  maximal_batch.set_states(initial);
+  batch.step_with_contacts(.001, input);
+  maximal_batch.step_with_contacts(.001, input);
+  const auto reports = batch.articulated_reports();
+  for (int w = 0; w < worlds; ++w) {
+    REQUIRE(int(reports[w].impulses.size()) == contacts.counts[w]);
+    REQUIRE(reports[w].solve.joint_error <= 1e-8);
+    REQUIRE(reports[w].solve.friction_error <= 1e-8);
+  }
+  batch.step(.001);
+  maximal_batch.step(.001);
+  const auto actual = batch.states(), expected = maximal_batch.states();
+  for (int w = 0; w < worlds; ++w) {
+    compare(actual[w], expected[w], 2e-6);
+  }
+  REQUIRE(batch.articulated_reports()[0].impulses.empty());
+}
+
+TEST_CASE("CUDA ABA/PGS passes 1024 rows and rolls back failed batches") {
+  ModelBuilder b;
+  constexpr int n = 345, worlds = 3;
+  Contacts contacts(worlds, n);
+  for (int i = 0; i < n; ++i) {
+    const int id = b.add_body("slider", 1, Mat3::Identity());
+    b.add_joint(JointType::Prismatic, id, 0);
+    for (int w = 0; w < worlds; ++w) {
+      contacts.set(w, i, {0, id, Vec3::Zero(), Vec3::UnitZ(), 0, .5});
+      contacts.counts[w] = n - w;
+    }
+  }
+  gpu::JointSolverOptions options;
+  options.solver = gpu::JointSolver::Articulated;
+  gpu::BatchSimulator batch(b.build(), worlds, 0, options);
+  batch.step_with_contacts(.001, contacts.upload());
+  const auto before = batch.states();
+  const auto reports = batch.articulated_reports();
+  for (int w = 0; w < worlds; ++w) {
+    REQUIRE(reports[w].solve.contacts == n - w);
+    REQUIRE(reports[w].solve.iterations == 1);
+    REQUIRE(std::abs(reports[w].impulses.back().x() - .00981) < 1e-12);
+  }
+  contacts.status[1] = 1;
+  REQUIRE_THROWS_AS(batch.step_with_contacts(.001, contacts.upload()),
+                    std::runtime_error);
+  contacts.status[1] = 0;
+  contacts.counts[2] = n + 1;
+  REQUIRE_THROWS_AS(batch.step_with_contacts(.001, contacts.upload()),
+                    std::runtime_error);
+  REQUIRE(batch.time() == .001);
+  const auto after = batch.states();
+  for (int w = 0; w < worlds; ++w) {
+    compare(before[w], after[w], 1e-15);
+  }
+  REQUIRE(batch.articulated_reports()[1].impulses == reports[1].impulses);
+  batch.set_states(before);
+  REQUIRE(batch.articulated_reports()[1].impulses.empty());
+}
+
+TEST_CASE("CUDA ABA/PGS rejects unconverged contact without partial updates") {
+  ModelBuilder builder;
+  builder.add_body("block", 1, Mat3::Identity());
+  gpu::JointSolverOptions config;
+  config.solver = gpu::JointSolver::Articulated;
+  gpu::BatchSimulator batch(builder.build(), 2, 0, config);
+  Contacts contacts(2, 2);
+  contacts.counts[1] = 2;
+  contacts.set(1, 0, {0, 1, {-.5, 0, 0}, Vec3::UnitZ(), 0, 0});
+  contacts.set(1, 1, {0, 1, {.5, 0, 0}, Vec3::UnitZ(), 0, 0});
+  const auto input = contacts.upload();
+  gpu::ContactSolverOptions options;
+  options.max_iterations = 1;
+  REQUIRE_THROWS_WITH(batch.step_with_contacts(.001, input, options),
+                      Catch::Matchers::ContainsSubstring("world=1"));
+  REQUIRE(batch.time() == 0);
+  REQUIRE(batch.states()[0].bodies[1].velocity.norm() == 0);
+  REQUIRE(batch.articulated_reports()[1].impulses.empty());
+  batch.step_with_contacts(.001, input);
+  REQUIRE(batch.articulated_reports()[1].solve.iterations > 1);
+}
+
+TEST_CASE("CUDA ABA solves redundant foot support with a sticking predictor") {
+  const std::string name = GENERATE("g1", "h1");
+  const auto m = examples::robot_model(name);
+  const auto feet = examples::robot_feet(name);
+  const auto state = examples::foot_start(m, feet, false, 0);
+  gpu::JointSolverOptions config;
+  config.solver = gpu::JointSolver::Articulated;
+  gpu::BatchSimulator batch(m, 1, 0, config);
+  batch.set_states(std::vector<State>{state});
+  Contacts contacts(1, 8);
+  for (const auto &s : feet.spheres) {
+    Vec3 p = world_point(m, state, s.body, s.center);
+    p.z() -= s.radius;
+    contacts.set(0, contacts.counts[0]++,
+                 {0, s.body, p, Vec3::UnitZ(), p.z(), .6});
+  }
+  batch.step_with_contacts(.001, contacts.upload());
+  const auto r = batch.articulated_reports().front();
+  REQUIRE(r.solve.contacts == 8);
+  REQUIRE(r.solve.sticking_iterations > 0);
+  REQUIRE(r.solve.iterations == 0);
+  REQUIRE(r.solve.feasibility_error <= 1e-8);
+  REQUIRE(r.solve.complementarity_error <= 1e-8);
+  REQUIRE(r.solve.friction_error <= 1e-8);
+  for (auto impulse : r.impulses) {
+    REQUIRE(impulse.tail<2>().norm() <= .6 * impulse.x());
+  }
+}
+
+TEST_CASE("CUDA ABA cached sweeps agree with matrix-free impulses after "
+          "contact changes") {
+  ModelBuilder builder;
+  builder.add_body("left", 1, Mat3::Identity());
+  builder.add_body("right", 2, Mat3::Identity());
+  auto model = builder.build();
+  model.initial_state.bodies[1].velocity = {.2, .1, -.25};
+  gpu::JointSolverOptions config;
+  config.solver = gpu::JointSolver::Articulated;
+  gpu::BatchSimulator batch(model, 3, 0, config), direct(model, 3, 0, config);
+  Contacts small(3, 4), large(3, 9);
+  gpu::ContactSolverOptions options;
+  options.warm_start = GENERATE(false, true);
+  for (int k = 0; k < 4; ++k) {
+    for (auto *input : {&small, &large}) {
+      for (int w = 0; w < 3; ++w) {
+        input->counts[w] = w;
+        input->set(w, k % 2, {0, 1, {-.3, 0, -.2}, Vec3::UnitZ(), 0, .5});
+        input->set(w, 1 - k % 2, {1, 2, {.3, 0, -.2}, Vec3::UnitZ(), 0, 0});
+      }
+    }
+    batch.step_with_contacts(.001, small.upload(), options);
+    direct.step_with_contacts(.001, large.upload(), options);
+    const auto a = batch.states(), b = direct.states();
+    for (int w = 0; w < 3; ++w) {
+      compare(a[w], b[w], 2e-6);
+    }
+  }
+  const auto before = batch.articulated_reports();
+  small.host[8].normal = {};
+  REQUIRE_THROWS_AS(batch.step_with_contacts(.001, small.upload()),
+                    std::runtime_error);
+  REQUIRE(batch.articulated_reports()[2].impulses == before[2].impulses);
 }

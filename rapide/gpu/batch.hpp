@@ -5,11 +5,14 @@
 #include <memory>
 #include <span>
 
+struct CUstream_st;
+
 namespace rapide::gpu {
 
 /** Optional CUDA-event stage durations for the last successful step, in ms.
  *  For step_with_contacts these are assembly, joint elimination, ADMM,
  *  recovery and residual checks, and integration, in that order.
+ *  Articulated records all solver kernels together in decomposition_ms.
  *  For concurrent groups, stage times sum each group's elapsed time and
  *  include overlap across streams. Use unprofiled wall time for throughput. */
 struct StepTimings {
@@ -24,9 +27,12 @@ bool cuda_available() noexcept;
  * Link rapide_cuda. Model properties, state, and forces remain on the selected
  * CUDA device. Host transfers are explicit except for a status read per
  * attempt. Calls are synchronous and an instance is not safe for concurrent
- * use. Up to 128 bilateral joint rows; velocity-level Baumgarte stabilization.
- *  Uploads do not project poses or velocities. step_with_contacts accepts
- *  device contact buffers for a coupled ADMM solve with Baumgarte correction. */
+ * use. Direct solvers support up to 128 bilateral joint rows.
+ * Uploads do not project poses or velocities. All solvers support velocity-
+ * level Baumgarte stabilization.
+ * Articulated and ArticulatedFP32 bypass the maximal row limits for fixed, revolute
+ * and prismatic forests with Standard integration. Use articulated_reports()
+ * in place of joint_reports() and contact_reports() for this solver. */
 class BatchSimulator {
 public:
   BatchSimulator(Model model, std::size_t worlds, int device = 0,
@@ -81,7 +87,9 @@ public:
   /** Implicit PD servos on revolute joints, with the same gains and
    *  armature in every world; see JointDrive. Each world starts at the
    *  drive's target and target velocities are zero. Replaces all drives.
-   *  Only step_with_contacts applies them. Hard joint rows plus drive
+   *  Articulated supports unbounded drives in both step variants. The
+   *  direct solvers apply drives only in step_with_contacts. For those
+   *  solvers, hard joint rows plus drive
    *  rows must fit 128, where a servo with both an effort limit and
    *  armature counts two. A servo at its effort limit applies that
    *  limit as a constant torque. Each step checks which servos do against
@@ -92,21 +100,46 @@ public:
   void set_joint_drives(std::span<const JointDrive> drives);
   /** One position target per world and drive: targets[world * drives + i]. */
   void set_joint_targets(std::span<const double> targets);
+  /** Both articulated solvers. Write a committed snapshot to caller-owned FP32
+   * CUDA buffers in authored order. Contiguous [world, body, 13] contains
+   * origin xyz, quaternion xyzw, origin velocity xyz and angular velocity
+   * xyz, all in world axes, including static body 0. Contiguous
+   * [world, joint, 2] contains position and speed (zero for fixed joints).
+   * Either buffer can be empty. Synchronous on the supplied CUDA stream. */
+  void observe_device(std::span<float> bodies, std::span<float> joints,
+                      CUstream_st *stream = nullptr) const;
+  /** Both articulated solvers. Read contiguous FP32 CUDA [world, drive] targets
+   * in set_joint_drives order on the producer's stream. Synchronous.
+   * A nonfinite entry rejects the whole update and preserves old targets. */
+  void set_joint_targets_device(std::span<const float> targets,
+                                CUstream_st *stream = nullptr);
   /** Advance all worlds with a shared timestep and world gravity.
    *  Numerical failure in any world leaves the entire batch and time unchanged.
    */
   void step(double dt, const Vec3 &gravity = Vec3{0, 0, -9.81});
-  /** Coupled joint/contact ADMM velocity solve, then pose integration with no
+  /** Coupled joint/contact velocity solve, then pose integration with no
    *  position projection. Contacts must describe current committed poses.
    *  All contact buffers must be complete/idle on this simulator's CUDA device.
-   *  The total active row count must fit max_contact_solver_rows per world.
+   *  ADMM requires at most max_contact_solver_rows active rows per world.
    *  Each active point uses one row if all are frictionless, three otherwise.
    *  Excess rows, bad input status, malformed contacts, nonconvergence or
    *  integration failure roll back the batch, time, and committed reports.
-   *  First use or growth allocates workspace. Subsequent calls reuse it. */
+   *  Workspace grows as needed and is reused across steps. */
   void step_with_contacts(double dt, DeviceContactBatch contacts,
                           ContactSolverOptions options = {},
                           const Vec3 &gravity = Vec3{0, 0, -9.81});
+  /** Articulated uses Coulomb PGS. The Baumgarte factors, position_slop,
+   *  tolerance and max_iterations apply. Small cached systems can also
+   *  use warm_start and a simultaneous sticking predictor.
+   *  Reports cover the last successful step of either kind. Impulses are
+   *  (normal, tangent 1, tangent 2) per active point in input order.
+   *  ABA eliminates tree joints without computing their impulses. */
+  struct ArticulatedReport {
+    ArticulatedSolveReport solve;
+    std::vector<Vec3> impulses;
+  };
+  std::vector<ArticulatedReport> articulated_reports() const;
+
   /** Download diagnostics of the last successful contact step. Zero after
    *  construction/set_states; ordinary step() does not overwrite this history.
    */

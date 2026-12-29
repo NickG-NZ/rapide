@@ -46,6 +46,7 @@ image = image.add_local_dir(
     f"{UV} conan install . -pr:h=conan/profiles/release -pr:b=default "
     "-o '&:with_coal=False' -o '&:with_tests=True' --build=missing",
 )
+dependency_image = image
 # CMake checks the sources of all declared targets during configuration.
 for name in ("CMakeLists.txt", "tools/gauge/replay.cpp"):
     image = image.add_local_file(ROOT / name, f"{REMOTE}/{name}", copy=True)
@@ -58,7 +59,8 @@ for directory in ("rapide", "examples", "test"):
         or "newton_contacts" in p.parts or "newton" in p.parts
         or p.name.startswith("test_newton_"),
     )
-image = image.run_commands(
+source_image = image
+image = source_image.run_commands(
     # Conan runs before CMakeLists.txt is copied, so no root preset is generated.
     f"{UV} cmake -S . -B build/Release -G Ninja "
     "-DCMAKE_TOOLCHAIN_FILE=build/Release/generators/conan_toolchain.cmake "

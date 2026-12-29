@@ -58,6 +58,7 @@ struct ContactSolverOptions {
   // systems of up to 32 rows predict sticking at previously loaded points.
   // Try all points when an unloaded set starts closing, or when a
   // grouped SM120 batch has no matching layout.
+  // Cached ABA/PGS screens cone-projected impulses at equal point counts.
   bool warm_start = true;
   // For >32 joint rows, eliminate full-rank joints before contact ADMM
   // when at most 96 rows remain and the factor and tile fit shared memory.
@@ -82,6 +83,17 @@ struct ContactSolverOptions {
   bool matrix_free_mixed_precision = false; // FP32 defect-correction inner PCG
   int matrix_free_inner_max_iterations = 256;
   double matrix_free_inner_tolerance = 1e-10;
+};
+
+struct ArticulatedSolveReport {
+  // Successful simultaneous sticking predictor, otherwise zero. iterations
+  // counts only projected Gauss-Seidel sweeps.
+  int sticking_iterations = 0;
+  // Reduced ADMM steps on stalled manifolds count toward max_iterations.
+  int redistribution_iterations = 0;
+  int contacts = 0, iterations = 0;
+  double joint_error = 0, feasibility_error = 0;
+  double complementarity_error = 0, friction_error = 0;
 };
 
 struct ContactSolveReport {
