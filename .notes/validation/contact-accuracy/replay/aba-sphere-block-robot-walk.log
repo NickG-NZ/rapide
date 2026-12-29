@@ -1,0 +1,9 @@
+sphere (401, 2, 1, 13) [0.         0.         0.12500001]
+Rejected block batch CUDA ABA/PGS step was not committed: world=12, contacts=4, iterations=2000, redistribution=0, feasibility=1.15243e-08, complementarity=2.9227e-11, friction=3.58904e-08
+
+Rejected load [0.0625, 0, 0, np.float64(5.8901224104469225), np.float64(1.9650935002416414)] step 1 CUDA ABA/PGS step was not committed: world=0, contacts=4, iterations=2000, redistribution=0, feasibility=1.15243e-08, complementarity=2.9227e-11, friction=3.58904e-08
+
+block (501, 22, 1, 13) [3.48894665e-01 1.58021263e-11 6.25000000e-02]
+robot (2, 8, 13, 13) [-1.75939431e-02 -1.78169613e-04  5.59064681e-01]
+walk aba -1.6597213048363813e-08 7.777406334877014
+exit=0

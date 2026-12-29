@@ -1,0 +1,53 @@
+Test project ./build/Release
+      Start 19: gpu_packing
+      Start  7: maximal
+      Start  1: robot_models
+      Start 15: hard_contact
+      Start  5: aba
+      Start 18: articulated
+      Start  2: robot_bike
+      Start  3: se3
+      Start  4: spatial
+      Start  6: tire
+ 1/24 Test #19: gpu_packing ......................   Passed    0.52 sec
+      Start  8: planar_tire
+ 2/24 Test  #7: maximal ..........................   Passed    0.56 sec
+      Start  9: loop_tire
+ 3/24 Test #15: hard_contact .....................   Passed    1.02 sec
+      Start 10: implicit_loop_friction
+ 4/24 Test  #1: robot_models .....................   Passed    1.18 sec
+      Start 11: bike
+ 5/24 Test  #5: aba ..............................   Passed    1.25 sec
+      Start 12: suspension_bike
+ 6/24 Test #18: articulated ......................   Passed    1.55 sec
+      Start 13: integration
+ 7/24 Test  #3: se3 ..............................   Passed    1.99 sec
+      Start 14: backends
+ 8/24 Test  #4: spatial ..........................   Passed    2.23 sec
+      Start 16: friction
+ 9/24 Test  #6: tire .............................   Passed    2.47 sec
+      Start 17: baumgarte
+10/24 Test  #8: planar_tire ......................   Passed    2.22 sec
+      Start 20: deformable
+11/24 Test  #9: loop_tire ........................   Passed    2.44 sec
+      Start 21: deformable_contact
+12/24 Test #10: implicit_loop_friction ...........   Passed    2.20 sec
+      Start 22: loop_terrain
+13/24 Test #11: bike .............................   Passed    2.48 sec
+      Start 23: collision
+14/24 Test #12: suspension_bike ..................   Passed    2.45 sec
+      Start 24: manifold
+15/24 Test #13: integration ......................   Passed    2.39 sec
+16/24 Test #14: backends .........................   Passed    2.20 sec
+17/24 Test #16: friction .........................   Passed    2.22 sec
+18/24 Test #17: baumgarte ........................   Passed    2.21 sec
+19/24 Test #23: collision ........................   Passed    2.03 sec
+20/24 Test  #2: robot_bike .......................   Passed    6.15 sec
+21/24 Test #24: manifold .........................   Passed    2.81 sec
+22/24 Test #21: deformable_contact ...............   Passed    4.47 sec
+23/24 Test #22: loop_terrain .....................   Passed    6.22 sec
+24/24 Test #20: deformable .......................   Passed    7.98 sec
+
+100% tests passed out of 24
+
+Total Test time (real) =  10.73 sec

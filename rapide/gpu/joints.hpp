@@ -20,6 +20,8 @@ enum class ImpulseReconstruction { ThreadPerWorld, WarpPerWorld };
 // Auto uses FP64 Direct through 32 rows, with per-world Eigen retry by
 // default, and SparseDirect for larger systems. Select Eigen explicitly
 // for minimum-norm impulses in the diagonally scaled system.
+// Articulated opts into velocity ABA for forests and matrix-free contact
+// PGS. It uses separate reports and does not change Auto selection.
 enum class JointSolver {
   Eigen,
   PCG,
@@ -27,7 +29,12 @@ enum class JointSolver {
   MixedDirect,
   SparseDirect,
   Auto,
-  MatrixFree
+  MatrixFree,
+  Articulated,
+  // FP32 articulated factors, velocities and contact iterations. Geometry,
+  // state, integration and final physical checks stay FP64. The caller
+  // controls tolerance explicitly, as for Articulated.
+  ArticulatedFP32
 };
 enum class MatrixFreePreconditioner { Diagonal, BlockJacobi, BlockSSOR };
 inline constexpr int max_joint_rows = 128;
@@ -166,7 +173,8 @@ struct RowValues {
   double residual;
 };
 
-RAPIDE_JOINT_HD inline double dot(Vector a, Vector b) {
+template <class Real>
+RAPIDE_JOINT_HD inline Real dot(BasicVector<Real> a, BasicVector<Real> b) {
   return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
@@ -284,7 +292,8 @@ joint_geometry(const JointRow &joint, const PackedBodyState &a,
   return g;
 }
 
-RAPIDE_JOINT_HD inline double component(Vector v, int axis) {
+template <class Real>
+RAPIDE_JOINT_HD inline Real component(BasicVector<Real> v, int axis) {
   return axis == 0 ? v.x : axis == 1 ? v.y : v.z;
 }
 

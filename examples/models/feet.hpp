@@ -13,9 +13,10 @@ struct Feet {
   std::vector<FootSphere> spheres;
 };
 
-inline Feet robot_feet(const std::string &name) {
-  const auto file = std::filesystem::path(__FILE__).parent_path() / "robots" /
-                    (name + ".feet");
+inline Feet robot_feet(const std::string &name,
+                       const std::filesystem::path &directory =
+                           std::filesystem::path(__FILE__).parent_path() / "robots") {
+  const auto file = directory / (name + ".feet");
   std::ifstream input(file);
   Feet result{};
   FootSphere s;

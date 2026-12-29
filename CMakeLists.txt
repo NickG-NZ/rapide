@@ -14,6 +14,10 @@ target_include_directories(rapide INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SO
 target_link_libraries(rapide INTERFACE Eigen3::Eigen)
 
 option(RAPIDE_WITH_CUDA "Build the experimental batched CUDA backend" OFF)
+option(RAPIDE_WITH_PYTHON "Build the optional Python CUDA controller interface" OFF)
+if(RAPIDE_WITH_PYTHON AND NOT RAPIDE_WITH_CUDA)
+    message(FATAL_ERROR "RAPIDE_WITH_PYTHON requires RAPIDE_WITH_CUDA")
+endif()
 option(RAPIDE_WITH_NEWTON_CONTACTS "Build Newton collision detection as native CUDA" OFF)
 if(RAPIDE_WITH_NEWTON_CONTACTS AND NOT RAPIDE_WITH_CUDA)
     message(FATAL_ERROR "RAPIDE_WITH_NEWTON_CONTACTS requires RAPIDE_WITH_CUDA")
@@ -27,7 +31,9 @@ if(RAPIDE_WITH_CUDA)
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
     add_library(rapide_cuda STATIC
+        rapide/gpu/articulated.cu
         rapide/gpu/batch.cpp
+        rapide/gpu/control.cu
         rapide/gpu/backend.cpp
         rapide/gpu/contact_kernels.cu
         rapide/gpu/contact_kernels6.cu
@@ -46,11 +52,17 @@ if(RAPIDE_WITH_CUDA)
     # Public: the contact report's layout depends on it.
     target_compile_definitions(rapide_cuda PUBLIC RAPIDE_GPU_CONTACT_ROWS=${RAPIDE_GPU_CONTACT_ROWS})
     set_target_properties(rapide_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+    if(RAPIDE_WITH_PYTHON)
+        set_target_properties(rapide_cuda PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        add_subdirectory(python)
+    endif()
     add_executable(gpu_batch_rollout examples/gpu_batch_rollout.cpp)
     target_link_libraries(gpu_batch_rollout PRIVATE rapide_cuda)
     find_package(Threads REQUIRED)
     add_executable(gpu_robot_benchmark examples/gpu_robot_benchmark.cpp)
     target_link_libraries(gpu_robot_benchmark PRIVATE rapide_cuda)
+    add_executable(gpu_articulated_benchmark examples/gpu_articulated_benchmark.cpp)
+    target_link_libraries(gpu_articulated_benchmark PRIVATE rapide_cuda CUDA::cudart)
     add_executable(gpu_foot_benchmark examples/gpu_foot_benchmark.cpp examples/foot_collision.cu)
     target_link_libraries(gpu_foot_benchmark PRIVATE rapide_cuda CUDA::cudart)
     set_target_properties(gpu_foot_benchmark PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
@@ -110,9 +122,12 @@ add_executable(bike_rollout examples/bike_rollout.cpp)
 target_link_libraries(bike_rollout PRIVATE rapide)
 target_compile_options(bike_rollout PRIVATE -Wall -Wextra)
 
-add_executable(gauge_cloth EXCLUDE_FROM_ALL tools/gauge/replay.cpp)
-target_link_libraries(gauge_cloth PRIVATE rapide)
-target_compile_options(gauge_cloth PRIVATE -Wall -Wextra -O2)
+# The CUDA build image contains only the library, examples and tests.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/gauge/replay.cpp")
+    add_executable(gauge_cloth EXCLUDE_FROM_ALL tools/gauge/replay.cpp)
+    target_link_libraries(gauge_cloth PRIVATE rapide)
+    target_compile_options(gauge_cloth PRIVATE -Wall -Wextra -O2)
+endif()
 
 add_executable(cloth_hang examples/cloth_hang.cpp)
 target_link_libraries(cloth_hang PRIVATE rapide)
@@ -156,7 +171,7 @@ target_compile_options(h1_walk PRIVATE -Wall -Wextra)
 include(CTest)
 if(BUILD_TESTING)
     find_package(Catch2 3 REQUIRED CONFIG)
-    foreach(test robot_models robot_bike se3 spatial aba tire maximal planar_tire loop_tire implicit_loop_friction bike suspension_bike integration backends hard_contact friction baumgarte gpu_packing deformable deformable_contact)
+    foreach(test robot_models robot_bike se3 spatial aba tire maximal planar_tire loop_tire implicit_loop_friction bike suspension_bike integration backends hard_contact friction baumgarte articulated gpu_packing deformable deformable_contact)
         add_executable(test_${test} test/test_${test}.cpp)
         target_link_libraries(test_${test} PRIVATE rapide Catch2::Catch2WithMain)
         target_compile_options(test_${test} PRIVATE -Wall -Wextra -O2)

@@ -40,7 +40,7 @@
 \newcommand{\reporttitle}[1]{\thispagestyle{first}\renewcommand{\reporttitletext}{#1}%
   {\LARGE\bfseries\color{rapide}#1\par}\vspace{2pt}}
 \newcommand{\reportcaption}[2]{{\small\textbf{#1} #2\par}\vspace{4pt}}
-\newcommand{\contentsrow}[3]{\noindent\makebox[1.2em][l]{#1}\hyperlink{#3}{#2}%
+\newcommand{\contentsrow}[3]{\noindent\makebox[1.2em][l]{#1}\hyperref[#3]{#2}%
   \,\textcolor{rapide}{\dotfill}\,\pageref{#3}\par}
 \AtBeginEnvironment{longtable}{\small}
 \renewcommand{\arraystretch}{1.15}

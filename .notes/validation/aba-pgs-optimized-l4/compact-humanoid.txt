@@ -1,0 +1,2 @@
+h1 support CUDA ABA/PGS step was not committed: world=0, contacts=8, iterations=2000, feasibility=1.08738e-07, complementarity=3.41619e-09, friction=1.0868e-07
+h1 landing CUDA ABA/PGS step was not committed: world=6, contacts=8, iterations=2000, feasibility=1.93006e-08, complementarity=1.46922e-09, friction=1.92942e-08

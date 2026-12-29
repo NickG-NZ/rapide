@@ -1,4 +1,6 @@
 #include "rapide/gpu/batch.hpp"
+#include "rapide/gpu/articulated_kernels.hpp"
+#include "rapide/gpu/articulated_plan.hpp"
 #include "rapide/gpu/contact_kernels.hpp"
 #include "rapide/gpu/kernels.hpp"
 #include "rapide/gpu/matrix_free_contact.hpp"
@@ -133,14 +135,14 @@ void release_contacts(detail::ContactWorkspace &ws) {
 
 void check_device_pointer(const void *pointer, int device) {
   if (!pointer) {
-    throw std::invalid_argument("Null contact device buffer");
+    throw std::invalid_argument("Null CUDA device buffer");
   }
   cudaPointerAttributes attributes{};
   check(cudaPointerGetAttributes(&attributes, pointer),
-        "Inspect contact device buffer");
+        "Inspect CUDA device buffer");
   if (attributes.type != cudaMemoryTypeDevice || attributes.device != device) {
     throw std::invalid_argument(
-        "Contact buffers must be on the simulator CUDA device");
+        "Buffers must be on the simulator CUDA device");
   }
 }
 } // namespace
@@ -173,6 +175,16 @@ struct BatchSimulator::Impl {
   detail::MatrixFreeWorkspace mf_ws;
   double *mf_committed_impulses = nullptr;
   detail::HingeTree tree;
+  double *pgs_matrix = nullptr;
+  float *pgs_matrix32 = nullptr;
+  int dofs = 0;
+  std::vector<int> chain_levels;
+  detail::articulated::Node *nodes = nullptr;
+  detail::articulated::BodyWork *body_work = nullptr;
+  detail::articulated::BodyWorkT<float> *body_work32 = nullptr;
+  detail::articulated::HingeDrive *aba_drives = nullptr;
+  std::size_t aba_drive_bytes = 0;
+  detail::articulated::Results scratch, committed;
   JointSolveReport *committed_reports = nullptr;
   double *solver_work = nullptr;
   cusolverDnHandle_t solver = nullptr;
@@ -212,6 +224,8 @@ struct BatchSimulator::Impl {
   int bounded_rows = 0, limit_solves = 0;
   std::array<detail::StepStatus, max_streams> group_results{};
 
+  void set_articulated_drives(std::span<const JointDrive> input);
+
   void release_drives() {
     cudaFree(bounded_joints);
     cudaFree(drive_gains);
@@ -246,6 +260,8 @@ struct BatchSimulator::Impl {
          options.solver != JointSolver::Direct &&
          options.solver != JointSolver::MixedDirect &&
          options.solver != JointSolver::SparseDirect &&
+         options.solver != JointSolver::Articulated &&
+         options.solver != JointSolver::ArticulatedFP32 &&
          options.solver != JointSolver::Auto &&
          options.solver != JointSolver::MatrixFree) ||
         options.pcg_max_iterations < 1 || options.pcg_max_iterations > 10000) {
@@ -280,7 +296,19 @@ struct BatchSimulator::Impl {
     }
     detail::DrivenRows driven;
     std::vector<detail::JointRow> mf_packed_joints;
-    if (matrix_free) {
+    const bool articulated = options.solver == JointSolver::Articulated ||
+                             options.solver == JointSolver::ArticulatedFP32;
+    std::vector<detail::articulated::Node> forest;
+    if (articulated) {
+      if (options.hinge_integration != HingeIntegration::Standard ||
+          worlds > INT_MAX || model.bodies.size() > INT_MAX) {
+        throw std::invalid_argument("CUDA ABA requires Standard integration "
+                                    "and 32-bit world and body counts");
+      }
+      forest = detail::articulated::plan(model);
+      chain_levels = detail::articulated::chain_levels(forest);
+      dofs = forest.back().dof + forest.back().width();
+    } else if (matrix_free) {
       mf_packed_joints = detail::pack_joints(model, /*enforce_limit=*/false);
     } else {
       driven = detail::pack_drives(model, drives, true, false);
@@ -310,7 +338,7 @@ struct BatchSimulator::Impl {
       throw std::length_error("CUDA joint batch exceeds cuSOLVER index range");
     }
     const auto packed_model = detail::pack_model(model);
-    if (!matrix_free) {
+    if (!matrix_free && !articulated) {
       // At least three rows per joint. The plan is shared by all worlds.
       // The hinge kernels need the same layout on every joint: five rigid
       // rows, or six when every hinge also has one drive row.
@@ -438,6 +466,23 @@ struct BatchSimulator::Impl {
       }
       allocate(failure, std::max(stream_count, contact_streams),
                allocated_bytes);
+      if (articulated) {
+        allocate(nodes, forest.size(), allocated_bytes);
+        if (options.solver == JointSolver::ArticulatedFP32) {
+          allocate(body_work32, count, allocated_bytes);
+        } else {
+          allocate(body_work, count, allocated_bytes);
+        }
+        allocate(scratch.reports, worlds, allocated_bytes);
+        allocate(committed.reports, worlds, allocated_bytes);
+        check(cudaMemcpyAsync(nodes, forest.data(),
+                              forest.size() * sizeof(*nodes),
+                              cudaMemcpyHostToDevice, stream),
+              "Upload ABA forest");
+        check(cudaMemsetAsync(committed.reports, 0,
+                              worlds * sizeof(*committed.reports), stream),
+              "Zero ABA reports");
+      }
       if (rows && matrix_free) {
         const auto entries = detail::checked_product(worlds, rows);
         const auto body_entries =
@@ -1142,6 +1187,70 @@ struct BatchSimulator::Impl {
     contact_allocated_bytes = next_bytes + mf_committed_contact_bytes;
   }
 
+  void advance_articulated(double dt, detail::Vector gravity,
+                           DeviceContactBatch input,
+                           ContactSolverOptions config) {
+    if (config.friction_model != ContactFrictionModel::Coulomb) {
+      throw std::invalid_argument("CUDA ABA/PGS requires Coulomb friction");
+    }
+    if (!pgs_matrix && !pgs_matrix32 && input.capacity >= 2 && input.capacity <= 4 &&
+        dofs <= 32 && model.bodies.size() <= 32) {
+      const auto entries = detail::checked_product(worlds, detail::articulated::tile_size);
+      if (body_work32) allocate(pgs_matrix32, entries, allocated_bytes);
+      else allocate(pgs_matrix, entries, allocated_bytes);
+    }
+    if (scratch.capacity < input.capacity) {
+      detail::Vector *next = nullptr;
+      allocate(next, detail::checked_product(worlds, input.capacity), contact_allocated_bytes);
+      contact_allocated_bytes -= worlds * scratch.capacity * sizeof(*next);
+      cudaFree(scratch.impulses);
+      scratch.impulses = next;
+      scratch.capacity = input.capacity;
+    }
+    check(cudaMemsetAsync(failure, 0, sizeof(*failure), stream),
+          "Clear ABA status");
+    mark(0);
+    const auto run = [&](auto *work, auto *tile) {
+      detail::articulated::launch(
+          {nodes, properties, int(model.bodies.size()), worlds, 0, current,
+           forces, candidate, work, dt, gravity, aba_drives},
+          input, config, scratch, committed, dofs, chain_levels.data(),
+          int(chain_levels.size()) - 1, tile, &failure->solve, stream);
+    };
+    if (body_work32) run(body_work32, pgs_matrix32);
+    else run(body_work, pgs_matrix);
+    check(cudaGetLastError(), "Launch ABA/PGS");
+    mark(1);
+    int failed = 0;
+    check(cudaMemcpyAsync(&failed, &failure->solve, sizeof(int),
+                          cudaMemcpyDeviceToHost, stream),
+          "Read ABA status");
+    check(cudaStreamSynchronize(stream), "Finish ABA step");
+    if (failed) {
+      ArticulatedSolveReport report;
+      check(cudaMemcpy(&report, scratch.reports + (failed - 1), sizeof(report),
+                       cudaMemcpyDeviceToHost),
+            "Read failed ABA world");
+      std::ostringstream message;
+      message << "CUDA ABA/PGS step was not committed: world=" << failed - 1
+              << ", contacts=" << report.contacts
+              << ", iterations=" << report.iterations
+              << ", redistribution=" << report.redistribution_iterations
+              << ", feasibility=" << report.feasibility_error
+              << ", complementarity=" << report.complementarity_error
+              << ", friction=" << report.friction_error;
+      throw std::runtime_error(message.str());
+    }
+    StepTimings result;
+    if (options.profile) {
+      check(
+          cudaEventElapsedTime(&result.decomposition_ms, events[0], events[1]),
+          "Read ABA timing");
+    }
+    std::swap(scratch, committed);
+    commit(dt, result);
+  }
+
   void reserve_contacts(int stride) {
     if (contact_ws.stride >= stride) {
       return;
@@ -1239,6 +1348,16 @@ struct BatchSimulator::Impl {
     if (solver_params) {
       cusolverDnDestroySyevjInfo(solver_params);
     }
+    cudaFree(nodes);
+    cudaFree(aba_drives);
+    cudaFree(body_work32);
+    cudaFree(pgs_matrix32);
+    cudaFree(body_work);
+    cudaFree(pgs_matrix);
+    cudaFree(scratch.reports);
+    cudaFree(scratch.impulses);
+    cudaFree(committed.reports);
+    cudaFree(committed.impulses);
     cudaFree(solver_work);
     release_contacts(contact_ws);
     release_matrix_free_contacts(mf_contact_ws);
@@ -1335,6 +1454,11 @@ void BatchSimulator::set_states(std::span<const State> states) {
             "Reset matrix-free joint impulses");
     }
   }
+  if (p.nodes) {
+    check(cudaMemsetAsync(p.committed.reports, 0,
+                          p.worlds * sizeof(*p.committed.reports), p.stream),
+          "Reset ABA reports");
+  }
   if (p.committed_contact_reports) {
     p.contact_ws.older_valid = false;
     check(cudaMemsetAsync(p.committed_contact_reports, 0,
@@ -1421,6 +1545,9 @@ void BatchSimulator::copy_poses_to_device(
 
 std::vector<JointSolveReport> BatchSimulator::joint_reports() const {
   const auto &p = *impl_;
+  if (p.nodes) {
+    throw std::logic_error("Use articulated_reports() for ABA/PGS");
+  }
   std::vector<JointSolveReport> reports(p.worlds);
   if (p.rows) {
     DeviceScope scope(p.device);
@@ -1461,6 +1588,9 @@ std::vector<double> BatchSimulator::joint_impulses() const {
 
 std::vector<ContactSolveReport> BatchSimulator::contact_reports() const {
   const auto &p = *impl_;
+  if (p.nodes) {
+    throw std::logic_error("Use articulated_reports() for ABA/PGS");
+  }
   std::vector<ContactSolveReport> reports(p.worlds);
   if (p.committed_contact_reports) {
     DeviceScope scope(p.device);
@@ -1514,6 +1644,41 @@ ContactImpulseBatch BatchSimulator::contact_impulses() const {
   return out;
 }
 
+std::vector<BatchSimulator::ArticulatedReport>
+BatchSimulator::articulated_reports() const {
+  const auto &p = *impl_;
+  if (!p.nodes) {
+    throw std::logic_error("articulated_reports() requires the ABA/PGS solver");
+  }
+  DeviceScope scope(p.device);
+  std::vector<ArticulatedSolveReport> results(p.worlds);
+  check(cudaMemcpy(results.data(), p.committed.reports,
+                   results.size() * sizeof(ArticulatedSolveReport),
+                   cudaMemcpyDeviceToHost),
+        "Download ABA reports");
+  int peak = 0;
+  for (const auto &r : results) {
+    peak = std::max(peak, r.contacts);
+  }
+  std::vector<detail::Vector> impulses(detail::checked_product(p.worlds, peak));
+  if (peak) {
+    check(cudaMemcpy(impulses.data(), p.committed.impulses,
+                     impulses.size() * sizeof(detail::Vector),
+                     cudaMemcpyDeviceToHost),
+          "Download PGS impulses");
+  }
+  std::vector<ArticulatedReport> out(p.worlds);
+  for (std::size_t w = 0; w < p.worlds; ++w) {
+    out[w].solve = results[w];
+    out[w].impulses.reserve(results[w].contacts);
+    for (int i = 0; i < results[w].contacts; ++i) {
+      out[w].impulses.push_back(
+          detail::unpack_vector(impulses[i * p.worlds + w]));
+    }
+  }
+  return out;
+}
+
 void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
                                         ContactSolverOptions options,
                                         const Vec3 &gravity) {
@@ -1556,6 +1721,10 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
   check_device_pointer(contacts.status, p.device);
   if (contacts.capacity) {
     check_device_pointer(contacts.contacts, p.device);
+  }
+  if (p.nodes) {
+    p.advance_articulated(dt, detail::pack_vector(gravity), contacts, options);
+    return;
   }
   if (p.matrix_free) {
     p.reserve_matrix_free_contacts(contacts.capacity,
@@ -1743,6 +1912,49 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
   p.timings = timings;
 }
 
+void BatchSimulator::observe_device(std::span<float> bodies,
+                                    std::span<float> joints,
+                                    cudaStream_t stream) const {
+  const auto &p = *impl_;
+  if (!p.nodes) {
+    throw std::logic_error("Device observations require Articulated");
+  }
+  if ((!bodies.empty() && bodies.size() != 13 * p.count) ||
+      (!joints.empty() && joints.size() != 2 * p.worlds * p.model.joints.size())) {
+    throw std::invalid_argument("Unexpected device observation size");
+  }
+  if (bodies.empty() && joints.empty()) return;
+  DeviceScope scope(p.device);
+  if (!bodies.empty()) check_device_pointer(bodies.data(), p.device);
+  if (!joints.empty()) check_device_pointer(joints.data(), p.device);
+  detail::articulated::observe(
+      p.nodes, p.current, p.worlds, int(p.model.bodies.size()),
+      int(p.model.joints.size()), bodies.empty() ? nullptr : bodies.data(),
+      joints.empty() ? nullptr : joints.data(), stream);
+  check(cudaGetLastError(), "Launch device observations");
+  check(cudaStreamSynchronize(stream), "Finish device observations");
+}
+
+void BatchSimulator::set_joint_targets_device(std::span<const float> targets,
+                                              cudaStream_t stream) {
+  auto &p = *impl_;
+  if (!p.nodes || p.drives.empty() || targets.size() != p.drives.size() * p.worlds) {
+    throw std::invalid_argument("Expected one device target per world and drive");
+  }
+  DeviceScope scope(p.device);
+  check_device_pointer(targets.data(), p.device);
+  auto *flag = &p.failure->solve;
+  check(cudaMemsetAsync(flag, 0, sizeof(int), stream), "Clear target status");
+  detail::articulated::targets(targets.data(), p.worlds, targets.size(),
+                               p.drive_targets, flag, stream);
+  check(cudaGetLastError(), "Launch device target validation and packing");
+  int invalid = 0;
+  check(cudaMemcpyAsync(&invalid, flag, sizeof(int), cudaMemcpyDeviceToHost,
+                        stream), "Read target status");
+  check(cudaStreamSynchronize(stream), "Finish device targets");
+  if (invalid) throw std::invalid_argument("Nonfinite drive target");
+}
+
 void BatchSimulator::set_forces(std::span<const Forces> forces) {
   auto &p = *impl_;
   if (forces.size() != p.worlds) {
@@ -1756,7 +1968,64 @@ void BatchSimulator::set_forces(std::span<const Forces> forces) {
   check(cudaStreamSynchronize(p.stream), "Finish force upload");
 }
 
+void BatchSimulator::Impl::set_articulated_drives(std::span<const JointDrive> input) {
+  std::vector<JointDrive> replacement(input.begin(), input.end());
+  const auto forest = detail::articulated::plan(model);
+  std::vector<detail::articulated::HingeDrive> table(forest.size());
+  std::vector<double> values(detail::checked_product(input.size(), worlds));
+  std::vector<int> children;
+  for (const auto &d : input) {
+    validate_drive(model, d);
+    const auto &j = model.joints[d.joint];
+    if (j.type != JointType::Revolute || d.target_velocity != 0 ||
+        std::isfinite(d.effort_limit)) {
+      throw std::invalid_argument(
+          "ABA needs unbounded hinge drives with zero target velocity");
+    }
+    const int child = forest[j.a].parent == j.b ? j.a : j.b;
+    if (std::find(children.begin(), children.end(), child) != children.end()) {
+      throw std::invalid_argument("Duplicate ABA hinge drive");
+    }
+    std::fill_n(values.begin() + children.size() * worlds, worlds, d.target);
+    children.push_back(child);
+    table[child] = {nullptr, d.stiffness, d.damping, d.armature};
+  }
+  DeviceScope scope(device);
+  detail::articulated::HingeDrive *next = nullptr;
+  double *targets = nullptr;
+  std::size_t bytes = 0;
+  try {
+    if (!input.empty()) {
+      allocate(targets, values.size(), bytes);
+      allocate(next, table.size(), bytes);
+      for (std::size_t i = 0; i < children.size(); ++i) {
+        table[children[i]].targets = targets + i * worlds;
+      }
+      check(cudaMemcpyAsync(targets, values.data(), values.size() * sizeof(double),
+                            cudaMemcpyHostToDevice, stream), "Upload ABA targets");
+      check(cudaMemcpyAsync(next, table.data(), table.size() * sizeof(*next),
+                            cudaMemcpyHostToDevice, stream), "Upload ABA drives");
+      check(cudaStreamSynchronize(stream), "Finish ABA drive upload");
+    }
+  } catch (...) {
+    cudaFree(targets);
+    cudaFree(next);
+    throw;
+  }
+  cudaFree(drive_targets);
+  cudaFree(aba_drives);
+  drive_targets = targets;
+  aba_drives = next;
+  drives = std::move(replacement);
+  allocated_bytes = allocated_bytes - aba_drive_bytes + bytes;
+  aba_drive_bytes = bytes;
+}
+
 void BatchSimulator::set_joint_drives(std::span<const JointDrive> drives) {
+  if (impl_->nodes) {
+    impl_->set_articulated_drives(drives);
+    return;
+  }
   // Drive rows change the joint sparsity, so rebuild the device plan and
   // carry over the committed states, forces and time.
   const auto &old = *impl_;
@@ -1807,7 +2076,7 @@ void BatchSimulator::set_joint_targets(std::span<const double> targets) {
 
 void BatchSimulator::step(double dt, const Vec3 &gravity) {
   auto &p = *impl_;
-  if (!p.drives.empty()) {
+  if (!p.nodes && !p.drives.empty()) {
     throw std::logic_error("Joint drives need step_with_contacts");
   }
   if (!std::isfinite(dt) || dt <= 0 || !gravity.allFinite() ||
@@ -1816,6 +2085,13 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
         "Invalid timestep, gravity, or accumulated time");
   }
   DeviceScope scope(p.device);
+  if (p.nodes) {
+    ContactSolverOptions config;
+    config.joint_baumgarte = p.options.baumgarte_factor;
+    config.tolerance = p.options.velocity_tolerance;
+    p.advance_articulated(dt, detail::pack_vector(gravity), {}, config);
+    return;
+  }
   if (p.group_size) {
     p.commit(dt, p.advance_groups(dt, detail::pack_vector(gravity)));
     return;

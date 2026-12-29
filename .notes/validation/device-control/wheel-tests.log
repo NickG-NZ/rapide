@@ -1,0 +1,9 @@
+test_invalid_action (__main__.ControllerTests.test_invalid_action) ... ok
+test_neural_policy (__main__.ControllerTests.test_neural_policy) ... ok
+test_no_joints (__main__.ControllerTests.test_no_joints) ... ok
+test_user_policy (__main__.ControllerTests.test_user_policy) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.695s
+
+OK

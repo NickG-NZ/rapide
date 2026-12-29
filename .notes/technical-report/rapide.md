@@ -34,6 +34,8 @@ Our hypothesis is that parallel elimination within a mechanism and reuse of its 
 - [6. Benchmark results](#6--benchmark-results)
 - [7. Ablation studies and discussion](#7--ablation-studies-and-discussion)
 - [A. Measurement protocol and evidence](#a--measurement-protocol-and-evidence)
+- [B. Controlling roundoff in articulated joints](#b--controlling-roundoff-in-articulated-joints)
+- [C. Rigid contact reference and limitations](#c--rigid-contact-reference-and-limitations)
 
 ---
 
@@ -356,7 +358,7 @@ We select the fastest passing Steel preset, then the fastest compatible Rapide p
 
 Paths are relative to `.notes/validation/`. The paired studies use CUDA 12.8.1, Steel 0.4.0 and Warp 1.20.0.
 
-[1] [**Parallel elimination.**](../validation/branches-l4/) `branches-l4/` compares `0939b08` and `630c203`. Figure 1 uses `examples/models/robots.hpp` and its model files.
+[1] [**Parallel elimination.**](../validation/branches-l4/) Figure 1 uses `examples/models/robots.hpp` and its model files. The runs in `branches-l4/` compare `0939b08` and `630c203`.
 
 [2] [**Jacobian reuse.**](../validation/hinge-jacobian/protocol.md) `hinge-jacobian/` compares `8dc3720` and `b6dd3e3`. See `tight.csv`, `speedup.csv` and `experiments.csv` for L4 and RTX PRO 6000 Blackwell.
 
@@ -377,3 +379,61 @@ Paths are relative to `.notes/validation/`. The paired studies use CUDA 12.8.1, 
 [10] [**Workload selection.**](../validation/homogeneous-steel/protocol.md) `homogeneous-steel/protocol.md` distinguishes these matched trials from Skild’s published suites. Model provenance is in `examples/models/robots/SOURCES.md`.
 
 [14] [**Effort limits.**](../validation/limits-clamp-rtx/) `limits-clamp-rtx/` holds the walks with held servos and `limits-rtx/` those with the full-system fallback at `59d480c`. The policy is `anymal_walking_policy_physx.onnx` from Newton Assets `aec0b5b`. See `.notes/controllers.md` at repository root.
+
+---
+
+# B | Controlling roundoff in articulated joints
+
+The experiments in Sections 1–7 use maximal coordinates. This appendix describes a separate implementation for trees. It uses the articulated-body algorithm (ABA) and projected Gauss–Seidel contact iterations. The change below applies to its single-precision solve. We have not yet reviewed the prior literature on this parameterization and make no claim of novelty.
+
+## A stationary knee
+
+A hinge can have a large angle with zero velocity and perfectly aligned pivots. Constructing a particular velocity from the full rotation error introduces a term along the free hinge axis. If the angle is 0.8 rad, the stabilization factor is 0.2 and the timestep is 1 ms, the magnitude is $0.2 \times 0.8 / 0.001 = 160$ rad/s. The free joint speed must cancel this term even at rest. Adjacent FP32 values at this magnitude differ by $2^{-16} \approx 1.53 \times 10^{-5}$ rad/s. Rounding before cancellation can therefore obscure a small physical velocity.
+
+## Changing the origin of the free speed
+
+Write the child twist as $v_c = X v_p + c + S u$, where $X$ transports the parent twist, $c$ is one solution of the stabilized joint equations, $S$ spans the permitted motion and $u$ is a scalar speed. For any scalar $\alpha$,
+
+$$
+c' = c - S\alpha, \qquad u' = u + \alpha, \qquad c' + S u' = c + S u .
+$$
+
+For a hinge we choose $\alpha = S_\omega^T c_\omega$ using the unit angular axis. For a slider we use the unit linear axis and the linear part of $c$. We subtract the entire six-dimensional twist $S\alpha$ in FP64 before casting to FP32. This also removes the associated linear velocity at the hinge moment arm.
+
+An implicit drive must use the same coordinates. If its authored rate is $a u + b$, the transformed rate is $a u' + (b - a\alpha)$. Rapide evaluates the drive with the shifted bias. In exact arithmetic the allowed body velocities and the physical drive law are unchanged.
+
+## Numerical check
+
+In a 17-world ANYmal C hold with a 0.01 rad target offset and a $10^{-5}$ acceptance tolerance, the original FP32 solve rejected step 9. After the shift, all 20 steps passed. The largest final joint-angle difference from the FP64 reference at $10^{-8}$ was $1.19 \times 10^{-7}$ rad.
+
+In separate 10,000-step controlled walks, the original FP32 implementation rejected a step on each GPU at $10^{-4}$. The shifted implementation completed on H100 and RTX PRO 6000 at that tolerance. Both still rejected steps at $10^{-5}$. The result depends on the trajectory and the precision of the rest of the solve. State integration and the independent acceptance checks remain in FP64.
+
+*Evidence.* [Precision protocol, before and after traces](../validation/aba-precision/protocol.md) · [Articulated solver](../../rapide/gpu/articulated.hpp) at revision `f12789a` · [Contact accuracy follow-up](contact-accuracy.md).
+
+---
+
+# C | Rigid contact reference and limitations
+
+The controller study compares solvers against a prescribed rigid-contact problem. We used a separate NumPy implementation to compute the reference and checked it with Pinocchio 3.8.0. This appendix concerns the articulated experiments. The maximal-coordinate benchmarks in Section 6 use the protocol in Appendix A.
+
+## Eight one-step tests
+
+Each test starts from the same ANYmal C stance with 12 joint angles at their drive targets, zero angular velocities and a prescribed translation. Six starts put the feet on the ground. A seventh closes a 0.5 mm gap and the eighth remains airborne. We use a 1 ms step, zero restitution and Coulomb coefficient $\mu=0.75$. The four sphere bottoms give 12 contact coordinates.
+
+We form an 18-coordinate mass matrix $M$ from the linear and angular Jacobians of the 13 moving links and their mass properties. Implicit drives add $I_r+h k_d+h^2 k_p$ to each hinge diagonal. The rotor inertia is 0.06 and the proportional and derivative gains are 150 and 5. For these starts gravity changes only the free translation. With foot Jacobian $J$, free generalized velocity $u^*$ and impulse $p$, the contact velocity $w$ and updated speed $u^+$ satisfy
+
+$$
+MX=J^T,\qquad D=JX,\qquad w=Ju^*+b+Dp,\qquad u^+=u^*+Xp .
+$$
+
+The normal bias is the initial gap divided by $h$. At every iteration we form $p-\rho w$ for all feet together, with $\rho=0.8/\lambda_{\max}(D)$. We clamp each normal component to zero from below and project its tangent pair onto the disk of radius $\mu p_n$ using the updated normal impulse. We stop when the largest absolute component change divided by $\rho$ falls below $2\times10^{-13}$. We check complementarity, friction bounds, dissipation and momentum balance. Two initial guesses gave impulse components within $10^{-9}$ N·s.
+
+## External numerical check
+
+We rebuilt the same model in Pinocchio from the link and joint data. Pinocchio computed the mass matrix by the composite rigid body algorithm and evaluated the foot and body Jacobians. We applied the same implicit drive term and solved the resulting problem with Pinocchio's projected Gauss–Seidel contact solver. Across the eight starts the largest Euclidean difference between net impulse vectors was $4.01\times10^{-12}$ N·s or less. The largest difference in any link center-of-mass velocity component was below $2\times10^{-13}$ m/s.
+
+## Interpretation
+
+The study reports RMS vector error across eight net impulses and across 104 link velocities. We infer net impulse from total momentum change after removing gravity. Opposing errors at different feet can cancel. Both references share the asset data, contact locations, drive discretization and rigid friction law. Agreement checks the numerical solution on these inputs. It cannot establish uniqueness in general, fidelity to measured ground forces, or long-term stability. A compliant contact model can transfer the same impulse over several steps.
+
+*Evidence.* [Prescribed starts and errors](../validation/contact-accuracy/one-step.csv) · [Pinocchio checks](../validation/contact-accuracy/pinocchio.csv) · [Method and reproduction](../validation/contact-accuracy/protocol.md).

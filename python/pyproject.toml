@@ -1,0 +1,23 @@
+[build-system]
+requires = ["scikit-build-core>=0.11", "pybind11==3.0.1"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "rapide-cuda"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "torch>=2.0"]
+
+[tool.scikit-build]
+cmake.source-dir = ".."
+cmake.version = ">=3.24"
+build.targets = ["_rapide_cuda"]
+build.tool-args = ["-j3"]
+wheel.packages = []
+
+[tool.scikit-build.cmake.define]
+RAPIDE_WITH_CUDA = "ON"
+RAPIDE_WITH_PYTHON = "ON"
+RAPIDE_WITH_COAL = "OFF"
+BUILD_TESTING = "OFF"
+CMAKE_CUDA_ARCHITECTURES = {env="CUDAARCHS", default="native"}

@@ -1,0 +1,159 @@
+Filters: "Implicit ABA*"
+Randomness seeded to: 3918193580
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+test_articulated is a Catch2 v3.8.1 host application.
+Run with -? for options
+
+-------------------------------------------------------------------------------
+Implicit ABA drives match an explicit compliant sixth row
+-------------------------------------------------------------------------------
+test/test_articulated.cpp:103
+...............................................................................
+
+test/test_articulated.cpp:167: PASSED:
+  REQUIRE( trial.run(points, {}, drives.data()) )
+with expansion:
+  true
+with message:
+  name := "fr3"
+
+test/test_articulated.cpp:178: PASSED:
+  REQUIRE( (maximal::velocities(m, actual) - maximal::velocities(m, predicted)) .lpNorm<Eigen::Infinity>() < 1e-9 )
+with expansion:
+  0.00000000000013833 < 0.000000001
+with message:
+  name := "fr3"
+
+test/test_articulated.cpp:179: PASSED:
+  REQUIRE( trial.report.joint_error < 1e-10 )
+with expansion:
+  0.00000000000000197 < 0.0000000001
+with message:
+  name := "fr3"
+
+-------------------------------------------------------------------------------
+Implicit ABA drives match an explicit compliant sixth row
+-------------------------------------------------------------------------------
+test/test_articulated.cpp:103
+...............................................................................
+
+test/test_articulated.cpp:167: PASSED:
+  REQUIRE( trial.run(points, {}, drives.data()) )
+with expansion:
+  true
+with message:
+  name := "anymal_c"
+
+test/test_articulated.cpp:170: PASSED:
+  REQUIRE( normal > 0 )
+with expansion:
+  20.47131973022737128 > 0
+with message:
+  name := "anymal_c"
+
+test/test_articulated.cpp:171: PASSED:
+  REQUIRE( std::abs(trial.impulses[0].x - normal) < 1e-9 )
+with expansion:
+  0.00000000000004263 < 0.000000001
+with message:
+  name := "anymal_c"
+
+test/test_articulated.cpp:178: PASSED:
+  REQUIRE( (maximal::velocities(m, actual) - maximal::velocities(m, predicted)) .lpNorm<Eigen::Infinity>() < 1e-9 )
+with expansion:
+  0.00000000000005684 < 0.000000001
+with message:
+  name := "anymal_c"
+
+test/test_articulated.cpp:179: PASSED:
+  REQUIRE( trial.report.joint_error < 1e-10 )
+with expansion:
+  0.00000000000000272 < 0.0000000001
+with message:
+  name := "anymal_c"
+
+-------------------------------------------------------------------------------
+Implicit ABA drives match an explicit compliant sixth row
+-------------------------------------------------------------------------------
+test/test_articulated.cpp:103
+...............................................................................
+
+test/test_articulated.cpp:167: PASSED:
+  REQUIRE( trial.run(points, {}, drives.data()) )
+with expansion:
+  true
+with message:
+  name := "h1"
+
+test/test_articulated.cpp:170: PASSED:
+  REQUIRE( normal > 0 )
+with expansion:
+  5.68481929525674268 > 0
+with message:
+  name := "h1"
+
+test/test_articulated.cpp:171: PASSED:
+  REQUIRE( std::abs(trial.impulses[0].x - normal) < 1e-9 )
+with expansion:
+  0.00000000000000178 < 0.000000001
+with message:
+  name := "h1"
+
+test/test_articulated.cpp:178: PASSED:
+  REQUIRE( (maximal::velocities(m, actual) - maximal::velocities(m, predicted)) .lpNorm<Eigen::Infinity>() < 1e-9 )
+with expansion:
+  0.00000000000002576 < 0.000000001
+with message:
+  name := "h1"
+
+test/test_articulated.cpp:179: PASSED:
+  REQUIRE( trial.report.joint_error < 1e-10 )
+with expansion:
+  0.00000000000000137 < 0.0000000001
+with message:
+  name := "h1"
+
+-------------------------------------------------------------------------------
+Implicit ABA drives match an explicit compliant sixth row
+-------------------------------------------------------------------------------
+test/test_articulated.cpp:103
+...............................................................................
+
+test/test_articulated.cpp:167: PASSED:
+  REQUIRE( trial.run(points, {}, drives.data()) )
+with expansion:
+  true
+with message:
+  name := "g1"
+
+test/test_articulated.cpp:170: PASSED:
+  REQUIRE( normal > 0 )
+with expansion:
+  3.03298465609394174 > 0
+with message:
+  name := "g1"
+
+test/test_articulated.cpp:171: PASSED:
+  REQUIRE( std::abs(trial.impulses[0].x - normal) < 1e-9 )
+with expansion:
+  0.00000000000000266 < 0.000000001
+with message:
+  name := "g1"
+
+test/test_articulated.cpp:178: PASSED:
+  REQUIRE( (maximal::velocities(m, actual) - maximal::velocities(m, predicted)) .lpNorm<Eigen::Infinity>() < 1e-9 )
+with expansion:
+  0.000000000000134 < 0.000000001
+with message:
+  name := "g1"
+
+test/test_articulated.cpp:179: PASSED:
+  REQUIRE( trial.report.joint_error < 1e-10 )
+with expansion:
+  0.00000000000000155 < 0.0000000001
+with message:
+  name := "g1"
+
+===============================================================================
+All tests passed (18 assertions in 1 test case)

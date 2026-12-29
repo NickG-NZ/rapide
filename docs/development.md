@@ -156,6 +156,93 @@ If any world produces a nonfinite state or exhausts solve retries, every world
 keeps its previous state, time and solve report. An optional constructor device
 index selects the GPU; operations restore the caller's active device.
 
+### PyTorch controllers on CUDA
+
+With a CUDA toolkit, C++20 compiler, Eigen 3.4 development headers and CUDA
+PyTorch, install the optional binding from the repository root. The build
+targets the visible GPU by default. For a build host without a GPU, set
+`CUDAARCHS` explicitly (for example `CUDAARCHS='90;120'`).
+
+```sh
+python -m pip install ./python
+python -I python/test_controller.py -v
+python python/anymal_walk.py
+```
+
+The [walking example](../python/anymal_walk.py) passes a PyTorch policy's
+output directly to `step`. Any callable that produces joint position targets
+can use the same loop. This complete example uses a hand-written feedback law
+and a custom arm with one joint.
+
+```python
+import numpy as np
+import torch
+import rapide_cuda as rp
+
+builder = rp.ModelBuilder()
+link = builder.add_body("arm", mass=1.0, inertia=np.eye(3), com=[0.2, 0, 0])
+hinge = builder.add_joint(rp.JointType.REVOLUTE, 0, link)
+sim = rp.Batch(builder.build(), 4096, [rp.Drive(hinge, kp=80, kd=4)])
+command = torch.linspace(-0.5, 0.5, sim.num_envs, device=sim.device)[:, None]
+
+def controller(obs):
+    return command - 0.02 * obs.joint_vel
+
+with torch.inference_mode():
+    for _ in range(500):
+        sim.step(controller(sim.observe()), substeps=20)
+```
+
+The default timestep is 1 ms. Twenty substeps hold each action for 20 ms
+(50 Hz). Use `sim.set_targets(tensor)` and `sim.step()` to update and advance
+separately. A call to `sim.reset()` restores the model's initial state and
+drive targets for all worlds. Reset any controller memory in your own code.
+
+| Tensor | Shape | Convention |
+| --- | --- | --- |
+| `obs.joint_pos`, `obs.joint_vel` | `[worlds, joints]` | Model order, rad or m and their rates. Fixed joints read zero. |
+| `obs.body_pos`, `obs.body_lin_vel` | `[worlds, bodies, 3]` | Body origins and their velocities in world axes |
+| `obs.body_quat` | `[worlds, bodies, 4]` | Body orientation in world axes, xyzw |
+| `obs.body_ang_vel` | `[worlds, bodies, 3]` | Angular velocity in world axes, rad/s |
+| Targets | `[worlds, drives]` | Absolute angles in rad, in `sim.drive_joints` order |
+
+Body 0 is the static world. Use `sim.model.body_names` to identify other
+bodies. The bundled `rp.anymal_c()` returns a model in standing pose and
+its foot spheres. The Python solver uses ABA on forests of fixed, revolute
+and prismatic joints. Drive targets control unbounded implicit PD motors
+on revolute joints with zero target speed. The optional `spheres` argument
+accepts up to 32 spheres on four dynamic bodies against the z=0 plane.
+
+`observe()` returns fresh FP32 CUDA tensors with independent storage from
+the simulator. Fields can be strided views. Targets must be floating-point
+tensors on the simulation device. The binding makes them contiguous FP32
+on that device if necessary. A nonfinite target rejects the batch before
+advancing. Each physics step commits independently. Simulation does not
+propagate gradients. Operations synchronize with the current PyTorch CUDA
+stream and read small status flags on the host. State and actions stay on
+the GPU. Use ordinary PyTorch stream ordering if producing targets on a
+different stream.
+
+`Batch` defaults to `precision="fp64", tolerance=1e-8`. To experiment
+with lower-precision dynamics, pass `precision="fp32"` and an explicit
+`tolerance` appropriate for the problem. The precision setting controls
+the solver. Both modes use the same FP32 PyTorch interface.
+
+```python
+sim = rp.Batch(model, 4096, drives, spheres=feet, precision="fp32", tolerance=1e-4)
+```
+
+Choose the tolerance against a reference run on your own model. A looser
+threshold changes when the solver accepts a step.
+
+C++ callers can select `JointSolver::Articulated`, configure
+`set_joint_drives` and supply their own CUDA buffers and stream to
+`observe_device` and `set_joint_targets_device` without Python. The
+[batch header](../rapide/gpu/batch.hpp) specifies the packed layouts.
+For an existing CUDA CMake build, enable `RAPIDE_WITH_PYTHON`, provide
+`pybind11_DIR` and `Python_EXECUTABLE`, build the `_rapide_cuda` target
+and add the build's `python/` directory to `PYTHONPATH`.
+
 ### Joint solver options
 
 ```cpp
@@ -169,8 +256,8 @@ batch.step(.001);
 auto reports = batch.joint_reports(); // Explicit download, one per world.
 ```
 
-The joint-only `step` accepts up to 128 scalar rows per world. A revolute
-or prismatic joint contributes five, a ball joint three and a fixed joint
+The assembled maximal-coordinate joint solvers accept up to 128 scalar rows per world.
+A revolute or prismatic joint contributes five, a ball joint three and a fixed joint
 six. Every solver checks all original constraints against
 `velocity_tolerance` in double precision.
 
@@ -182,17 +269,19 @@ six. Every solver checks all original constraints against
 | `Direct` | FP64 symmetric elimination | Eigen |
 | `MixedDirect` | FP32 elimination and one correction using the FP64 residual | Direct, then Eigen through 32 rows. SparseDirect above 32 |
 | `PCG` | Preconditioned conjugate gradient | Eigen |
+| `MatrixFree` | Matrix-free maximal solve without the assembled row cap | None |
 
 Eigen, Direct and PCG support up to 32 rows. MixedDirect uses the sparse
 schedule from 33 through 128 rows. If a sparse FP64 solve fails, the
-whole step rolls back. The coupled `step_with_contacts` solve stays in
-FP64 regardless of the joint-only solver selection.
+whole step rolls back. The assembled joint-only selections leave the
+coupled contact solver unchanged. `MatrixFree` and the [articulated options](#articulated-trees-with-contact)
+apply to both stepping methods.
 
 Only worlds that fail validation advance to the next solver. In a 20-row
 batch, if two worlds fail MixedDirect and one also fails Direct, only that last
 world goes to Eigen. Both retried worlds report `used_fallback = true`.
-Every report retains the impulses, rank, iteration count and maximum
-biased velocity residual from the solver that accepted that world.
+Each maximal joint report retains the impulses, rank, iteration count and
+maximum biased velocity residual from the solver that accepted that world.
 
 For joint-only Baumgarte steps, set `hinge_integration` on
 `rapide::SolverOptions` or `rapide::gpu::JointSolverOptions`. The two
@@ -271,6 +360,77 @@ after joint elimination. The solver checks guesses against the current
 constraints. Set `ContactSolverOptions::warm_start = false` for a cold start.
 With profiling enabled, the five timing fields cover assembly, elimination,
 ADMM, recovery with residual checks, and integration in order.
+
+### Articulated trees with contact
+
+Select `JointSolver::Articulated` at batch construction to run velocity-level
+ABA with projected Gauss–Seidel (PGS) contacts. This path supports floating
+and grounded forests of fixed, revolute and prismatic joints, including free
+bodies and contact between links of one tree. Each connected component may
+have at most one static mount. Use `HingeIntegration::Standard`. Construction
+rejects loops and ball joints. `Auto` keeps the maximal solver selection.
+
+```cpp
+rapide::gpu::JointSolverOptions options;
+options.solver = rapide::gpu::JointSolver::Articulated;
+rapide::gpu::BatchSimulator batch(model, 4096, 0, options);
+// contacts is a DeviceContactBatch describing the current poses.
+batch.step_with_contacts(.001, contacts);
+auto reports = batch.articulated_reports();
+```
+
+ABA eliminates tree joints at the current pose. For trees with at most 32
+bodies and 32 independent speeds (six per floating root, one per movable
+joint), contact buffers with capacity 2 through 8 use a cached solver.
+It factors independent branches in parallel, assembles the contact
+mobility once per step, and reuses it during PGS. Other contact buffers use
+matrix-free propagation along ancestor paths. Both modes process PGS
+points in input order and support self-contact. Storage grows linearly
+with bodies and contact capacity. The maximal solver's row limits do
+not apply.
+
+The experimental `JointSolver::ArticulatedFP32` uses single precision for
+the articulated factorization, independent speeds, contact responses,
+cached iterations and velocity recovery. Poses, prediction, joint geometry,
+drive inputs, stored impulse history, final checks and integration retain
+the FP64 interface. The original `Articulated` path uses FP64 throughout.
+For FP32, set `JointSolverOptions::velocity_tolerance` for `step` and
+`ContactSolverOptions::tolerance` for `step_with_contacts`. Both retain
+the same default of 1e-8, which can be tighter than FP32 roundoff. Both
+solvers reject failed steps without silently relaxing the requested
+tolerance or switching precision.
+
+Use `step` for joint-only motion. For `step_with_contacts`, use Coulomb
+friction and set `joint_baumgarte`, `contact_baumgarte`, `position_slop`,
+`max_iterations` and `tolerance` on `ContactSolverOptions`. The cached
+solver also honors `warm_start`. With the same contact count, it projects
+the last committed impulses onto the current cones in slot order and keeps
+the guess only if it reduces the maximum physical contact residual.
+`set_states` clears the history. The matrix-free path starts from zero.
+ADMM options such as penalty and mixed elimination have no effect.
+
+A cached solve can first try simultaneous sticking with up to 16 conjugate
+gradient iterations. Any accepted sticking solution must satisfy the
+friction cones. Otherwise PGS updates a point's normal impulse and both
+tangents together. After eight unsuccessful sweeps with five to eight
+active points, the cached solver tries up to 200 reduced ADMM iterations
+to redistribute load. These share the `max_iterations` budget with PGS.
+An unsuccessful retry leaves the PGS iterate intact. Each completed sweep
+tests feasibility, complementarity and friction. Before committing a step
+both paths check the reconstructed body velocities against the original
+joint and contact equations. A failed check or exhausted iteration budget
+rolls back the whole batch.
+
+`articulated_reports()` downloads one report per world from the last
+successful step. Its `solve` field contains the point count, maximum
+residuals, PGS sweep count (`iterations`) and the iteration count of a
+successful sticking solve (`sticking_iterations`, zero otherwise). The
+`redistribution_iterations` field counts any reduced ADMM iterations. A
+successful predictor can complete the step with zero PGS sweeps.
+The `impulses` vector gives the normal and two tangent components at
+each point. ABA does not recover joint impulses. The fixed-size
+`joint_reports()` and `contact_reports()` accessors reject this solver.
+With profiling enabled, `decomposition_ms` covers all articulated kernels.
 
 ### Single-world adapter
 
