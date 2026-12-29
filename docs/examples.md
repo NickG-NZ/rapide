@@ -190,14 +190,12 @@ on the hammock. Both pieces share the following [woven material](deformable-shel
 | Still air density and drag coefficient | 1.2 kg/m³ and 4.8 |
 | Added normal mass ratio and linear damping rate | 1 and 3 s⁻¹ |
 
-The [replay setup](../.notes/benchmarks/hammock.md#what-went-into-the-replay)
+The replay setup
 combines GAUGE material inputs, air coefficients fitted to flings and an
 assumed cloth sliding friction coefficient of 0.3. It uses an experimental
 solver copy with a 3 mm barrier and a sparse Cholesky factorization from
 Apple Accelerate. The standard `cloth_record drop contact` scene uses isotropic
-cloth, coarser meshes, no air forces and frictionless contact. For the
-README replay follow the [fine mesh build](../.notes/benchmarks/hammock-sensitivity.md#reproduction)
-and [three-second recording instructions](../.notes/benchmarks/hammock-satin.md#reproduction).
+cloth, coarser meshes, no air forces and frictionless contact.
 The satin comparison also uses experimental per-sheet materials. These
 drops illustrate sensitivity to the model and mesh. There is no matching
 physical drop recording for an accuracy score.
@@ -241,11 +239,6 @@ and eight cells across 400 mm give a 50 mm mesh.
 
 After building `gauge_cloth`, run the measurement and replay tests with
 `uv run --locked --group viewer python -m unittest discover -s tools/gauge`.
-
-See the [measurement protocol](../.notes/benchmarks/gauge-cloth.md),
-[air calibration](../.notes/benchmarks/gauge-response.md) and
-[measured shear comparison](../.notes/benchmarks/gauge-shear.md) for the
-material mapping, assumptions and validation results.
 
 ## Meshcat playback
 

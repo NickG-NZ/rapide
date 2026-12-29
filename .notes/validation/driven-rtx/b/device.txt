@@ -1,2 +1,0 @@
-name, uuid, compute_cap, driver_version, memory.total [MiB], power.limit [W]
-NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-ae2cb4af-ccef-b328-8a90-95b66684cffc, 12.0, 620.70.10, 97887 MiB, 600.00 W

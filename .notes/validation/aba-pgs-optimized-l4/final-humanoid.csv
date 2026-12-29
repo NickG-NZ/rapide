@@ -1,5 +1,0 @@
-robot,case,worlds,completed_steps,peak_sweeps,peak_redistribution,status
-g1,support,8,200,0,0,ok
-g1,landing,8,200,1,0,ok
-h1,support,8,200,8,78,ok
-h1,landing,8,200,8,147,ok

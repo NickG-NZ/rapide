@@ -1,4 +1,0 @@
-exit=0
-Randomness seeded to: 1351055346
-===============================================================================
-All tests passed (3454714 assertions in 57 test cases)

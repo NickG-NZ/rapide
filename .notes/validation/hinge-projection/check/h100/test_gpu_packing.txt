@@ -1,3 +1,0 @@
-Randomness seeded to: 1779981629
-===============================================================================
-All tests passed (22597 assertions in 16 test cases)

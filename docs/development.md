@@ -527,9 +527,6 @@ The final status transfer and synchronization count toward wall time.
 Modal also downloads
 `gpu.txt` and `cpu.txt` with the hardware used.
 
-See the [joint solver measurements](../.notes/performance.md) and the
-[original reconstruction comparison](../.notes/benchmarks/gpu-joints.md).
-
 ### Larger batches and articulated mechanisms
 
 Run the following commands from the repository root with CUDA enabled.
@@ -635,7 +632,7 @@ it, moving forward at 0.12 m/s and downward at 0.25 m/s. Collision
 detection, frictional contact, integration and per-step synchronization
 are timed. The CSV reports three 50-step trials at 1 ms from identical
 resets. Rapide collects stage timings and solver diagnostics in a separate
-replay. See the [measurements](../.notes/performance.md).
+replay.
 
 The optional `--extended` run exercises later contact transitions over
 200 steps. It uses a joint Baumgarte factor of 0.2 to control position

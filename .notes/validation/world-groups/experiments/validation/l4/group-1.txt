@@ -1,4 +1,0 @@
-Filters: "CUDA branch elimination*","CUDA cranktrain*"
-Randomness seeded to: 4223513690
-===============================================================================
-All tests passed (19343 assertions in 4 test cases)

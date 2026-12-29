@@ -8,3 +8,9 @@ __pycache__/
 # Local agent instructions (CLAUDE.md is a symlink to AGENTS.md)
 AGENTS.md
 CLAUDE.md
+
+# Working notes live in the private rapide-notes repository
+/.notes
+
+# Editor settings
+/.vscode/

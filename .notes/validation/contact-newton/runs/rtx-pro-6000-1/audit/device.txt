@@ -1,3 +1,0 @@
-name, uuid, driver_version, memory.total [MiB], power.limit [W]
-NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-5c7e5077-32ac-b4a6-1bbd-4d85d61d47bc, 620.70.10, 97887 MiB, 600.00 W
-a6c6ab1116393ec4dbb1a01103fabdcfbe04448588204c3f3b2d4719b6ae8570  /workspace/rapide/build/Release/gpu_foot_benchmark

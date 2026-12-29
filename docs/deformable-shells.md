@@ -269,9 +269,7 @@ to the three vertices. `membrane_hessian` is the exact 9×9 second derivative.
 > **Mesh resolution.** A coarse mesh can appear too stiff in bending because
 > a fold also strains the triangles. Try halving the spacing while preserving
 > rest geometry, mass and pin locations before tuning $D$. With contact,
-> refinement also changes the density of barrier pairs. The
-> [Oxford drop comparison](../.notes/benchmarks/hammock-sensitivity.md)
-> illustrates how to separate mesh, mass and bending changes.
+> refinement also changes the density of barrier pairs.
 
 ### Woven materials
 
@@ -493,9 +491,7 @@ restarts. The comparison uses the potential before the sweep.
 
 The plot shows a tensioned sheet at a fixed tolerance. A larger $\rho$
 can increase the number of restarts. Check several values against the
-force residual and wall time on your own mesh. See the
-[stability experiments](../.notes/deformable-plan.md#block-descent-stability-2026-12-07)
-for the effects of truncating a solve.
+force residual and wall time on your own mesh.
 
 ## 6. Intersection-free self-contact
 

@@ -658,6 +658,6 @@ shapes, self-collision filtering, contact conventions, and contact response.
 Rigid geometry can use hard contacts with Coulomb friction or compliant penalty
 forces. Specialized tire models compute their own compliant contact response.
 
-The [collision experiment](../.notes/collision/README.txt) compares Coal and
+A collision experiment compared Coal and
 Bullet using Panda and A1 collision models, analytic contact checks, and scenes
-with up to 704 shapes. See the [results and decision](../.notes/collision/REPORT.txt).
+with up to 704 shapes.

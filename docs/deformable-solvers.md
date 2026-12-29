@@ -17,8 +17,7 @@ $$
   use a smoothed-aggregation V-cycle. Its extra setup can pay off when
   many CG iterations go into resolving long-wavelength motion. For
   self-contact, check the [swept grid cost](deformable-shells.md#64-finding-nearby-pairs)
-  before scaling up. See the [folding check](../.notes/deformable-plan.md#newton-cg-with-self-contact-2026-12-20)
-  for a comparison of preconditioners and timesteps.
+  before scaling up.
 
 [Block descent](deformable-shells.md#5-block-descent) solves local problems
 without forming this global system. It supports vertex and patch updates
@@ -381,13 +380,12 @@ only full hierarchy setups.
 
 ![CG iterations per Newton step against the number of vertices](assets/deformable/scaling.svg)
 
-In the [single-step hanging-sheet comparison](../.notes/deformable-plan.md#patch-block-descent-and-multigrid-2026-12-07),
+In a single-step hanging-sheet comparison,
 block Jacobi needed more iterations as the mesh was refined. A fresh
 multigrid hierarchy kept the count near six or seven across those three
 meshes. Patch smoothing reduced it further but added dense local solves.
-Compare wall time as well as iterations. The
-[ten-step timings](../.notes/deformable-plan.md#preallocated-gpu-shaped-assembly-2026-12-08)
-include the cost of setup and refresh. Performance depends on the mesh,
+Compare wall time, including the cost of setup and
+refresh, as well as iterations. Performance depends on the mesh,
 contact, timestep and tolerances.
 
 ## Usage

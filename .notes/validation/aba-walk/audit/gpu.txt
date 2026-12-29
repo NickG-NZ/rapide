@@ -1,2 +1,0 @@
-name, driver_version
-NVIDIA H100 80GB HBM3, 620.70.10
