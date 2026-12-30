@@ -54,14 +54,15 @@ struct ContactSolverOptions {
   // at most 32 rows remain. Reported iterations count ADMM only.
   bool sticking_predictor = false;
   // Screen prior impulses against the current problem for systems of up to
-  // 32 rows or up to 96 rows after joint elimination. Reduced frictional
+  // 32 rows, or above that without joints or once eliminated. Reduced frictional
   // systems of up to 32 rows predict sticking at previously loaded points.
   // Try all points when an unloaded set starts closing, or when a
   // grouped SM120 batch has no matching layout.
   // Cached ABA/PGS screens cone-projected impulses at equal point counts.
   bool warm_start = true;
   // For >32 joint rows, eliminate full-rank joints before contact ADMM
-  // when at most 96 rows remain and the factor and tile fit shared memory.
+  // when the factor and tile fit shared memory. Above 96 contact rows this
+  // needs at most 32 degrees of freedom.
   bool eliminate_joints = true;
   // Allow warm-started FP32 joint elimination on eligible batches.
   // Small hinge systems can also assemble the joint block in FP32.

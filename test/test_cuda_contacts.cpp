@@ -146,6 +146,59 @@ State reference(const Model &model, State state, const Forces &forces,
   return state;
 }
 
+// Check a frictional step against the equations of motion alone, for cases
+// where a reference solver would stall. Bodies start without spin and all
+// gaps are zero. Impulses come from the report, velocities from the state.
+void check_step(const Model &model, const State &before, const State &after,
+                const std::vector<HardContact> &contacts,
+                const gpu::ContactSolveReport &report, double dt,
+                double joint_baumgarte, double tolerance) {
+  const auto joints = maximal::assemble_constraints(model, before);
+  const auto cs = maximal::assemble_contacts(
+      model, before,
+      [&](const Model &, const State &, double) { return contacts; }, 1e6);
+  const int nb = joints.jacobian.rows(), nc = contacts.size();
+  REQUIRE(report.rows == nb + 3 * nc);
+  const Eigen::VectorXd velocity = maximal::velocities(model, after);
+  Eigen::VectorXd momentum = velocity - maximal::velocities(model, before);
+  for (const auto &body : model.bodies) {
+    if (body.dynamic()) {
+      const int o = body.velocity_offset;
+      momentum(o + 5) += 9.81 * dt;
+      momentum.segment<3>(o) = body.inertia * momentum.segment<3>(o);
+      momentum.segment<3>(o + 3) *= body.mass;
+    }
+  }
+  const Eigen::Map<const Eigen::VectorXd> impulses(report.impulses, report.rows);
+  momentum -= joints.jacobian.transpose() * impulses.head(nb);
+  REQUIRE((joints.jacobian * velocity + joint_baumgarte / dt * joints.residual)
+              .lpNorm<Eigen::Infinity>() < tolerance);
+  for (int i = 0; i < nc; ++i) {
+    // The GPU and CPU choose different tangents for the same normal.
+    const Vec3 n = contacts[i].normal;
+    Mat3 frame;
+    frame.col(0) = n;
+    frame.col(1) = (std::abs(n.z()) < .9 ? Vec3{0, 0, 1} : Vec3{0, 1, 0})
+                       .cross(n)
+                       .normalized();
+    frame.col(2) = n.cross(frame.col(1));
+    const Vec3 p =
+        cs.frames[i].transpose() * frame * impulses.segment<3>(nb + 3 * i);
+    momentum -= cs.jacobian.row(i).transpose() * p.x() +
+                cs.tangent_jacobian.middleRows(2 * i, 2).transpose() * p.tail<2>();
+    const double normal = cs.jacobian.row(i) * velocity;
+    const Eigen::Vector2d slip = cs.tangent_jacobian.middleRows(2 * i, 2) * velocity;
+    const double limit = contacts[i].friction * p.x();
+    REQUIRE(normal > -tolerance);
+    REQUIRE(p.x() > -tolerance);
+    REQUIRE(std::abs(normal * p.x()) < tolerance);
+    REQUIRE(p.tail<2>().norm() < limit + tolerance);
+    // Friction dissipates at the full Coulomb rate wherever the point slips.
+    REQUIRE(std::abs(p.tail<2>().dot(slip) + limit * slip.norm()) < tolerance);
+  }
+  REQUIRE(momentum.lpNorm<Eigen::Infinity>() < tolerance);
+}
+
 void compare(const State &a, const State &b, double tolerance = 3e-7) {
   REQUIRE(a.bodies.size() == b.bodies.size());
   for (std::size_t i = 0; i < a.bodies.size(); ++i) {
@@ -1148,7 +1201,7 @@ TEST_CASE("GPU joint elimination routes contact counts per world") {
     const auto states = batch.states();
     for (int w = 0; w < 2; ++w) {
       valid(reports[w], {});
-      REQUIRE(reports[w].eliminated_joints == (contacts.counts[w] <= 32));
+      REQUIRE(reports[w].eliminated_joints);
       REQUIRE(states[w].bodies[body].velocity.norm() < 1e-8);
       REQUIRE(states[w].bodies[1].velocity.norm() < 1e-8);
     }
@@ -1269,7 +1322,11 @@ TEST_CASE("GPU joint elimination tracks changing contacts on both endpoints") {
 TEST_CASE("GPU joint elimination retains the last column of each tile") {
   // Six fixed joints take the scalar path. Seven independent hinges
   // take the panel path and cannot use the compact two-hinge basis.
-  for (const bool panels : {false, true}) {
+  // Extra free bodies push the mechanism past 32 degrees of freedom, where
+  // more than 96 contact rows still need the full system.
+  for (const auto &[panels, spare] :
+       {std::pair{false, 0}, {true, 0}, {false, 5}, {true, 5}}) {
+    CAPTURE(panels, spare);
     const int joints = panels ? 7 : 6;
     const auto kind = panels ? JointType::Revolute : JointType::Fixed;
     ModelBuilder builder;
@@ -1281,6 +1338,9 @@ TEST_CASE("GPU joint elimination retains the last column of each tile") {
     const int a = builder.add_body("a", 2, Mat3::Identity());
     const int b = builder.add_body("b", 1, Mat3::Identity());
     builder.add_joint(kind, a, b);
+    for (int i = 0; i < spare; ++i) {
+      builder.add_body("spare" + std::to_string(i), 1, Mat3::Identity());
+    }
     const auto model = builder.build();
     gpu::BatchSimulator batch(model, 2);
     Contacts contacts(2, 97);
@@ -1293,7 +1353,7 @@ TEST_CASE("GPU joint elimination retains the last column of each tile") {
       for (int w = 0; w < 2; ++w) {
         states[w].bodies[a].velocity.z() = -.1;
         // Frictionless contacts use one row each. A change from 96 to 97
-        // switches to dense ADMM. Move the endpoint too, so stale coupling
+        // switches solvers. Move the endpoint too, so stale coupling
         // coefficients from the other pair must be cleared in the fallback.
         contacts.counts[w] = sizes[w + step];
         const int loaded = contacts.counts[w] - 1;
@@ -1317,7 +1377,8 @@ TEST_CASE("GPU joint elimination retains the last column of each tile") {
       const auto actual = batch.states();
       for (int w = 0; w < 2; ++w) {
         valid(solves[w], options);
-        REQUIRE(solves[w].eliminated_joints == (contacts.counts[w] <= 96));
+        REQUIRE(solves[w].eliminated_joints ==
+                (contacts.counts[w] <= 96 || !spare));
         REQUIRE(solves[w].impulses[solves[w].rows - 1] > .2);
         for (int j = solves[w].rows - contacts.counts[w];
              j < solves[w].rows - 1; ++j) {
@@ -2207,6 +2268,248 @@ TEST_CASE("GPU joint elimination supports small <=32-row arms with wide contacts
     REQUIRE_FALSE(batch.contact_reports()[w].accepted_fallback);
     valid(batch.contact_reports()[w], options);
   }
+}
+
+TEST_CASE("GPU low-rank contact solve takes many sliding points on one body") {
+  ModelBuilder builder;
+  const auto body = builder.add_body("brick", 2., Vec3{.01, .02, .02}.asDiagonal());
+  const auto model = builder.build();
+  const int count = GENERATE(24, 32, 60, 74);
+  CAPTURE(count);
+  gpu::BatchSimulator batch(model, 2);
+  Contacts contacts(2, count);
+  auto states = std::vector<State>(2, model.initial_state);
+  std::vector<HardContact> points;
+  for (int i = 0; i < count; ++i) {
+    const double angle = 6.283185307179586 * i / count;
+    points.push_back({0, body, {.15 * std::cos(angle), .1 * std::sin(angle), 0},
+                      Vec3::UnitZ(), 0, .5});
+  }
+  for (int w = 0; w < 2; ++w) {
+    states[w].bodies[body].pose.position = {0, 0, .05};
+    states[w].bodies[body].velocity = {w ? .25 : 0., .08 * w, -.15};
+    states[w].bodies[body].omega = {0, 0, .35 * w};
+    contacts.counts[w] = count;
+    for (int i = 0; i < count; ++i) {
+      contacts.set(w, i, points[i]);
+    }
+  }
+  gpu::ContactSolverOptions options;
+  options.fallback_tolerance = 0;
+  batch.set_states(states);
+  for (int step = 0; step < 3; ++step) {
+    const auto before = batch.states();
+    batch.step_with_contacts(.001, contacts.upload(), options);
+    const auto reports = batch.contact_reports();
+    for (int w = 0; w < 2; ++w) {
+      CAPTURE(step, w);
+      REQUIRE(reports[w].rows == 3 * count);
+      REQUIRE_FALSE(reports[w].accepted_fallback);
+      valid(reports[w], options);
+      // The points are redundant, so compare momentum, not their impulses.
+      const auto &a = before[w].bodies[body], &b = batch.states()[w].bodies[body];
+      double normal = 0;
+      for (int i = 0; i < count; ++i) {
+        normal += reports[w].impulses[3 * i];
+      }
+      REQUIRE(std::abs(2. * (b.velocity.z() - a.velocity.z() + .00981) - normal) < 1e-9);
+      REQUIRE(b.velocity.z() > -1e-7);
+      REQUIRE(b.velocity.head<2>().norm() <= a.velocity.head<2>().norm() + 1e-9);
+    }
+  }
+}
+
+TEST_CASE("GPU low-rank contact solve couples two stacked bodies") {
+  ModelBuilder builder;
+  const Mat3 inertia = Vec3{.01, .02, .02}.asDiagonal();
+  const int low = builder.add_body("low", 2., inertia, {{0, 0, .05}});
+  const int high = builder.add_body("high", 1., inertia, {{0, 0, .15}});
+  const auto model = builder.build();
+  gpu::BatchSimulator batch(model, 1);
+  Contacts contacts(1, 40);
+  contacts.counts[0] = 40;
+  for (int i = 0; i < 20; ++i) {
+    const double angle = 6.283185307179586 * i / 20;
+    const Vec3 rim{.1 * std::cos(angle), .1 * std::sin(angle), 0};
+    contacts.set(0, i, {0, low, rim, Vec3::UnitZ(), 0, .5});
+    contacts.set(0, 20 + i, {low, high, rim + Vec3{0, 0, .1}, Vec3::UnitZ(), 0, .5});
+  }
+  auto states = std::vector<State>(1, model.initial_state);
+  states[0].bodies[high].velocity = {.2, 0, -.1};
+  gpu::ContactSolverOptions options;
+  options.fallback_tolerance = 0;
+  batch.set_states(states);
+  batch.step_with_contacts(.001, contacts.upload(), options);
+  const auto report = batch.contact_reports()[0];
+  REQUIRE(report.rows == 120);
+  valid(report, options);
+  double floor = 0, middle = 0;
+  for (int i = 0; i < 20; ++i) {
+    floor += report.impulses[3 * i];
+    middle += report.impulses[3 * (20 + i)];
+  }
+  const auto after = batch.states()[0];
+  REQUIRE(std::abs(after.bodies[high].velocity.z() + .1 + .00981 - middle) < 1e-9);
+  REQUIRE(std::abs(2. * (after.bodies[low].velocity.z() + .00981) - floor + middle) < 1e-9);
+}
+
+TEST_CASE("GPU joint elimination takes more than 96 contact rows") {
+  ModelBuilder builder;
+  int parent = 0;
+  for (int i = 0; i < 6; ++i) {
+    const auto link = builder.add_body("link" + std::to_string(i), 1.5,
+                                       Vec3{.02, .03, .04}.asDiagonal(),
+                                       {{.2 * (i + .5), 0., .3},
+                                        Eigen::Quaterniond::Identity()});
+    const Vec3 turn = i % 3 == 0   ? Vec3{1.5707963267948966, 0., 0.}
+                      : i % 3 == 1 ? Vec3{0., 1.5707963267948966, 0.}
+                                   : Vec3{.3, -.4, .2};
+    const Pose a{{i == 0 ? 0. : .1, 0., i == 0 ? .3 : 0.}, rotation_increment(turn)};
+    builder.add_joint(JointType::Revolute, parent, link, a,
+                      {{-.1, 0., 0.}, a.orientation});
+    parent = link;
+  }
+  const auto model = builder.build();
+  gpu::BatchSimulator batch(model, 2);
+  Contacts contacts(2, 60);
+  auto states = std::vector<State>(2, model.initial_state);
+  const Vec3 tip = states[0].bodies[parent].pose.position;
+  std::vector<HardContact> points[2];
+  // World 0 stays under the packed factor's limit, world 1 exceeds it.
+  for (int w = 0; w < 2; ++w) {
+    states[w].bodies[parent].velocity = {.2, .06, -.15};
+    const int count = contacts.counts[w] = w ? 60 : 30;
+    for (int i = 0; i < count; ++i) {
+      const double angle = 6.283185307179586 * i / count;
+      const Vec3 off{.06 * std::cos(angle), .05 * std::sin(angle), -.02};
+      points[w].push_back({0, parent, tip + off, Vec3::UnitZ(), 0., .5});
+      contacts.set(w, i, points[w].back());
+    }
+  }
+  gpu::ContactSolverOptions options;
+  options.joint_baumgarte = .2;
+  options.fallback_tolerance = 0;
+  batch.set_states(states);
+  batch.step_with_contacts(.001, contacts.upload(), options);
+  const auto reduced = batch.states();
+  const auto reports = batch.contact_reports();
+  REQUIRE(reports[1].rows == 210);
+  for (int w = 0; w < 2; ++w) {
+    CAPTURE(w);
+    REQUIRE(reports[w].eliminated_joints);
+    REQUIRE_FALSE(reports[w].accepted_fallback);
+    valid(reports[w], options);
+    check_step(model, states[w], reduced[w], points[w], reports[w], .001,
+               options.joint_baumgarte, 1e-7);
+  }
+}
+
+TEST_CASE("GPU joint elimination keeps every contact on a separate body") {
+  // An idle arm shares the model with a plug held on all sides, so no group
+  // of points can stand in for the rest. 64 points exceed the elimination
+  // kernel's 128 lanes.
+  const int hinges = GENERATE(3, 6), count = GENERATE(33, 43, 64);
+  CAPTURE(hinges, count);
+  ModelBuilder builder;
+  const int plug =
+      builder.add_body("plug", .1, Vec3{1e-5, 1e-5, 1e-5}.asDiagonal());
+  int parent = 0;
+  for (int i = 0; i < hinges; ++i) {
+    const auto link = builder.add_body("link" + std::to_string(i), 1.,
+                                       Vec3{.002, .002, .002}.asDiagonal(),
+                                       {{1., 0., .1 * (i + 1)},
+                                        Eigen::Quaterniond::Identity()});
+    const auto turn = rotation_increment(Vec3{0, i % 2 * 1.5707963267948966, 0});
+    builder.add_joint(JointType::Revolute, parent, link,
+                      {i ? Vec3{0, 0, .05} : Vec3{1., 0., .05}, turn},
+                      {{0, 0, -.05}, turn});
+    parent = link;
+  }
+  const auto model = builder.build();
+  gpu::BatchSimulator batch(model, 1);
+  Contacts contacts(1, count);
+  contacts.counts[0] = count;
+  std::vector<HardContact> points;
+  for (int i = 0; i < count; ++i) {
+    const double angle = 6.283185307179586 * i / count;
+    const Vec3 out{std::cos(angle), std::sin(angle), 0};
+    points.push_back({0, plug, .01 * out + Vec3{0, 0, .003 * (i % 5)}, -out, 0., .5});
+    contacts.set(0, i, points.back());
+  }
+  auto states = std::vector<State>(1, model.initial_state);
+  states[0].bodies[plug].velocity = {.01, .004, -.01};
+  gpu::ContactSolverOptions options;
+  options.penalty = .03;
+  options.fallback_tolerance = 0;
+  batch.set_states(states);
+  batch.step_with_contacts(.001, contacts.upload(), options);
+  const auto report = batch.contact_reports()[0];
+  REQUIRE(report.eliminated_joints);
+  valid(report, options);
+  check_step(model, states[0], batch.states()[0], points, report, .001,
+             options.joint_baumgarte, 1e-7);
+}
+
+TEST_CASE("GPU joint elimination takes a humanoid on more than 32 points") {
+  // A floating base with 23 hinges has 29 degrees of freedom. Its 115 joint
+  // rows and 34 points fill the default row limit to within one point.
+  ModelBuilder builder;
+  const auto add = [&](int parent, Vec3 at, Vec3 step, int index) {
+    const int link = builder.add_body("link" + std::to_string(index), 1.5,
+                                      Vec3{.02, .03, .025}.asDiagonal(),
+                                      {at + step, Eigen::Quaterniond::Identity()});
+    const Vec3 turns[] = {{0, 0, 0}, {1.5707963267948966, 0, 0},
+                          {0, 1.5707963267948966, 0}};
+    const auto turn = rotation_increment(turns[index % 3]);
+    builder.add_joint(JointType::Revolute, parent, link, {.5 * step, turn},
+                      {-.5 * step, turn});
+    return link;
+  };
+  const Vec3 root{0, 0, .9};
+  const int base = builder.add_body("base", 8., Vec3{.1, .1, .1}.asDiagonal(),
+                                    {root, Eigen::Quaterniond::Identity()});
+  int feet[2], index = 0;
+  const auto chain = [&](int parent, Vec3 at, Vec3 step, int length) {
+    for (int i = 0; i < length; ++i) {
+      parent = add(parent, at, step, index++);
+      at += step;
+    }
+    return parent;
+  };
+  feet[0] = chain(base, root, {0, .03, -.14}, 6);
+  feet[1] = chain(base, root, {0, -.03, -.14}, 6);
+  const int torso = chain(base, root, {0, 0, .2}, 1);
+  chain(torso, root + Vec3{0, 0, .2}, {0, .12, -.02}, 5);
+  chain(torso, root + Vec3{0, 0, .2}, {0, -.12, -.02}, 5);
+  const auto model = builder.build();
+  REQUIRE(model.joints.size() == 23);
+  gpu::BatchSimulator batch(model, 1);
+  Contacts contacts(1, 34);
+  contacts.counts[0] = 34;
+  auto states = std::vector<State>(1, model.initial_state);
+  std::vector<HardContact> points;
+  for (int i = 0; i < 34; ++i) {
+    const int foot = feet[i % 2];
+    const double angle = 6.283185307179586 * (i / 2) / 17;
+    points.push_back({0, foot,
+                      states[0].bodies[foot].pose.position +
+                          Vec3{.09 * std::cos(angle), .04 * std::sin(angle), -.04},
+                      Vec3::UnitZ(), 0., .6});
+    contacts.set(0, i, points.back());
+  }
+  for (std::size_t i = 1; i < model.bodies.size(); ++i) {
+    states[0].bodies[i].velocity = {.1, .03, -.2};
+  }
+  gpu::ContactSolverOptions options;
+  options.fallback_tolerance = 0;
+  batch.set_states(states);
+  batch.step_with_contacts(.001, contacts.upload(), options);
+  const auto report = batch.contact_reports()[0];
+  REQUIRE(report.rows == 217);
+  REQUIRE(report.eliminated_joints);
+  valid(report, options);
+  check_step(model, states[0], batch.states()[0], points, report, .001,
+             options.joint_baumgarte, 1e-7);
 }
 
 TEST_CASE("GPU small-arm joint elimination falls back on rank-deficient four-bar") {

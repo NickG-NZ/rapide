@@ -536,12 +536,13 @@ at most 16 lanes, including the free response. Other layouts use the
 original single-pivot waves. Both paths keep the same accumulation
 order for each row and right-hand side.
 
-For 33 to 96 contact rows, the general elimination path reuses the same
+Above 32 contact rows, the general elimination path reuses the same
 joint factor across tiles of at most 32 columns. Only the first tile solves
 for the free joint response. Each tile contributes to every row of the
 reduced matrix. All points participate together in one contact solve.
-A deficient pivot, excess shared-memory requirement or more than
-96 active contact rows selects full-system ADMM. Before a
+A deficient pivot or excess shared-memory requirement selects full-system
+ADMM. So do more than 96 active contact rows on a mechanism with over 32
+degrees of freedom. Before a
 world switches to the full system, the solver fills missing entries with
 zeros so an old contact cannot affect a new one.
 The full solve leaves joint multipliers free. Both paths project contact
@@ -553,10 +554,18 @@ memory leaves the joint responses intact for recovery. The full system
 can use the global factor buffer. The caller supplies contact geometry
 in device buffers.
 
+The contact matrix has at most one independent direction per degree of
+freedom, six for a free body, however many points touch. Without joints or
+after their elimination, systems above 32 rows are first factored as
+`H = B Bᵀ` by pivoted Cholesky. If the rank is at most 32 and half the row
+count, each shifted solve goes through a system of that rank. The same
+factor gives inexpensive semismooth Newton steps on the Coulomb equations
+at any number of points. Acceptance always checks the full matrix.
+
 With `ContactSolverOptions::warm_start` enabled (the default), the solver
 can reuse committed impulses when the row layout matches. It recomputes
 the dual from the current system and checks a projection before reusing
-the guess. Full systems above 32 rows start cold.
+the guess. Systems above 32 rows that keep joint rows start cold.
 After joint elimination to at most 32 rows, frictional
 contacts that carried load on the last step also provide a sticking
 hypothesis. The solver estimates their impulses using the current reduced

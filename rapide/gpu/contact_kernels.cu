@@ -18,6 +18,8 @@ constexpr int max_response_bodies = 32;
 // the ADMM vectors within the portable 48 KiB shared memory limit.
 constexpr int reduced_rows = 96;
 static_assert(max_joint_rows + reduced_rows <= lanes);
+// Largest rank the low-rank contact solve takes.
+constexpr int max_rank = 32;
 // Only wide builds need a launch bound. Use each specialization's actual
 // block width so warp and compact solves keep their own register budget.
 #if RAPIDE_GPU_CONTACT_ROWS > 224
@@ -661,6 +663,7 @@ __device__ PhysicalErrors physical_errors(int nb, int n, bool cones, double mu,
 }
 
 #include "rapide/gpu/contact_schur.cuh"
+#include "rapide/gpu/contact_low_rank.cuh"
 
 // Predict the impulse on a subset of a reduced friction system. A small
 // shift stabilizes redundant rows without masking weak load transfers.
@@ -1181,6 +1184,29 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
   if (drives.bounded && !offset && lane < nb && drives.find(lane) >= 0) {
     bound = drives.dt * drives.gains[drives.find(lane)].limit / scale;
   }
+  constexpr bool can_compress = !small;
+  __shared__ double sums[can_compress ? width / warp_rows * max_rank : 1];
+  __shared__ double core_storage[can_compress && !wide
+                                     ? max_rank * (max_rank + 1)
+                                     : 1];
+  // The low-rank solve needs no large factor, so the wide block's is free.
+  double *core = wide ? local_factor : core_storage;
+  double basis[can_compress ? max_rank : 1];
+  int rank = 0;
+  if constexpr (can_compress) {
+    if (!nb) {
+      rank = low_rank_basis<width>(h, n, stride, !wide && offset, basis, sums,
+                                   scratch);
+    }
+    // The full block's factor would overwrite an eliminated system.
+    if (!wide && offset && !rank) {
+      if (lane == 0) {
+        report.status = 2;
+        reject_contact(report, failure);
+      }
+      return;
+    }
+  }
   double x = 0, rho = options.penalty, u = 0;
   bool seeded = false;
   if constexpr (small) {
@@ -1280,10 +1306,10 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
       }
     }
   }
-  if constexpr (wide) {
-    // Evaluate the same fixed-point test across all three warps. Triplets
+  if constexpr (can_compress) {
+    // Evaluate the same fixed-point test across the block. Triplets
     // may straddle warp boundaries. Never carry over a stale dual.
-    if (ws.previous && (!offset || ws.previous[world].eliminated_joints) &&
+    if ((wide || rank) && ws.previous && (!offset || ws.previous[world].eliminated_joints) &&
         ws.previous[world].rows == report.rows &&
         ws.previous[world].cones == cones) {
       const auto &last = ws.previous[world];
@@ -1361,7 +1387,13 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
     // An approximate CG seed must still go through the linear solve.
     const bool reuse = seeded && iteration == 1;
     if (need_factor && !reuse) {
-      if (!factor_system<width>(h, l, n, stride, pitch, rho + proximal)) {
+      bool factored = false;
+      if (rank) {
+        factored = factor_low_rank<width>(basis, rank, rho + proximal, core, sums);
+      } else {
+        factored = factor_system<width>(h, l, n, stride, pitch, rho + proximal);
+      }
+      if (!factored) {
         if (lane == 0) {
           report.status = 2;
           reject_contact(report, failure);
@@ -1381,6 +1413,9 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
       if (!reuse) {
         x = warp_solve(v, l, n, pitch);
       }
+    } else if (!reuse && rank) {
+      x = solve_low_rank<width>(basis, rank, rho + proximal, core,
+                                lane < n ? v : 0., sums);
     } else if (!reuse) {
       // Each pivot broadcasts once. Keep the incomplete dot product in
       // its owning lane, so no second barrier is needed per pivot.
@@ -1537,11 +1572,28 @@ solve_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
       const double rp = maximum<width>(fabs(diff), scratch),
                    rd = maximum<width>(fabs(delta), scratch);
       const double old = rho;
+      if constexpr (can_compress) {
+        // Newton steps are cheap at low rank and have no limit on points.
+        if (rank && cones && iteration % 100 == 0 &&
+            iteration < options.max_iterations &&
+            options.friction_model == ContactFrictionModel::Coulomb) {
+          need_factor = true;
+          bool solved = false;
+          for (double shift : {1e-7, 1e-6, 1e-5, 1e-4}) {
+            solved = solved || refine_low_rank<width>(
+                                   basis, rank, n, rhs, mu, rho, shift, core,
+                                   sums, x, z, dual, scratch, residual);
+          }
+          if (solved) {
+            continue;
+          }
+        }
+      }
       if constexpr (wide && !predict_delta) {
         // A fallen robot rests on a few sliding points among many that
         // only hover inside the margin, which puts it past a warp. Its
         // redundant sliding pairs trade load too slowly for ADMM alone.
-        if (!nb && cones && iteration >= 200 && iteration % 100 == 0 &&
+        if (!rank && !nb && cones && iteration >= 200 && iteration % 100 == 0 &&
             iteration < options.max_iterations && n * (n + 1) <= storage &&
             options.friction_model == ContactFrictionModel::Coulomb) {
           need_factor = true;
@@ -2061,8 +2113,15 @@ cudaError_t launch_contact_step(
         return status;
       }
     }
+    // More contacts than the packed factor holds need the low-rank solve.
+    // Joints of full rank leave at most this many degrees of freedom. Servo
+    // rows, at most one per hinge layout, are compliant and remove none.
+    // Body 0 is the fixed world.
+    const int freedoms = 6 * (body_count - 1) - joint_rows +
+                         (drives.rows ? joint_rows / hinge_rows : 0);
+    const int limit = freedoms <= max_rank ? lanes : reduced_rows;
     factor_contact_joints<double><<<count, warp_rows, factor_bytes, stream>>>(
-        joint_rows, jw, ws, failure);
+        joint_rows, jw, ws, failure, limit);
     // Choose per world on device. A separate launch lets the compact
     // path reserve shared memory for only the ten basis columns.
     if (jw.revolute_only && columns > HingeBasis::columns) {

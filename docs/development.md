@@ -393,13 +393,14 @@ The two dense work matrices grow quadratically with the reserved row count,
 up to the compiled limit.
 
 `ContactSolverOptions::eliminate_joints` defaults to true. For more than
-32 joint rows the solver tries sparse elimination when the workspace fits
-and at most 96 contact rows are active. A deficient joint block or a larger
-problem uses full-system ADMM. Set the option to false to force the full
+32 joint rows the solver tries sparse elimination when the workspace fits.
+Mechanisms with over 32 degrees of freedom also need at most 96 active
+contact rows. A deficient joint block or a larger problem uses full-system
+ADMM. Set the option to false to force the full
 solve. `contact_reports()` returns the original impulse order and indicates
 which worlds used elimination through `eliminated_joints`.
-Warm starts are enabled by default for up to 32 rows or up to 96 rows
-after joint elimination. The solver checks guesses against the current
+Warm starts are enabled by default for up to 32 rows, and for larger
+contact systems without joint rows or after joint elimination. The solver checks guesses against the current
 constraints. Set `ContactSolverOptions::warm_start = false` for a cold start.
 With profiling enabled, the five timing fields cover assembly, elimination,
 ADMM, recovery with residual checks, and integration in order.

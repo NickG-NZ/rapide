@@ -82,7 +82,8 @@ __device__ HingeBasis contact_basis(const JointWorkspace &jw,
 // reuses the same scratch range once it has loaded the factor.
 template <class Scalar>
 __global__ void factor_contact_joints(int nb, JointWorkspace jw,
-                                      ContactWorkspace ws, int *failure) {
+                                      ContactWorkspace ws, int *failure,
+                                      int limit = reduced_rows) {
   extern __shared__ double storage[];
   auto *factor = reinterpret_cast<Scalar *>(storage);
   const auto world = std::size_t(blockIdx.x), base = world * ws.stride;
@@ -114,7 +115,7 @@ __global__ void factor_contact_joints(int nb, JointWorkspace jw,
     }
   }
   if constexpr (!mixed) {
-    if (report.rows - nb > reduced_rows) {
+    if (report.rows - nb > limit) {
       expand_joints(nb, jw, ws, failure);
       return;
     }
@@ -484,8 +485,9 @@ __device__ void eliminate_wide_contacts(int nb, int m, const JointWorkspace &jw,
   if (lane < nb) {
     response[m * nb + lane] = b[lane];
   }
-  if (lane < m) {
-    const int row = nb + lane;
+  // There can be more contact rows than lanes.
+  for (int i = lane; i < m; i += blockDim.x) {
+    const int row = nb + i;
     const auto span = ws.ids[base + row];
     double v = ws.rhs[base + row];
     for (int r = span.first; r < span.end; ++r) {
@@ -726,7 +728,7 @@ recover_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
   }
   const int n = report.rows, m = n - nb, lane = threadIdx.x;
   __shared__ double z[threads], residual[threads], load[HingeBasis::columns];
-  __shared__ ContactEndpoints spans[reduced_rows];
+  __shared__ ContactEndpoints spans[threads];
   // Both endpoints of each off-diagonal term need the same coefficient.
   // Load the packed matrix in order before the first barrier. Bound the
   // cache at 8 KiB and read larger matrices directly during verification.
