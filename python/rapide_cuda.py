@@ -46,13 +46,20 @@ class Simulator:
 
     def __init__(self, model: Model, num_envs: int, drives=None, *, device="cuda",
                  dt=0.001, spheres=None, friction=0.75, margin=0.005,
-                 solver="aba", precision="fp64", tolerance=1e-8):
+                 solver="aba", precision="auto", tolerance=1e-8,
+                 use_cuda_graphs=True):
         if solver not in ("aba", "maximal"):
             raise ValueError("solver must be 'aba' or 'maximal'")
-        if solver == "maximal" and precision != "fp64":
-            raise ValueError("The maximal solver requires precision='fp64'")
-        if precision not in ("fp32", "fp64"):
-            raise ValueError("precision must be 'fp32' or 'fp64'")
+        if solver == "maximal":
+            if precision not in ("auto", "fp64", "mixed"):
+                raise ValueError(
+                    "The maximal solver supports precision='auto', 'fp64', or 'mixed'"
+                )
+        else:
+            if precision == "auto":
+                precision = "fp64"
+            if precision not in ("fp32", "fp64"):
+                raise ValueError("precision must be 'auto', 'fp32', or 'fp64'")
         if not isinstance(num_envs, int) or not 0 < num_envs <= (2**31 - 1) // 32:
             raise ValueError("Expected a positive batch size within CUDA index limits")
         device = torch.device(device)
@@ -63,13 +70,15 @@ class Simulator:
         drives = model.drives if drives is None else tuple(drives)
         spheres = model.spheres if spheres is None else tuple(spheres)
         self.solver = solver
+        self.precision = precision
         self.device = device
         self.num_envs = num_envs
         self.model = model
         self.drive_joints = tuple(d.joint for d in drives)
         with torch.cuda.device(device):
             self._sim = _Batch(model, num_envs, device.index, dt, drives, spheres,
-                               margin, friction, solver == "maximal", precision == "fp32", tolerance)
+                               margin, friction, solver == "maximal", precision == "fp32",
+                               tolerance, precision, bool(use_cuda_graphs))
 
     def reset(self):
         """Restore initial states and drive targets in all worlds."""

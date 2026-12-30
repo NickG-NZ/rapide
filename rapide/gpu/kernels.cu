@@ -170,7 +170,7 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
       }
       const auto row = assemble_row<sparse_hinges>(descriptor, g);
       if constexpr (compact) {
-        if (grouped && sparse_hinges && ws.refinement.angular) {
+        if (sparse_hinges && ws.refinement.angular) {
           auto *jac = ws.refinement.angular + 2 * world * rows;
           jac[first + j] = row.angular_a;
           jac[rows + first + j] = row.angular_b;

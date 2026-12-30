@@ -209,6 +209,29 @@ class ControllerTests(unittest.TestCase):
         sim.step(padded[..., 0], substeps=20)
         self.assertTrue(torch.isfinite(sim.observe().joint_vel).all())
 
+    def test_maximal_precision_and_graphs(self):
+        model = rp.anymal_c()
+        with self.assertRaises(ValueError):
+            rp.Simulator(model, 4, solver="maximal", precision="half")
+        ref = rp.Simulator(model, 8, solver="maximal", precision="fp64",
+                           use_cuda_graphs=False)
+        graphed = rp.Simulator(model, 8, solver="maximal", precision="fp64",
+                               use_cuda_graphs=True)
+        mixed_1e8 = rp.Simulator(model, 8, solver="maximal", precision="mixed",
+                                 tolerance=1e-8)
+        auto_1e4 = rp.Simulator(model, 8, solver="maximal", precision="auto",
+                                tolerance=1e-4)
+        targets = ref.observe().joint_pos + 0.02
+        for sim in (ref, graphed, mixed_1e8, auto_1e4):
+            sim.step(targets, substeps=25)
+        ref_obs = ref.observe()
+        for a, b in zip(graphed.observe(), ref_obs):
+            torch.testing.assert_close(a, b, rtol=1e-6, atol=1e-6)
+        for a, b in zip(mixed_1e8.observe(), ref_obs):
+            torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-5)
+        for a, b in zip(auto_1e4.observe(), ref_obs):
+            torch.testing.assert_close(a, b, rtol=1e-3, atol=5e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

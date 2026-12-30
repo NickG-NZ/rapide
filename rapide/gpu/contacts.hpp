@@ -39,6 +39,7 @@ struct DeviceContactBatch {
 };
 
 enum class ContactFrictionModel { Coulomb, ConvexCone };
+enum class ContactPrecision { Auto, FP64, Mixed };
 enum class MatrixFreeContactMethod { ADMM, ProjectedTwistSweep };
 
 struct ContactSolverOptions {
@@ -64,11 +65,17 @@ struct ContactSolverOptions {
   // when the factor and tile fit shared memory. Above 96 contact rows this
   // needs at most 32 degrees of freedom.
   bool eliminate_joints = true;
-  // Allow warm-started FP32 joint elimination on eligible batches.
-  // Small hinge systems can also assemble the joint block in FP32.
-  // ADMM and the original physical checks stay in FP64. Cold and
-  // rejected worlds use FP64 elimination and the full iteration budget.
+  // Allow mixed-precision FP32 joint elimination + FP32 warp ADMM on eligible
+  // batches. Final uncondensed physical verification and fallback stay in
+  // exact FP64. Set false (or precision = ContactPrecision::FP64) for pure FP64.
   bool mixed_elimination = true;
+  // Precision policy for the coupled contact solver:
+  // - Auto: uses hardware FP32/FP64 ratio and tolerance (pure FP64 at <1e-5 on
+  //   1:2 FP64 GPUs; fused FP32 refinement at <1e-5 on low-FP64 GPUs; single-
+  //   pass FP32 elimination + FP32 warp ADMM at >=1e-5 on all GPUs).
+  // - FP64: strict pure FP64 everywhere.
+  // - Mixed: force mixed-precision path regardless of GPU FP64 ratio.
+  ContactPrecision precision = ContactPrecision::Auto;
   // Solves allowed after the first to settle which servos hold an effort
   // limit. Worlds still changing then get a solve with every joint row in
   // ADMM and the limits as bounds, starting from drive_limit_penalty. On a

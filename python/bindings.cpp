@@ -48,16 +48,31 @@ struct Batch {
   std::vector<JointDrive> drives;
   double dt, tolerance;
   int device_id;
+  bool maximal;
+  bool use_cuda_graphs;
+  gpu::ContactPrecision contact_precision;
   // Maximal drive rows use the contact solve even in a scene with no geometry.
   // Counts and status are read-only, so one zero buffer suffices for both.
   std::unique_ptr<int, decltype(&cudaFree)> empty_contacts{nullptr, cudaFree};
 
+  static gpu::ContactPrecision parse_precision(const std::string &mode) {
+    if (mode == "auto") return gpu::ContactPrecision::Auto;
+    if (mode == "fp64") return gpu::ContactPrecision::FP64;
+    if (mode == "mixed") return gpu::ContactPrecision::Mixed;
+    throw std::invalid_argument(
+        "The maximal solver supports precision='auto', 'fp64', or 'mixed'");
+  }
+
   Batch(const PythonModel &model, int count, int device, double timestep,
         const std::vector<JointDrive> &motors,
         const std::vector<Sphere> &spheres, double margin, double friction,
-        bool maximal, bool fp32, double tol)
-      : sim(model.dynamics, count, device, solver_options(maximal, fp32, tol)), drives(motors),
-        dt(timestep), tolerance(tol), device_id(device) {
+        bool is_maximal, bool fp32, double tol,
+        const std::string &precision_mode = "auto", bool cuda_graphs = true)
+      : sim(model.dynamics, count, device, solver_options(is_maximal, fp32, tol)),
+        drives(motors), dt(timestep), tolerance(tol), device_id(device),
+        maximal(is_maximal), use_cuda_graphs(cuda_graphs),
+        contact_precision(is_maximal ? parse_precision(precision_mode)
+                                     : gpu::ContactPrecision::Auto) {
     if (!std::isfinite(dt) || dt <= 0 || !std::isfinite(margin) || margin < 0 ||
         !std::isfinite(friction) || friction < 0) {
       throw std::invalid_argument("Invalid timestep, margin or friction");
@@ -114,14 +129,30 @@ struct Batch {
   void step(int substeps) {
     gpu::ContactSolverOptions opts;
     opts.tolerance = tolerance;
-    opts.mixed_elimination = false;
+    opts.impulse_tolerance = tolerance;
+    opts.precision = contact_precision;
+    opts.mixed_elimination = contact_precision != gpu::ContactPrecision::FP64;
     opts.joint_baumgarte = opts.contact_baumgarte = .2;
+    if (maximal && ground) {
+      sim.step_with_contacts_stream(
+          dt, substeps,
+          [&](cudaStream_t stream) { return ground->detect_async(stream); },
+          opts, {0, 0, -9.81}, use_cuda_graphs, /*sync_each_step=*/false);
+      return;
+    }
+    if (maximal && empty_contacts) {
+      const auto *zeros = empty_contacts.get();
+      sim.step_with_contacts_stream(
+          dt, substeps,
+          [zeros](cudaStream_t) {
+            return gpu::DeviceContactBatch{nullptr, zeros, zeros, 0};
+          },
+          opts, {0, 0, -9.81}, use_cuda_graphs, /*sync_each_step=*/false);
+      return;
+    }
     for (int i = 0; i < substeps; ++i) {
       if (ground) {
         sim.step_with_contacts(dt, ground->detect(), opts);
-      } else if (empty_contacts) {
-        const auto *zeros = empty_contacts.get();
-        sim.step_with_contacts(dt, {nullptr, zeros, zeros, 0}, opts);
       } else {
         sim.step(dt);
       }
@@ -204,7 +235,12 @@ PYBIND11_MODULE(_rapide_cuda, m) {
   m.def("_anymal_c", &anymal);
   py::class_<Batch>(m, "_Batch")
       .def(py::init<const PythonModel &, int, int, double, const std::vector<JointDrive> &,
-                    const std::vector<Sphere> &, double, double, bool, bool, double>())
+                    const std::vector<Sphere> &, double, double, bool, bool, double,
+                    const std::string &, bool>(),
+           py::arg("model"), py::arg("count"), py::arg("device"), py::arg("dt"),
+           py::arg("drives"), py::arg("spheres"), py::arg("margin"), py::arg("friction"),
+           py::arg("maximal"), py::arg("fp32"), py::arg("tol"),
+           py::arg("precision") = "auto", py::arg("use_cuda_graphs") = true)
       .def("observe", &Batch::observe)
       .def("targets", &Batch::targets)
       .def("reset", &Batch::reset)

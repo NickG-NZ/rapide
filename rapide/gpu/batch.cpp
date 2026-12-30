@@ -203,6 +203,14 @@ struct BatchSimulator::Impl {
   bool prefer_deferred = false;
   cudaStream_t queues[max_streams] = {};
   cudaEvent_t ready[max_streams] = {};
+  cudaEvent_t fork_event = nullptr;
+  cudaGraphExec_t contact_graphs[2] = {};
+  double *graph_base_current = nullptr;
+  double graph_dt = 0;
+  Vec3 graph_gravity = Vec3::Zero();
+  ContactSolverOptions graph_opts{};
+  const DeviceContact *graph_contacts_ptr = nullptr;
+  int graph_capacity = -1;
   std::vector<std::array<cudaEvent_t, detail::max_contact_events>> group_events;
   StepTimings timings;
   detail::ContactWorkspace contact_ws;
@@ -789,6 +797,14 @@ struct BatchSimulator::Impl {
   // Tune sparse joint and contact steps independently on measured devices.
   // One stream per group is useful until the solve fills the device.
   void setup_groups(bool mixed_sparse) {
+    int fp32_to_fp64 = 2;
+    check(cudaDeviceGetAttribute(
+              &fp32_to_fp64, cudaDevAttrSingleToDoublePrecisionPerfRatio,
+              device),
+          "Read CUDA FP32/FP64 performance ratio");
+    // On low-FP64 GPUs (1:32 / 1:64, e.g. SM 12.0, SM 8.9), deferred
+    // substitution and fused FP32 refinement beat pure FP64 even at 1e-8.
+    prefer_deferred = fp32_to_fp64 >= 8;
     if (worlds < 4096 || model.bodies.size() > 65535) {
       return;
     }
@@ -811,7 +827,6 @@ struct BatchSimulator::Impl {
       // in reserve_contacts once the contact capacity is known.
       contact_group_size = worlds >= 8192 ? 512 : 1024;
       contact_streams = worlds >= 8192 ? 8 : 4;
-      prefer_deferred = true;
       if (mixed_sparse && (worlds >= 16384 || ws.pair_count > 256)) {
         group_size = 2048;
         stream_count = std::min<std::size_t>(max_streams, worlds / group_size);
@@ -825,6 +840,10 @@ struct BatchSimulator::Impl {
             "Create group stream");
       check(cudaEventCreateWithFlags(&ready[i], cudaEventDisableTiming),
             "Create group completion event");
+    }
+    if (contact_streams > 1) {
+      check(cudaEventCreateWithFlags(&fork_event, cudaEventDisableTiming),
+            "Create group fork event");
     }
     if (options.profile) {
       const auto size = group_size ? std::min(group_size, contact_group_size)
@@ -912,7 +931,7 @@ struct BatchSimulator::Impl {
   void submit_contacts(std::size_t start, detail::Vector gravity, double dt,
                        DeviceContactBatch input, ContactSolverOptions config,
                        bool older_valid, int &event_count,
-                       bool limited = false) {
+                       bool limited = false, bool clear_status = true) {
     const auto group = contact_group_size ? start / contact_group_size : 0;
     const auto slot = group % contact_streams;
     const auto queue = queues[slot];
@@ -950,7 +969,7 @@ struct BatchSimulator::Impl {
     auto *status = failure + slot;
     // A failed world invalidates the entire step, even if the next group
     // on this stream is successful.
-    if (group < contact_streams) {
+    if (clear_status && group < contact_streams) {
       check(cudaMemsetAsync(status, 0, sizeof(*status), queue),
             "Clear contact status");
     }
@@ -1440,6 +1459,18 @@ struct BatchSimulator::Impl {
     contact_group_size = next_group_size;
   }
 
+  void release_contact_graphs() noexcept {
+    for (auto &exec : contact_graphs) {
+      if (exec) {
+        cudaGraphExecDestroy(exec);
+        exec = nullptr;
+      }
+    }
+    graph_base_current = nullptr;
+    graph_contacts_ptr = nullptr;
+    graph_capacity = -1;
+  }
+
   ~Impl() { release(); }
 
   void release() noexcept {
@@ -1448,6 +1479,11 @@ struct BatchSimulator::Impl {
     cudaSetDevice(device);
     if (stream) {
       cudaStreamSynchronize(stream);
+    }
+    release_contact_graphs();
+    if (fork_event) {
+      cudaEventDestroy(fork_event);
+      fork_event = nullptr;
     }
     for (int i = 1; i < std::max(stream_count, contact_streams); ++i) {
       if (queues[i]) {
@@ -1604,6 +1640,7 @@ void BatchSimulator::set_states(std::span<const State> states) {
     }
   }
   check(cudaStreamSynchronize(p.stream), "Finish state upload");
+  p.release_contact_graphs();
   p.timings = {};
   std::swap(p.current, p.candidate);
 }
@@ -1671,6 +1708,26 @@ void BatchSimulator::copy_poses_to_device(
   check(cudaGetLastError(), "Export GPU body poses");
   check(cudaStreamSynchronize(p.stream), "Finish GPU pose export");
 }
+
+void BatchSimulator::copy_poses_to_device_async(
+    double *destination, std::size_t destination_entries,
+    cudaStream_t target_stream) const {
+  const auto &p = *impl_;
+  const std::size_t bodies = p.model.bodies.size();
+  if (!destination ||
+      destination_entries !=
+          detail::checked_product(detail::checked_product(p.worlds, bodies),
+                                  7)) {
+    throw std::invalid_argument("Invalid GPU pose export buffer size");
+  }
+  DeviceScope scope(p.device);
+  RAPIDE_HINGE_CALL(p.hinge_rows, launch_copy_poses)(
+      p.current, p.count, p.worlds, bodies, destination,
+      target_stream ? target_stream : p.stream);
+  check(cudaGetLastError(), "Export GPU body poses async");
+}
+
+cudaStream_t BatchSimulator::stream() const { return impl_->stream; }
 
 std::vector<JointSolveReport> BatchSimulator::joint_reports() const {
   const auto &p = *impl_;
@@ -2039,6 +2096,203 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
   }
   p.time += dt;
   p.timings = timings;
+}
+
+void BatchSimulator::step_with_contacts_stream(
+    double dt, int substeps,
+    const std::function<DeviceContactBatch(cudaStream_t)> &detect,
+    ContactSolverOptions options, const Vec3 &gravity, bool use_graph,
+    bool sync_each_step) {
+  auto &p = *impl_;
+  if (substeps <= 0) {
+    return;
+  }
+  if (p.nodes || p.matrix_free || p.bounded_rows) {
+    for (int s = 0; s < substeps; ++s) {
+      const auto contacts = detect(p.stream);
+      check(cudaStreamSynchronize(p.stream), "Sync fallback collision");
+      step_with_contacts(dt, contacts, options, gravity);
+    }
+    return;
+  }
+  DeviceScope scope(p.device);
+  const auto grav = detail::pack_vector(gravity);
+  const auto swap_buffers = [&] {
+    std::swap(p.current, p.candidate);
+    std::swap(p.committed_contact_reports, p.contact_ws.reports);
+    p.contact_ws.older_valid = true;
+    if (p.rows) {
+      std::swap(p.committed_reports, p.ws.reports);
+    }
+    p.time += dt;
+  };
+  const auto check_status = [&] {
+    auto &results = p.group_results;
+    check(cudaMemcpyAsync(results.data(), p.failure,
+                          p.contact_streams * sizeof(detail::StepStatus),
+                          cudaMemcpyDeviceToHost, p.stream),
+          "Read stream contact status");
+    check(cudaStreamSynchronize(p.stream), "Finish stream contact steps");
+    for (int i = 0; i < p.contact_streams; ++i) {
+      if (results[i].integration || results[i].solve) {
+        std::vector<ContactSolveReport> reports(p.worlds);
+        check(cudaMemcpy(reports.data(), p.committed_contact_reports,
+                         reports.size() * sizeof(ContactSolveReport),
+                         cudaMemcpyDeviceToHost),
+              "Read failed stream contact diagnostics");
+        std::ostringstream message;
+        message << "CUDA stream contact step failed";
+        for (std::size_t w = 0; w < reports.size(); ++w) {
+          const auto &r = reports[w];
+          if (r.status) {
+            message << ": world=" << w << ", status=" << r.status
+                    << ", iterations=" << r.iterations
+                    << ", feasibility=" << r.feasibility_error
+                    << ", complementarity=" << r.complementarity_error
+                    << ", friction=" << r.friction_error;
+            break;
+          }
+        }
+        throw std::runtime_error(message.str());
+      }
+    }
+  };
+  const auto enqueue_step = [&](bool older_valid, bool clear_status) {
+    const auto contacts = detect(p.stream);
+    if (p.contact_streams > 1) {
+      check(cudaEventRecord(p.fork_event, p.stream), "Record fork event");
+      for (int i = 1; i < p.contact_streams; ++i) {
+        check(cudaStreamWaitEvent(p.queues[i], p.fork_event),
+              "Fork group stream");
+      }
+    }
+    const auto size = p.contact_group_size ? p.contact_group_size : p.worlds;
+    int event_count = 0;
+    for (std::size_t start = 0; start < p.worlds; start += size) {
+      p.submit_contacts(start, grav, dt, contacts, options, older_valid,
+                        event_count, false, clear_status);
+    }
+    for (int i = 1; i < p.contact_streams; ++i) {
+      check(cudaEventRecord(p.ready[i], p.queues[i]),
+            "Record group completion");
+      check(cudaStreamWaitEvent(p.stream, p.ready[i]), "Join group streams");
+    }
+  };
+
+  // Warm up workspace allocation and warm-start history before graph capture.
+  while (substeps > 0 && (!p.contact_ws.stride || (use_graph && !p.contact_ws.older_valid))) {
+    const auto probe = detect(p.stream);
+    const int slots = std::min(probe.capacity, max_contact_solver_rows);
+    p.reserve_contacts(
+        std::clamp(std::max(p.rows, p.bounded_rows) + 3 * slots, 1,
+                   max_contact_solver_rows));
+    check(cudaMemsetAsync(p.failure, 0,
+                          p.contact_streams * sizeof(detail::StepStatus),
+                          p.stream),
+          "Clear warmup status");
+    if (p.contact_streams > 1) {
+      check(cudaEventRecord(p.fork_event, p.stream), "Record warmup fork");
+      for (int i = 1; i < p.contact_streams; ++i) {
+        check(cudaStreamWaitEvent(p.queues[i], p.fork_event),
+              "Fork warmup stream");
+      }
+    }
+    const auto size = p.contact_group_size ? p.contact_group_size : p.worlds;
+    int event_count = 0;
+    const bool older = std::exchange(p.contact_ws.older_valid, false);
+    for (std::size_t start = 0; start < p.worlds; start += size) {
+      p.submit_contacts(start, grav, dt, probe, options, older, event_count,
+                        false, false);
+    }
+    for (int i = 1; i < p.contact_streams; ++i) {
+      check(cudaEventRecord(p.ready[i], p.queues[i]), "Record warmup join");
+      check(cudaStreamWaitEvent(p.stream, p.ready[i]), "Join warmup stream");
+    }
+    swap_buffers();
+    check_status();
+    --substeps;
+    if (!use_graph && p.contact_ws.stride) {
+      break;
+    }
+  }
+  if (substeps <= 0) {
+    return;
+  }
+
+  if (!use_graph) {
+    if (!sync_each_step) {
+      check(cudaMemsetAsync(p.failure, 0,
+                            p.contact_streams * sizeof(detail::StepStatus),
+                            p.stream),
+            "Clear stream batch status");
+    }
+    for (int s = 0; s < substeps; ++s) {
+      enqueue_step(p.contact_ws.older_valid, sync_each_step);
+      swap_buffers();
+      if (sync_each_step) {
+        check_status();
+      }
+    }
+    if (!sync_each_step) {
+      check_status();
+    }
+    return;
+  }
+
+  const auto same_opts = [&](const ContactSolverOptions &a,
+                             const ContactSolverOptions &b) {
+    return a.joint_baumgarte == b.joint_baumgarte &&
+           a.contact_baumgarte == b.contact_baumgarte &&
+           a.position_slop == b.position_slop && a.tolerance == b.tolerance &&
+           a.impulse_tolerance == b.impulse_tolerance &&
+           a.penalty == b.penalty && a.max_iterations == b.max_iterations &&
+           a.friction_model == b.friction_model &&
+           a.warm_start == b.warm_start &&
+           a.eliminate_joints == b.eliminate_joints &&
+           a.mixed_elimination == b.mixed_elimination &&
+           a.precision == b.precision &&
+           a.fallback_tolerance == b.fallback_tolerance;
+  };
+  if (!p.contact_graphs[0] || p.graph_dt != dt || p.graph_gravity != gravity ||
+      !same_opts(p.graph_opts, options)) {
+    p.release_contact_graphs();
+    check(cudaStreamSynchronize(p.stream), "Sync before graph capture");
+    p.graph_base_current = p.current;
+    for (int parity = 0; parity < 2; ++parity) {
+      cudaGraph_t graph = nullptr;
+      check(cudaStreamBeginCapture(p.stream, cudaStreamCaptureModeThreadLocal),
+            "Begin contact graph capture");
+      enqueue_step(/*older_valid=*/true, /*clear_status=*/false);
+      check(cudaStreamEndCapture(p.stream, &graph),
+            "End contact graph capture");
+      check(cudaGraphInstantiate(&p.contact_graphs[parity], graph, 0),
+            "Instantiate contact graph");
+      cudaGraphDestroy(graph);
+      std::swap(p.current, p.candidate);
+      std::swap(p.committed_contact_reports, p.contact_ws.reports);
+      if (p.rows) {
+        std::swap(p.committed_reports, p.ws.reports);
+      }
+    }
+    p.graph_dt = dt;
+    p.graph_gravity = gravity;
+    p.graph_opts = options;
+  }
+
+  check(cudaMemsetAsync(p.failure, 0,
+                        p.contact_streams * sizeof(detail::StepStatus),
+                        p.stream),
+        "Clear graph batch status");
+  for (int s = 0; s < substeps; ++s) {
+    const int parity = (p.current == p.graph_base_current) ? 0 : 1;
+    check(cudaGraphLaunch(p.contact_graphs[parity], p.stream),
+          "Launch contact graph");
+    swap_buffers();
+    if (sync_each_step) {
+      check(cudaStreamSynchronize(p.stream), "Sync contact graph step");
+    }
+  }
+  check_status();
 }
 
 void BatchSimulator::observe_device(std::span<float> bodies,

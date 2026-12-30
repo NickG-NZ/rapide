@@ -2,6 +2,7 @@
 #include "rapide/gpu/contacts.hpp"
 #include "rapide/gpu/joints.hpp"
 #include "rapide/model/forces.hpp"
+#include <functional>
 #include <memory>
 #include <span>
 
@@ -82,6 +83,13 @@ public:
    *  Otherwise as copy_pair_poses_to_device. */
   void copy_poses_to_device(double *destination,
                             std::size_t destination_entries) const;
+  /** Asynchronous same-stream variant of copy_poses_to_device with no host
+   *  synchronization. Safe for CUDA stream capture. */
+  void copy_poses_to_device_async(double *destination,
+                                  std::size_t destination_entries,
+                                  CUstream_st *stream = nullptr) const;
+  /** Primary CUDA stream used by this simulator. */
+  CUstream_st *stream() const;
   /** Persistent world forces and COM torques; initially zero. */
   void set_forces(std::span<const Forces> forces);
   /** Implicit PD servos on revolute joints, with the same gains and
@@ -129,6 +137,18 @@ public:
   void step_with_contacts(double dt, DeviceContactBatch contacts,
                           ContactSolverOptions options = {},
                           const Vec3 &gravity = Vec3{0, 0, -9.81});
+  /** Advance `substeps` consecutive maximal contact steps on the simulator's
+   *  stream using an asynchronous collision callback (e.g.
+   *  `BatchContacts::detect_async`). When `use_graph` is true, captures and
+   *  replays two alternating CUDA graphs (A->B and B->A) covering collision
+   *  and physics. When `sync_each_step` is false, synchronizes once after all
+   *  `substeps` and validates the sticky device status. */
+  void step_with_contacts_stream(
+      double dt, int substeps,
+      const std::function<DeviceContactBatch(CUstream_st *)> &detect,
+      ContactSolverOptions options = {},
+      const Vec3 &gravity = Vec3{0, 0, -9.81},
+      bool use_graph = false, bool sync_each_step = true);
   /** Articulated uses Coulomb PGS. The Baumgarte factors, position_slop,
    *  tolerance and max_iterations apply. Small cached systems can also
    *  use warm_start and a simultaneous sticking predictor.

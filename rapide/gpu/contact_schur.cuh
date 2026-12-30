@@ -53,9 +53,11 @@ struct HingeBasis {
 // All warps see the same immutable contact spans. Recompute this choice
 // in recovery so the compact and general paths need no extra global state.
 __device__ HingeBasis contact_basis(const JointWorkspace &jw,
-                                    const ContactEndpoints *spans, int m) {
+                                    const ContactEndpoints *spans, int m,
+                                    bool allow_small = false) {
   // The intermediate E' A^-1 E W must fit in the retired factor buffer.
-  if (!jw.revolute_only || m <= HingeBasis::columns ||
+  if (!jw.revolute_only || m <= 0 ||
+      (!allow_small && m <= HingeBasis::columns) ||
       jw.pair_count < HingeBasis::columns * m) {
     return {};
   }
@@ -83,7 +85,8 @@ __device__ HingeBasis contact_basis(const JointWorkspace &jw,
 template <class Scalar>
 __global__ void factor_contact_joints(int nb, JointWorkspace jw,
                                       ContactWorkspace ws, int *failure,
-                                      int limit = reduced_rows) {
+                                      int limit = reduced_rows,
+                                      bool allow_cold = false) {
   extern __shared__ double storage[];
   auto *factor = reinterpret_cast<Scalar *>(storage);
   const auto world = std::size_t(blockIdx.x), base = world * ws.stride;
@@ -94,15 +97,18 @@ __global__ void factor_contact_joints(int nb, JointWorkspace jw,
     return;
   }
   if constexpr (mixed) {
-    if (!matching_history(ws, world, report)) {
+    if (!allow_cold && !matching_history(ws, world, report)) {
       return;
     }
-    // The 25-row predictor only projects through a compact hinge basis.
+    // The 25/30-row predictor projects through a compact hinge basis.
     // Flight needs just the factored free RHS. Other layouts go directly
     // to the regular pass, including changes that preserve the row count.
     const int m = report.rows - nb;
+    if (m > warp_rows) {
+      return;
+    }
     if (jw.sparse.serial_rows == serial_long && m &&
-        !contact_basis(jw, ws.ids + base + nb, m).active) {
+        !contact_basis(jw, ws.ids + base + nb, m, true).active) {
       return;
     }
   } else if (report.status) {
@@ -313,14 +319,17 @@ __device__ __forceinline__ void forward_serial(const SparseColumn *tail,
   }
 }
 
-constexpr int cache_limit = 1024;
+constexpr int cache_limit = 1536;
 
 // Only use the deferred layout for verified serial tails and one tile.
 // Recovery caches the entire factor before reusing that space to verify
 // the original joint matrix. Both launches must choose the same layout.
 bool defer_substitution(int nb, const JointWorkspace &jw,
-                        const ContactWorkspace &ws) {
-  return nb > warp_rows && ws.prefer_deferred && jw.sparse.forward_paths &&
+                        const ContactWorkspace &ws,
+                        const ContactSolverOptions &options = {}) {
+  return nb > warp_rows &&
+         (ws.prefer_deferred || use_mixed_contact_solver(ws, options)) &&
+         jw.sparse.forward_paths &&
          (jw.sparse.serial_rows == serial_short ||
           jw.sparse.serial_rows == serial_long) &&
          ws.stride - nb <= warp_rows && jw.pair_count <= cache_limit;
@@ -520,10 +529,11 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
   const double *rhs = (mixed ? ws.impulses : ws.rhs) + base;
   Scalar *b = factor + jw.pair_count;
   Scalar *x = b + nb;
-  // The 20-row predictor uses one column per contact direction.
-  const auto basis = mixed && !compact
-                         ? HingeBasis{}
-                         : contact_basis(jw, ws.ids + base + nb, m);
+  // The 20/24-row predictor uses one column per contact direction.
+  const auto basis =
+      mixed && !compact
+          ? HingeBasis{}
+          : contact_basis(jw, ws.ids + base + nb, m, mixed && compact);
   if (compact != basis.active) {
     return;
   }
@@ -683,18 +693,19 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
 // One warp solves for the combined load. In the verified serial tail,
 // column entries correspond to consecutive pivots in elimination order.
 // A 25-row tail has two overlapping triangles, so stop at col.end.
+template <class Scalar = double>
 __device__ void reverse_contact_load(const JointWorkspace &jw,
-                                     const double *factor, double *z) {
+                                     const Scalar *factor, Scalar *z) {
   const int lane = threadIdx.x;
   const int rows = jw.sparse.serial_rows;
   const int tail = jw.sparse.wave_count - rows;
   const auto *columns = jw.sparse.columns;
   const auto col = columns[(tail + (lane < rows ? lane : 0)) * max_branches];
-  double v = z[col.row];
-  const double inv = factor[col.first];
+  Scalar v = z[col.row];
+  const Scalar inv = factor[col.first];
 #pragma unroll 4
   for (int j = rows - 1; j >= 0; --j) {
-    const double pivot = __shfl_sync(full_warp, v * inv, j);
+    const Scalar pivot = __shfl_sync(full_warp, v * inv, j);
     const int slot = col.first + j - lane;
     if (lane < j && slot < col.end) {
       v -= factor[slot] * pivot;
@@ -717,7 +728,11 @@ __device__ void reverse_contact_load(const JointWorkspace &jw,
 
 // Recover joint impulses, then verify the uncondensed physical equations,
 // including cone feasibility, complementarity and Coulomb stationarity.
-template <int threads, bool deferred, bool predict_delta = false>
+// refine_mode: 0 = single pass,
+// 1 = fused pass 1 (emit & solve L^-1 r_j + reduced contact RHS in-place),
+// 2 = pass 2 (consume refined impulses and reject to FP64 on failure).
+template <int threads, bool deferred, bool predict_delta = false,
+          int refine_mode = 0>
 __global__ void RAPIDE_CONTACT_BOUND(threads)
 recover_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
                  JointWorkspace jw, ContactWorkspace ws, int *failure) {
@@ -731,31 +746,49 @@ recover_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
   __shared__ ContactEndpoints spans[threads];
   // Both endpoints of each off-diagonal term need the same coefficient.
   // Load the packed matrix in order before the first barrier. Bound the
-  // cache at 8 KiB and read larger matrices directly during verification.
+  // cache at 12 KiB and read larger matrices directly during verification.
   __shared__ double coefficients[cache_limit];
   const double *matrix = jw.matrix + world * jw.pair_count;
   const bool cached = deferred || jw.pair_count <= cache_limit;
-  const double *packed = ws.factor + base * ws.stride;
+  double *out_packed = ws.factor + base * ws.stride;
+  const double *packed = out_packed;
+  const bool float_reverse =
+      predict_delta && deferred &&
+      (jw.refinement.angular != nullptr || refine_mode == 1);
+  float *factor_f = reinterpret_cast<float *>(coefficients);
   if (cached) {
-    for (int i = lane; i < jw.pair_count; i += threads) {
-      coefficients[i] = deferred ? packed[i] : matrix[i];
+    if (float_reverse) {
+      for (int i = lane; i < jw.pair_count; i += threads) {
+        factor_f[i] = float(packed[i]);
+      }
+    } else {
+      for (int i = lane; i < jw.pair_count; i += threads) {
+        coefficients[i] = deferred ? packed[i] : matrix[i];
+      }
     }
   }
   const double scale = lane < n ? ws.scale[base + lane] : 1.;
   static_assert(!predict_delta || deferred);
   double prior = 0.;
   if (predict_delta && lane < n) {
-    prior = jw.sparse.serial_rows == serial_long ? predicted_load(ws, world)[lane]
-                                        : ws.previous[world].impulses[lane];
+    if constexpr (refine_mode == 2) {
+      prior = lane < nb ? report.impulses[lane] : predicted_load(ws, world)[lane];
+    } else if (matching_history(ws, world, report)) {
+      prior = jw.sparse.serial_rows == serial_long
+                  ? predicted_load(ws, world)[lane]
+                  : ws.previous[world].impulses[lane];
+    }
   }
   if (lane >= nb && lane < n) {
     spans[lane - nb] = ws.ids[base + lane];
     z[lane] = (report.impulses[lane] - prior) / scale;
   }
   __syncthreads();
-  const auto basis = predict_delta && jw.sparse.serial_rows == serial_short
-                         ? HingeBasis{}
-                         : contact_basis(jw, spans, m);
+  const auto basis =
+      predict_delta && jw.sparse.serial_rows == serial_short
+          ? HingeBasis{}
+          : contact_basis(jw, spans, m,
+                          predict_delta && jw.sparse.serial_rows == serial_long);
   if (basis.active) {
     // Form W z once per world, then contract A^-1 E with that load.
     if (lane < HingeBasis::columns) {
@@ -791,14 +824,35 @@ recover_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
   }
   if constexpr (deferred) {
     // Finish D and L' only after subtracting the actual contact load.
-    __syncthreads();
-    if (lane < warp_rows) {
-      reverse_contact_load(jw, coefficients, z);
-    }
-    __syncthreads();
-    if (!(predict_delta && jw.refinement.angular)) {
-      for (int i = lane; i < jw.pair_count; i += threads) {
-        coefficients[i] = matrix[i];
+    if (float_reverse) {
+      float *zf = reinterpret_cast<float *>(residual);
+      if (lane < nb) {
+        zf[lane] = float(z[lane]);
+      }
+      __syncthreads();
+      if (lane < warp_rows) {
+        reverse_contact_load<float>(jw, factor_f, zf);
+      }
+      __syncthreads();
+      if (lane < nb) {
+        z[lane] = double(zf[lane]);
+      }
+      if (!(predict_delta && jw.refinement.angular)) {
+        __syncthreads();
+        for (int i = lane; i < jw.pair_count; i += threads) {
+          coefficients[i] = matrix[i];
+        }
+      }
+    } else {
+      __syncthreads();
+      if (lane < warp_rows) {
+        reverse_contact_load<double>(jw, coefficients, z);
+      }
+      __syncthreads();
+      if (!(predict_delta && jw.refinement.angular)) {
+        for (int i = lane; i < jw.pair_count; i += threads) {
+          coefficients[i] = matrix[i];
+        }
       }
     }
   }
@@ -823,11 +877,12 @@ recover_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
     hinge_body_response(jw, nb, jac, report.impulses, velocity, loads);
     __syncthreads();
   }
+  double scaled_res = 0.;
   if (lane < n) {
-    const double v = contact_residual(
+    scaled_res = contact_residual(
         lane, nb, n, base, z, spans, cached ? coefficients : matrix, jw, ws,
         matrix_free ? velocity : nullptr);
-    residual[lane] = v / scale;
+    residual[lane] = scaled_res / scale;
   }
   __syncthreads();
   const bool normal =
@@ -855,6 +910,7 @@ recover_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
   for (int r = lane; r < max_joint_rows; r += threads) {
     jw.reports[world].impulses[r] = r < nb ? report.impulses[r] : 0.;
   }
+  __shared__ bool do_refine;
   if (lane == 0) {
     double f = 0., c = 0., fr = 0.;
 #pragma unroll
@@ -875,11 +931,109 @@ recover_contacts(int nb, DeviceContactBatch input, ContactSolverOptions options,
                           options.fallback_tolerance > options.tolerance)
                              ? options.fallback_tolerance
                              : options.tolerance;
-    if (bad || f > limit || c > limit || fr > limit) {
-      report.status = 3;
-      reject_contact(report, failure);
+    do_refine = false;
+    const bool admm_loose =
+        refine_mode == 1 && (report.primal_error > options.impulse_tolerance ||
+                             report.dual_error > options.tolerance);
+    if (bad || f > limit || c > limit || fr > limit || admm_loose) {
+      if constexpr (refine_mode == 1) {
+        if (!bad && finite(f) && f < 1e-1) {
+          do_refine = true;
+        } else {
+          report.status = 3;
+          reject_contact(report, failure);
+        }
+      } else {
+        report.status = 3;
+        reject_contact(report, failure);
+      }
     } else {
       report.used_mixed_precision = predict_delta;
+    }
+  }
+  if constexpr (refine_mode == 1) {
+    __syncthreads();
+    if (!do_refine) {
+      return;
+    }
+    // Fused RHS update: factor_f is already resident in shared memory when
+    // matrix_free is true. Avoid an extra kernel launch and global re-reads.
+    if (!matrix_free) {
+      for (int i = lane; i < jw.pair_count; i += threads) {
+        factor_f[i] = float(packed[i]);
+      }
+    }
+    float *b = reinterpret_cast<float *>(residual);
+    if (lane < nb) {
+      b[lane] = float(-scaled_res);
+    }
+    __syncthreads();
+    const auto plan = jw.sparse;
+    if (lane < warp_rows) {
+      if (plan.branch_groups > 0) {
+        substitute_branches<true>(plan, factor_f, b);
+      }
+      if (lane == 0) {
+        const int skip = plan.branch_groups * panel_rows;
+        const int tail_start = plan.wave_count - plan.serial_rows;
+        for (int k = skip; k < tail_start; k += panel_rows) {
+          for (int br = 0; br < max_branches; ++br) {
+            const auto col = plan.columns[k * max_branches + br];
+            if (col.end) {
+              substitute_panel<false>(col, factor_f, jw.pairs, b, 1);
+            }
+          }
+        }
+        const auto *tail = plan.columns + tail_start * max_branches;
+        if (plan.serial_rows == serial_long) {
+          forward_serial<serial_long>(tail, factor_f, b, 1);
+        } else {
+          forward_serial<serial_short>(tail, factor_f, b, 1);
+        }
+      }
+    }
+    __syncthreads();
+    if (lane < nb) {
+      out_packed[jw.pair_count + lane] = double(b[lane]);
+    }
+    if (m == 0) {
+      return;
+    }
+    __shared__ float diag_f[max_joint_rows];
+    __shared__ double gram_d[warp_rows];
+    for (int i = lane; i < plan.wave_count * max_branches; i += threads) {
+      const auto col = plan.columns[i];
+      if (col.end) {
+        diag_f[col.row] = factor_f[col.first];
+      }
+    }
+    __syncthreads();
+    const int columns = basis.active ? HingeBasis::columns : m;
+    const double *saved = packed + jw.pair_count + nb;
+    if (lane < columns) {
+      float sum = 0.f;
+      for (int k = 0; k < nb; ++k) {
+        sum += (float(saved[lane * nb + k]) * diag_f[k]) * b[k];
+      }
+      gram_d[lane] = double(sum);
+    }
+    __syncthreads();
+    if (lane >= nb && lane < n) {
+      const int ci = lane - nb;
+      double v = -scaled_res;
+      if (basis.active) {
+        const auto span = spans[ci];
+        const int t = basis.offset(span.first);
+#pragma unroll
+        for (int j = 0; j < HingeBasis::width; ++j) {
+          v -= ws.matrix[(base + lane) * ws.stride + span.first + j] *
+               gram_d[t + j];
+        }
+      } else {
+        v -= gram_d[ci];
+      }
+      out_packed[nb * ws.stride + m * m + ci] = v;
+      predicted_load(ws, world)[lane] = report.impulses[lane];
     }
   }
 }

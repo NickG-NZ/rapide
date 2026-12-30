@@ -114,6 +114,14 @@ RAPIDE_GPU_HD inline bool finite(double x) {
 #endif
 }
 
+RAPIDE_GPU_HD inline bool finite(float x) {
+#ifdef __CUDA_ARCH__
+  return ::isfinite(x);
+#else
+  return std::isfinite(x);
+#endif
+}
+
 template <class Real>
 RAPIDE_GPU_HD inline bool finite(BasicVector<Real> v) {
   return finite(v.x) && finite(v.y) && finite(v.z);

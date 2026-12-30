@@ -39,6 +39,14 @@ public:
     return query_.contacts();
   }
 
+  /** Same-stream asynchronous detection with no host synchronization.
+   *  Safe for CUDA stream capture when called on the simulator's stream. */
+  gpu::DeviceContactBatch detect_async(cudaStream_t stream) {
+    batch_.copy_poses_to_device_async(poses_, entries_, stream);
+    query_.collide(poses_, stream);
+    return query_.contacts();
+  }
+
 private:
   static std::vector<Shape> centered(const Model &model,
                                      std::vector<Shape> shapes) {

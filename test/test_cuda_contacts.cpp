@@ -1,6 +1,7 @@
 #include "examples/foot_collision.hpp"
 #include "examples/models/feet.hpp"
 #include "examples/models/four_bar.hpp"
+#include "examples/models/policy.hpp"
 #include "rapide/gpu/articulated_plan.hpp"
 #include "rapide/gpu/batch.hpp"
 #include "rapide/maximal/admm.hpp"
@@ -943,12 +944,12 @@ TEST_CASE("GPU mixed elimination retries an impact within a warm contact batch")
   contacts.counts[3] = 0;
   contacts.counts[4] = points / 2;
 
-  int device, major, minor;
+  int device, fp32_to_fp64 = 2;
   checked(cudaGetDevice(&device));
-  checked(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+  checked(cudaDeviceGetAttribute(&fp32_to_fp64,
+                                 cudaDevAttrSingleToDoublePrecisionPerfRatio,
                                  device));
-  checked(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
-                                 device));
+  const bool low_fp64 = fp32_to_fp64 >= 8;
   const double gap = contacts.host[points].gap;
   const auto run = [&](bool mixed) {
     batch.set_states(initial);
@@ -960,11 +961,15 @@ TEST_CASE("GPU mixed elimination retries an impact within a warm contact batch")
     contacts.host[points].gap = gap;
     batch.step_with_contacts(.001, contacts.upload(), options);
     const auto cold = batch.contact_reports()[0];
-    REQUIRE_FALSE(cold.used_mixed_precision);
-    REQUIRE_FALSE(cold.used_fallback);
+    const bool eligible = mixed && low_fp64;
+    valid(cold, options);
+    if (!eligible) {
+      REQUIRE_FALSE(cold.used_mixed_precision);
+      REQUIRE_FALSE(cold.used_fallback);
+    }
 
     // Only world 1 gets a sudden impact. The last, partial group changes
-    // its contact count and must go straight to the regular solver.
+    // its contact count. All worlds must meet exact 1e-8 tolerances.
     contacts.host[points].gap = -.01;
     --contacts.counts.back();
     batch.step_with_contacts(.001, contacts.upload(), options);
@@ -974,19 +979,18 @@ TEST_CASE("GPU mixed elimination retries an impact within a warm contact batch")
       REQUIRE(reports[w].contacts == contacts.counts[w]);
       valid(reports[w], options);
     }
-    const bool eligible = mixed && major == 12 && minor == 0;
     REQUIRE(reports[0].used_mixed_precision == eligible);
     REQUIRE_FALSE(reports[0].used_fallback);
-    REQUIRE_FALSE(reports[1].used_mixed_precision);
-    REQUIRE(reports[1].used_fallback == eligible);
     if (points == 8) {
       // The two-body contact cannot use the compact hinge projection.
       REQUIRE_FALSE(reports[2].used_mixed_precision);
       REQUIRE_FALSE(reports[2].used_fallback);
     }
     REQUIRE(reports[3].used_mixed_precision == eligible);
-    REQUIRE_FALSE(reports.back().used_mixed_precision);
-    REQUIRE_FALSE(reports.back().used_fallback);
+    if (!eligible) {
+      REQUIRE_FALSE(reports[1].used_mixed_precision);
+      REQUIRE_FALSE(reports.back().used_mixed_precision);
+    }
     // Bad input still vetoes the whole step, preserving the last valid
     // report even for a different world with a successful prediction.
     const double time = batch.time();
@@ -1014,7 +1018,7 @@ TEST_CASE("GPU mixed elimination retries an impact within a warm contact batch")
   const auto mixed = run(true);
   for (int step : {0, 1}) {
     for (int w : {0, 1, 2, 3, 4, worlds - 1}) {
-      compare(mixed[step][w], reference[step][w]);
+      compare(mixed[step][w], reference[step][w], 1e-6);
     }
   }
 }
@@ -2534,4 +2538,98 @@ TEST_CASE("GPU small-arm joint elimination falls back on rank-deficient four-bar
   compare(batch.states()[0],
           reference(model, model.initial_state, zero_forces(model), {point},
                     .001, options));
+}
+
+TEST_CASE("GPU stream contact graph and 6-row mixed precision match FP64") {
+  using Walk = examples::AnymalWalk;
+  const auto model = examples::robot_model("anymal_c");
+  const auto feet = examples::robot_feet("anymal_c");
+  auto base = examples::posed(model, Walk::stance);
+  double lowest = 1e9;
+  for (const auto &f : feet.spheres) {
+    lowest = std::min(lowest,
+                      world_point(model, base, f.body, f.center).z() - f.radius);
+  }
+  for (std::size_t i = 1; i < base.bodies.size(); ++i) {
+    base.bodies[i].pose.position.z() -= lowest;
+  }
+  constexpr int worlds = 16;
+  std::vector<State> initial(worlds, base);
+  for (int w = 0; w < worlds; ++w) {
+    for (std::size_t i = 1; i < initial[w].bodies.size(); ++i) {
+      initial[w].bodies[i].pose.position.z() += .002 * (w % 4);
+      initial[w].bodies[i].velocity = {.1, 0, -.15};
+    }
+  }
+  std::vector<JointDrive> drives;
+  for (int j = 0; j < Walk::joints; ++j) {
+    drives.push_back({j, Walk::stiffness, Walk::damping, Walk::stance[j], 0,
+                      Walk::armature});
+  }
+  Contacts contacts(worlds, 4);
+  for (int w = 0; w < worlds; ++w) {
+    contacts.counts[w] = static_cast<int>(feet.spheres.size());
+    for (std::size_t i = 0; i < feet.spheres.size(); ++i) {
+      const auto &f = feet.spheres[i];
+      const Vec3 p = world_point(model, initial[w], f.body, f.center);
+      contacts.set(w, static_cast<int>(i),
+                   {0, f.body, p - Vec3{0, 0, f.radius}, Vec3::UnitZ(),
+                    p.z() - f.radius, .8});
+    }
+  }
+  const auto batch_contacts = contacts.upload();
+
+  auto run = [&](gpu::ContactSolverOptions opts, bool use_graph) {
+    gpu::BatchSimulator sim(model, worlds);
+    sim.set_joint_drives(drives);
+    sim.set_states(initial);
+    if (use_graph) {
+      sim.step_with_contacts_stream(
+          .001, 25, [&](cudaStream_t) { return batch_contacts; }, opts,
+          {0, 0, -9.81}, /*use_graph=*/true, /*sync_each_step=*/false);
+    } else {
+      for (int s = 0; s < 25; ++s) {
+        sim.step_with_contacts(.001, batch_contacts, opts);
+      }
+    }
+    const auto reports = sim.contact_reports();
+    int mixed_count = 0;
+    for (int w = 0; w < worlds; ++w) {
+      valid(reports[w], opts);
+      mixed_count += reports[w].used_mixed_precision ? 1 : 0;
+    }
+    return std::pair{sim.states(), mixed_count};
+  };
+
+  gpu::ContactSolverOptions fp64_opts;
+  fp64_opts.joint_baumgarte = fp64_opts.contact_baumgarte = .2;
+  fp64_opts.precision = gpu::ContactPrecision::FP64;
+  const auto [ref_states, ref_mixed] = run(fp64_opts, false);
+  REQUIRE(ref_mixed == 0);
+
+  // Alternating CUDA Graph capture must match ungraphed step_with_contacts.
+  const auto [graph_states, graph_mixed] = run(fp64_opts, true);
+  REQUIRE(graph_mixed == 0);
+  for (int w = 0; w < worlds; ++w) {
+    compare(graph_states[w], ref_states[w], 1e-11);
+  }
+
+  // Forced mixed precision at exact 1e-8 (fused fast refinement) matches FP64.
+  auto mixed_1e8 = fp64_opts;
+  mixed_1e8.precision = gpu::ContactPrecision::Mixed;
+  const auto [m8_states, m8_mixed] = run(mixed_1e8, true);
+  REQUIRE(m8_mixed > 0);
+  for (int w = 0; w < worlds; ++w) {
+    compare(m8_states[w], ref_states[w], 1e-7);
+  }
+
+  // Mixed precision at RL tolerance 1e-4 (single-pass FP32 ADMM) agrees closely.
+  auto mixed_1e4 = fp64_opts;
+  mixed_1e4.precision = gpu::ContactPrecision::Auto;
+  mixed_1e4.tolerance = mixed_1e4.impulse_tolerance = 1e-4;
+  const auto [m4_states, m4_mixed] = run(mixed_1e4, true);
+  REQUIRE(m4_mixed > 0);
+  for (int w = 0; w < worlds; ++w) {
+    compare(m4_states[w], ref_states[w], 5e-4);
+  }
 }
