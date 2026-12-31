@@ -2214,6 +2214,125 @@ TEST_CASE("CUDA ABA active-count dispatch handles mixed capacities and >32 "
   }
 }
 
+TEST_CASE("CUDA ABA solves mixed-inertia opposing pinches and coupled "
+          "dexterous grasps") {
+  // Mixed-inertia bimanual manipulation system:
+  // - Heavy floating base (30 kg) with 4-point ground foot support
+  // - Two 2-DOF lightweight finger chains (0.012 kg distal tips, I ~ 1e-6,
+  //   matching Allegro fingertip mass/inertia) pinching a free 0.15 kg cube
+  //   from opposite (+Y / -Y) sides and lifting it purely via Coulomb friction.
+  // Exercises equilibrated ADMM + coupled semismooth Newton in both the warp
+  // path (world 0: 6 coupled contacts) and block48 path (world 1: 12 coupled
+  // contacts = 8 foot points + 4 opposing tiny-inertia fingertip pinches).
+  ModelBuilder b;
+  const int base = b.add_body(
+      "base", 30., Vec3{1.0, 1.0, 1.0}.asDiagonal(), {{0., 0., .5}});
+  const Mat3 link_I = Vec3{2e-5, 2e-5, 2e-5}.asDiagonal();
+  const Mat3 tip_I = Vec3{1.5e-6, 1.5e-6, 1.5e-6}.asDiagonal();
+  // Four 2-link fingers hanging down on opposite (+Y / -Y) sides, rotating
+  // around world +X so positive/negative angle sweeps directly along +-Y.
+  const auto axis_x = rotation_increment(Vec3{0., std::numbers::pi / 2., 0.});
+  int tips[4]{};
+  for (int side = 0; side < 2; ++side) {
+    const double sy = side == 0 ? 1. : -1.;
+    for (int f = 0; f < 2; ++f) {
+      const double fx = f == 0 ? -.02 : .02;
+      const int prox = b.add_body("prox_" + std::to_string(side * 2 + f), .04,
+                                  link_I, {{fx, sy * .032, .45}});
+      const int dist = b.add_body("tip_" + std::to_string(side * 2 + f), .012,
+                                  tip_I, {{fx, sy * .032, .40}});
+      b.add_joint(JointType::Revolute, base, prox, {{fx, sy * .032, -.02}, axis_x},
+                  {{0., 0., .03}, axis_x});
+      b.add_joint(JointType::Revolute, prox, dist, {{0., 0., -.025}, axis_x},
+                  {{0., 0., .025}, axis_x});
+      tips[side * 2 + f] = dist;
+    }
+  }
+  constexpr double half = .03;
+  const double cube_m = .15;
+  const double cube_I = cube_m * (2. * half) * (2. * half) / 6.;
+  const int cube = b.add_body(
+      "cube", cube_m, Vec3{cube_I, cube_I, cube_I}.asDiagonal(),
+      {{0., 0., .40}});
+  const auto model = b.build();
+
+  constexpr int worlds = 2;
+  std::vector<State> states(worlds, model.initial_state);
+  // Base lands and slides slightly on ground feet (keeping all ground contacts
+  // active) while the 150 g cube drops downward at -0.5 m/s between the 4
+  // opposing 12 g fingertips -> pure Coulomb friction must catch/arrest it!
+  for (int w = 0; w < worlds; ++w) {
+    states[w].bodies[base].velocity = {.08, 0., -.05};
+    for (int i = 2; i < cube; ++i) {
+      states[w].bodies[i].velocity = {.08, 0., -.05};
+    }
+    states[w].bodies[cube].velocity = {0., 0., -.5};
+  }
+  std::vector<JointDrive> drives;
+  std::vector<double> targets(worlds * model.joints.size(), 0.);
+  for (int j = 0; j < int(model.joints.size()); ++j) {
+    drives.push_back({j, 12.0, .2, 0., 0., 2e-4});
+  }
+  // Drive fingers inward toward y = 0 (+Y side needs -X rotation, -Y needs +X).
+  for (int w = 0; w < worlds; ++w) {
+    for (int j = 0; j < int(model.joints.size()); ++j) {
+      const int finger = j / 2;
+      const double sign = finger < 2 ? -1. : 1.;
+      targets[w * model.joints.size() + j] = sign * .35;
+    }
+  }
+
+  // World 0: 6 contacts (4 opposing fingertip pinches + 2 base ground slides) -> warp
+  // World 1: 12 contacts (8 redundant base ground points + 4 opposing pinches) -> block48
+  Contacts contacts(worlds, 16);
+  for (int w = 0; w < worlds; ++w) {
+    int c = 0;
+    for (int k = 0; k < 4; ++k) {
+      const double sy = k < 2 ? 1. : -1.;
+      const double fx = (k % 2 == 0) ? -.02 : .02;
+      contacts.set(w, c++,
+                   {tips[k], cube, {fx, sy * half, .40}, {0., -sy, 0.}, -1e-4, .9});
+    }
+    const int n_feet = w == 0 ? 2 : 8;
+    for (int k = 0; k < n_feet; ++k) {
+      const double ang = 2. * std::numbers::pi * k / n_feet;
+      contacts.set(w, c++,
+                   {0, base, {.25 * std::cos(ang), .25 * std::sin(ang), 0.},
+                    Vec3::UnitZ(), 0., .6});
+    }
+    contacts.counts[w] = c;
+  }
+
+  const bool fp32 = GENERATE(false, true);
+  gpu::JointSolverOptions jopt;
+  jopt.solver = fp32 ? gpu::JointSolver::ArticulatedFP32
+                     : gpu::JointSolver::Articulated;
+  gpu::ContactSolverOptions copt;
+  copt.tolerance = fp32 ? 1e-4 : 1e-8;
+  copt.warm_start = false;
+
+  gpu::BatchSimulator batch(model, worlds, 0, jopt);
+  batch.set_states(states);
+  batch.set_joint_drives(drives);
+  batch.set_joint_targets(targets);
+  batch.step_with_contacts(.001, contacts.upload(), copt);
+
+  const auto reports = batch.articulated_reports();
+  const auto out = batch.states();
+  for (int w = 0; w < worlds; ++w) {
+    REQUIRE(reports[w].solve.contacts == contacts.counts[w]);
+    CHECK(reports[w].solve.joint_error <= copt.tolerance);
+    CHECK(reports[w].solve.feasibility_error <= copt.tolerance);
+    CHECK(reports[w].solve.complementarity_error <= copt.tolerance);
+    CHECK(reports[w].solve.friction_error <= copt.tolerance);
+    // Pure Coulomb friction from the 4 opposing 12 g fingertips must arrest
+    // the falling cube significantly vs free-fall (-0.50981 m/s).
+    CHECK(out[w].bodies[cube].velocity.z() > -0.45);
+    // Heavy base must be supported by ground contacts (not falling through).
+    CHECK(out[w].bodies[base].velocity.z() > -1e-3);
+  }
+}
+
 TEST_CASE("GPU per-world contact fallback accepts bounded stalls") {
   ModelBuilder builder;
   const Mat3 inertia = Vec3{2. * (.04 + .01) / 12., 2. * (.09 + .01) / 12.,

@@ -457,44 +457,461 @@ __global__ void sweep(StepT<Real> step, DeviceContactBatch contacts,
 // of point updates to move the load from one edge to the other. Try a
 // coupled redistribution on just the reduced contact problem. Alternate
 // a small shift for load transfer with a larger one to restore consensus.
-// Both stages use the same physical acceptance test as PGS.
-template <class Real>
-__device__ int redistribute(const Real (&w)[24][24], Real *factor, int n,
-                            Real mu, Real free_speed, Real threshold,
-                            int budget, Real &p, Real &v) {
+// Equilibrated warp LDL^T for H_ij = s_i * w[j][i] * s_j + shift * delta_ij.
+template <int capacity, class Real>
+__device__ bool warp_ldlt_scaled(const Real (&w)[capacity][capacity],
+                                 Real *l, int n, Real s_row, Real shift) {
   constexpr unsigned mask = 0xffffffffu;
   const int lane = threadIdx.x;
-  const int row = lane < n ? lane : 0, base = 3 * (row / 3);
-  Real dual = 0, z = p;
-  int steps = 0;
-  while (steps < budget) {
-    const Real rho = (steps / 25) % 2 ? Real(.01) : Real(1e-5);
-    if (!warp_ldlt<24>(&w[0][0], factor, n, 24, 24, rho, mask)) {
+  Real row[capacity];
+#pragma unroll
+  for (int j = 0; j < capacity; ++j) {
+    const Real s_j = __shfl_sync(mask, s_row, j);
+    row[j] = (lane < n && j < n) ? s_row * w[j][lane] * s_j : Real(0);
+    if (j == lane) {
+      row[j] += lane < n ? shift : Real(1);
+    }
+  }
+  bool valid = true;
+#pragma unroll
+  for (int k = 0; k < capacity; ++k) {
+    const Real column = row[k];
+    const Real pivot = __shfl_sync(mask, column, k);
+    const Real inverse = k < n ? Real(1) / pivot : Real(0);
+    const Real factor = column * inverse;
+    valid = valid && (k >= n || (pivot > 0 && finite(inverse) && finite(factor)));
+    l[lane * capacity + k] = lane == k ? inverse : factor;
+#pragma unroll
+    for (int j = k + 1; j < capacity; ++j) {
+      row[j] -= factor * __shfl_sync(mask, column, j);
+    }
+  }
+  __syncwarp();
+  return __all_sync(mask, valid);
+}
+
+// Coupled semismooth Newton refinement on the equilibrated Coulomb system
+// H p - b (with H_ij = s_i W_ij s_j, b_i = -s_i v_free_i). Uses the retired
+// factor buffer for the nonsymmetric Jacobian and Gauss-Jordan solve.
+template <bool damped, class Real>
+__device__ __noinline__ bool refine_warp(const Real (&w)[24][24], Real *work, int n,
+                            Real s_row, Real rhs, Real mu, Real rho, Real shift,
+                            Real threshold, Real &x, Real &z, Real &dual) {
+  constexpr unsigned mask = 0xffffffffu;
+  const int lane = threadIdx.x;
+  const bool active_lane = lane < n;
+  const int row = active_lane ? lane : 0;
+  const int first = 3 * (row / 3);
+  const bool normal = lane == first;
+  const Real friction = __shfl_sync(mask, mu, first);
+  constexpr Real sigma = Real(.01);
+
+  auto eval = [&](Real pv, Real &g_out, Real &err_out, Real &pn_out,
+                  Real &u1_out, Real &u2_out, Real &t_out, Real &mag_out,
+                  bool &act_out, bool &slip_out) {
+    Real gv = -rhs;
+    for (int j = 0; j < n; ++j) {
+      const Real pj = __shfl_sync(mask, pv, j);
+      const Real sj = __shfl_sync(mask, s_row, j);
+      gv += (s_row * w[j][row] * sj) * pj;
+    }
+    const Real pn = __shfl_sync(mask, pv, first);
+    const Real gn = __shfl_sync(mask, gv, first);
+    const Real vn = damped ? (pn - gn / sigma) : pn;
+    const Real v = pv - gv / sigma;
+    const Real b = __shfl_sync(mask, v, first + 1);
+    const Real c = __shfl_sync(mask, v, first + 2);
+    const Real mag = ::hypot(b, c);
+    const bool act = pn > gn / sigma;
+    const bool slip =
+        friction == Real(0) || (mag > friction * vn && mag > Real(0));
+    const Real u1 = mag > Real(0) ? b / mag : Real(0);
+    const Real u2 = mag > Real(0) ? c / mag : Real(0);
+    const Real t = lane == first + 1 ? u1 : u2;
+    g_out = gv;
+    if (!act) {
+      err_out = pv;
+    } else if (normal) {
+      err_out = gv;
+    } else if (friction == Real(0)) {
+      err_out = pv;
+    } else if (!slip) {
+      err_out = gv;
+    } else {
+      err_out = pv - friction * vn * t;
+    }
+    pn_out = vn;
+    u1_out = u1;
+    u2_out = u2;
+    t_out = t;
+    mag_out = mag;
+    act_out = act;
+    slip_out = slip;
+  };
+
+  Real p = active_lane ? z : Real(0);
+  Real g = 0, err = 0, pn = 0, u1 = 0, u2 = 0, t = 0, mag = 0;
+  bool act = false, slip = false;
+  eval(p, g, err, pn, u1, u2, t, mag, act, slip);
+  constexpr int max_steps = damped ? 24 : 12;
+  for (int attempt = 0; attempt <= max_steps; ++attempt) {
+    if (!__all_sync(mask, !active_lane ||
+                              (finite(err) && finite(p) && finite(g)))) {
+      return false;
+    }
+    const Real pp = active_lane ? s_row * p : Real(0);
+    const Real vp = active_lane ? g / s_row : Real(0);
+    const auto pp_tri = triple(pp, first);
+    const auto vp_tri = triple(vp, first);
+    if (__all_sync(mask, !active_lane ||
+                             error(pp_tri, vp_tri, friction) <= threshold)) {
+      const Real gt1 = __shfl_sync(mask, g, first + 1);
+      const Real gt2 = __shfl_sync(mask, g, first + 2);
+      const Real u =
+          -(g + (normal ? friction * ::hypot(gt1, gt2) : Real(0))) / rho;
+      if (!__all_sync(mask, !active_lane || finite(u))) {
+        return false;
+      }
+      if (active_lane) {
+        x = z = p;
+        dual = u;
+      }
+      return true;
+    }
+    if (attempt == max_steps) {
       break;
     }
-    for (int k = 0; k < 25 && steps < budget; ++k) {
-      ++steps;
-      const auto y = triple(dual, base);
-      const Real shift = lane == base ? mu * ::hypot(y.y, y.z) : Real(0);
-      const Real x =
-          warp_solve(rho * z - dual - free_speed - shift, factor, n, 24);
-      const auto projected = cone(triple(x + dual / rho, base), mu);
-      z = lane < n ? component(projected, lane % 3) : 0;
-      dual += rho * (x - z);
-      Real speed = free_speed;
-      for (int j = 0; j < n; ++j) {
-        speed += w[j][row] * __shfl_sync(mask, z, j);
+    // Store J with pitch 32 (work has 32*24 entries) so all 32 lanes write
+    // unconditionally and nvcc cannot hoist active_lane past __shfl_sync.
+    for (int j = 0; j < n; ++j) {
+      const Real sj = __shfl_sync(mask, s_row, j);
+      const Real hij = active_lane ? s_row * w[j][row] * sj : Real(0);
+      const Real id = lane == j ? Real(1) : Real(0);
+      Real val = act ? hij : id;
+      if (act && !normal) {
+        if (friction == Real(0)) {
+          val = id;
+        } else if (slip) {
+          const Real dvn =
+              damped ? ((j == first ? Real(1) : Real(0)) -
+                        (s_row * w[j][first] * sj) / sigma)
+                     : (j == first ? Real(1) : Real(0));
+          const Real dv1 = (j == first + 1 ? Real(1) : Real(0)) -
+                           (s_row * w[j][first + 1] * sj) / sigma;
+          const Real dv2 = (j == first + 2 ? Real(1) : Real(0)) -
+                           (s_row * w[j][first + 2] * sj) / sigma;
+          const Real dv = lane == first + 1 ? dv1 : dv2;
+          const Real dotv = u1 * dv1 + u2 * dv2;
+          val = id - friction * (dvn * t + pn * (dv - t * dotv) / mag);
+        }
       }
-      const auto velocity = triple(speed, base);
-      if (__all_sync(mask, lane >= n ||
-                               error(projected, velocity, mu) <= threshold)) {
-        p = z;
-        v = speed;
-        return steps;
+      work[j * 32 + lane] = val + id * shift;
+    }
+    __syncwarp();
+    Real delta = -err;
+    for (int j = 0; j < n; ++j) {
+      Real col = work[j * 32 + lane];
+      Real best_val = (lane >= j && lane < n) ? ::fabs(col) : Real(-1);
+      int best_row = lane;
+      for (int off = 16; off; off >>= 1) {
+        const Real ov = __shfl_xor_sync(mask, best_val, off);
+        const int orow = __shfl_xor_sync(mask, best_row, off);
+        if (ov > best_val || (ov == best_val && orow < best_row)) {
+          best_val = ov;
+          best_row = orow;
+        }
+      }
+      if (!(best_val > Real(0)) || !finite(best_val)) {
+        return false;
+      }
+      if (best_row != j) {
+        const Real cj = __shfl_sync(mask, col, j);
+        const Real cb = __shfl_sync(mask, col, best_row);
+        if (lane == j) {
+          col = cb;
+        } else if (lane == best_row) {
+          col = cj;
+        }
+        const Real dj = __shfl_sync(mask, delta, j);
+        const Real db = __shfl_sync(mask, delta, best_row);
+        if (lane == j) {
+          delta = db;
+        } else if (lane == best_row) {
+          delta = dj;
+        }
+      }
+      const Real piv = __shfl_sync(mask, col, j);
+      const Real inv = Real(1) / piv;
+      if (!finite(inv) || piv == Real(0)) {
+        return false;
+      }
+      if (lane == j) {
+        delta *= inv;
+      }
+      const Real dpiv = __shfl_sync(mask, delta, j);
+      if (lane != j) {
+        delta -= col * dpiv;
+      }
+      for (int k = j + 1; k < n; ++k) {
+        Real val = work[k * 32 + lane];
+        if (best_row != j) {
+          const Real vj = __shfl_sync(mask, val, j);
+          const Real vb = __shfl_sync(mask, val, best_row);
+          if (lane == j) {
+            val = vb;
+          } else if (lane == best_row) {
+            val = vj;
+          }
+        }
+        if (lane == j) {
+          val *= inv;
+        }
+        const Real upper = __shfl_sync(mask, val, j);
+        work[k * 32 + lane] = lane == j ? val : val - col * upper;
+      }
+    }
+    if (!__all_sync(mask, !active_lane || finite(delta))) {
+      return false;
+    }
+    if constexpr (!damped) {
+      if (active_lane) {
+        p += delta;
+      }
+      eval(p, g, err, pn, u1, u2, t, mag, act, slip);
+    } else {
+      const Real cur_n2 = warp_sum(active_lane ? err * err : Real(0));
+      Real alpha = Real(1);
+      Real p_next = p, g_next = g, e_next = err;
+      Real pn_n = pn, u1_n = u1, u2_n = u2, t_n = t, mag_n = mag;
+      bool act_n = act, slip_n = slip;
+      bool accepted = false;
+      for (int ls = 0; ls < 10; ++ls) {
+        const Real pt = active_lane ? p + alpha * delta : Real(0);
+        eval(pt, g_next, e_next, pn_n, u1_n, u2_n, t_n, mag_n, act_n, slip_n);
+        p_next = pt;
+        const Real try_n2 = warp_sum(active_lane ? e_next * e_next : Real(0));
+        if (__all_sync(mask, !active_lane || (finite(e_next) && finite(g_next))) &&
+            try_n2 < (Real(1) - Real(1e-4) * alpha) * cur_n2) {
+          accepted = true;
+          break;
+        }
+        alpha *= Real(.5);
+      }
+      if (!accepted) {
+        return false;
+      }
+      p = p_next;
+      g = g_next;
+      err = e_next;
+      pn = pn_n;
+      u1 = u1_n;
+      u2 = u2_n;
+      t = t_n;
+      mag = mag_n;
+      act = act_n;
+      slip = slip_n;
+    }
+  }
+  return false;
+}
+
+// Equilibrated proximal ADMM + coupled semismooth Newton on the reduced
+// warp contact problem. Triplet diagonal scaling handles mixed heavy/light
+// links (e.g. 35 kg humanoid feet + 12 g Allegro fingertips) seamlessly.
+template <class Real>
+__device__ __noinline__ int redistribute(const Real (&w)[24][24], Real *factor, int n,
+                            Real mu, Real free_speed, Real threshold,
+                            int budget, Real &p, Real &v,
+                            bool try_immediate = false) {
+  constexpr unsigned mask = 0xffffffffu;
+  const int lane = threadIdx.x;
+  const bool active = lane < n;
+  const int row = active ? lane : 0, base = 3 * (row / 3);
+  const Real d0 = w[base][base], d1 = w[base + 1][base + 1],
+             d2 = w[base + 2][base + 2];
+  const Real dmax = ::fmax(d0, ::fmax(d1, d2));
+  const Real s = (active && dmax > Real(0)) ? Real(1) / ::sqrt(dmax) : Real(1);
+  const Real rhs = active ? -s * free_speed : Real(0);
+  constexpr Real prox = std::is_same_v<Real, float> ? Real(1e-5) : Real(1e-6);
+
+  Real z = active ? p / s : Real(0);
+  Real x = z;
+  Real rho = Real(1);
+  Real dual = Real(0);
+  if (try_immediate) {
+    bool solved = false;
+    if constexpr (std::is_same_v<Real, float>) {
+      for (Real shift : {Real(1e-5), Real(1e-4), Real(1e-3)}) {
+        if (!solved) {
+          solved = refine_warp<false>(w, factor, n, s, rhs, mu, rho, shift,
+                                      threshold, x, z, dual);
+        }
+      }
+    } else {
+      for (Real shift : {Real(1e-9), Real(1e-7), Real(1e-6), Real(1e-5),
+                         Real(1e-4), Real(1e-3)}) {
+        if (!solved) {
+          solved = refine_warp<false>(w, factor, n, s, rhs, mu, rho, shift,
+                                      threshold, x, z, dual);
+        }
+      }
+    }
+    if (solved) {
+      const Real np = active ? s * z : Real(0);
+      Real nspeed = free_speed;
+      for (int j = 0; j < n; ++j) {
+        nspeed += w[j][row] * __shfl_sync(mask, np, j);
+      }
+      const auto np_tri = triple(np, base);
+      const auto nv_tri = triple(nspeed, base);
+      if (__all_sync(mask, !active || error(np_tri, nv_tri, mu) <= threshold)) {
+        p = np;
+        v = nspeed;
+        return 1;
+      }
+    }
+    x = z = active ? p / s : Real(0);
+    dual = Real(0);
+  }
+  bool need_factor = true;
+  int steps = 0;
+  while (steps < budget) {
+    if (need_factor) {
+      if (!warp_ldlt_scaled<24>(w, factor, n, s, rho + prox)) {
+        break;
+      }
+      need_factor = false;
+    }
+    ++steps;
+    const Real prev_z = z;
+    const auto u_tri = triple(dual, base);
+    const Real ds = lane == base ? mu * rho * ::hypot(u_tri.y, u_tri.z) : Real(0);
+    const Real x_rhs =
+        active ? (rhs - ds + prox * x + rho * (z - dual)) : Real(0);
+    x = warp_solve(x_rhs, factor, n, 24);
+    const auto projected = cone(triple(x + dual, base), mu);
+    z = active ? component(projected, lane % 3) : Real(0);
+    dual += x - z;
+
+    const Real p_phys = active ? s * z : Real(0);
+    Real speed = free_speed;
+    for (int j = 0; j < n; ++j) {
+      speed += w[j][row] * __shfl_sync(mask, p_phys, j);
+    }
+    const auto p_tri = triple(p_phys, base);
+    const auto v_tri = triple(speed, base);
+    if (__all_sync(mask, !active || error(p_tri, v_tri, mu) <= threshold)) {
+      p = p_phys;
+      v = speed;
+      return steps;
+    }
+    if (steps >= budget) {
+      break;
+    }
+    const bool try_newton =
+        steps == 25 || steps == 75 ||
+        (steps >= 100 && steps <= 600 && steps % 100 == 0) ||
+        (steps >= 650 && steps % 50 == 0);
+    if (try_newton) {
+      need_factor = true;
+      bool solved = false;
+      if constexpr (std::is_same_v<Real, float>) {
+        for (Real shift : {Real(1e-5), Real(1e-4), Real(1e-3)}) {
+          if (!solved) {
+            solved = refine_warp<false>(w, factor, n, s, rhs, mu, rho, shift,
+                                        threshold, x, z, dual);
+          }
+        }
+        if (!solved) {
+          for (Real shift : {Real(1e-4), Real(1e-3)}) {
+            if (!solved) {
+              solved = refine_warp<true>(w, factor, n, s, rhs, mu, rho, shift,
+                                         threshold, x, z, dual);
+            }
+          }
+        }
+      } else {
+        for (Real shift : {Real(1e-9), Real(1e-7), Real(1e-6), Real(1e-5),
+                           Real(1e-4), Real(1e-3)}) {
+          if (!solved) {
+            solved = refine_warp<false>(w, factor, n, s, rhs, mu, rho, shift,
+                                        threshold, x, z, dual);
+          }
+        }
+        if (!solved) {
+          for (Real shift :
+               {Real(1e-7), Real(1e-6), Real(1e-5), Real(1e-4), Real(1e-3),
+                Real(1e-2)}) {
+            if (!solved) {
+              solved = refine_warp<true>(w, factor, n, s, rhs, mu, rho, shift,
+                                         threshold, x, z, dual);
+            }
+          }
+        }
+      }
+      if (solved) {
+        const Real np = active ? s * z : Real(0);
+        Real nspeed = free_speed;
+        for (int j = 0; j < n; ++j) {
+          nspeed += w[j][row] * __shfl_sync(mask, np, j);
+        }
+        const auto np_tri = triple(np, base);
+        const auto nv_tri = triple(nspeed, base);
+        if (__all_sync(mask, !active || error(np_tri, nv_tri, mu) <= threshold)) {
+          p = np;
+          v = nspeed;
+          return steps;
+        }
+        continue;
+      }
+    }
+    if (steps == 4 || steps == 8 || steps % 25 == 0) {
+      Real rp = active ? ::fabs(x - z) : Real(0);
+      Real rd = active ? rho * ::fabs(z - prev_z) : Real(0);
+      for (int off = 16; off; off >>= 1) {
+        rp = ::fmax(rp, __shfl_xor_sync(mask, rp, off));
+        rd = ::fmax(rd, __shfl_xor_sync(mask, rd, off));
+      }
+      Real next_rho = rho;
+      if (steps >= 600 && steps % 50 == 0) {
+        next_rho = Real(1e-5);
+      } else if (steps >= 625 && steps % 50 == 25) {
+        next_rho = Real(.1);
+      } else if (rp > Real(10) * rd) {
+        next_rho = ::fmin(Real(2) * rho, Real(1e8));
+      } else if (rd > Real(10) * rp) {
+        next_rho = ::fmax(rho / (steps < 25 ? Real(4) : Real(2)), Real(1e-8));
+      }
+      if (next_rho != rho) {
+        dual *= rho / next_rho;
+        rho = next_rho;
+        need_factor = true;
       }
     }
   }
-  // Keep the original PGS iterate if the coupled trial did not solve it.
+  // Keep ADMM's final iterate if it improved over the incoming PGS iterate so
+  // subsequent exact-cone PGS sweeps can finish aligning sliding cones.
+  {
+    const Real p_phys = active ? s * z : Real(0);
+    Real speed = free_speed;
+    for (int j = 0; j < n; ++j) {
+      speed += w[j][row] * __shfl_sync(mask, p_phys, j);
+    }
+    const auto p_old_t = triple(p, base);
+    const auto v_old_t = triple(v, base);
+    const auto p_new_t = triple(p_phys, base);
+    const auto v_new_t = triple(speed, base);
+    Real e_old = active ? error(p_old_t, v_old_t, mu) : Real(0);
+    Real e_new = active ? error(p_new_t, v_new_t, mu) : Real(0);
+    for (int off = 16; off; off >>= 1) {
+      e_old = ::fmax(e_old, __shfl_xor_sync(mask, e_old, off));
+      e_new = ::fmax(e_new, __shfl_xor_sync(mask, e_new, off));
+    }
+    if (e_new < e_old && finite(e_new)) {
+      p = p_phys;
+      v = speed;
+    }
+  }
   return -steps;
 }
 
@@ -663,13 +1080,16 @@ __device__ void solve_warp_island(StepT<Real> step, DeviceContactBatch contacts,
       break;
     }
     if constexpr (rows == 24) {
-      if (iterations == 8 && count > 4 && options.max_iterations > iterations) {
-        // Reuse the dead Jacobian storage for the shifted factor.
-        const int remaining = options.max_iterations - iterations;
-        const int result =
-            redistribute(w, jac, n, mu, free_speed, threshold,
-                         remaining < 200 ? remaining : 200, p, v);
-        coupled = result < 0 ? -result : result;
+      const int handoff = count > 4 ? 8 : 25;
+      if ((iterations == handoff || iterations == 80) && count > 1 &&
+          options.max_iterations > iterations + coupled) {
+        // Reuse the dead Jacobian storage for equilibrated ADMM + Newton.
+        const int remaining = options.max_iterations - iterations - coupled;
+        const int cap = iterations == handoff ? 250 : remaining;
+        const int admm_budget = remaining > cap ? cap : remaining;
+        const int result = redistribute(w, jac, n, mu, free_speed, threshold,
+                                        admm_budget, p, v, iterations == 80);
+        coupled += result < 0 ? -result : result;
         if (result > 0) {
           break;
         }
@@ -776,26 +1196,41 @@ __device__ __forceinline__ Real tri_get(const Real *w, int r, int c) {
 }
 
 template <int rows, int tile, class Real>
-constexpr std::size_t block_smem_bytes() {
+__host__ __device__ constexpr std::size_t block_work_entries() {
   constexpr std::size_t tri = std::size_t(rows) * (rows + 1) / 2;
-  constexpr std::size_t work =
-      std::size_t(2) * tile * rows > tri ? std::size_t(2) * tile * rows : tri;
-  // w[tri] + union(jac+response, factor)[work] + 8 * rows vectors + scalars
+  constexpr std::size_t tiles = std::size_t(2) * tile * rows;
+  // For rows <= 48, reserve J (rows*rows) + lower triangle of J'J (tri) so
+  // damped Levenberg-Marquardt Newton fits in shared memory alongside J.
+  constexpr std::size_t full_j =
+      rows <= 48
+          ? (std::size_t(rows) * std::size_t(rows) + tri)
+          : (std::is_same_v<Real, float> ? std::size_t(rows) * std::size_t(rows)
+                                         : tri);
+  constexpr std::size_t m1 = tiles > tri ? tiles : tri;
+  return m1 > full_j ? m1 : full_j;
+}
+
+template <int rows, int tile, class Real>
+__host__ __device__ constexpr std::size_t block_smem_bytes() {
+  constexpr std::size_t tri = std::size_t(rows) * (rows + 1) / 2;
+  constexpr std::size_t work = block_work_entries<rows, tile, Real>();
+  // w[tri] + union(jac+response, factor, J)[work] + 8 * rows vectors + scalars
   constexpr std::size_t vecs = 8 * std::size_t(rows) + 16;
   return (tri + work + vecs) * sizeof(Real) + 16 * sizeof(int);
 }
 
 template <int rows, int warps, class Real>
-__device__ bool block_ldlt(const Real *w, Real *L, Real *col_a, int n, Real rho,
-                           int *flag) {
+__device__ bool block_ldlt_scaled(const Real *w, const Real *scale, Real *L,
+                                  Real *col_a, int n, Real shift, int *flag) {
   const int t = threadIdx.x;
   if (!t) {
     *flag = 1;
   }
   if (t < n) {
     const int base = tri_off(t);
+    const Real st = scale[t / 3];
     for (int c = 0; c <= t; ++c) {
-      L[base + c] = w[base + c] + (c == t ? rho : Real(0));
+      L[base + c] = st * w[base + c] * scale[c / 3] + (c == t ? shift : Real(0));
     }
   }
   __syncthreads();
@@ -803,6 +1238,148 @@ __device__ bool block_ldlt(const Real *w, Real *L, Real *col_a, int n, Real rho,
     if (t == k) {
       const Real pivot = L[tri_off(k) + k];
       if (!(pivot > 0) || !finite(pivot)) {
+        *flag = 0;
+      } else {
+        L[tri_off(k) + k] = Real(1) / pivot;
+      }
+    }
+    __syncthreads();
+    if (!(*flag)) {
+      return false;
+    }
+    const Real inv = L[tri_off(k) + k];
+    if (t > k && t < n) {
+      const int idx = tri_off(t) + k;
+      const Real a_tk = L[idx];
+      const Real l_tk = a_tk * inv;
+      if (!finite(l_tk)) {
+        *flag = 0;
+      }
+      col_a[t] = a_tk;
+      L[idx] = l_tk;
+    }
+    __syncthreads();
+    if (!(*flag)) {
+      return false;
+    }
+    if (t > k && t < n) {
+      const int base = tri_off(t);
+      const Real l_tk = L[base + k];
+      for (int c = k + 1; c <= t; ++c) {
+        L[base + c] -= l_tk * col_a[c];
+      }
+    }
+    __syncthreads();
+  }
+  return true;
+}
+
+template <int warps, class Real>
+__device__ bool block_gauss_jordan(Real *J, Real *rhs, Real *inv_tmp,
+                                   Real *warp_buf, int n, int *ibuf) {
+  const int t = threadIdx.x;
+  const int wid = t >> 5, lid = t & 31;
+  int *flag = ibuf;
+  int *piv_row_s = ibuf + 1;
+  int *warp_row = ibuf + 2;
+  if (!t) {
+    *flag = 1;
+  }
+  __syncthreads();
+  for (int j = 0; j < n; ++j) {
+    Real best_val = (t >= j && t < n) ? ::fabs(J[t * n + j]) : Real(-1);
+    int best_row = t;
+    for (int off = 16; off; off >>= 1) {
+      const Real ov = __shfl_xor_sync(0xffffffffu, best_val, off);
+      const int orow = __shfl_xor_sync(0xffffffffu, best_row, off);
+      if (ov > best_val || (ov == best_val && orow < best_row)) {
+        best_val = ov;
+        best_row = orow;
+      }
+    }
+    if (!lid) {
+      warp_buf[wid] = best_val;
+      warp_row[wid] = best_row;
+    }
+    __syncthreads();
+    if (!t) {
+      Real bv = warp_buf[0];
+      int br = warp_row[0];
+      for (int w = 1; w < warps; ++w) {
+        if (warp_buf[w] > bv || (warp_buf[w] == bv && warp_row[w] < br)) {
+          bv = warp_buf[w];
+          br = warp_row[w];
+        }
+      }
+      if (!(bv > Real(0)) || !finite(bv)) {
+        *flag = 0;
+      } else {
+        *piv_row_s = br;
+      }
+    }
+    __syncthreads();
+    if (!(*flag)) {
+      return false;
+    }
+    const int piv_row = *piv_row_s;
+    if (piv_row != j) {
+      if (t >= j && t < n) {
+        const Real tmp = J[j * n + t];
+        J[j * n + t] = J[piv_row * n + t];
+        J[piv_row * n + t] = tmp;
+      }
+      if (!t) {
+        const Real tmp = rhs[j];
+        rhs[j] = rhs[piv_row];
+        rhs[piv_row] = tmp;
+      }
+      __syncthreads();
+    }
+    if (t == j) {
+      const Real piv = J[j * n + j];
+      const Real inv = Real(1) / piv;
+      if (!finite(inv) || piv == Real(0)) {
+        *flag = 0;
+      } else {
+        inv_tmp[j] = inv;
+        rhs[j] *= inv;
+      }
+    }
+    __syncthreads();
+    if (!(*flag)) {
+      return false;
+    }
+    const Real inv = inv_tmp[j];
+    if (t > j && t < n) {
+      J[j * n + t] *= inv;
+    }
+    __syncthreads();
+    const Real rhs_j = rhs[j];
+    if (t < n && t != j) {
+      const Real col = J[t * n + j];
+      if (col != Real(0)) {
+        rhs[t] -= col * rhs_j;
+        for (int k = j + 1; k < n; ++k) {
+          J[t * n + k] -= col * J[j * n + k];
+        }
+      }
+    }
+    __syncthreads();
+  }
+  return __syncthreads_and(t >= n || finite(rhs[t]));
+}
+
+template <class Real>
+__device__ bool block_ldlt_inplace(Real *L, Real *col_a, int n, int *flag) {
+  const int t = threadIdx.x;
+  if (!t) {
+    *flag = 1;
+  }
+  __syncthreads();
+  for (int k = 0; k < n; ++k) {
+    if (t == k) {
+      const Real pivot = L[tri_off(k) + k];
+      if (!(pivot > Real(0)) || !finite(pivot)) {
         *flag = 0;
       } else {
         L[tri_off(k) + k] = Real(1) / pivot;
@@ -929,80 +1506,602 @@ __device__ int sticking_block(const Real *w, int n, const Real *mu,
   return 0;
 }
 
-template <int rows, int warps, class Real>
-__device__ int redistribute_block(const Real *w, Real *L, Real *col_a, int n,
-                                  const Real *mu, const Real *free_v,
-                                  Real threshold, int budget, Real *p, Real *v,
-                                  Real *z_buf, Real *dual_buf, Real *s_buf,
-                                  int *flag) {
+// Coupled semismooth Newton refinement for block-level islands (n <= 48/96).
+// When polish_pgs is true, run 16 fast PGS sweeps on the starting iterate to
+// snap grazing/stick-slip contacts onto the exact active set before LM Newton.
+template <bool damped, int warps, class Real>
+__device__ __noinline__ bool refine_block(const Real *w, const Real *scale, Real *J, int n,
+                             const Real *mu, const Real *free_v, Real rho,
+                             Real shift, Real threshold, Real &x_reg, Real *z_buf,
+                             Real *dual_buf, Real *p_buf, Real *g_buf,
+                             Real *rhs_buf, Real *warp_buf, int *flag,
+                             int polish_pgs = 0) {
+  const int t = threadIdx.x;
+  const bool active_t = t < n;
+  const int point = active_t ? t / 3 : 0;
+  const int first = 3 * point;
+  const bool normal = t == first;
+  const Real mu_i = active_t ? mu[point] : Real(0);
+  const Real st = active_t ? scale[point] : Real(1);
+  const Real b_i = active_t ? -st * free_v[t] : Real(0);
+  // Unit-equilibrated H has O(1) entries; use sigma = 1 in LM (J'J) so the
+  // normal equations don't square a 1/sigma factor, and sigma = 0.01 in
+  // undamped Gauss-Jordan (matching contact_kernels.cu on grazing impacts).
+  constexpr Real sigma = damped ? Real(1) : Real(.01);
+
+  if (active_t) {
+    p_buf[t] = (polish_pgs < 0 && !normal) ? Real(0) : z_buf[t];
+  }
+  __syncthreads();
+  if (polish_pgs > 0) {
+    // Polish in physical coordinates (p_phys in p_buf, v_phys in g_buf), then
+    // rescale back to p_buf = p_phys / scale.
+    if (active_t) {
+      p_buf[t] = st * z_buf[t];
+    }
+    __syncthreads();
+    if (active_t) {
+      Real vp = free_v[t];
+      for (int j = 0; j < n; ++j) {
+        vp += tri_get(w, t, j) * p_buf[j];
+      }
+      g_buf[t] = vp;
+    }
+    __syncthreads();
+    for (int sweep = 0; sweep < polish_pgs; ++sweep) {
+      for (int j = 0; j < n; j += 3) {
+        if (!t) {
+          const MobilityT<Real> a{tri_get(w, j, j),         tri_get(w, j + 1, j),
+                                  tri_get(w, j + 2, j),     tri_get(w, j + 1, j + 1),
+                                  tri_get(w, j + 2, j + 1), tri_get(w, j + 2, j + 2)};
+          const BasicVector<Real> old{p_buf[j], p_buf[j + 1], p_buf[j + 2]};
+          const BasicVector<Real> speed{g_buf[j], g_buf[j + 1], g_buf[j + 2]};
+          const auto next = a.update(old, speed, mu[j / 3]);
+          const auto delta = next - old;
+          p_buf[j] = next.x;
+          p_buf[j + 1] = next.y;
+          p_buf[j + 2] = next.z;
+          rhs_buf[0] = delta.x;
+          rhs_buf[1] = delta.y;
+          rhs_buf[2] = delta.z;
+        }
+        __syncthreads();
+        if (active_t) {
+          g_buf[t] += tri_get(w, t, j) * rhs_buf[0] +
+                      tri_get(w, t, j + 1) * rhs_buf[1] +
+                      tri_get(w, t, j + 2) * rhs_buf[2];
+        }
+        __syncthreads();
+      }
+    }
+    if (active_t) {
+      p_buf[t] /= st;
+    }
+    __syncthreads();
+  }
+
+  auto eval = [&](const Real *p_in, Real &err_out, Real &pn_out, Real &u1_out,
+                  Real &u2_out, Real &dir_out, Real &mag_out, bool &act_out,
+                  bool &slip_out) {
+    if (active_t) {
+      Real gv = -b_i;
+      for (int j = 0; j < n; ++j) {
+        gv += (st * tri_get(w, t, j) * scale[j / 3]) * p_in[j];
+      }
+      g_buf[t] = gv;
+    }
+    __syncthreads();
+    if (active_t) {
+      const Real pv = p_in[t];
+      const Real gv = g_buf[t];
+      const Real pn = p_in[first];
+      const Real gn = g_buf[first];
+      const Real vn = damped ? (pn - gn / sigma) : pn;
+      const Real b = p_in[first + 1] - g_buf[first + 1] / sigma;
+      const Real c = p_in[first + 2] - g_buf[first + 2] / sigma;
+      const Real mag = ::hypot(b, c);
+      const bool act = pn > gn / sigma;
+      const bool slip = mu_i == Real(0) || (mag > mu_i * vn && mag > Real(0));
+      const Real u1 = mag > Real(0) ? b / mag : Real(0);
+      const Real u2 = mag > Real(0) ? c / mag : Real(0);
+      const Real dir = t == first + 1 ? u1 : u2;
+      if (!act) {
+        err_out = pv;
+      } else if (normal) {
+        err_out = gv;
+      } else if (mu_i == Real(0)) {
+        err_out = pv;
+      } else if (!slip) {
+        err_out = gv;
+      } else {
+        err_out = pv - mu_i * vn * dir;
+      }
+      pn_out = vn;
+      u1_out = u1;
+      u2_out = u2;
+      dir_out = dir;
+      mag_out = mag;
+      act_out = act;
+      slip_out = slip;
+    } else {
+      err_out = 0;
+    }
+  };
+
+  Real err = 0, pn = 0, u1 = 0, u2 = 0, dir = 0, mag = 0;
+  bool act = false, slip = false;
+  eval(p_buf, err, pn, u1, u2, dir, mag, act, slip);
+  Real cur_shift = shift;
+  constexpr int max_steps = damped ? 48 : 12;
+  for (int attempt = 0; attempt <= max_steps; ++attempt) {
+    if (!__syncthreads_and(!active_t ||
+                           (finite(err) && finite(p_buf[t]) && finite(g_buf[t])))) {
+      return false;
+    }
+    bool phys_ok = true;
+    if (active_t && normal) {
+      const BasicVector<Real> pp{st * p_buf[first], st * p_buf[first + 1],
+                                 st * p_buf[first + 2]};
+      const BasicVector<Real> vp{g_buf[first] / st, g_buf[first + 1] / st,
+                                 g_buf[first + 2] / st};
+      phys_ok = error(pp, vp, mu_i) <= threshold;
+    }
+    if (__syncthreads_and(phys_ok)) {
+      Real u_new = 0;
+      if (active_t) {
+        const Real gt1 = g_buf[first + 1], gt2 = g_buf[first + 2];
+        u_new = -(g_buf[t] + (normal ? mu_i * ::hypot(gt1, gt2) : Real(0))) /
+                rho;
+      }
+      if (!__syncthreads_and(!active_t || finite(u_new))) {
+        return false;
+      }
+      if (active_t) {
+        x_reg = p_buf[t];
+        z_buf[t] = p_buf[t];
+        dual_buf[t] = u_new;
+      }
+      __syncthreads();
+      return true;
+    }
+    if (attempt == max_steps) {
+      break;
+    }
+    // Assemble row t of the nonsymmetric semismooth Jacobian J[t * n + j].
+    if (active_t) {
+      rhs_buf[t] = -err;
+      for (int j = 0; j < n; ++j) {
+        const Real sj = scale[j / 3];
+        const Real hij = st * tri_get(w, t, j) * sj;
+        const Real id = t == j ? Real(1) : Real(0);
+        Real val = act ? hij : id;
+        if (act && !normal) {
+          if (mu_i == Real(0)) {
+            val = id;
+          } else if (slip) {
+            const Real dvn =
+                damped ? ((j == first ? Real(1) : Real(0)) -
+                          (st * tri_get(w, first, j) * sj) / sigma)
+                       : (j == first ? Real(1) : Real(0));
+            const Real dv1 =
+                (j == first + 1 ? Real(1) : Real(0)) -
+                (st * tri_get(w, first + 1, j) * sj) / sigma;
+            const Real dv2 =
+                (j == first + 2 ? Real(1) : Real(0)) -
+                (st * tri_get(w, first + 2, j) * sj) / sigma;
+            const Real dv = t == first + 1 ? dv1 : dv2;
+            const Real dotv = u1 * dv1 + u2 * dv2;
+            val = id - mu_i * (dvn * dir + pn * (dv - dir * dotv) / mag);
+          }
+        }
+        J[t * n + j] = damped ? val : (val + id * shift);
+      }
+    }
+    __syncthreads();
+    if constexpr (!damped) {
+      // Solve J * delta = rhs_buf (reusing g_buf as pivot-inverse temp).
+      if (!block_gauss_jordan<warps>(J, rhs_buf, g_buf, warp_buf, n, flag)) {
+        return false;
+      }
+      if (active_t) {
+        p_buf[t] += rhs_buf[t];
+      }
+      __syncthreads();
+      eval(p_buf, err, pn, u1, u2, dir, mag, act, slip);
+    } else {
+      // Damped Levenberg-Marquardt: solve (J'J + lambda I) delta = -J' err.
+      // Guaranteed SPD and strict descent of 0.5 ||err||^2 even on
+      // rank-deficient flat feet and nonsymmetric sliding friction.
+      const Real cur_n2 =
+          block_sum<warps>(active_t ? err * err : Real(0), warp_buf);
+      if (active_t) {
+        g_buf[t] = err;
+      }
+      __syncthreads();
+      Real *A = J + std::size_t(n) * std::size_t(n);
+      const Real p_old = active_t ? p_buf[t] : Real(0);
+      bool accepted = false;
+      for (int lm = 0; lm < 6 && !accepted; ++lm) {
+        Real jt_e_reg = 0;
+        if (active_t) {
+          const int row_base = tri_off(t);
+          Real jt_e = 0;
+          for (int r = 0; r < n; ++r) {
+            jt_e += J[r * n + t] * g_buf[r];
+          }
+          jt_e_reg = jt_e;
+          rhs_buf[t] = -jt_e;
+          for (int c = 0; c <= t; ++c) {
+            Real dot = 0;
+            for (int r = 0; r < n; ++r) {
+              dot += J[r * n + t] * J[r * n + c];
+            }
+            A[row_base + c] = dot + (c == t ? cur_shift : Real(0));
+          }
+        }
+        __syncthreads();
+        // Temporarily reuse p_buf as col_a during LDL^T (p_old is in register).
+        if (!block_ldlt_inplace(A, p_buf, n, flag)) {
+          cur_shift = ::fmin(cur_shift * Real(10), Real(1e2));
+          continue;
+        }
+        block_ldlt_solve(A, rhs_buf, n);
+        if (!__syncthreads_and(!active_t || finite(rhs_buf[t]))) {
+          cur_shift = ::fmin(cur_shift * Real(10), Real(1e2));
+          continue;
+        }
+        const Real d_step = active_t ? rhs_buf[t] : Real(0);
+        // Exact directional derivative of ||F||^2 along d_step is 2 * (J'F)' d < 0.
+        const Real slope =
+            Real(2) * block_sum<warps>(active_t ? jt_e_reg * d_step : Real(0),
+                                       warp_buf);
+        if (!(slope < Real(0)) || !finite(slope)) {
+          cur_shift = ::fmin(cur_shift * Real(10), Real(1e2));
+          continue;
+        }
+        Real alpha = Real(1);
+        for (int ls = 0; ls < 8; ++ls) {
+          if (active_t) {
+            p_buf[t] = p_old + alpha * d_step;
+          }
+          __syncthreads();
+          eval(p_buf, err, pn, u1, u2, dir, mag, act, slip);
+          const Real try_n2 =
+              block_sum<warps>(active_t ? err * err : Real(0), warp_buf);
+          if (__syncthreads_and(!active_t ||
+                                (finite(err) && finite(g_buf[t]))) &&
+              try_n2 < cur_n2 + Real(1e-4) * alpha * slope) {
+            accepted = true;
+            cur_shift =
+                alpha == Real(1) && try_n2 < Real(.25) * cur_n2
+                    ? ::fmax(cur_shift * Real(.1), Real(1e-14))
+                    : ::fmax(cur_shift * Real(.5), Real(1e-14));
+            break;
+          }
+          alpha *= Real(.5);
+        }
+        if (!accepted) {
+          if (active_t) {
+            p_buf[t] = p_old;
+          }
+          __syncthreads();
+          eval(p_buf, err, pn, u1, u2, dir, mag, act, slip);
+          if (active_t) {
+            g_buf[t] = err;
+          }
+          __syncthreads();
+          cur_shift = ::fmin(cur_shift * Real(10), Real(1e2));
+        }
+      }
+      if (!accepted) {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+template <int rows, int warps, std::size_t work_entries, class Real>
+__device__ __noinline__ int redistribute_block(const Real *w, Real *work_buf, Real *col_a,
+                                  int n, const Real *mu, Real *scale,
+                                  const Real *free_v, Real threshold,
+                                  int budget, Real *p, Real *v, Real *z_buf,
+                                  Real *dual_buf, Real *s_buf, Real *warp_buf,
+                                  int *flag, bool try_immediate = false) {
   const int t = threadIdx.x;
   const bool active = t < n;
   const int point = active ? t / 3 : 0;
   const int base = 3 * point;
   const Real mu_i = active ? mu[point] : Real(0);
-  if (active) {
-    z_buf[t] = p[t];
-    dual_buf[t] = 0;
+  if (active && t == base) {
+    const Real d0 = tri_get(w, base, base);
+    const Real d1 = tri_get(w, base + 1, base + 1);
+    const Real d2 = tri_get(w, base + 2, base + 2);
+    const Real dmax = ::fmax(d0, ::fmax(d1, d2));
+    scale[point] = dmax > Real(0) ? Real(1) / ::sqrt(dmax) : Real(1);
   }
   __syncthreads();
-  int steps = 0;
-  while (steps < budget) {
-    const Real rho = (steps / 25) % 2 ? Real(.01) : Real(1e-5);
-    if (!block_ldlt<rows, warps>(w, L, col_a, n, rho, flag)) {
-      break;
+
+  const Real st = active ? scale[point] : Real(1);
+  const Real rhs_i = active ? -st * free_v[t] : Real(0);
+  constexpr Real prox = std::is_same_v<Real, float> ? Real(1e-5) : Real(1e-6);
+  Real rho = Real(1);
+  Real x_reg = active ? p[t] / st : Real(0);
+  if (active) {
+    z_buf[t] = x_reg;
+    dual_buf[t] = Real(0);
+  }
+  __syncthreads();
+  if (try_immediate && std::size_t(n) * std::size_t(n) <= work_entries) {
+    bool solved = false;
+    const Real p_saved = active ? p[t] : Real(0);
+    const bool can_lm =
+        std::size_t(n) * std::size_t(n) + std::size_t(n) * (n + 1) / 2 <=
+        work_entries;
+    if constexpr (std::is_same_v<Real, float>) {
+      for (Real shift : {Real(1e-5), Real(1e-4), Real(1e-3)}) {
+        if (!solved) {
+          solved = refine_block<false, warps>(
+              w, scale, work_buf, n, mu, free_v, rho, shift, threshold, x_reg,
+              z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+        }
+      }
+      if (!solved && can_lm) {
+        solved = refine_block<true, warps>(
+            w, scale, work_buf, n, mu, free_v, rho, Real(1e-4), threshold,
+            x_reg, z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+      }
+    } else {
+      for (Real shift : {Real(1e-9), Real(1e-7), Real(1e-6), Real(1e-5),
+                         Real(1e-4), Real(1e-3)}) {
+        if (!solved) {
+          solved = refine_block<false, warps>(
+              w, scale, work_buf, n, mu, free_v, rho, shift, threshold, x_reg,
+              z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+        }
+      }
+      if (!solved && can_lm) {
+        solved = refine_block<true, warps>(
+            w, scale, work_buf, n, mu, free_v, rho, Real(1e-6), threshold,
+            x_reg, z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+      }
     }
-    for (int k = 0; k < 25 && steps < budget; ++k) {
-      ++steps;
+    if (active) {
+      p[t] = p_saved;
+    }
+    __syncthreads();
+    if (solved) {
       if (active) {
-        const Real shift =
-            (t == base)
-                ? mu_i * ::hypot(dual_buf[base + 1], dual_buf[base + 2])
-                : Real(0);
-        s_buf[t] = rho * z_buf[t] - dual_buf[t] - free_v[t] - shift;
-      }
-      __syncthreads();
-      block_ldlt_solve(L, s_buf, n);
-      // s_buf[t] now holds x_t.
-      Real next_z = 0;
-      if (active) {
-        const BasicVector<Real> cand{
-            s_buf[base] + dual_buf[base] / rho,
-            s_buf[base + 1] + dual_buf[base + 1] / rho,
-            s_buf[base + 2] + dual_buf[base + 2] / rho};
-        const auto projected = cone(cand, mu_i);
-        next_z = component(projected, t % 3);
-        dual_buf[t] += rho * (s_buf[t] - next_z);
-      }
-      __syncthreads();
-      if (active) {
-        z_buf[t] = next_z;
-      }
-      __syncthreads();
-      Real speed = 0;
-      if (active) {
-        speed = free_v[t];
+        Real speed = free_v[t];
         for (int j = 0; j < n; ++j) {
-          speed += tri_get(w, t, j) * z_buf[j];
+          speed += tri_get(w, t, j) * (scale[j / 3] * z_buf[j]);
         }
         s_buf[t] = speed;
       }
       __syncthreads();
-      bool ok = true;
-      if (active) {
-        const BasicVector<Real> proj{z_buf[base], z_buf[base + 1],
-                                     z_buf[base + 2]};
+      bool nok = true;
+      if (active && t == base) {
+        const BasicVector<Real> p_phys{st * z_buf[base], st * z_buf[base + 1],
+                                       st * z_buf[base + 2]};
         const BasicVector<Real> vel{s_buf[base], s_buf[base + 1],
                                     s_buf[base + 2]};
-        ok = error(proj, vel, mu_i) <= threshold;
+        nok = error(p_phys, vel, mu_i) <= threshold;
       }
-      if (__syncthreads_and(ok)) {
+      if (__syncthreads_and(nok)) {
         if (active) {
-          p[t] = z_buf[t];
+          p[t] = st * z_buf[t];
           v[t] = s_buf[t];
         }
         __syncthreads();
-        return steps;
+        return 1;
       }
+    }
+    if (active) {
+      x_reg = p_saved / st;
+      z_buf[t] = x_reg;
+      dual_buf[t] = Real(0);
+    }
+    __syncthreads();
+  }
+
+  bool need_factor = true;
+  int steps = 0;
+  while (steps < budget) {
+    if (need_factor) {
+      if (!block_ldlt_scaled<rows, warps>(w, scale, work_buf, col_a, n,
+                                          rho + prox, flag)) {
+        break;
+      }
+      need_factor = false;
+    }
+    ++steps;
+    const Real prev_z = active ? z_buf[t] : Real(0);
+    if (active) {
+      const Real ds =
+          (t == base)
+              ? mu_i * rho * ::hypot(dual_buf[base + 1], dual_buf[base + 2])
+              : Real(0);
+      s_buf[t] = rhs_i - ds + prox * x_reg + rho * (z_buf[t] - dual_buf[t]);
+    }
+    __syncthreads();
+    block_ldlt_solve(work_buf, s_buf, n);
+    if (active) {
+      x_reg = s_buf[t];
+    }
+    Real next_z = 0;
+    if (active) {
+      const BasicVector<Real> cand{
+          s_buf[base] + dual_buf[base],
+          s_buf[base + 1] + dual_buf[base + 1],
+          s_buf[base + 2] + dual_buf[base + 2]};
+      const auto projected = cone(cand, mu_i);
+      next_z = component(projected, t % 3);
+      dual_buf[t] += x_reg - next_z;
+    }
+    __syncthreads();
+    if (active) {
+      z_buf[t] = next_z;
+    }
+    __syncthreads();
+
+    // Check physical contact residual.
+    if (active) {
+      Real speed = free_v[t];
+      for (int j = 0; j < n; ++j) {
+        speed += tri_get(w, t, j) * (scale[j / 3] * z_buf[j]);
+      }
+      s_buf[t] = speed;
+    }
+    __syncthreads();
+    bool ok = true;
+    if (active && t == base) {
+      const BasicVector<Real> p_phys{st * z_buf[base], st * z_buf[base + 1],
+                                     st * z_buf[base + 2]};
+      const BasicVector<Real> vel{s_buf[base], s_buf[base + 1],
+                                  s_buf[base + 2]};
+      ok = error(p_phys, vel, mu_i) <= threshold;
+    }
+    if (__syncthreads_and(ok)) {
+      if (active) {
+        p[t] = st * z_buf[t];
+        v[t] = s_buf[t];
+      }
+      __syncthreads();
+      return steps;
+    }
+    if (steps >= budget) {
+      break;
+    }
+
+    const bool try_newton =
+        (std::size_t(n) * std::size_t(n) <= work_entries) &&
+        (steps == 25 || steps == 75 ||
+         (steps >= 100 && steps <= 600 && steps % 100 == 0) ||
+         (steps >= 650 && steps % 50 == 0));
+    if (try_newton) {
+      need_factor = true;
+      bool solved = false;
+      // Reuse col_a (p_buf), s_buf (g_buf) — wait: refine_block needs 3 vecs
+      // (p_buf, g_buf, rhs_buf) without touching z_buf, dual_buf, free_v.
+      // Save p[t] in a register? Even simpler: p[t] is NOT needed if we keep
+      // p_saved in a register across refine_block!
+      const Real p_saved = active ? p[t] : Real(0);
+      const bool can_lm =
+          std::size_t(n) * std::size_t(n) + std::size_t(n) * (n + 1) / 2 <=
+          work_entries;
+      if constexpr (std::is_same_v<Real, float>) {
+        for (Real shift : {Real(1e-5), Real(1e-4), Real(1e-3)}) {
+          if (!solved) {
+            solved = refine_block<false, warps>(
+                w, scale, work_buf, n, mu, free_v, rho, shift, threshold, x_reg,
+                z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+          }
+        }
+        if (!solved && can_lm) {
+          solved = refine_block<true, warps>(
+              w, scale, work_buf, n, mu, free_v, rho, Real(1e-3), threshold,
+              x_reg, z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+        }
+      } else {
+        for (Real shift : {Real(1e-9), Real(1e-7), Real(1e-6), Real(1e-5),
+                           Real(1e-4)}) {
+          if (!solved) {
+            solved = refine_block<false, warps>(
+                w, scale, work_buf, n, mu, free_v, rho, shift, threshold, x_reg,
+                z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+          }
+        }
+        if (!solved && can_lm) {
+          const int polish = steps >= 400 ? 64 : (steps >= 75 ? 32 : 0);
+          solved = refine_block<true, warps>(
+              w, scale, work_buf, n, mu, free_v, rho, Real(1e-4), threshold,
+              x_reg, z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag, polish);
+        }
+        if (!solved && can_lm && steps >= 75) {
+          // Interior-cone restart: clear tangent impulses to escape bogus
+          // mixed stick/slip splits on redundant multi-point rigid feet.
+          solved = refine_block<true, warps>(
+              w, scale, work_buf, n, mu, free_v, rho, Real(1e-4), threshold,
+              x_reg, z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag, -1);
+        }
+      }
+      if (active) {
+        p[t] = p_saved;
+      }
+      __syncthreads();
+      if (solved) {
+        if (active) {
+          Real speed = free_v[t];
+          for (int j = 0; j < n; ++j) {
+            speed += tri_get(w, t, j) * (scale[j / 3] * z_buf[j]);
+          }
+          s_buf[t] = speed;
+        }
+        __syncthreads();
+        bool nok = true;
+        if (active && t == base) {
+          const BasicVector<Real> p_phys{st * z_buf[base], st * z_buf[base + 1],
+                                         st * z_buf[base + 2]};
+          const BasicVector<Real> vel{s_buf[base], s_buf[base + 1],
+                                      s_buf[base + 2]};
+          nok = error(p_phys, vel, mu_i) <= threshold;
+        }
+        if (__syncthreads_and(nok)) {
+          if (active) {
+            p[t] = st * z_buf[t];
+            v[t] = s_buf[t];
+          }
+          __syncthreads();
+          return steps;
+        }
+        continue;
+      }
+    }
+
+    if (steps == 4 || steps == 8 || steps % 25 == 0) {
+      const Real rp =
+          block_max<warps>(active ? ::fabs(x_reg - z_buf[t]) : Real(0),
+                           warp_buf);
+      const Real rd = block_max<warps>(
+          active ? rho * ::fabs(z_buf[t] - prev_z) : Real(0), warp_buf);
+      Real next_rho = rho;
+      if (steps >= 600 && steps % 50 == 0) {
+        next_rho = Real(1e-5);
+      } else if (steps >= 625 && steps % 50 == 25) {
+        next_rho = Real(.1);
+      } else if (rp > Real(10) * rd) {
+        next_rho = ::fmin(Real(2) * rho, Real(1e8));
+      } else if (rd > Real(10) * rp) {
+        next_rho = ::fmax(rho / (steps < 25 ? Real(4) : Real(2)), Real(1e-8));
+      }
+      if (next_rho != rho) {
+        if (active) {
+          dual_buf[t] *= rho / next_rho;
+        }
+        rho = next_rho;
+        need_factor = true;
+        __syncthreads();
+      }
+    }
+  }
+  // Preserve ADMM's final iterate if it improved over the incoming PGS iterate
+  // so subsequent exact-cone PGS sweeps can finish aligning sliding feet/hands.
+  {
+    Real e_old_t = 0, e_new_t = 0;
+    if (active && t == base) {
+      e_old_t = error({p[base], p[base + 1], p[base + 2]},
+                      {v[base], v[base + 1], v[base + 2]}, mu_i);
+      e_new_t = error({st * z_buf[base], st * z_buf[base + 1], st * z_buf[base + 2]},
+                      {s_buf[base], s_buf[base + 1], s_buf[base + 2]}, mu_i);
+    }
+    const Real e_old = block_max<warps>(e_old_t, warp_buf);
+    const Real e_new = block_max<warps>(e_new_t, warp_buf);
+    if (e_new < e_old && finite(e_new)) {
+      if (active) {
+        p[t] = st * z_buf[t];
+        v[t] = s_buf[t];
+      }
+      __syncthreads();
     }
   }
   return -steps;
@@ -1016,8 +2115,7 @@ __global__ void solve_islands_block(StepT<Real> step,
                                     IslandWorkspace ws) {
   constexpr int warps = threads / 32;
   constexpr std::size_t tri = std::size_t(rows) * (rows + 1) / 2;
-  constexpr std::size_t work =
-      std::size_t(2) * tile * rows > tri ? std::size_t(2) * tile * rows : tri;
+  constexpr std::size_t work = block_work_entries<rows, tile, Real>();
   extern __shared__ unsigned char smem_raw[];
   Real *smem = reinterpret_cast<Real *>(smem_raw);
   Real *w = smem;
@@ -1031,8 +2129,9 @@ __global__ void solve_islands_block(StepT<Real> step,
   Real *buf2 = buf1 + rows;
   Real *buf3 = buf2 + rows;
   Real *buf4 = buf3 + rows;
-  Real *mu = buf4 + rows; // uses rows/3 entries; next slots hold warp_buf/delta
-  Real *warp_buf = mu + (rows / 3);
+  Real *mu = buf4 + rows; // mu[rows/3], scale[rows/3], warp_buf[8], delta_s[3]
+  Real *scale = mu + (rows / 3);
+  Real *warp_buf = scale + (rows / 3);
   Real *delta_s = warp_buf + 8;
   int *ibuf = reinterpret_cast<int *>(mu + rows + 16);
 
@@ -1199,12 +2298,15 @@ __global__ void solve_islands_block(StepT<Real> step,
       if (__syncthreads_and(ok)) {
         break;
       }
-      if (iterations == 8 && options.max_iterations > iterations) {
-        const int remaining = options.max_iterations - iterations;
-        const int result = redistribute_block<rows, warps>(
-            w, work_buf, buf1, n, mu, free_v, threshold,
-            remaining < 200 ? remaining : 200, p, v, buf2, buf3, buf4, ibuf);
-        coupled = result < 0 ? -result : result;
+      if ((iterations == 8 || iterations == 80) &&
+          options.max_iterations > iterations + coupled) {
+        const int remaining = options.max_iterations - iterations - coupled;
+        const int cap = iterations == 8 ? 250 : remaining;
+        const int admm_budget = remaining > cap ? cap : remaining;
+        const int result = redistribute_block<rows, warps, work>(
+            w, work_buf, buf1, n, mu, scale, free_v, threshold, admm_budget, p,
+            v, buf2, buf3, buf4, warp_buf, ibuf, iterations == 80);
+        coupled += result < 0 ? -result : result;
         if (result > 0) {
           break;
         }
