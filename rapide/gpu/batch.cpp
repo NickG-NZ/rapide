@@ -185,6 +185,10 @@ struct BatchSimulator::Impl {
   int dofs = 0;
   std::vector<int> chain_levels;
   detail::articulated::Node *nodes = nullptr;
+  int *aba_dof_node = nullptr;
+  int *aba_tree_dof_offset = nullptr;
+  detail::articulated::IslandWorkspace aba_islands{};
+  std::size_t aba_island_bytes = 0;
   detail::articulated::BodyWork *body_work = nullptr;
   detail::articulated::BodyWorkT<float> *body_work32 = nullptr;
   detail::articulated::HingeDrive *aba_drives = nullptr;
@@ -312,6 +316,7 @@ struct BatchSimulator::Impl {
     const bool articulated = options.solver == JointSolver::Articulated ||
                              options.solver == JointSolver::ArticulatedFP32;
     std::vector<detail::articulated::Node> forest;
+    detail::articulated::ForestLayout forest_info;
     if (articulated) {
       if (options.hinge_integration != HingeIntegration::Standard ||
           worlds > INT_MAX || model.bodies.size() > INT_MAX) {
@@ -320,7 +325,9 @@ struct BatchSimulator::Impl {
       }
       forest = detail::articulated::plan(model);
       chain_levels = detail::articulated::chain_levels(forest);
-      dofs = forest.back().dof + forest.back().width();
+      forest_info = detail::articulated::forest_layout(forest);
+      dofs = forest_info.dofs;
+      aba_islands.num_trees = forest_info.num_trees;
     } else if (matrix_free) {
       mf_packed_joints = detail::pack_joints(model, /*enforce_limit=*/false);
     } else {
@@ -481,6 +488,25 @@ struct BatchSimulator::Impl {
                allocated_bytes);
       if (articulated) {
         allocate(nodes, forest.size(), allocated_bytes);
+        if (!forest_info.dof_node.empty()) {
+          allocate(aba_dof_node, forest_info.dof_node.size(), allocated_bytes);
+          check(cudaMemcpyAsync(aba_dof_node, forest_info.dof_node.data(),
+                                forest_info.dof_node.size() * sizeof(int),
+                                cudaMemcpyHostToDevice, stream),
+                "Upload ABA dof map");
+          aba_islands.dof_node = aba_dof_node;
+        }
+        if (!forest_info.tree_dof_offset.empty()) {
+          allocate(aba_tree_dof_offset, forest_info.tree_dof_offset.size(),
+                   allocated_bytes);
+          check(cudaMemcpyAsync(aba_tree_dof_offset,
+                                forest_info.tree_dof_offset.data(),
+                                forest_info.tree_dof_offset.size() *
+                                    sizeof(int),
+                                cudaMemcpyHostToDevice, stream),
+                "Upload ABA tree offsets");
+          aba_islands.tree_dof_offset = aba_tree_dof_offset;
+        }
         if (options.solver == JointSolver::ArticulatedFP32) {
           allocate(body_work32, count, allocated_bytes);
         } else {
@@ -1215,6 +1241,91 @@ struct BatchSimulator::Impl {
     contact_allocated_bytes = next_bytes + mf_committed_contact_bytes;
   }
 
+  void release_aba_islands() noexcept {
+    cudaFree(aba_islands.contact_order);
+    cudaFree(aba_islands.islands);
+    for (int b = 0; b < 4; ++b) {
+      cudaFree(aba_islands.buckets[b]);
+      aba_islands.buckets[b] = nullptr;
+    }
+    cudaFree(aba_islands.bucket_counts);
+    cudaFree(aba_islands.uf_scratch);
+    aba_islands.contact_order = nullptr;
+    aba_islands.islands = nullptr;
+    aba_islands.bucket_counts = nullptr;
+    aba_islands.uf_scratch = nullptr;
+    aba_islands.capacity = 0;
+    aba_islands.max_islands_per_world = 0;
+    contact_allocated_bytes -= aba_island_bytes;
+    aba_island_bytes = 0;
+  }
+
+  void ensure_aba_islands(int capacity) {
+    if (capacity <= 0 ||
+        (aba_islands.num_trees <= 1 && capacity <= 8) ||
+        aba_islands.capacity >= capacity) {
+      return;
+    }
+    const int trees = std::max(aba_islands.num_trees, 1);
+    const int max_ipw = std::min(trees, capacity);
+    detail::articulated::IslandWorkspace next = aba_islands;
+    next.contact_order = nullptr;
+    next.islands = nullptr;
+    for (int b = 0; b < 4; ++b) {
+      next.buckets[b] = nullptr;
+    }
+    next.bucket_counts = nullptr;
+    next.uf_scratch = nullptr;
+    next.capacity = capacity;
+    next.max_islands_per_world = max_ipw;
+    std::size_t bytes = 0;
+    try {
+      if (aba_islands.num_trees > 1) {
+        allocate(next.contact_order, detail::checked_product(worlds, capacity),
+                 bytes);
+      }
+      allocate(next.islands, detail::checked_product(worlds, max_ipw), bytes);
+      allocate(next.buckets[0], detail::checked_product(worlds, max_ipw),
+               bytes);
+      if (capacity >= 9) {
+        allocate(next.buckets[1],
+                 detail::checked_product(worlds, std::min(max_ipw, capacity / 9)),
+                 bytes);
+      }
+      if (capacity >= 17) {
+        allocate(
+            next.buckets[2],
+            detail::checked_product(worlds, std::min(max_ipw, capacity / 17)),
+            bytes);
+      }
+      if (capacity >= 33) {
+        allocate(
+            next.buckets[3],
+            detail::checked_product(worlds, std::min(max_ipw, capacity / 33)),
+            bytes);
+      }
+      allocate(next.bucket_counts, 5, bytes);
+      if (aba_islands.num_trees > 64) {
+        allocate(next.uf_scratch,
+                 detail::checked_product(worlds, 5 * aba_islands.num_trees),
+                 bytes);
+      }
+    } catch (...) {
+      cudaFree(next.contact_order);
+      cudaFree(next.islands);
+      for (int b = 0; b < 4; ++b) {
+        cudaFree(next.buckets[b]);
+      }
+      cudaFree(next.bucket_counts);
+      cudaFree(next.uf_scratch);
+      throw;
+    }
+    release_aba_islands();
+    aba_islands = next;
+    aba_island_bytes = bytes;
+    contact_allocated_bytes += bytes;
+  }
+
   void advance_articulated(double dt, detail::Vector gravity,
                            DeviceContactBatch input,
                            ContactSolverOptions config) {
@@ -1222,11 +1333,12 @@ struct BatchSimulator::Impl {
       throw std::invalid_argument("CUDA ABA/PGS requires Coulomb friction");
     }
     if (!pgs_matrix && !pgs_matrix32 && input.capacity >= 2 && input.capacity <= 4 &&
-        dofs <= 32 && model.bodies.size() <= 32) {
+        aba_islands.num_trees <= 1) {
       const auto entries = detail::checked_product(worlds, detail::articulated::tile_size);
       if (body_work32) allocate(pgs_matrix32, entries, allocated_bytes);
       else allocate(pgs_matrix, entries, allocated_bytes);
     }
+    ensure_aba_islands(input.capacity);
     if (scratch.capacity < input.capacity) {
       detail::Vector *next = nullptr;
       allocate(next, detail::checked_product(worlds, input.capacity), contact_allocated_bytes);
@@ -1243,7 +1355,8 @@ struct BatchSimulator::Impl {
           {nodes, properties, int(model.bodies.size()), worlds, 0, current,
            forces, candidate, work, dt, gravity, aba_drives},
           input, config, scratch, committed, dofs, chain_levels.data(),
-          int(chain_levels.size()) - 1, tile, &failure->solve, stream);
+          int(chain_levels.size()) - 1, tile, aba_islands, &failure->solve,
+          stream);
     };
     if (body_work32) run(body_work32, pgs_matrix32);
     else run(body_work, pgs_matrix);
@@ -1512,6 +1625,9 @@ struct BatchSimulator::Impl {
       cusolverDnDestroySyevjInfo(solver_params);
     }
     cudaFree(nodes);
+    cudaFree(aba_dof_node);
+    cudaFree(aba_tree_dof_offset);
+    release_aba_islands();
     cudaFree(aba_drives);
     cudaFree(body_work32);
     cudaFree(pgs_matrix32);

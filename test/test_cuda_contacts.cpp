@@ -1811,7 +1811,7 @@ TEST_CASE("CUDA driven G1 agrees with host ABA for distinct world targets") {
   options.warm_start = false;
   std::vector<tree::BodyWork> work(bodies * worlds);
   std::vector<packed::Vector> impulses(capacity * worlds);
-  std::vector<double> expected(input.size());
+  std::vector<double> expected = input;
   tree::Step step{nodes.data(), properties.data(), bodies, worlds, 0,
                   input.data(), loads.data(), expected.data(), work.data(),
                   .001, {0, 0, -9.81}, drives.data()};
@@ -2033,6 +2033,185 @@ TEST_CASE("CUDA ABA cached sweeps agree with matrix-free impulses after "
   REQUIRE_THROWS_AS(batch.step_with_contacts(.001, small.upload()),
                     std::runtime_error);
   REQUIRE(batch.articulated_reports()[2].impulses == before[2].impulses);
+}
+
+TEST_CASE("CUDA ABA scales across >32 bodies/DOFs, multi-robot islands, and "
+          "wide coupled contact manifolds") {
+  namespace packed = gpu::detail;
+  namespace tree = packed::articulated;
+  // Build a two-G1 world (47 bodies, 58 DOFs, 2 independent trees).
+  const auto single = examples::robot_model("g1");
+  const auto feet = examples::robot_feet("g1");
+  const auto single_state = examples::foot_start(single, feet, false, 0);
+  ModelBuilder b;
+  const int n_dyn = int(single.bodies.size()) - 1;
+  std::vector<int> map_a(single.bodies.size(), 0),
+      map_b(single.bodies.size(), 0);
+  for (int copy = 0; copy < 2; ++copy) {
+    const Vec3 shift{0., copy * 1.2, 0.};
+    auto &map = copy == 0 ? map_a : map_b;
+    for (int i = 1; i < int(single.bodies.size()); ++i) {
+      const auto &src = single.bodies[i];
+      auto pose = single_state.bodies[i].pose;
+      pose.position += shift;
+      map[i] = b.add_body(src.name + (copy ? "_b" : "_a"), src.mass,
+                          src.inertia, pose, src.com);
+    }
+    for (const auto &j : single.joints) {
+      b.add_joint(j.type, map[j.a], map[j.b], j.frame_a, j.frame_b);
+    }
+  }
+  const auto model = b.build();
+  REQUIRE(model.bodies.size() == 1 + 2 * n_dyn);
+  const auto nodes = tree::plan(model);
+  const auto layout = tree::forest_layout(nodes);
+  REQUIRE(layout.num_trees == 2);
+  REQUIRE(layout.dofs == 58);
+
+  constexpr int worlds = 8;
+  std::vector<State> states(worlds, model.initial_state);
+  std::vector<JointDrive> drives;
+  std::vector<double> targets(worlds * model.joints.size(), 0.);
+  for (int j = 0; j < int(model.joints.size()); ++j) {
+    drives.push_back({j, 200., 4., 0., 0., .005});
+  }
+  for (int w = 0; w < worlds; ++w) {
+    for (int i = 1; i < int(model.bodies.size()); ++i) {
+      states[w].bodies[i].velocity = {.05 * (w % 3), -.03, -.2};
+    }
+    for (std::size_t j = 0; j < model.joints.size(); ++j) {
+      targets[w * model.joints.size() + j] = .01 * std::sin(.2 * w + j);
+    }
+  }
+
+  // Mix of island sizes across worlds in a single batch (capacity = 24):
+  // - Even worlds: 2 decoupled 8-contact islands (16 total -> bucket 0 warp)
+  // - World 1, 5: 12 coupled contacts (8 on A + 3 on B + 1 A-B bridge -> bucket 1 block48)
+  // - World 3, 7: 17 coupled contacts (8 on A + 8 on B + 1 A-B bridge -> bucket 2 block96)
+  Contacts contacts(worlds, 24);
+  for (int w = 0; w < worlds; ++w) {
+    int c = 0;
+    for (const auto &s : feet.spheres) {
+      Vec3 p = world_point(model, states[w], map_a[s.body], s.center);
+      p.z() -= s.radius;
+      contacts.set(w, c++, {0, map_a[s.body], p, Vec3::UnitZ(), p.z(), .6});
+    }
+    const int b_feet = (w % 4 == 1) ? 3 : int(feet.spheres.size());
+    for (int k = 0; k < b_feet; ++k) {
+      const auto &s = feet.spheres[k];
+      Vec3 p = world_point(model, states[w], map_b[s.body], s.center);
+      p.z() -= s.radius;
+      contacts.set(w, c++, {0, map_b[s.body], p, Vec3::UnitZ(), p.z(), .6});
+    }
+    if (w % 2 == 1) {
+      // Inter-robot bridge contact between pelvis A and pelvis B.
+      const int pa = map_a[1], pb = map_b[1];
+      const Vec3 mid = .5 * (states[w].bodies[pa].pose.position +
+                             states[w].bodies[pb].pose.position);
+      contacts.set(w, c++, {pa, pb, mid, Vec3::UnitY(), -.001, .5});
+    }
+    contacts.counts[w] = c;
+  }
+
+  const bool fp32 = GENERATE(false, true);
+  gpu::JointSolverOptions config;
+  config.solver = fp32 ? gpu::JointSolver::ArticulatedFP32
+                       : gpu::JointSolver::Articulated;
+  gpu::ContactSolverOptions opts;
+  opts.tolerance = fp32 ? 1e-4 : 1e-8;
+  opts.warm_start = false;
+  gpu::BatchSimulator batch(model, worlds, 0, config);
+  batch.set_states(states);
+  batch.set_joint_drives(drives);
+  batch.set_joint_targets(targets);
+  batch.step_with_contacts(.001, contacts.upload(), opts);
+
+  const auto reports = batch.articulated_reports();
+  const auto actual_states = batch.states();
+  for (int w = 0; w < worlds; ++w) {
+    REQUIRE(reports[w].solve.contacts == contacts.counts[w]);
+    CHECK(reports[w].solve.joint_error <= opts.tolerance);
+    CHECK(reports[w].solve.feasibility_error <= opts.tolerance);
+    CHECK(reports[w].solve.complementarity_error <= opts.tolerance);
+    CHECK(reports[w].solve.friction_error <= opts.tolerance);
+  }
+
+  // Cross-check world 0 (decoupled 8+8) and world 3 (coupled 17) against host Step::solve.
+  const auto properties = packed::pack_model(model);
+  const auto input = packed::pack_states(model, states);
+  const auto loads =
+      packed::pack_forces(model, std::vector<Forces>(worlds, zero_forces(model)));
+  std::vector<double> host_targets(model.joints.size() * worlds);
+  for (int w = 0; w < worlds; ++w) {
+    for (std::size_t j = 0; j < model.joints.size(); ++j) {
+      host_targets[j * worlds + w] = targets[w * model.joints.size() + j];
+    }
+  }
+  std::vector<tree::HingeDrive> host_drives(model.bodies.size());
+  for (int j = 0; j < int(model.joints.size()); ++j) {
+    const int child = nodes[model.joints[j].a].parent == model.joints[j].b
+                          ? model.joints[j].a
+                          : model.joints[j].b;
+    host_drives[child] = {host_targets.data() + j * worlds, 200., 4., .005};
+  }
+  std::vector<tree::BodyWork> work(model.bodies.size() * worlds);
+  std::vector<packed::Vector> impulses(24 * worlds);
+  std::vector<double> expected = input;
+  tree::Step host_step{nodes.data(),  properties.data(), int(model.bodies.size()),
+                       worlds,        0,                 input.data(),
+                       loads.data(),  expected.data(),   work.data(),
+                       .001,          {0, 0, -9.81},     host_drives.data()};
+  for (int w : {0, 1, 3}) {
+    host_step.world = w;
+    gpu::ArticulatedSolveReport hr;
+    REQUIRE(host_step.solve({contacts.host.data(), contacts.counts.data(),
+                             contacts.status.data(), 24},
+                            opts, impulses.data(), hr));
+    const auto expected_world =
+        packed::unpack_states(model, worlds, expected)[w];
+    compare(actual_states[w], expected_world, fp32 ? 1e-3 : 1e-6);
+  }
+}
+
+TEST_CASE("CUDA ABA active-count dispatch handles mixed capacities and >32 "
+          "coupled contacts") {
+  // Single floating box with up to 36 contacts (exercises buckets 0, 1, 2, 3
+  // in one batch on a single-tree model with capacity = 40).
+  ModelBuilder b;
+  const auto box = b.add_body("box", 4., Mat3::Identity());
+  const auto model = b.build();
+  constexpr int worlds = 5;
+  std::vector<State> states(worlds, model.initial_state);
+  for (int w = 0; w < worlds; ++w) {
+    states[w].bodies[box].velocity = {0., 0., -.2};
+  }
+  Contacts contacts(worlds, 40);
+  const int counts[worlds] = {0, 4, 12, 20, 36};
+  for (int w = 0; w < worlds; ++w) {
+    contacts.counts[w] = counts[w];
+    for (int i = 0; i < counts[w]; ++i) {
+      const double angle = 2. * std::numbers::pi * i / std::max(counts[w], 1);
+      contacts.set(w, i,
+                   {0, box, {.2 * std::cos(angle), .2 * std::sin(angle), 0.},
+                    Vec3::UnitZ(), 0., .5});
+    }
+  }
+  gpu::JointSolverOptions config;
+  config.solver = gpu::JointSolver::Articulated;
+  gpu::BatchSimulator batch(model, worlds, 0, config);
+  batch.set_states(states);
+  batch.step_with_contacts(.001, contacts.upload());
+  const auto reports = batch.articulated_reports();
+  const auto out = batch.states();
+  for (int w = 0; w < worlds; ++w) {
+    REQUIRE(reports[w].solve.contacts == counts[w]);
+    CHECK(reports[w].solve.feasibility_error <= 1e-8);
+    CHECK(reports[w].solve.complementarity_error <= 1e-8);
+    CHECK(reports[w].solve.friction_error <= 1e-8);
+    if (counts[w] > 0) {
+      CHECK(std::abs(out[w].bodies[box].velocity.z()) < 1e-7);
+    }
+  }
 }
 
 TEST_CASE("GPU per-world contact fallback accepts bounded stalls") {

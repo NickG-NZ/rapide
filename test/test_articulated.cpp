@@ -324,3 +324,80 @@ TEST_CASE("Off-center sliding solves the coupled point in one sweep") {
   REQUIRE(trial.report.friction_error < 1e-11);
   REQUIRE(trial.report.complementarity_error < 1e-11);
 }
+
+TEST_CASE("ABA forest layout and chain-level recovery match serial recovery") {
+  ModelBuilder b;
+  const Mat3 inertia = Vec3{.5, .8, 1.1}.asDiagonal();
+  // Tree 0: floating forked tree with fixed branch
+  const auto r0 = b.add_body("r0", 2, inertia, {{0, 0, 1}});
+  const auto r0a = b.add_body("r0a", 1, inertia, {{.3, 0, 1}});
+  const auto r0b = b.add_body("r0b", 1, inertia, {{-.3, 0, 1}});
+  const auto r0f = b.add_body("r0f", 1, inertia, {{-.5, 0, 1}});
+  b.add_joint(JointType::Revolute, r0, r0a, {{.15, 0, 0}}, {{-.15, 0, 0}});
+  b.add_joint(JointType::Revolute, r0, r0b, {{-.15, 0, 0}}, {{.15, 0, 0}});
+  b.add_joint(JointType::Fixed, r0b, r0f, {{-.1, 0, 0}}, {{.1, 0, 0}});
+  // Tree 1: floating single-child chain (root is NOT a fork)
+  const auto r1 = b.add_body("r1", 2, inertia, {{0, 2, 1}});
+  const auto r1a = b.add_body("r1a", 1, inertia, {{.2, 2, 1}});
+  const auto r1b = b.add_body("r1b", 1, inertia, {{.4, 2, 1}});
+  b.add_joint(JointType::Revolute, r1, r1a, {{.1, 0, 0}}, {{-.1, 0, 0}});
+  b.add_joint(JointType::Prismatic, r1a, r1b, {{.1, 0, 0}}, {{-.1, 0, 0}});
+  // Tree 2: static-mounted chain
+  const auto s0 = b.add_body("s0", 1, inertia, {{2, 0, 1}});
+  const auto s1 = b.add_body("s1", 1, inertia, {{2.2, 0, 1}});
+  b.add_joint(JointType::Revolute, 0, s0, {{2, 0, 1}}, {});
+  b.add_joint(JointType::Revolute, s0, s1, {{.1, 0, 0}}, {{-.1, 0, 0}});
+  const auto m = b.build();
+
+  auto nodes = tree::plan(m);
+  const auto levels = tree::chain_levels(nodes);
+  const auto layout = tree::forest_layout(nodes);
+  REQUIRE(layout.num_trees == 3);
+  REQUIRE(layout.dofs == (6 + 2) + (6 + 2) + 2);
+  REQUIRE(nodes[0].tree == -1);
+  // Static-mounted subtrees are discovered before floating roots.
+  REQUIRE(nodes[s0].tree == 0);
+  REQUIRE(nodes[s1].tree == 0);
+  REQUIRE(nodes[r0].tree == 1);
+  REQUIRE(nodes[r0f].tree == 1);
+  REQUIRE(nodes[r1].tree == 2);
+  REQUIRE(nodes[r1b].tree == 2);
+  REQUIRE(layout.tree_dof_offset[0] == 0);
+  REQUIRE(layout.tree_dof_offset[1] == 2);
+  REQUIRE(layout.tree_dof_offset[2] == 10);
+  REQUIRE(layout.dof_node[0] == s0);
+  REQUIRE(layout.dof_node[2] == r0);
+  REQUIRE(layout.dof_node[10] == r1);
+
+  const auto state = test_gpu::states(m, 3).back();
+  const auto forces = test_gpu::forces(m, 3).back();
+  const auto properties = packed::pack_model(m);
+  const auto input = packed::pack_states(m, {&state, 1});
+  const auto loads = packed::pack_forces(m, {&forces, 1});
+  std::vector<double> out_a(input.size()), out_b(input.size());
+  std::vector<tree::BodyWork> work_a(nodes.size()), work_b(nodes.size());
+  const double beta_dt = .01 / Trial::dt;
+  tree::Step sa{nodes.data(), properties.data(), int(nodes.size()), 1, 0,
+                input.data(), loads.data(), out_a.data(), work_a.data(),
+                Trial::dt, {.1, -.2, -9.81}, nullptr};
+  tree::Step sb{nodes.data(), properties.data(), int(nodes.size()), 1, 0,
+                input.data(), loads.data(), out_b.data(), work_b.data(),
+                Trial::dt, {.1, -.2, -9.81}, nullptr};
+  REQUIRE(sa.factor(beta_dt));
+  sa.recover();
+  for (int lvl = int(levels.size()) - 2; lvl >= 0; --lvl) {
+    for (int k = levels[lvl]; k < levels[lvl + 1]; ++k) {
+      REQUIRE(sb.factor_chain(nodes[k].chain, beta_dt));
+    }
+  }
+  for (int lvl = 0; lvl < int(levels.size()) - 1; ++lvl) {
+    for (int k = levels[lvl]; k < levels[lvl + 1]; ++k) {
+      sb.recover_chain(nodes[k].chain);
+    }
+  }
+  for (int i = 0; i < int(nodes.size()); ++i) {
+    const auto va = work_a[i].velocity, vb = work_b[i].velocity;
+    REQUIRE((va.angular - vb.angular).squared_norm() < 1e-28);
+    REQUIRE((va.linear - vb.linear).squared_norm() < 1e-28);
+  }
+}

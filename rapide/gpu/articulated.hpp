@@ -22,6 +22,7 @@ enum class Kind { Static, Floating, Fixed, Hinge, Slider };
 struct Node {
   int order = 0, parent = -1, depth = 0, dof = 0;
   int child = -1, sibling = -1, chain = -1;
+  int chain_top = -1, chain_next = -1, tree = -1;
   bool chain_start = false;
   Kind kind = Kind::Static;
 
@@ -486,6 +487,25 @@ template <class Real> struct StepT {
       i = node.parent;
     }
     return result;
+  }
+
+  RAPIDE_ABA_HD void recover_chain(int start) const {
+    int i = nodes[start].chain_top;
+    if (i < 0) {
+      return;
+    }
+    const int p0 = nodes[i].parent;
+    Spatial v = p0 >= 0 ? body(p0).velocity : body(i).velocity;
+    if (p0 < 0) {
+      i = nodes[i].chain_next;
+    }
+    for (; i >= 0; i = nodes[i].chain_next) {
+      auto &w = body(i);
+      const auto &l = w.link;
+      const auto x = motion(v, l.offset) + l.bias;
+      v = x + l.axis * (l.speed - inner(l.gain, x));
+      w.velocity = v;
+    }
   }
 
   RAPIDE_ABA_HD void recover() const {

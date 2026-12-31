@@ -31,11 +31,13 @@ inline std::vector<Node> plan(const Model &model) {
       enqueue(i);
     }
   }
+  int next_tree = 0;
   std::size_t used = 0;
   for (int root = 0; root < count; ++root) {
     if (!seen[root]) {
       enqueue(root);
       nodes[root].kind = Kind::Floating;
+      nodes[root].tree = next_tree++;
     }
     while (head < tail) {
       const int parent = nodes[head++].order;
@@ -49,6 +51,8 @@ inline std::vector<Node> plan(const Model &model) {
         node.sibling = nodes[parent].child;
         nodes[parent].child = child;
         node.depth = nodes[parent].depth + 1;
+        node.tree = nodes[parent].kind == Kind::Static ? next_tree++
+                                                       : nodes[parent].tree;
         node.kind = j->type == JointType::Fixed      ? Kind::Fixed
                     : j->type == JointType::Revolute ? Kind::Hinge
                                                      : Kind::Slider;
@@ -62,18 +66,67 @@ inline std::vector<Node> plan(const Model &model) {
     throw std::invalid_argument(
         "CUDA ABA requires a forest with at most one mount per component");
   }
+  std::vector<std::vector<int>> tree_bodies(next_tree);
+  for (int k = 0; k < count; ++k) {
+    const int body = nodes[k].order;
+    if (nodes[body].tree >= 0) {
+      tree_bodies[nodes[body].tree].push_back(body);
+    }
+  }
   int dofs = 0;
+  for (int t = 0; t < next_tree; ++t) {
+    for (int body : tree_bodies[t]) {
+      nodes[body].dof = dofs;
+      dofs += nodes[body].width();
+    }
+  }
   for (auto &node : nodes) {
-    node.dof = dofs;
-    dofs += node.width();
     node.chain_start = node.kind == Kind::Static || node.child < 0 ||
                        nodes[node.child].sibling >= 0;
   }
   return nodes;
 }
 
+struct ForestLayout {
+  int dofs = 0;
+  int num_trees = 0;
+  std::vector<int> dof_node;
+  std::vector<int> tree_dof_offset;
+};
+
+inline ForestLayout forest_layout(const std::vector<Node> &nodes) {
+  ForestLayout layout;
+  for (const auto &node : nodes) {
+    if (node.tree >= layout.num_trees) {
+      layout.num_trees = node.tree + 1;
+    }
+    if (node.width() > 0) {
+      layout.dofs = std::max(layout.dofs, node.dof + node.width());
+    }
+  }
+  layout.dof_node.assign(layout.dofs, -1);
+  layout.tree_dof_offset.assign(layout.num_trees, layout.dofs);
+  for (int i = 0; i < int(nodes.size()); ++i) {
+    const auto &node = nodes[i];
+    if (node.width() > 0) {
+      layout.dof_node[node.dof] = i;
+      if (node.tree >= 0) {
+        layout.tree_dof_offset[node.tree] =
+            std::min(layout.tree_dof_offset[node.tree], node.dof);
+      }
+    }
+  }
+  for (int &offset : layout.tree_dof_offset) {
+    if (offset == layout.dofs) {
+      offset = 0;
+    }
+  }
+  return layout;
+}
+
 // Pack independent chains by the number of forks above them. The GPU
-// can process an entire level at once, working from the leaves inward.
+// can process an entire level at once, working from the leaves inward
+// (factor) or from the roots outward (recover).
 inline std::vector<int> chain_levels(std::vector<Node> &nodes) {
   std::vector<int> level(nodes.size());
   std::vector<std::vector<int>> groups;
@@ -89,6 +142,21 @@ inline std::vector<int> chain_levels(std::vector<Node> &nodes) {
         groups.resize(level[i] + 1);
       }
       groups[level[i]].push_back(i);
+      if (nodes[i].kind != Kind::Static) {
+        int cur = i;
+        nodes[cur].chain_next = -1;
+        for (;;) {
+          const int p = nodes[cur].parent;
+          if (nodes[cur].kind == Kind::Floating || p < 0 ||
+              nodes[p].kind == Kind::Static ||
+              nodes[nodes[p].child].sibling >= 0) {
+            nodes[i].chain_top = cur;
+            break;
+          }
+          nodes[p].chain_next = cur;
+          cur = p;
+        }
+      }
     }
   }
   std::vector<int> offsets{0};
