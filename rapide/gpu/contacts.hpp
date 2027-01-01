@@ -104,6 +104,14 @@ struct ArticulatedSolveReport {
   // Reduced ADMM steps on stalled manifolds count toward max_iterations.
   int redistribution_iterations = 0;
   int contacts = 0, iterations = 0;
+  // True when an ArticulatedFP32 world fell back to FP64 and succeeded.
+  bool used_fallback = false;
+  // True when a definitive solve accepted a bounded stall under
+  // ContactSolverOptions::fallback_tolerance.
+  bool accepted_fallback = false;
+  // True when at least one bounded joint drive in this world is holding its
+  // effort limit.
+  bool saturated_drives = false;
   double joint_error = 0, feasibility_error = 0;
   double complementarity_error = 0, friction_error = 0;
 };

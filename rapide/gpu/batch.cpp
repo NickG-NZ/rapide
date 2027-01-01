@@ -193,6 +193,15 @@ struct BatchSimulator::Impl {
   detail::articulated::BodyWorkT<float> *body_work32 = nullptr;
   detail::articulated::HingeDrive *aba_drives = nullptr;
   std::size_t aba_drive_bytes = 0;
+  int *aba_failed = nullptr;
+  int *aba_fp32_failed = nullptr;
+  signed char *aba_clamps = nullptr;
+  int *aba_clamp_changed = nullptr;
+  int *aba_changed_count = nullptr;
+  int aba_bounded_drives = 0;
+  int aba_wide_limit_fp64 = 0;
+  int aba_wide_limit_fp32 = 0;
+  bool aba_warm_ready = false;
   detail::articulated::Results scratch, committed;
   JointSolveReport *committed_reports = nullptr;
   double *solver_work = nullptr;
@@ -1324,6 +1333,138 @@ struct BatchSimulator::Impl {
     aba_islands = next;
     aba_island_bytes = bytes;
     contact_allocated_bytes += bytes;
+    release_contact_graphs();
+  }
+
+  void ensure_aba_fp64_work() {
+    if (!body_work) {
+      allocate(body_work, count, allocated_bytes);
+    }
+    if (!aba_failed) {
+      allocate(aba_failed, worlds, allocated_bytes);
+    }
+    if (!aba_fp32_failed) {
+      allocate(aba_fp32_failed, 1, allocated_bytes);
+    }
+  }
+
+  void ensure_aba_buffers(int capacity, bool both_results,
+                          bool need_fp64_fallback) {
+    if (!pgs_matrix && !pgs_matrix32 && capacity >= 2 && capacity <= 4 &&
+        aba_islands.num_trees <= 1) {
+      const auto entries =
+          detail::checked_product(worlds, detail::articulated::tile_size);
+      if (body_work32) allocate(pgs_matrix32, entries, allocated_bytes);
+      else allocate(pgs_matrix, entries, allocated_bytes);
+      release_contact_graphs();
+    }
+    ensure_aba_islands(capacity);
+    const auto grow_results = [&](detail::articulated::Results &res) {
+      if (res.capacity < capacity) {
+        detail::Vector *next = nullptr;
+        allocate(next, detail::checked_product(worlds, capacity),
+                 contact_allocated_bytes);
+        contact_allocated_bytes -= worlds * res.capacity * sizeof(*next);
+        cudaFree(res.impulses);
+        res.impulses = next;
+        res.capacity = capacity;
+        release_contact_graphs();
+      }
+    };
+    grow_results(scratch);
+    if (both_results) {
+      grow_results(committed);
+    }
+    if (body_work32 && !aba_wide_limit_fp32) {
+      aba_wide_limit_fp32 =
+          detail::articulated::configure_wide_limit(device, /*fp32=*/true);
+    }
+    if ((!body_work32 || options.direct_fallback) && !aba_wide_limit_fp64) {
+      aba_wide_limit_fp64 =
+          detail::articulated::configure_wide_limit(device, /*fp32=*/false);
+    }
+    if (body_work32 && options.direct_fallback && !aba_failed) {
+      allocate(aba_failed, worlds, allocated_bytes);
+    }
+    if (need_fp64_fallback && body_work32 && options.direct_fallback) {
+      ensure_aba_fp64_work();
+    }
+  }
+
+  void submit_aba_async(double dt, detail::Vector gravity,
+                        DeviceContactBatch input, ContactSolverOptions config,
+                        bool clear_failure) {
+    if (clear_failure) {
+      check(cudaMemsetAsync(failure, 0, sizeof(*failure), stream),
+            "Clear ABA status");
+    }
+    const bool use_fp64_fallback = body_work32 && options.direct_fallback;
+    if (use_fp64_fallback) {
+      check(cudaMemsetAsync(aba_failed, 0, worlds * sizeof(int), stream),
+            "Clear ABA FP32 failure mask");
+      check(cudaMemsetAsync(aba_fp32_failed, 0, sizeof(int), stream),
+            "Clear ABA FP32 failure flag");
+      detail::articulated::LaunchOptions fp32_opts{};
+      fp32_opts.world_failed = aba_failed;
+      fp32_opts.allow_fallback_tol = false;
+      fp32_opts.wide_limit = aba_wide_limit_fp32;
+      detail::articulated::launch(
+          {nodes, properties, int(model.bodies.size()), worlds, 0, current,
+           forces, candidate, body_work32, dt, gravity, aba_drives},
+          input, config, scratch, committed, dofs, chain_levels.data(),
+          int(chain_levels.size()) - 1, pgs_matrix32, aba_islands,
+          aba_fp32_failed, stream, fp32_opts);
+      detail::articulated::LaunchOptions fp64_opts{};
+      fp64_opts.only = aba_failed;
+      fp64_opts.only_any = aba_fp32_failed;
+      fp64_opts.allow_fallback_tol = true;
+      fp64_opts.mark_used_fallback = true;
+      fp64_opts.wide_limit = aba_wide_limit_fp64;
+      detail::articulated::launch(
+          {nodes, properties, int(model.bodies.size()), worlds, 0, current,
+           forces, candidate, body_work, dt, gravity, aba_drives},
+          input, config, scratch, committed, dofs, chain_levels.data(),
+          int(chain_levels.size()) - 1, static_cast<double *>(nullptr),
+          aba_islands, &failure->solve, stream, fp64_opts);
+    } else if (body_work32) {
+      detail::articulated::LaunchOptions fp32_opts{};
+      fp32_opts.allow_fallback_tol = true;
+      fp32_opts.wide_limit = aba_wide_limit_fp32;
+      detail::articulated::launch(
+          {nodes, properties, int(model.bodies.size()), worlds, 0, current,
+           forces, candidate, body_work32, dt, gravity, aba_drives},
+          input, config, scratch, committed, dofs, chain_levels.data(),
+          int(chain_levels.size()) - 1, pgs_matrix32, aba_islands,
+          &failure->solve, stream, fp32_opts);
+    } else {
+      detail::articulated::LaunchOptions fp64_opts{};
+      fp64_opts.allow_fallback_tol = true;
+      fp64_opts.wide_limit = aba_wide_limit_fp64;
+      detail::articulated::launch(
+          {nodes, properties, int(model.bodies.size()), worlds, 0, current,
+           forces, candidate, body_work, dt, gravity, aba_drives},
+          input, config, scratch, committed, dofs, chain_levels.data(),
+          int(chain_levels.size()) - 1, pgs_matrix, aba_islands,
+          &failure->solve, stream, fp64_opts);
+    }
+    check(cudaGetLastError(), "Launch ABA/PGS");
+  }
+
+  void throw_aba_failure(int failed, const ArticulatedSolveReport *source,
+                         const char *prefix) {
+    ArticulatedSolveReport report{};
+    check(cudaMemcpy(&report, source + (failed - 1), sizeof(report),
+                     cudaMemcpyDeviceToHost),
+          "Read failed ABA world");
+    std::ostringstream message;
+    message << prefix << ": world=" << failed - 1
+            << ", contacts=" << report.contacts
+            << ", iterations=" << report.iterations
+            << ", redistribution=" << report.redistribution_iterations
+            << ", feasibility=" << report.feasibility_error
+            << ", complementarity=" << report.complementarity_error
+            << ", friction=" << report.friction_error;
+    throw std::runtime_error(message.str());
   }
 
   void advance_articulated(double dt, detail::Vector gravity,
@@ -1332,63 +1473,131 @@ struct BatchSimulator::Impl {
     if (config.friction_model != ContactFrictionModel::Coulomb) {
       throw std::invalid_argument("CUDA ABA/PGS requires Coulomb friction");
     }
-    if (!pgs_matrix && !pgs_matrix32 && input.capacity >= 2 && input.capacity <= 4 &&
-        aba_islands.num_trees <= 1) {
-      const auto entries = detail::checked_product(worlds, detail::articulated::tile_size);
-      if (body_work32) allocate(pgs_matrix32, entries, allocated_bytes);
-      else allocate(pgs_matrix, entries, allocated_bytes);
-    }
-    ensure_aba_islands(input.capacity);
-    if (scratch.capacity < input.capacity) {
-      detail::Vector *next = nullptr;
-      allocate(next, detail::checked_product(worlds, input.capacity), contact_allocated_bytes);
-      contact_allocated_bytes -= worlds * scratch.capacity * sizeof(*next);
-      cudaFree(scratch.impulses);
-      scratch.impulses = next;
-      scratch.capacity = input.capacity;
-    }
-    check(cudaMemsetAsync(failure, 0, sizeof(*failure), stream),
-          "Clear ABA status");
-    mark(0);
-    const auto run = [&](auto *work, auto *tile) {
-      detail::articulated::launch(
-          {nodes, properties, int(model.bodies.size()), worlds, 0, current,
-           forces, candidate, work, dt, gravity, aba_drives},
-          input, config, scratch, committed, dofs, chain_levels.data(),
-          int(chain_levels.size()) - 1, tile, aba_islands, &failure->solve,
-          stream);
+    ensure_aba_buffers(input.capacity, /*both_results=*/false,
+                       /*need_fp64_fallback=*/false);
+    const auto run_pass = [&](const int *only) -> int {
+      check(cudaMemsetAsync(failure, 0, sizeof(*failure), stream),
+            "Clear ABA status");
+      if (body_work32 && options.direct_fallback) {
+        check(cudaMemsetAsync(aba_failed, 0, worlds * sizeof(int), stream),
+              "Clear ABA FP32 failure mask");
+        detail::articulated::LaunchOptions fp32_opts{};
+        fp32_opts.only = only;
+        fp32_opts.world_failed = aba_failed;
+        fp32_opts.allow_fallback_tol = false;
+        fp32_opts.wide_limit = aba_wide_limit_fp32;
+        detail::articulated::launch(
+            {nodes, properties, int(model.bodies.size()), worlds, 0, current,
+             forces, candidate, body_work32, dt, gravity, aba_drives},
+            input, config, scratch, committed, dofs, chain_levels.data(),
+            int(chain_levels.size()) - 1, pgs_matrix32, aba_islands,
+            &failure->solve, stream, fp32_opts);
+        check(cudaGetLastError(), "Launch ABA/PGS FP32");
+        int failed = 0;
+        check(cudaMemcpyAsync(&failed, &failure->solve, sizeof(int),
+                              cudaMemcpyDeviceToHost, stream),
+              "Read ABA FP32 status");
+        check(cudaStreamSynchronize(stream), "Finish ABA FP32 pass");
+        if (!failed) {
+          return 0;
+        }
+        // Retry only the failed worlds in FP64.
+        ensure_aba_fp64_work();
+        check(cudaMemsetAsync(failure, 0, sizeof(*failure), stream),
+              "Clear ABA FP64 fallback status");
+        detail::articulated::LaunchOptions fp64_opts{};
+        fp64_opts.only = aba_failed;
+        fp64_opts.allow_fallback_tol = true;
+        fp64_opts.mark_used_fallback = true;
+        fp64_opts.wide_limit = aba_wide_limit_fp64;
+        detail::articulated::launch(
+            {nodes, properties, int(model.bodies.size()), worlds, 0, current,
+             forces, candidate, body_work, dt, gravity, aba_drives},
+            input, config, scratch, committed, dofs, chain_levels.data(),
+            int(chain_levels.size()) - 1, static_cast<double *>(nullptr),
+            aba_islands, &failure->solve, stream, fp64_opts);
+        check(cudaGetLastError(), "Launch ABA/PGS FP64 fallback");
+        failed = 0;
+        check(cudaMemcpyAsync(&failed, &failure->solve, sizeof(int),
+                              cudaMemcpyDeviceToHost, stream),
+              "Read ABA FP64 fallback status");
+        check(cudaStreamSynchronize(stream), "Finish ABA FP64 fallback");
+        return failed;
+      }
+      detail::articulated::LaunchOptions lopts{};
+      lopts.only = only;
+      lopts.allow_fallback_tol = true;
+      lopts.wide_limit =
+          body_work32 ? aba_wide_limit_fp32 : aba_wide_limit_fp64;
+      if (body_work32) {
+        detail::articulated::launch(
+            {nodes, properties, int(model.bodies.size()), worlds, 0, current,
+             forces, candidate, body_work32, dt, gravity, aba_drives},
+            input, config, scratch, committed, dofs, chain_levels.data(),
+            int(chain_levels.size()) - 1, pgs_matrix32, aba_islands,
+            &failure->solve, stream, lopts);
+      } else {
+        detail::articulated::launch(
+            {nodes, properties, int(model.bodies.size()), worlds, 0, current,
+             forces, candidate, body_work, dt, gravity, aba_drives},
+            input, config, scratch, committed, dofs, chain_levels.data(),
+            int(chain_levels.size()) - 1, pgs_matrix, aba_islands,
+            &failure->solve, stream, lopts);
+      }
+      check(cudaGetLastError(), "Launch ABA/PGS");
+      int failed = 0;
+      check(cudaMemcpyAsync(&failed, &failure->solve, sizeof(int),
+                            cudaMemcpyDeviceToHost, stream),
+            "Read ABA status");
+      check(cudaStreamSynchronize(stream), "Finish ABA step");
+      return failed;
     };
-    if (body_work32) run(body_work32, pgs_matrix32);
-    else run(body_work, pgs_matrix);
-    check(cudaGetLastError(), "Launch ABA/PGS");
+
+    mark(0);
+    int failed = run_pass(nullptr);
+    limit_solves = 1;
+    if (!failed && aba_bounded_drives > 0) {
+      const auto check_clamps = [&](const int *only, bool single_flip) -> int {
+        detail::articulated::check_drive_limits(
+            nodes, aba_drives, int(model.bodies.size()), worlds, current,
+            candidate, dt, only, nullptr, scratch, aba_clamp_changed,
+            aba_changed_count, single_flip, stream);
+        check(cudaGetLastError(), "Check ABA drive limits");
+        int changed = 0;
+        check(cudaMemcpyAsync(&changed, aba_changed_count, sizeof(int),
+                              cudaMemcpyDeviceToHost, stream),
+              "Read ABA drive clamp status");
+        check(cudaStreamSynchronize(stream), "Finish ABA drive clamp check");
+        return changed;
+      };
+      int changed = check_clamps(nullptr, /*single_flip=*/false);
+      while (!failed && changed > 0 &&
+             limit_solves <= config.drive_limit_passes) {
+        ++limit_solves;
+        failed = run_pass(aba_clamp_changed);
+        if (!failed) {
+          changed = check_clamps(aba_clamp_changed,
+                                 /*single_flip=*/limit_solves >= 3);
+        }
+      }
+      if (!failed && changed > 0) {
+        throw std::runtime_error("CUDA ABA drive limits did not settle");
+      }
+    }
     mark(1);
-    int failed = 0;
-    check(cudaMemcpyAsync(&failed, &failure->solve, sizeof(int),
-                          cudaMemcpyDeviceToHost, stream),
-          "Read ABA status");
-    check(cudaStreamSynchronize(stream), "Finish ABA step");
     if (failed) {
-      ArticulatedSolveReport report;
-      check(cudaMemcpy(&report, scratch.reports + (failed - 1), sizeof(report),
-                       cudaMemcpyDeviceToHost),
-            "Read failed ABA world");
-      std::ostringstream message;
-      message << "CUDA ABA/PGS step was not committed: world=" << failed - 1
-              << ", contacts=" << report.contacts
-              << ", iterations=" << report.iterations
-              << ", redistribution=" << report.redistribution_iterations
-              << ", feasibility=" << report.feasibility_error
-              << ", complementarity=" << report.complementarity_error
-              << ", friction=" << report.friction_error;
-      throw std::runtime_error(message.str());
+      throw_aba_failure(failed, scratch.reports,
+                        "CUDA ABA/PGS step was not committed");
     }
     StepTimings result;
     if (options.profile) {
+      check(cudaStreamSynchronize(stream), "Sync ABA profile event");
       check(
           cudaEventElapsedTime(&result.decomposition_ms, events[0], events[1]),
           "Read ABA timing");
     }
     std::swap(scratch, committed);
+    aba_warm_ready = true;
     commit(dt, result);
   }
 
@@ -1629,6 +1838,11 @@ struct BatchSimulator::Impl {
     cudaFree(aba_tree_dof_offset);
     release_aba_islands();
     cudaFree(aba_drives);
+    cudaFree(aba_failed);
+    cudaFree(aba_fp32_failed);
+    cudaFree(aba_clamps);
+    cudaFree(aba_clamp_changed);
+    cudaFree(aba_changed_count);
     cudaFree(body_work32);
     cudaFree(pgs_matrix32);
     cudaFree(body_work);
@@ -1736,9 +1950,18 @@ void BatchSimulator::set_states(std::span<const State> states) {
     }
   }
   if (p.nodes) {
+    p.aba_warm_ready = false;
     check(cudaMemsetAsync(p.committed.reports, 0,
                           p.worlds * sizeof(*p.committed.reports), p.stream),
           "Reset ABA reports");
+    if (p.aba_clamps && p.aba_bounded_drives > 0) {
+      check(cudaMemsetAsync(p.aba_clamps, 0,
+                            detail::checked_product(
+                                static_cast<std::size_t>(p.aba_bounded_drives),
+                                p.worlds),
+                            p.stream),
+            "Reset ABA drive clamps");
+    }
   }
   if (p.committed_contact_reports) {
     p.contact_ws.older_valid = false;
@@ -2005,7 +2228,8 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
       options.drive_limit_penalty < 1e-8 || options.drive_limit_penalty > 1e8 ||
       options.drive_limit_passes < 0 ||
       !std::isfinite(options.position_slop) ||
-      options.position_slop < 0 || options.max_iterations < 1 ||
+      options.position_slop < 0 || !std::isfinite(options.fallback_tolerance) ||
+      options.fallback_tolerance < 0 || options.max_iterations < 1 ||
       options.max_iterations > 1000000 ||
       (options.friction_model != ContactFrictionModel::Coulomb &&
        options.friction_model != ContactFrictionModel::ConvexCone) ||
@@ -2223,7 +2447,163 @@ void BatchSimulator::step_with_contacts_stream(
   if (substeps <= 0) {
     return;
   }
-  if (p.nodes || p.matrix_free || p.bounded_rows) {
+  if (!std::isfinite(dt) || dt <= 0 || !gravity.allFinite() ||
+      !std::isfinite(p.time + dt) ||
+      p.worlds > static_cast<std::size_t>(INT_MAX)) {
+    throw std::invalid_argument("Invalid contact timestep or batch capacity");
+  }
+  for (double beta : {options.joint_baumgarte, options.contact_baumgarte}) {
+    if (!std::isfinite(beta) || beta < 0 || beta > 1) {
+      throw std::invalid_argument("Invalid contact Baumgarte factor");
+    }
+  }
+  for (double tolerance : {options.tolerance, options.impulse_tolerance}) {
+    if (!std::isfinite(tolerance) || tolerance <= 0) {
+      throw std::invalid_argument("Invalid contact tolerance");
+    }
+  }
+  if (!std::isfinite(options.position_slop) || options.position_slop < 0 ||
+      !std::isfinite(options.fallback_tolerance) ||
+      options.fallback_tolerance < 0 || options.max_iterations < 1 ||
+      options.max_iterations > 1000000 || options.drive_limit_passes < 0) {
+    throw std::invalid_argument("Invalid contact solver options");
+  }
+  if (p.nodes) {
+    if (options.friction_model != ContactFrictionModel::Coulomb) {
+      throw std::invalid_argument("CUDA ABA/PGS requires Coulomb friction");
+    }
+    DeviceScope scope(p.device);
+    const auto grav = detail::pack_vector(gravity);
+    // Bounded drives require dynamic active-set retry passes; run per-step
+    // without extra host sync between collision detection and solve.
+    if (p.aba_bounded_drives > 0) {
+      for (int s = 0; s < substeps; ++s) {
+        const auto contacts = detect(p.stream);
+        check_device_pointer(contacts.counts, p.device);
+        check_device_pointer(contacts.status, p.device);
+        if (contacts.capacity) {
+          check_device_pointer(contacts.contacts, p.device);
+        }
+        p.advance_articulated(dt, grav, contacts, options);
+      }
+      return;
+    }
+    const auto swap_aba = [&] {
+      std::swap(p.current, p.candidate);
+      std::swap(p.scratch, p.committed);
+      p.aba_warm_ready = true;
+      p.time += dt;
+    };
+    const auto check_aba_status = [&] {
+      int failed = 0;
+      check(cudaMemcpyAsync(&failed, &p.failure->solve, sizeof(int),
+                            cudaMemcpyDeviceToHost, p.stream),
+            "Read stream ABA status");
+      check(cudaStreamSynchronize(p.stream), "Finish stream ABA steps");
+      if (failed) {
+        p.throw_aba_failure(failed, p.committed.reports,
+                            "CUDA stream ABA step failed");
+      }
+    };
+    const bool need_fp64_fallback = p.body_work32 && p.options.direct_fallback;
+    // Warm up buffer allocations (both scratch and committed impulse slots)
+    // and warm-start state before graph capture.
+    if (!p.aba_warm_ready || (use_graph && !p.contact_graphs[0])) {
+      const auto probe = detect(p.stream);
+      if (probe.capacity < 0) {
+        throw std::invalid_argument("Invalid contact batch capacity");
+      }
+      check_device_pointer(probe.counts, p.device);
+      check_device_pointer(probe.status, p.device);
+      if (probe.capacity) {
+        check_device_pointer(probe.contacts, p.device);
+      }
+      p.ensure_aba_buffers(probe.capacity, /*both_results=*/true,
+                           need_fp64_fallback);
+      if (!p.aba_warm_ready) {
+        p.submit_aba_async(dt, grav, probe, options, /*clear_failure=*/true);
+        swap_aba();
+        check_aba_status();
+        --substeps;
+      }
+    }
+    if (substeps <= 0) {
+      return;
+    }
+    if (!use_graph) {
+      if (!sync_each_step) {
+        check(cudaMemsetAsync(p.failure, 0, sizeof(*p.failure), p.stream),
+              "Clear stream ABA status");
+      }
+      for (int s = 0; s < substeps; ++s) {
+        const auto contacts = detect(p.stream);
+        p.ensure_aba_buffers(contacts.capacity, /*both_results=*/true,
+                             need_fp64_fallback);
+        p.submit_aba_async(dt, grav, contacts, options,
+                           /*clear_failure=*/sync_each_step);
+        swap_aba();
+        if (sync_each_step) {
+          check_aba_status();
+        }
+      }
+      if (!sync_each_step) {
+        check_aba_status();
+      }
+      return;
+    }
+    const auto same_aba_opts = [&](const ContactSolverOptions &a,
+                                   const ContactSolverOptions &b) {
+      return a.joint_baumgarte == b.joint_baumgarte &&
+             a.contact_baumgarte == b.contact_baumgarte &&
+             a.position_slop == b.position_slop &&
+             a.tolerance == b.tolerance &&
+             a.max_iterations == b.max_iterations &&
+             a.friction_model == b.friction_model &&
+             a.warm_start == b.warm_start &&
+             a.fallback_tolerance == b.fallback_tolerance;
+    };
+    if (!p.contact_graphs[0] || p.graph_dt != dt || p.graph_gravity != gravity ||
+        !same_aba_opts(p.graph_opts, options)) {
+      p.release_contact_graphs();
+      check(cudaStreamSynchronize(p.stream), "Sync before ABA graph capture");
+      p.graph_base_current = p.current;
+      for (int parity = 0; parity < 2; ++parity) {
+        cudaGraph_t graph = nullptr;
+        check(cudaStreamBeginCapture(p.stream,
+                                     cudaStreamCaptureModeThreadLocal),
+              "Begin ABA contact graph capture");
+        const auto contacts = detect(p.stream);
+        p.submit_aba_async(dt, grav, contacts, options,
+                           /*clear_failure=*/false);
+        check(cudaStreamEndCapture(p.stream, &graph),
+              "End ABA contact graph capture");
+        check(cudaGraphInstantiate(&p.contact_graphs[parity], graph, 0),
+              "Instantiate ABA contact graph");
+        cudaGraphDestroy(graph);
+        std::swap(p.current, p.candidate);
+        std::swap(p.scratch, p.committed);
+      }
+      p.graph_dt = dt;
+      p.graph_gravity = gravity;
+      p.graph_opts = options;
+    }
+    check(cudaMemsetAsync(p.failure, 0, sizeof(*p.failure), p.stream),
+          "Clear ABA graph batch status");
+    for (int s = 0; s < substeps; ++s) {
+      const int parity = (p.current == p.graph_base_current) ? 0 : 1;
+      check(cudaGraphLaunch(p.contact_graphs[parity], p.stream),
+            "Launch ABA contact graph");
+      swap_aba();
+      if (sync_each_step) {
+        check_aba_status();
+      }
+    }
+    if (!sync_each_step) {
+      check_aba_status();
+    }
+    return;
+  }
+  if (p.matrix_free || p.bounded_rows) {
     for (int s = 0; s < substeps; ++s) {
       const auto contacts = detect(p.stream);
       check(cudaStreamSynchronize(p.stream), "Sync fallback collision");
@@ -2500,32 +2880,54 @@ void BatchSimulator::Impl::set_articulated_drives(std::span<const JointDrive> in
   std::vector<detail::articulated::HingeDrive> table(forest.size());
   std::vector<double> values(detail::checked_product(input.size(), worlds));
   std::vector<int> children;
+  std::vector<int> clamp_slot(forest.size(), -1);
+  int bounded_count = 0;
   for (const auto &d : input) {
     validate_drive(model, d);
     const auto &j = model.joints[d.joint];
-    if (j.type != JointType::Revolute || d.target_velocity != 0 ||
-        std::isfinite(d.effort_limit)) {
+    if (j.type != JointType::Revolute && j.type != JointType::Prismatic) {
       throw std::invalid_argument(
-          "ABA needs unbounded hinge drives with zero target velocity");
+          "ABA drives support revolute and prismatic joints");
     }
     const int child = forest[j.a].parent == j.b ? j.a : j.b;
     if (std::find(children.begin(), children.end(), child) != children.end()) {
-      throw std::invalid_argument("Duplicate ABA hinge drive");
+      throw std::invalid_argument("Duplicate ABA joint drive");
     }
     std::fill_n(values.begin() + children.size() * worlds, worlds, d.target);
     children.push_back(child);
-    table[child] = {nullptr, d.stiffness, d.damping, d.armature};
+    table[child] = {nullptr, d.stiffness, d.damping, d.armature,
+                    d.target_velocity, d.effort_limit, nullptr};
+    if (std::isfinite(d.effort_limit)) {
+      clamp_slot[child] = bounded_count++;
+    }
   }
   DeviceScope scope(device);
   detail::articulated::HingeDrive *next = nullptr;
   double *targets = nullptr;
+  signed char *next_clamps = nullptr;
+  int *next_changed = nullptr;
+  int *next_changed_count = nullptr;
   std::size_t bytes = 0;
   try {
     if (!input.empty()) {
       allocate(targets, values.size(), bytes);
       allocate(next, table.size(), bytes);
+      if (bounded_count > 0) {
+        const auto clamp_entries = detail::checked_product(
+            static_cast<std::size_t>(bounded_count), worlds);
+        allocate(next_clamps, clamp_entries, bytes);
+        allocate(next_changed, worlds, bytes);
+        allocate(next_changed_count, 1, bytes);
+        check(cudaMemsetAsync(next_clamps, 0, clamp_entries, stream),
+              "Clear ABA drive clamps");
+      }
       for (std::size_t i = 0; i < children.size(); ++i) {
-        table[children[i]].targets = targets + i * worlds;
+        const int child = children[i];
+        table[child].targets = targets + i * worlds;
+        if (clamp_slot[child] >= 0) {
+          table[child].clamps =
+              next_clamps + static_cast<std::size_t>(clamp_slot[child]) * worlds;
+        }
       }
       check(cudaMemcpyAsync(targets, values.data(), values.size() * sizeof(double),
                             cudaMemcpyHostToDevice, stream), "Upload ABA targets");
@@ -2536,12 +2938,23 @@ void BatchSimulator::Impl::set_articulated_drives(std::span<const JointDrive> in
   } catch (...) {
     cudaFree(targets);
     cudaFree(next);
+    cudaFree(next_clamps);
+    cudaFree(next_changed);
+    cudaFree(next_changed_count);
     throw;
   }
+  release_contact_graphs();
   cudaFree(drive_targets);
   cudaFree(aba_drives);
+  cudaFree(aba_clamps);
+  cudaFree(aba_clamp_changed);
+  cudaFree(aba_changed_count);
   drive_targets = targets;
   aba_drives = next;
+  aba_clamps = next_clamps;
+  aba_clamp_changed = next_changed;
+  aba_changed_count = next_changed_count;
+  aba_bounded_drives = bounded_count;
   drives = std::move(replacement);
   allocated_bytes = allocated_bytes - aba_drive_bytes + bytes;
   aba_drive_bytes = bytes;

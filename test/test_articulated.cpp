@@ -198,6 +198,68 @@ TEST_CASE("Self-contact impulse uses the shared ancestor response") {
   REQUIRE(momentum.norm() < 1e-12);
 }
 
+TEST_CASE("ABA drives support effort limits, target velocity, and prismatic joints") {
+  // Single prismatic slider (forward & reversed edge) with target_velocity and effort_limit.
+  for (const bool reversed : {false, true}) {
+    ModelBuilder b;
+    const auto a = b.add_body("slider", 2.0, Mat3::Identity());
+    if (!reversed) {
+      b.add_joint(JointType::Prismatic, 0, a);
+    } else {
+      b.add_joint(JointType::Prismatic, a, 0);
+    }
+    const auto m = b.build();
+    auto s = m.initial_state;
+    s.bodies[a].velocity = {0, 0, 0.2};
+    Trial trial(m, s, zero_forces(m));
+    trial.gravity = {0, 0, 0};
+    double target = 0.5;
+    signed char clamp = 0;
+    std::vector<tree::HingeDrive> drives(m.bodies.size());
+    // Unclamped PD with nonzero target_velocity and armature.
+    // Authored axis: +z if !reversed (0 -> a), -z if reversed (a -> 0).
+    // For !reversed: q=0, rate=+0.2, error=-0.5, target_v=1.5 -> positive force on a.
+    drives[a] = {&target, 400.0, 20.0, 0.5, 1.5, 50.0, &clamp};
+    REQUIRE(trial.run({}, {}, drives.data()));
+    const double sign = reversed ? -1.0 : 1.0;
+    const double dt = Trial::dt;
+    const double rate0 = sign * 0.2;
+    const double k = dt * (dt * 400.0 + 20.0) + 0.5;
+    const double expected_v_unclamped =
+        sign * (2.0 * rate0 + 0.5 * rate0 - dt * 400.0 * (0.0 - target) +
+                dt * 20.0 * 1.5) /
+        (2.0 + k);
+    const auto after_free = packed::unpack_states(m, 1, trial.output).front();
+    REQUIRE(std::abs(after_free.bodies[a].velocity.z() - expected_v_unclamped) <
+            1e-12);
+
+    // Now check drive_requested_impulse: 400*(0.5 - dt*v) + 20*(1.5 - v) >> 50!
+    tree::Step step{trial.nodes.data(), trial.properties.data(),
+                    int(trial.nodes.size()), 1, 0, trial.input.data(),
+                    trial.loads.data(), trial.output.data(), trial.work.data(),
+                    dt, trial.gravity, drives.data()};
+    const double req = step.drive_requested_impulse(a);
+    REQUIRE(req > dt * 50.0);
+
+    // Clamp to +1 (positive effort limit along authored axis) and re-solve.
+    clamp = 1;
+    REQUIRE(trial.run({}, {}, drives.data()));
+    const double expected_v_clamped =
+        sign * (2.0 * rate0 + 0.5 * rate0 + dt * 50.0) / (2.0 + 0.5);
+    const auto after_clamped = packed::unpack_states(m, 1, trial.output).front();
+    REQUIRE(std::abs(after_clamped.bodies[a].velocity.z() - expected_v_clamped) <
+            1e-12);
+
+    // Also test effort_limit with zero armature.
+    drives[a].armature = 0.0;
+    REQUIRE(trial.run({}, {}, drives.data()));
+    const double expected_v_noarm = sign * (rate0 + dt * 50.0 / 2.0);
+    const auto after_noarm = packed::unpack_states(m, 1, trial.output).front();
+    REQUIRE(std::abs(after_noarm.bodies[a].velocity.z() - expected_v_noarm) <
+            1e-12);
+  }
+}
+
 TEST_CASE("Articulated PGS handles sliding and sticking Coulomb contacts") {
   const double speed = GENERATE(.001, 2.);
   ModelBuilder b;

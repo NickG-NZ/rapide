@@ -181,14 +181,21 @@ __device__ int sticking(const Real (&w)[rows][rows], int n, Real mu,
 
 template <class Real>
 __global__ void prepare(StepT<Real> step, DeviceContactBatch contacts,
-                        Results scratch, int *failure) {
+                        Results scratch, const int *only, const int *only_any,
+                        int *world_failed, int *failure) {
+  if (only_any && !*only_any) {
+    return;
+  }
   step.world = blockIdx.x * blockDim.x + threadIdx.x;
-  if (step.world >= step.worlds) {
+  if (step.world >= step.worlds || (only && !only[step.world])) {
     return;
   }
   auto &report = scratch.reports[step.world];
   if (!step.validate(contacts, scratch.impulses, report)) {
     report.iterations = -1;
+    if (world_failed) {
+      world_failed[step.world] = 1;
+    }
     atomicCAS(failure, 0, int(step.world) + 1);
   }
 }
@@ -211,14 +218,22 @@ __device__ int uf_find(int *parent, int x) {
 template <class Real>
 __global__ void prepare_islands(StepT<Real> step, DeviceContactBatch contacts,
                                 Results scratch, IslandWorkspace ws, int dofs,
-                                int wide_limit, int *failure) {
+                                int wide_limit, const int *only,
+                                const int *only_any, int *world_failed,
+                                int *failure) {
+  if (only_any && !*only_any) {
+    return;
+  }
   step.world = blockIdx.x * blockDim.x + threadIdx.x;
-  if (step.world >= step.worlds) {
+  if (step.world >= step.worlds || (only && !only[step.world])) {
     return;
   }
   auto &report = scratch.reports[step.world];
   if (!step.validate(contacts, scratch.impulses, report)) {
     report.iterations = -1;
+    if (world_failed) {
+      world_failed[step.world] = 1;
+    }
     atomicCAS(failure, 0, int(step.world) + 1);
     return;
   }
@@ -328,9 +343,13 @@ __global__ void prepare_islands(StepT<Real> step, DeviceContactBatch contacts,
 
 template <class Real>
 __global__ void factor(StepT<Real> step, double beta_dt, int start,
-                       Results scratch, int *failure) {
+                       Results scratch, const int *only, const int *only_any,
+                       int *world_failed, int *failure) {
+  if (only_any && !*only_any) {
+    return;
+  }
   step.world = blockIdx.x * blockDim.x + threadIdx.x;
-  if (step.world >= step.worlds) {
+  if (step.world >= step.worlds || (only && !only[step.world])) {
     return;
   }
   if (atomicAdd(&scratch.reports[step.world].iterations, 0) < 0) {
@@ -338,14 +357,21 @@ __global__ void factor(StepT<Real> step, double beta_dt, int start,
   }
   if (!step.factor_chain(step.nodes[start + blockIdx.y].chain, beta_dt)) {
     atomicExch(&scratch.reports[step.world].iterations, -1);
+    if (world_failed) {
+      world_failed[step.world] = 1;
+    }
     atomicCAS(failure, 0, int(step.world) + 1);
   }
 }
 
 template <class Real>
-__global__ void recover_level(StepT<Real> step, int start, Results scratch) {
+__global__ void recover_level(StepT<Real> step, int start, Results scratch,
+                              const int *only, const int *only_any) {
+  if (only_any && !*only_any) {
+    return;
+  }
   step.world = blockIdx.x * blockDim.x + threadIdx.x;
-  if (step.world >= step.worlds ||
+  if (step.world >= step.worlds || (only && !only[step.world]) ||
       scratch.reports[step.world].iterations < 0) {
     return;
   }
@@ -372,9 +398,12 @@ template <class Real> struct Tile {
 template <class Real>
 __global__ void sweep(StepT<Real> step, DeviceContactBatch contacts,
                       ContactSolverOptions options, Results scratch,
-                      Real *matrix) {
+                      Real *matrix, const int *only, const int *only_any) {
+  if (only_any && !*only_any) {
+    return;
+  }
   step.world = blockIdx.x * blockDim.x + threadIdx.x;
-  if (step.world >= step.worlds) {
+  if (step.world >= step.worlds || (only && !only[step.world])) {
     return;
   }
   auto &report = scratch.reports[step.world];
@@ -773,6 +802,13 @@ __device__ __noinline__ int redistribute(const Real (&w)[24][24], Real *factor, 
     x = z = active ? p / s : Real(0);
     dual = Real(0);
   }
+  Real best_p = p, best_v = v;
+  const auto init_p_tri = triple(p, base);
+  const auto init_v_tri = triple(v, base);
+  Real best_e = active ? error(init_p_tri, init_v_tri, mu) : Real(0);
+  for (int off = 16; off; off >>= 1) {
+    best_e = ::fmax(best_e, __shfl_xor_sync(mask, best_e, off));
+  }
   bool need_factor = true;
   int steps = 0;
   while (steps < budget) {
@@ -800,10 +836,19 @@ __device__ __noinline__ int redistribute(const Real (&w)[24][24], Real *factor, 
     }
     const auto p_tri = triple(p_phys, base);
     const auto v_tri = triple(speed, base);
-    if (__all_sync(mask, !active || error(p_tri, v_tri, mu) <= threshold)) {
+    Real e_cur = active ? error(p_tri, v_tri, mu) : Real(0);
+    for (int off = 16; off; off >>= 1) {
+      e_cur = ::fmax(e_cur, __shfl_xor_sync(mask, e_cur, off));
+    }
+    if (e_cur <= threshold) {
       p = p_phys;
       v = speed;
       return steps;
+    }
+    if (e_cur < best_e && finite(e_cur)) {
+      best_e = e_cur;
+      best_p = p_phys;
+      best_v = speed;
     }
     if (steps >= budget) {
       break;
@@ -889,29 +934,11 @@ __device__ __noinline__ int redistribute(const Real (&w)[24][24], Real *factor, 
       }
     }
   }
-  // Keep ADMM's final iterate if it improved over the incoming PGS iterate so
-  // subsequent exact-cone PGS sweeps can finish aligning sliding cones.
-  {
-    const Real p_phys = active ? s * z : Real(0);
-    Real speed = free_speed;
-    for (int j = 0; j < n; ++j) {
-      speed += w[j][row] * __shfl_sync(mask, p_phys, j);
-    }
-    const auto p_old_t = triple(p, base);
-    const auto v_old_t = triple(v, base);
-    const auto p_new_t = triple(p_phys, base);
-    const auto v_new_t = triple(speed, base);
-    Real e_old = active ? error(p_old_t, v_old_t, mu) : Real(0);
-    Real e_new = active ? error(p_new_t, v_new_t, mu) : Real(0);
-    for (int off = 16; off; off >>= 1) {
-      e_old = ::fmax(e_old, __shfl_xor_sync(mask, e_old, off));
-      e_new = ::fmax(e_new, __shfl_xor_sync(mask, e_new, off));
-    }
-    if (e_new < e_old && finite(e_new)) {
-      p = p_phys;
-      v = speed;
-    }
-  }
+  // Keep the lowest-residual iterate seen across ADMM steps so subsequent
+  // exact-cone PGS sweeps (or fallback_tolerance acceptance) start from the
+  // best physical state rather than a late rho-shock perturbation.
+  p = best_p;
+  v = best_v;
   return -steps;
 }
 
@@ -1161,9 +1188,16 @@ __global__ void solve_contacts_direct(StepT<Real> step,
                                       ContactSolverOptions options,
                                       Results scratch, Results previous,
                                       int dofs, const int *dof_node,
-                                      Real *matrix) {
-  __shared__ Real jac[32 * rows], response[32 * rows], w[rows][rows];
+                                      Real *matrix, const int *only,
+                                      const int *only_any) {
+  if (only_any && !*only_any) {
+    return;
+  }
   const int world = blockIdx.x;
+  if (only && !only[world]) {
+    return;
+  }
+  __shared__ Real jac[32 * rows], response[32 * rows], w[rows][rows];
   const IslandDesc desc{world, 0, scratch.reports[world].contacts, 0};
   solve_warp_island<rows, Real>(step, contacts, options, scratch, previous,
                                 dofs, dof_node, nullptr, desc, matrix, jac,
@@ -1175,7 +1209,10 @@ __global__ void solve_islands_warp(StepT<Real> step,
                                    DeviceContactBatch contacts,
                                    ContactSolverOptions options,
                                    Results scratch, Results previous, int dofs,
-                                   IslandWorkspace ws) {
+                                   IslandWorkspace ws, const int *only_any) {
+  if (only_any && !*only_any) {
+    return;
+  }
   __shared__ Real jac[32 * rows], response[32 * rows], w[rows][rows];
   const int total = ws.bucket_counts[0];
   for (int idx = blockIdx.x; idx < total; idx += gridDim.x) {
@@ -2112,7 +2149,10 @@ __global__ void solve_islands_block(StepT<Real> step,
                                     DeviceContactBatch contacts,
                                     ContactSolverOptions options,
                                     Results scratch, Results previous, int dofs,
-                                    IslandWorkspace ws) {
+                                    IslandWorkspace ws, const int *only_any) {
+  if (only_any && !*only_any) {
+    return;
+  }
   constexpr int warps = threads / 32;
   constexpr std::size_t tri = std::size_t(rows) * (rows + 1) / 2;
   constexpr std::size_t work = block_work_entries<rows, tile, Real>();
@@ -2341,7 +2381,11 @@ __global__ void solve_islands_block(StepT<Real> step,
 template <class Real>
 __global__ void solve_islands_mf(StepT<Real> step, DeviceContactBatch contacts,
                                  ContactSolverOptions options, Results scratch,
-                                 IslandWorkspace ws, int *failure) {
+                                 IslandWorkspace ws, const int *only_any,
+                                 int *world_failed, int *failure) {
+  if (only_any && !*only_any) {
+    return;
+  }
   const int total = ws.bucket_counts[3];
   const int stride = gridDim.x * blockDim.x;
   for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
@@ -2363,6 +2407,9 @@ __global__ void solve_islands_mf(StepT<Real> step, DeviceContactBatch contacts,
         if (!step.project(c, frame(c, step.dt, options),
                           scratch.impulses[step.index(s)])) {
           atomicExch(&report.iterations, -1);
+          if (world_failed) {
+            world_failed[step.world] = 1;
+          }
           atomicCAS(failure, 0, int(step.world) + 1);
           return;
         }
@@ -2383,6 +2430,9 @@ __global__ void solve_islands_mf(StepT<Real> step, DeviceContactBatch contacts,
       }
       if (!ok) {
         atomicExch(&report.iterations, -1);
+        if (world_failed) {
+          world_failed[step.world] = 1;
+        }
         atomicCAS(failure, 0, int(step.world) + 1);
         return;
       }
@@ -2402,9 +2452,14 @@ __global__ void solve_islands_mf(StepT<Real> step, DeviceContactBatch contacts,
 template <bool do_recover, class Real>
 __global__ void finish(StepT<Real> step, DeviceContactBatch contacts,
                        ContactSolverOptions options, Results scratch,
+                       const int *only, const int *only_any, int *world_failed,
+                       bool allow_fallback_tol, bool mark_used_fallback,
                        int *failure) {
+  if (only_any && !*only_any) {
+    return;
+  }
   step.world = blockIdx.x * blockDim.x + threadIdx.x;
-  if (step.world >= step.worlds) {
+  if (step.world >= step.worlds || (only && !only[step.world])) {
     return;
   }
   auto &r = scratch.reports[step.world];
@@ -2425,10 +2480,24 @@ __global__ void finish(StepT<Real> step, DeviceContactBatch contacts,
   }
   // Always check reconstructed physical velocities. Near the rounding
   // threshold a reduced solve can pass while reconstruction fails.
-  if (!ok || r.feasibility_error > options.tolerance ||
-      r.complementarity_error > options.tolerance ||
-      r.friction_error > options.tolerance) {
+  const double contact_err =
+      ::fmax(r.feasibility_error,
+             ::fmax(r.complementarity_error, r.friction_error));
+  const bool exact_ok = ok && contact_err <= options.tolerance;
+  const bool fallback_ok =
+      !exact_ok && ok && allow_fallback_tol &&
+      options.fallback_tolerance > 0. &&
+      contact_err <= options.fallback_tolerance;
+  if (!exact_ok && !fallback_ok) {
+    if (world_failed) {
+      world_failed[step.world] = 1;
+    }
     atomicCAS(failure, 0, int(step.world) + 1);
+    return;
+  }
+  r.accepted_fallback = fallback_ok;
+  if (mark_used_fallback) {
+    r.used_fallback = true;
   }
 }
 
@@ -2436,15 +2505,24 @@ __global__ void finish(StepT<Real> step, DeviceContactBatch contacts,
 // parallel, preserving the maximum original-row error in the report.
 template <class Real>
 __global__ void integrate(StepT<Real> step, ContactSolverOptions options,
-                          Results scratch, int *failure) {
+                          Results scratch, const int *only, const int *only_any,
+                          int *world_failed, int *failure) {
+  if (only_any && !*only_any) {
+    return;
+  }
   step.world = blockIdx.x * blockDim.x + threadIdx.x;
-  if (step.world >= step.worlds || scratch.reports[step.world].iterations < 0) {
+  if (step.world >= step.worlds || (only && !only[step.world]) ||
+      scratch.reports[step.world].iterations < 0 ||
+      (world_failed && world_failed[step.world])) {
     return;
   }
   const int i = blockIdx.y;
   double error = 0;
   if (!step.integrate_body(i, options.joint_baumgarte / step.dt,
                            options.tolerance, error)) {
+    if (world_failed) {
+      world_failed[step.world] = 1;
+    }
     atomicCAS(failure, 0, int(step.world) + 1);
     return;
   }
@@ -2456,48 +2534,152 @@ __global__ void integrate(StepT<Real> step, ContactSolverOptions options,
               static_cast<unsigned long long>(__double_as_longlong(error)));
   }
 }
+
+__global__ void check_drive_limits_kernel(
+    const Node *nodes, const HingeDrive *drives, int bodies, std::size_t worlds,
+    const double *current, const double *candidate, double dt, const int *only,
+    const int *world_failed, Results scratch, int *changed_worlds,
+    int *changed_count, bool single_flip) {
+  const std::size_t world = blockIdx.x * blockDim.x + threadIdx.x;
+  if (world >= worlds) {
+    return;
+  }
+  if ((only && !only[world]) || (world_failed && world_failed[world]) ||
+      scratch.reports[world].iterations < 0) {
+    changed_worlds[world] = 0;
+    return;
+  }
+  Step step{nodes, nullptr, bodies, worlds, world, current,
+            nullptr, const_cast<double *>(candidate), nullptr, dt, {}, drives};
+  bool changed = false, held = false;
+  int best_child = -1, best_next = 0;
+  double best_viol = -1.;
+  for (int i = 0; i < bodies; ++i) {
+    const auto &drive = drives[i];
+    if (!drive.targets || !drive.clamps || !finite(drive.effort_limit)) {
+      continue;
+    }
+    const double impulse = step.drive_requested_impulse(i);
+    const double bound = dt * drive.effort_limit;
+    const double margin = 1e-7 * bound;
+    const int clamp = drive.clamps[world];
+    const int side = impulse > 0 ? 1 : -1;
+    const int next_clamp =
+        ::fabs(impulse) > bound + (clamp == side ? -margin : margin) ? side : 0;
+    if (!single_flip) {
+      if (next_clamp != clamp) {
+        drive.clamps[world] = static_cast<signed char>(next_clamp);
+        changed = true;
+      }
+      held |= next_clamp != 0;
+    } else {
+      if (next_clamp != clamp) {
+        const double viol =
+            next_clamp != 0 ? (::fabs(impulse) - bound) / bound
+                            : (bound - ::fabs(impulse)) / bound;
+        if (viol > best_viol) {
+          best_viol = viol;
+          best_child = i;
+          best_next = next_clamp;
+        }
+      }
+      held |= clamp != 0;
+    }
+  }
+  if (single_flip && best_child >= 0) {
+    drives[best_child].clamps[world] = static_cast<signed char>(best_next);
+    changed = true;
+    held = false;
+    for (int i = 0; i < bodies; ++i) {
+      const auto &drive = drives[i];
+      if (drive.targets && drive.clamps && finite(drive.effort_limit) &&
+          drive.clamps[world] != 0) {
+        held = true;
+        break;
+      }
+    }
+  }
+  scratch.reports[world].saturated_drives = held;
+  changed_worlds[world] = changed ? 1 : 0;
+  if (changed) {
+    atomicAdd(changed_count, 1);
+  }
+}
 } // namespace
+
+int configure_wide_limit(int device, bool fp32) {
+  int max_optin = 48 * 1024;
+  cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                         device);
+  const std::size_t smem96 =
+      fp32 ? block_smem_bytes<96, 24, float>()
+           : block_smem_bytes<96, 24, double>();
+  if (smem96 <= 48 * 1024) {
+    return 32;
+  }
+  if (smem96 <= static_cast<std::size_t>(max_optin)) {
+    if (fp32) {
+      cudaFuncSetAttribute(solve_islands_block<96, 128, 24, 2, float>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           static_cast<int>(smem96));
+    } else {
+      cudaFuncSetAttribute(solve_islands_block<96, 128, 24, 2, double>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           static_cast<int>(smem96));
+    }
+    return 32;
+  }
+  return 16;
+}
+
+void check_drive_limits(const Node *nodes, const HingeDrive *drives,
+                        int bodies, std::size_t worlds, const double *current,
+                        const double *candidate, double dt, const int *only,
+                        const int *world_failed, Results scratch,
+                        int *changed_worlds, int *changed_count,
+                        bool single_flip, cudaStream_t stream) {
+  constexpr int threads = 64;
+  const int blocks = (worlds + threads - 1) / threads;
+  cudaMemsetAsync(changed_count, 0, sizeof(int), stream);
+  check_drive_limits_kernel<<<blocks, threads, 0, stream>>>(
+      nodes, drives, bodies, worlds, current, candidate, dt, only, world_failed,
+      scratch, changed_worlds, changed_count, single_flip);
+}
 
 template <class Real>
 void launch(StepT<Real> step, DeviceContactBatch contacts,
             ContactSolverOptions options, Results scratch, Results previous,
             int dofs, const int *levels, int depth, Real *matrix,
-            const IslandWorkspace &islands, int *failure, cudaStream_t stream) {
+            const IslandWorkspace &islands, int *failure, cudaStream_t stream,
+            LaunchOptions launch_opts) {
   constexpr int threads = 64;
   const int blocks = (step.worlds + threads - 1) / threads;
   const bool use_islands =
       contacts.capacity > 0 &&
       (islands.num_trees > 1 || contacts.capacity > 8);
 
-  int wide_limit = 32;
+  const int wide_limit = launch_opts.wide_limit;
   constexpr std::size_t smem48 = block_smem_bytes<48, 24, Real>();
   constexpr std::size_t smem96 = block_smem_bytes<96, 24, Real>();
-  if (use_islands && contacts.capacity >= 17 && smem96 > 48 * 1024) {
-    int device = 0, max_optin = 48 * 1024;
-    cudaGetDevice(&device);
-    cudaDeviceGetAttribute(&max_optin,
-                           cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-    if (smem96 <= static_cast<std::size_t>(max_optin)) {
-      cudaFuncSetAttribute(solve_islands_block<96, 128, 24, 2, Real>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           static_cast<int>(smem96));
-    } else {
-      wide_limit = 16;
-    }
-  }
+  const int *only = launch_opts.only;
+  const int *only_any = launch_opts.only_any;
+  int *world_failed = launch_opts.world_failed;
 
   if (use_islands) {
     cudaMemsetAsync(islands.bucket_counts, 0, 5 * sizeof(int), stream);
     prepare_islands<<<blocks, threads, 0, stream>>>(
-        step, contacts, scratch, islands, dofs, wide_limit, failure);
+        step, contacts, scratch, islands, dofs, wide_limit, only, only_any,
+        world_failed, failure);
   } else {
-    prepare<<<blocks, threads, 0, stream>>>(step, contacts, scratch, failure);
+    prepare<<<blocks, threads, 0, stream>>>(step, contacts, scratch, only,
+                                            only_any, world_failed, failure);
   }
 
   for (int i = depth - 1; i >= 0; --i) {
     const dim3 grid(blocks, levels[i + 1] - levels[i]);
     factor<<<grid, threads, 0, stream>>>(
-        step, options.joint_baumgarte / step.dt, levels[i], scratch, failure);
+        step, options.joint_baumgarte / step.dt, levels[i], scratch, only,
+        only_any, world_failed, failure);
   }
 
   if (contacts.capacity > 0) {
@@ -2508,15 +2690,15 @@ void launch(StepT<Real> step, DeviceContactBatch contacts,
       if (contacts.capacity <= 4) {
         solve_contacts_direct<12><<<step.worlds, 32, 0, stream>>>(
             step, contacts, options, scratch, previous, dofs, islands.dof_node,
-            matrix);
+            matrix, only, only_any);
       } else {
         solve_contacts_direct<24><<<step.worlds, 32, 0, stream>>>(
             step, contacts, options, scratch, previous, dofs, islands.dof_node,
-            static_cast<Real *>(nullptr));
+            static_cast<Real *>(nullptr), only, only_any);
       }
       if (matrix) {
         sweep<<<blocks, threads, 0, stream>>>(step, contacts, options, scratch,
-                                              matrix);
+                                              matrix, only, only_any);
       }
     } else {
       const int max_ipw = islands.max_islands_per_world;
@@ -2527,7 +2709,8 @@ void launch(StepT<Real> step, DeviceContactBatch contacts,
       const int grid0 = cap_grid(max_ipw, 65535);
       if (grid0 > 0) {
         solve_islands_warp<24><<<grid0, 32, 0, stream>>>(
-            step, contacts, options, scratch, previous, dofs, islands);
+            step, contacts, options, scratch, previous, dofs, islands,
+            only_any);
       }
       if (contacts.capacity >= 9) {
         const int per_w =
@@ -2536,7 +2719,8 @@ void launch(StepT<Real> step, DeviceContactBatch contacts,
         if (grid1 > 0) {
           solve_islands_block<48, 64, 24, 1, Real>
               <<<grid1, 64, smem48, stream>>>(step, contacts, options, scratch,
-                                              previous, dofs, islands);
+                                              previous, dofs, islands,
+                                              only_any);
         }
       }
       if (contacts.capacity >= 17 && wide_limit >= 32) {
@@ -2546,7 +2730,8 @@ void launch(StepT<Real> step, DeviceContactBatch contacts,
         if (grid2 > 0) {
           solve_islands_block<96, 128, 24, 2, Real>
               <<<grid2, 128, smem96, stream>>>(step, contacts, options, scratch,
-                                               previous, dofs, islands);
+                                               previous, dofs, islands,
+                                               only_any);
         }
       }
       if (contacts.capacity > wide_limit) {
@@ -2557,7 +2742,8 @@ void launch(StepT<Real> step, DeviceContactBatch contacts,
         const int mf_blocks = (total_mf + threads - 1) / threads;
         if (mf_blocks > 0) {
           solve_islands_mf<<<mf_blocks, threads, 0, stream>>>(
-              step, contacts, options, scratch, islands, failure);
+              step, contacts, options, scratch, islands, only_any, world_failed,
+              failure);
         }
       }
     }
@@ -2566,22 +2752,29 @@ void launch(StepT<Real> step, DeviceContactBatch contacts,
   if (step.bodies > 32) {
     for (int i = 0; i < depth; ++i) {
       const dim3 grid(blocks, levels[i + 1] - levels[i]);
-      recover_level<<<grid, threads, 0, stream>>>(step, levels[i], scratch);
+      recover_level<<<grid, threads, 0, stream>>>(step, levels[i], scratch,
+                                                  only, only_any);
     }
-    finish<false><<<blocks, threads, 0, stream>>>(step, contacts, options,
-                                                  scratch, failure);
+    finish<false><<<blocks, threads, 0, stream>>>(
+        step, contacts, options, scratch, only, only_any, world_failed,
+        launch_opts.allow_fallback_tol, launch_opts.mark_used_fallback,
+        failure);
   } else {
-    finish<true><<<blocks, threads, 0, stream>>>(step, contacts, options,
-                                                 scratch, failure);
+    finish<true><<<blocks, threads, 0, stream>>>(
+        step, contacts, options, scratch, only, only_any, world_failed,
+        launch_opts.allow_fallback_tol, launch_opts.mark_used_fallback,
+        failure);
   }
   integrate<<<dim3(blocks, step.bodies), threads, 0, stream>>>(
-      step, options, scratch, failure);
+      step, options, scratch, only, only_any, world_failed, failure);
 }
 
 template void launch(StepT<double>, DeviceContactBatch, ContactSolverOptions,
                      Results, Results, int, const int *, int, double *,
-                     const IslandWorkspace &, int *, cudaStream_t);
+                     const IslandWorkspace &, int *, cudaStream_t,
+                     LaunchOptions);
 template void launch(StepT<float>, DeviceContactBatch, ContactSolverOptions,
                      Results, Results, int, const int *, int, float *,
-                     const IslandWorkspace &, int *, cudaStream_t);
+                     const IslandWorkspace &, int *, cudaStream_t,
+                     LaunchOptions);
 } // namespace rapide::gpu::detail::articulated

@@ -1,6 +1,7 @@
 #pragma once
 #include "rapide/gpu/contacts.hpp"
 #include "rapide/gpu/joints.hpp"
+#include <cmath>
 #include <type_traits>
 
 // Velocity-level ABA for the same predicted COM velocities and Baumgarte
@@ -253,12 +254,15 @@ template <class Real> struct MobilityT {
   }
 };
 
-// Internal experiment. One entry per child, with a contiguous target angle
-// per world. A null target leaves the joint passive. Only unsaturated PD
-// drives with zero target speed are represented here.
+// One entry per child body, with a contiguous target per world. A null
+// target leaves the joint passive. Supports revolute and prismatic joints,
+// optional target velocity, and optional effort limits via per-world clamps.
 struct HingeDrive {
   const double *targets = nullptr;
   double stiffness = 0, damping = 0, armature = 0;
+  double target_velocity = 0;
+  double effort_limit = HUGE_VAL;
+  signed char *clamps = nullptr;
 };
 
 // State and authored geometry use the public FP64 layout. Narrow only
@@ -287,33 +291,92 @@ template <class Real> struct StepT {
     return load_state(current, bodies * worlds, index(i));
   }
 
-  // Express the authored angular row as Jv = a*qdot + b in the tree's
-  // hinge coordinate. This also handles a reversed edge, angular drift
-  // and the particular velocity chosen by geometry() for stabilization.
+  // Express the authored drive row as Jv = a*qdot + b in the tree's
+  // joint coordinate. This handles revolute and prismatic joints, reversed
+  // edges, drift, nonzero target velocity, and clamped effort limits.
   RAPIDE_ABA_HD bool drive_terms(int child, const JointGeometry &g,
                                  const Link &link, Real &d,
                                  Real &load) const {
     const auto &drive = drives[child];
-    if (nodes[child].kind != Kind::Hinge || !(drive.stiffness >= 0) ||
-        !(drive.damping >= 0) || !(drive.armature >= 0)) {
+    const auto kind = nodes[child].kind;
+    if ((kind != Kind::Hinge && kind != Kind::Slider) ||
+        !(drive.stiffness >= 0) || !(drive.damping >= 0) ||
+        !(drive.armature >= 0) || !finite(drive.target_velocity) ||
+        !(drive.effort_limit > 0)) {
       return false;
     }
     auto j = nodes[child].joint;
-    j.angular = true;
-    j.axis = 2;
-    const auto row = assemble_row(j, g);
-    const auto axis = g.b.to_world(row.angular_b) * (child == j.b ? 1. : -1.);
-    const double a = dot(axis, link.axis.angular);
-    const double b = dot(axis, link.bias.angular);
-    const double rate = dot(row.angular_a, state(j.a).omega) +
-                        dot(row.angular_b, state(j.b).omega);
-    const double angle = ::remainder(row.residual - drive.targets[world],
-                                     6.283185307179586);
+    double a = 0, b = 0, rate = 0, angle = 0;
+    const auto sa = state(j.a), sb = state(j.b);
+    if (kind == Kind::Hinge) {
+      j.angular = true;
+      j.axis = 2;
+      const auto row = assemble_row(j, g);
+      const auto axis = g.b.to_world(row.angular_b) * (child == j.b ? 1. : -1.);
+      a = dot(axis, link.axis.angular);
+      b = dot(axis, link.bias.angular);
+      rate = dot(row.angular_a, sa.omega) + dot(row.angular_b, sb.omega);
+      angle = ::remainder(row.residual - drive.targets[world],
+                          6.283185307179586);
+    } else {
+      j.angular = false;
+      j.axis = 2;
+      const auto row = assemble_row(j, g);
+      const bool forward = child == j.b;
+      const auto t = g.qa.rotate(basis(2));
+      const auto ang_axis =
+          forward ? g.arm_b.cross(t) : t.cross(g.arm_a + g.gap);
+      const auto lin_axis = forward ? t : t * -1.;
+      a = dot(ang_axis, link.axis.angular) + dot(lin_axis, link.axis.linear);
+      b = dot(ang_axis, link.bias.angular) + dot(lin_axis, link.bias.linear);
+      rate = dot(row.angular_a, sa.omega) + dot(row.linear_a, sa.velocity) +
+             dot(row.angular_b, sb.omega) + dot(row.linear_b, sb.velocity);
+      angle = row.residual - drive.targets[world];
+    }
+    const int clamp =
+        (drive.clamps && finite(drive.effort_limit)) ? drive.clamps[world] : 0;
+    if (clamp != 0) {
+      const double k = drive.armature;
+      d += a * a * k;
+      load = a * (drive.armature * rate + clamp * dt * drive.effort_limit -
+                  k * b);
+      return finite(load) && finite(d);
+    }
     const double k =
         dt * (dt * drive.stiffness + drive.damping) + drive.armature;
     d += a * a * k;
-    load = a * (drive.armature * rate - dt * drive.stiffness * angle - k * b);
-    return k > 0 && finite(load);
+    load = a * (drive.armature * rate - dt * drive.stiffness * angle +
+                dt * drive.damping * drive.target_velocity - k * b);
+    return k > 0 && finite(load) && finite(d);
+  }
+
+  // Servo impulse requested at the candidate velocities stored in candidate.
+  RAPIDE_ABA_HD double drive_requested_impulse(int child) const {
+    const auto &drive = drives[child];
+    const auto kind = nodes[child].kind;
+    auto j = nodes[child].joint;
+    const auto sa = state(j.a), sb = state(j.b);
+    const auto na = load_state(candidate, bodies * worlds, index(j.a));
+    const auto nb = load_state(candidate, bodies * worlds, index(j.b));
+    double angle = 0, rate = 0;
+    if (kind == Kind::Hinge) {
+      j.angular = true;
+      j.axis = 2;
+      const auto row = assemble_row(j, joint_geometry(j, sa, sb, true));
+      rate = dot(row.angular_a, na.omega) + dot(row.angular_b, nb.omega);
+      angle = ::remainder(row.residual - drive.targets[world],
+                          6.283185307179586);
+    } else {
+      j.angular = false;
+      j.axis = 2;
+      const auto row = assemble_row(j, joint_geometry(j, sa, sb, false));
+      rate = dot(row.angular_a, na.omega) + dot(row.linear_a, na.velocity) +
+             dot(row.angular_b, nb.omega) + dot(row.linear_b, nb.velocity);
+      angle = row.residual - drive.targets[world];
+    }
+    return dt * (-drive.stiffness * angle +
+                 drive.damping * drive.target_velocity -
+                 (dt * drive.stiffness + drive.damping) * rate);
   }
 
   // A chain starts at a leaf or a branch point and ends immediately

@@ -32,9 +32,36 @@ struct IslandWorkspace {
   int max_islands_per_world = 0;
 };
 
+struct LaunchOptions {
+  // Optional per-world mask [worlds]: when non-null, only nonzero worlds run.
+  const int *only = nullptr;
+  // Optional device scalar guard [1]: when non-null and *only_any == 0, every
+  // kernel exits immediately without touching per-world buffers (for CUDA
+  // Graph conditional FP64 fallback).
+  const int *only_any = nullptr;
+  // Optional per-world failure flags [worlds]: set to 1 on any world failure.
+  int *world_failed = nullptr;
+  // Allow ContactSolverOptions::fallback_tolerance on definitive passes.
+  bool allow_fallback_tol = true;
+  // Mark succeeded worlds in this pass with ArticulatedSolveReport::used_fallback.
+  bool mark_used_fallback = false;
+  // Precomputed max contacts/island for block96 (configured outside capture).
+  int wide_limit = 32;
+};
+
+int configure_wide_limit(int device, bool fp32);
+
+void check_drive_limits(const Node *nodes, const HingeDrive *drives,
+                        int bodies, std::size_t worlds, const double *current,
+                        const double *candidate, double dt, const int *only,
+                        const int *world_failed, Results scratch,
+                        int *changed_worlds, int *changed_count,
+                        bool single_flip, cudaStream_t stream);
+
 template <class Real>
 void launch(StepT<Real> step, DeviceContactBatch contacts,
             ContactSolverOptions options, Results scratch, Results previous,
             int dofs, const int *levels, int depth, Real *matrix,
-            const IslandWorkspace &islands, int *failure, cudaStream_t stream);
+            const IslandWorkspace &islands, int *failure, cudaStream_t stream,
+            LaunchOptions launch_opts = {});
 } // namespace rapide::gpu::detail::articulated

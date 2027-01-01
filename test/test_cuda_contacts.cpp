@@ -1852,7 +1852,7 @@ TEST_CASE("CUDA driven G1 agrees with host ABA for distinct world targets") {
   REQUIRE_THROWS_AS(batch.set_joint_targets({}), std::invalid_argument);
   angles.back() = std::numeric_limits<double>::quiet_NaN();
   REQUIRE_THROWS_AS(batch.set_joint_targets(angles), std::invalid_argument);
-  commands.back().effort_limit = 42;
+  commands.back().effort_limit = -1;
   REQUIRE_THROWS_AS(batch.set_joint_drives(commands), std::invalid_argument);
   commands.back() = commands.front();
   REQUIRE_THROWS_AS(batch.set_joint_drives(commands), std::invalid_argument);
@@ -1962,13 +1962,27 @@ TEST_CASE("CUDA ABA/PGS rejects unconverged contact without partial updates") {
   const auto input = contacts.upload();
   gpu::ContactSolverOptions options;
   options.max_iterations = 1;
+  options.fallback_tolerance = 0;
   REQUIRE_THROWS_WITH(batch.step_with_contacts(.001, input, options),
                       Catch::Matchers::ContainsSubstring("world=1"));
   REQUIRE(batch.time() == 0);
   REQUIRE(batch.states()[0].bodies[1].velocity.norm() == 0);
   REQUIRE(batch.articulated_reports()[1].impulses.empty());
+  // Re-enabling fallback_tolerance accepts world 1 as a bounded fallback.
+  options.fallback_tolerance = 1e-3;
+  batch.step_with_contacts(.001, input, options);
+  {
+    const auto rep = batch.articulated_reports();
+    REQUIRE_FALSE(rep[0].solve.accepted_fallback);
+    REQUIRE(rep[1].solve.accepted_fallback);
+    REQUIRE(rep[1].solve.feasibility_error <= options.fallback_tolerance);
+    REQUIRE(rep[1].solve.complementarity_error <= options.fallback_tolerance);
+    REQUIRE(rep[1].solve.friction_error <= options.fallback_tolerance);
+  }
+  batch.set_states(std::vector<State>(2, batch.model().initial_state));
   batch.step_with_contacts(.001, input);
   REQUIRE(batch.articulated_reports()[1].solve.iterations > 1);
+  REQUIRE_FALSE(batch.articulated_reports()[1].solve.accepted_fallback);
 }
 
 TEST_CASE("CUDA ABA solves redundant foot support with a sticking predictor") {
@@ -2929,5 +2943,344 @@ TEST_CASE("GPU stream contact graph and 6-row mixed precision match FP64") {
   REQUIRE(m4_mixed > 0);
   for (int w = 0; w < worlds; ++w) {
     compare(m4_states[w], ref_states[w], 5e-4);
+  }
+}
+
+TEST_CASE("CUDA ABA torque limits match maximal and support prismatic drives") {
+  // Part 1: Bounded revolute drives with mixed saturated/unsaturated worlds
+  // must match the maximal GPU solver across multiple steps.
+  const auto m = examples::robot_model("anymal_c");
+  const auto feet = examples::robot_feet("anymal_c");
+  constexpr int worlds = 16;
+  const auto base = examples::foot_start(m, feet, false, 0);
+  std::vector<State> initial(worlds, base);
+  std::vector<JointDrive> drives;
+  for (std::size_t j = 0; j < m.joints.size(); ++j) {
+    drives.push_back({static_cast<JointId>(j), 300.0, 12.0, 0.0, 0.0, 0.02,
+                      /*effort_limit=*/18.0});
+  }
+  std::vector<double> targets(worlds * drives.size(), 0.0);
+  for (int w = 0; w < worlds; ++w) {
+    // Half the worlds command a large step that saturates effort_limit; the
+    // other half stay near zero error and remain unsaturated.
+    const double cmd = (w % 2 == 0) ? 0.8 : 0.01;
+    for (std::size_t d = 0; d < drives.size(); ++d) {
+      targets[w * drives.size() + d] = (d % 2 == 0) ? cmd : -cmd;
+    }
+  }
+  Contacts contacts(worlds, 4);
+  for (int w = 0; w < worlds; ++w) {
+    contacts.counts[w] = static_cast<int>(feet.spheres.size());
+    for (std::size_t i = 0; i < feet.spheres.size(); ++i) {
+      const auto &f = feet.spheres[i];
+      const Vec3 p = world_point(m, initial[w], f.body, f.center);
+      contacts.set(w, static_cast<int>(i),
+                   {0, f.body, p - Vec3{0, 0, f.radius}, Vec3::UnitZ(),
+                    p.z() - f.radius, .8});
+    }
+  }
+  const auto batch_contacts = contacts.upload();
+
+  gpu::BatchSimulator maximal(m, worlds);
+  maximal.set_joint_drives(drives);
+  maximal.set_states(initial);
+  maximal.set_joint_targets(targets);
+
+  const bool fp32 = GENERATE(false, true);
+  gpu::JointSolverOptions aba_jopt;
+  aba_jopt.solver = fp32 ? gpu::JointSolver::ArticulatedFP32
+                         : gpu::JointSolver::Articulated;
+  gpu::BatchSimulator aba(m, worlds, 0, aba_jopt);
+  const auto base_bytes = aba.workspace_bytes();
+  aba.set_joint_drives(drives);
+  REQUIRE(aba.workspace_bytes() > base_bytes);
+  aba.set_joint_drives({});
+  REQUIRE(aba.workspace_bytes() == base_bytes);
+  aba.set_joint_drives(drives);
+  aba.set_states(initial);
+  aba.set_joint_targets(targets);
+
+  gpu::ContactSolverOptions copts;
+  copts.joint_baumgarte = copts.contact_baumgarte = .1;
+  copts.tolerance = copts.impulse_tolerance = fp32 ? 1e-5 : 1e-8;
+  copts.fallback_tolerance = 0;
+
+  for (int s = 0; s < 3; ++s) {
+    maximal.step_with_contacts(.001, batch_contacts, copts);
+    aba.step_with_contacts(.001, batch_contacts, copts);
+  }
+  REQUIRE(aba.drive_limit_solves() >= 1);
+  const auto max_rep = maximal.contact_reports();
+  const auto aba_rep = aba.articulated_reports();
+  const auto max_states = maximal.states();
+  const auto aba_states = aba.states();
+  int sat_count = 0, unsat_count = 0;
+  for (int w = 0; w < worlds; ++w) {
+    REQUIRE(aba_rep[w].solve.saturated_drives == max_rep[w].saturated_drives);
+    if (aba_rep[w].solve.saturated_drives) {
+      ++sat_count;
+    } else {
+      ++unsat_count;
+    }
+    compare(aba_states[w], max_states[w], fp32 ? 2e-4 : 1e-7);
+    CHECK(aba_rep[w].solve.joint_error <= copts.tolerance);
+    CHECK(aba_rep[w].solve.feasibility_error <= copts.tolerance);
+    CHECK(aba_rep[w].solve.complementarity_error <= copts.tolerance);
+    CHECK(aba_rep[w].solve.friction_error <= copts.tolerance);
+  }
+  REQUIRE(sat_count > 0);
+  REQUIRE(unsat_count > 0);
+
+  // Part 2: Prismatic drive with nonzero target_velocity and effort_limit
+  // (including zero armature).
+  ModelBuilder pb;
+  const auto slider = pb.add_body("slider", 2.0, Mat3::Identity());
+  pb.add_joint(JointType::Prismatic, 0, slider);
+  const auto pmodel = pb.build();
+  gpu::BatchSimulator psim(pmodel, 4, 0, aba_jopt);
+  std::vector<JointDrive> pdrives{{0, 500.0, 20.0, 0.0, 1.5, 0.0, 10.0}};
+  psim.set_joint_drives(pdrives);
+  std::vector<double> ptargets{0.01, 1.0, -1.0, 0.0};
+  psim.set_joint_targets(ptargets);
+  psim.step(.002, Vec3::Zero());
+  const auto pstates = psim.states();
+  const auto prep = psim.articulated_reports();
+  // Worlds 1 and 2 have huge position error -> clamped to +/- 10 N.
+  // dv = +/- dt * 10 / 2 = +/- 0.01 m/s.
+  REQUIRE(prep[1].solve.saturated_drives);
+  REQUIRE(prep[2].solve.saturated_drives);
+  REQUIRE(std::abs(pstates[1].bodies[slider].velocity.z() - 0.01) <
+          (fp32 ? 1e-5 : 1e-12));
+  REQUIRE(std::abs(pstates[2].bodies[slider].velocity.z() + 0.01) <
+          (fp32 ? 1e-5 : 1e-12));
+  // World 3 has target=0, q=0, target_velocity=1.5 -> requests 20*1.5 = 30 N -> clamped +10 N!
+  REQUIRE(prep[3].solve.saturated_drives);
+  REQUIRE(std::abs(pstates[3].bodies[slider].velocity.z() - 0.01) <
+          (fp32 ? 1e-5 : 1e-12));
+}
+
+TEST_CASE("CUDA ArticulatedFP32 per-world FP64 fallback rescues tight worlds") {
+  const auto m = examples::robot_model("anymal_c");
+  const auto feet = examples::robot_feet("anymal_c");
+  constexpr int worlds = 16;
+  const auto base = examples::foot_start(m, feet, false, 0);
+  std::vector<State> initial(worlds, base);
+  for (int w = 0; w < worlds; ++w) {
+    initial[w].bodies[1].velocity = {.3, -.2, -.4};
+  }
+  Contacts contacts(worlds, 4);
+  for (int w = 0; w < worlds; ++w) {
+    // Only odd worlds have active frictional foot contacts; even worlds are free.
+    if (w % 2 == 1) {
+      contacts.counts[w] = static_cast<int>(feet.spheres.size());
+      for (std::size_t i = 0; i < feet.spheres.size(); ++i) {
+        const auto &f = feet.spheres[i];
+        const Vec3 p = world_point(m, initial[w], f.body, f.center);
+        contacts.set(w, static_cast<int>(i),
+                     {0, f.body, p - Vec3{0, 0, f.radius}, Vec3::UnitZ(),
+                      p.z() - f.radius, .8});
+      }
+    }
+  }
+  const auto input = contacts.upload();
+
+  // Tight 1e-9 tolerance exceeds FP32 precision on joint/contact checks,
+  // triggering per-world FP64 fallback.
+  gpu::ContactSolverOptions tight;
+  tight.tolerance = 1e-9;
+  tight.fallback_tolerance = 0;
+
+  // With direct_fallback = false, pure FP32 must reject at 1e-9.
+  gpu::JointSolverOptions no_fb_opt;
+  no_fb_opt.solver = gpu::JointSolver::ArticulatedFP32;
+  no_fb_opt.direct_fallback = false;
+  gpu::BatchSimulator no_fb(m, worlds, 0, no_fb_opt);
+  no_fb.set_states(initial);
+  REQUIRE_THROWS_AS(no_fb.step_with_contacts(.001, input, tight),
+                    std::runtime_error);
+  REQUIRE(no_fb.time() == 0);
+
+  // With default direct_fallback = true, failed FP32 worlds retry in FP64 and
+  // match pure Articulated FP64.
+  gpu::JointSolverOptions fb_opt;
+  fb_opt.solver = gpu::JointSolver::ArticulatedFP32;
+  gpu::BatchSimulator fb(m, worlds, 0, fb_opt);
+  fb.set_states(initial);
+  fb.step_with_contacts(.001, input, tight);
+
+  gpu::JointSolverOptions ref_opt;
+  ref_opt.solver = gpu::JointSolver::Articulated;
+  gpu::BatchSimulator ref(m, worlds, 0, ref_opt);
+  ref.set_states(initial);
+  ref.step_with_contacts(.001, input, tight);
+
+  const auto fb_rep = fb.articulated_reports();
+  const auto fb_states = fb.states();
+  const auto ref_states = ref.states();
+  int rescued = 0;
+  for (int w = 0; w < worlds; ++w) {
+    CHECK(fb_rep[w].solve.joint_error <= tight.tolerance);
+    CHECK(fb_rep[w].solve.feasibility_error <= tight.tolerance);
+    CHECK(fb_rep[w].solve.complementarity_error <= tight.tolerance);
+    CHECK(fb_rep[w].solve.friction_error <= tight.tolerance);
+    if (fb_rep[w].solve.used_fallback) {
+      ++rescued;
+      compare(fb_states[w], ref_states[w], 1e-11);
+    }
+  }
+  REQUIRE(rescued > 0);
+}
+
+TEST_CASE("CUDA ABA step_with_contacts_stream matches ungraphed with CUDA Graphs") {
+  using Walk = examples::AnymalWalk;
+  const auto model = examples::robot_model("anymal_c");
+  const auto feet = examples::robot_feet("anymal_c");
+  auto base = examples::posed(model, Walk::stance);
+  double lowest = 1e9;
+  for (const auto &f : feet.spheres) {
+    lowest =
+        std::min(lowest, world_point(model, base, f.body, f.center).z() - f.radius);
+  }
+  for (std::size_t i = 1; i < base.bodies.size(); ++i) {
+    base.bodies[i].pose.position.z() -= lowest;
+  }
+  constexpr int worlds = 16;
+  std::vector<State> initial(worlds, base);
+  for (int w = 0; w < worlds; ++w) {
+    for (std::size_t i = 1; i < initial[w].bodies.size(); ++i) {
+      initial[w].bodies[i].pose.position.z() += .002 * (w % 4);
+      initial[w].bodies[i].velocity = {.1, 0, -.15};
+    }
+  }
+  std::vector<JointDrive> drives;
+  for (int j = 0; j < Walk::joints; ++j) {
+    drives.push_back({j, Walk::stiffness, Walk::damping, Walk::stance[j], 0,
+                      Walk::armature});
+  }
+  Contacts contacts(worlds, 4);
+  for (int w = 0; w < worlds; ++w) {
+    contacts.counts[w] = static_cast<int>(feet.spheres.size());
+    for (std::size_t i = 0; i < feet.spheres.size(); ++i) {
+      const auto &f = feet.spheres[i];
+      const Vec3 p = world_point(model, initial[w], f.body, f.center);
+      contacts.set(w, static_cast<int>(i),
+                   {0, f.body, p - Vec3{0, 0, f.radius}, Vec3::UnitZ(),
+                    p.z() - f.radius, .8});
+    }
+  }
+  const auto batch_contacts = contacts.upload();
+
+  const bool fp32 = GENERATE(false, true);
+  gpu::JointSolverOptions jopt;
+  jopt.solver = fp32 ? gpu::JointSolver::ArticulatedFP32
+                     : gpu::JointSolver::Articulated;
+  gpu::ContactSolverOptions copts;
+  copts.joint_baumgarte = copts.contact_baumgarte = .2;
+  copts.tolerance = fp32 ? 1e-4 : 1e-8;
+
+  auto run_mode = [&](int mode) {
+    // 0: ungraphed step_with_contacts, 1: async stream, 2: CUDA Graph stream
+    gpu::BatchSimulator sim(model, worlds, 0, jopt);
+    sim.set_joint_drives(drives);
+    sim.set_states(initial);
+    // Run 15 steps, update targets mid-rollout (must reuse captured graph!),
+    // then run 10 more steps.
+    std::vector<double> targets2(worlds * drives.size());
+    for (int w = 0; w < worlds; ++w) {
+      for (int j = 0; j < Walk::joints; ++j) {
+        targets2[w * Walk::joints + j] = Walk::stance[j] + 0.05 * ((j % 2) ? 1 : -1);
+      }
+    }
+    auto step_n = [&](int n) {
+      if (mode == 0) {
+        for (int s = 0; s < n; ++s) {
+          sim.step_with_contacts(.001, batch_contacts, copts);
+        }
+      } else {
+        sim.step_with_contacts_stream(
+            .001, n, [&](cudaStream_t) { return batch_contacts; }, copts,
+            {0, 0, -9.81}, /*use_graph=*/mode == 2, /*sync_each_step=*/false);
+      }
+    };
+    step_n(15);
+    sim.set_joint_targets(targets2);
+    step_n(10);
+    const auto rep = sim.articulated_reports();
+    for (int w = 0; w < worlds; ++w) {
+      CHECK(rep[w].solve.joint_error <= copts.tolerance);
+      CHECK(rep[w].solve.feasibility_error <= copts.tolerance);
+      CHECK(rep[w].solve.complementarity_error <= copts.tolerance);
+      CHECK(rep[w].solve.friction_error <= copts.tolerance);
+    }
+    return sim.states();
+  };
+
+  const auto ref = run_mode(0);
+  const auto stream_states = run_mode(1);
+  const auto graph_states = run_mode(2);
+  for (int w = 0; w < worlds; ++w) {
+    compare(stream_states[w], ref[w], 1e-11);
+    compare(graph_states[w], ref[w], 1e-11);
+  }
+
+  // Multi-tree island path (prepare_islands + warp/block48) under CUDA Graph.
+  {
+    ModelBuilder mb;
+    const auto b1 = mb.add_body("a", 1.5, Mat3::Identity(), {{0, 0, .5}});
+    const auto b2 = mb.add_body("b", 1.0, Mat3::Identity(), {{2, 0, .5}});
+    const auto m2 = mb.build();
+    std::vector<State> s2(worlds, m2.initial_state);
+    for (int w = 0; w < worlds; ++w) {
+      s2[w].bodies[b1].velocity = {.2, -.1, -.3};
+      s2[w].bodies[b2].velocity = {-.15, .1, -.25};
+    }
+    Contacts c2(worlds, 10);
+    for (int w = 0; w < worlds; ++w) {
+      // 9 contacts on tree 0 (block48) + 1 contact on tree 1 (warp).
+      c2.counts[w] = 10;
+      for (int k = 0; k < 9; ++k) {
+        const double ang = 2 * 3.141592653589793 * k / 9.0;
+        c2.set(w, k, {0, b1, {.2 * std::cos(ang), .2 * std::sin(ang), 0},
+                      Vec3::UnitZ(), 0, .6});
+      }
+      c2.set(w, 9, {0, b2, {2, 0, 0}, Vec3::UnitZ(), 0, .6});
+    }
+    const auto up2 = c2.upload();
+    gpu::BatchSimulator ref2(m2, worlds, 0, jopt), gr2(m2, worlds, 0, jopt);
+    ref2.set_states(s2);
+    gr2.set_states(s2);
+    for (int s = 0; s < 10; ++s) {
+      ref2.step_with_contacts(.001, up2, copts);
+    }
+    gr2.step_with_contacts_stream(
+        .001, 10, [&](cudaStream_t) { return up2; }, copts, {0, 0, -9.81},
+        /*use_graph=*/true, /*sync_each_step=*/false);
+    const auto rs2 = ref2.states(), gs2 = gr2.states();
+    for (int w = 0; w < worlds; ++w) {
+      compare(gs2[w], rs2[w], 1e-11);
+    }
+  }
+
+  // Also verify ArticulatedFP32 CUDA Graph on-device FP64 fallback at 1e-9.
+  if (fp32) {
+    gpu::BatchSimulator sim(model, worlds, 0, jopt);
+    sim.set_joint_drives(drives);
+    sim.set_states(initial);
+    auto tight = copts;
+    tight.tolerance = 1e-9;
+    tight.fallback_tolerance = 0;
+    sim.step_with_contacts_stream(
+        .001, 5, [&](cudaStream_t) { return batch_contacts; }, tight,
+        {0, 0, -9.81}, /*use_graph=*/true, /*sync_each_step=*/false);
+    const auto rep = sim.articulated_reports();
+    int used_fb = 0;
+    for (int w = 0; w < worlds; ++w) {
+      CHECK(rep[w].solve.joint_error <= tight.tolerance);
+      CHECK(rep[w].solve.feasibility_error <= tight.tolerance);
+      CHECK(rep[w].solve.complementarity_error <= tight.tolerance);
+      CHECK(rep[w].solve.friction_error <= tight.tolerance);
+      used_fb += rep[w].solve.used_fallback ? 1 : 0;
+    }
+    REQUIRE(used_fb > 0);
   }
 }
