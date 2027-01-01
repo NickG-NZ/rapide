@@ -2318,6 +2318,7 @@ TEST_CASE("CUDA ABA solves mixed-inertia opposing pinches and coupled "
   }
 
   const bool fp32 = GENERATE(false, true);
+  CAPTURE(fp32);
   gpu::JointSolverOptions jopt;
   jopt.solver = fp32 ? gpu::JointSolver::ArticulatedFP32
                      : gpu::JointSolver::Articulated;
@@ -3171,6 +3172,7 @@ TEST_CASE("CUDA ABA step_with_contacts_stream matches ungraphed with CUDA Graphs
   const auto batch_contacts = contacts.upload();
 
   const bool fp32 = GENERATE(false, true);
+  CAPTURE(fp32);
   gpu::JointSolverOptions jopt;
   jopt.solver = fp32 ? gpu::JointSolver::ArticulatedFP32
                      : gpu::JointSolver::Articulated;
@@ -3282,5 +3284,81 @@ TEST_CASE("CUDA ABA step_with_contacts_stream matches ungraphed with CUDA Graphs
       used_fb += rep[w].solve.used_fallback ? 1 : 0;
     }
     REQUIRE(used_fb > 0);
+  }
+}
+
+TEST_CASE("CUDA ABA block96 wide-island FP64 and FP32 Newton solves 30 coupled contacts") {
+  // 30 coupled frictional contacts in a single island (rows = 90 > 68, where
+  // FP64 dense J + LM overflows shared memory and uses wide_newton scratch):
+  // three 25 kg mobile bases each with 8 redundant ground contacts (24 total),
+  // collaboratively supporting a 4 kg crate on 6 frictional pads (30 contacts
+  // total in one connected island). Pure PGS requires >900 sweeps.
+  ModelBuilder b;
+  int bases[3];
+  for (int r = 0; r < 3; ++r) {
+    const double a = 2.0 * 3.141592653589793 * r / 3.0;
+    bases[r] = b.add_body("base_" + std::to_string(r), 25.0,
+                          Mat3::Identity() * 2.5,
+                          {{std::cos(a), std::sin(a), 0.5}});
+  }
+  const int box = b.add_body("crate", 4.0, Vec3{0.06, 0.06, 0.1}.asDiagonal(),
+                             {{0, 0, 0.9}});
+  const auto model = b.build();
+
+  constexpr int worlds = 8;
+  std::vector<State> initial(worlds, model.initial_state);
+  for (int w = 0; w < worlds; ++w) {
+    for (int r = 0; r < 3; ++r) {
+      initial[w].bodies[bases[r]].velocity = {0.05 * (r - 1), -0.04, -0.15};
+    }
+    initial[w].bodies[box].velocity = {0.08 + 0.02 * (w % 3 - 1), 0.03, -0.2};
+  }
+  Contacts contacts(worlds, 30);
+  for (int w = 0; w < worlds; ++w) {
+    contacts.counts[w] = 30;
+    int idx = 0;
+    for (int r = 0; r < 3; ++r) {
+      const double a = 2.0 * 3.141592653589793 * r / 3.0;
+      const double cx = std::cos(a), cy = std::sin(a);
+      for (int k = 0; k < 8; ++k) {
+        const double ang = 2.0 * 3.141592653589793 * k / 8.0;
+        const double rad = (k % 2 == 0) ? 0.14 : 0.08;
+        contacts.set(w, idx++,
+                     {0, bases[r],
+                      {cx + rad * std::cos(ang), cy + rad * std::sin(ang), 0.0},
+                      Vec3::UnitZ(), 0.0, 0.8});
+      }
+      const double sx = -std::sin(a), sy = std::cos(a);
+      for (int k : {-1, 1}) {
+        contacts.set(w, idx++,
+                     {bases[r], box,
+                      {0.8 * cx + 0.1 * k * sx, 0.8 * cy + 0.1 * k * sy, 0.85},
+                      Vec3::UnitZ(), -1e-4, 0.8});
+      }
+    }
+  }
+  const auto input = contacts.upload();
+
+  const bool fp32 = GENERATE(false, true);
+  CAPTURE(fp32);
+  gpu::JointSolverOptions jopt;
+  jopt.solver = fp32 ? gpu::JointSolver::ArticulatedFP32
+                     : gpu::JointSolver::Articulated;
+  gpu::ContactSolverOptions copts;
+  copts.tolerance = fp32 ? 1e-4 : 1e-8;
+  copts.fallback_tolerance = 0;
+  copts.warm_start = false;
+
+  gpu::BatchSimulator sim(model, worlds, 0, jopt);
+  sim.set_states(initial);
+  sim.step_with_contacts(.001, input, copts);
+  const auto rep = sim.articulated_reports();
+  for (int w = 0; w < worlds; ++w) {
+    CHECK(rep[w].solve.contacts == 30);
+    CHECK(rep[w].solve.iterations + rep[w].solve.redistribution_iterations < 300);
+    CHECK(rep[w].solve.joint_error <= copts.tolerance);
+    CHECK(rep[w].solve.feasibility_error <= copts.tolerance);
+    CHECK(rep[w].solve.complementarity_error <= copts.tolerance);
+    CHECK(rep[w].solve.friction_error <= copts.tolerance);
   }
 }

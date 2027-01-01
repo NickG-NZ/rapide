@@ -1668,8 +1668,99 @@ __device__ __noinline__ bool refine_block(const Real *w, const Real *scale, Real
   Real err = 0, pn = 0, u1 = 0, u2 = 0, dir = 0, mag = 0;
   bool act = false, slip = false;
   eval(p_buf, err, pn, u1, u2, dir, mag, act, slip);
+  const Real init_n2 =
+      damped ? block_sum<warps>(active_t ? err * err : Real(0), warp_buf)
+             : Real(0);
   Real cur_shift = shift;
-  constexpr int max_steps = damped ? 48 : 12;
+  constexpr Real min_shift =
+      std::is_same_v<Real, float> ? Real(1e-5) : Real(1e-11);
+  constexpr int max_steps = damped ? 64 : 12;
+  auto try_gj_finish = [&]() -> bool {
+    const Real p_save_gj = active_t ? p_buf[t] : Real(0);
+    for (Real gshift : {Real(1e-9), Real(1e-7), Real(1e-5)}) {
+      if (active_t) {
+        p_buf[t] = p_save_gj;
+      }
+      __syncthreads();
+      eval(p_buf, err, pn, u1, u2, dir, mag, act, slip);
+      for (int step_gj = 0; step_gj < 8; ++step_gj) {
+        if (!__syncthreads_and(!active_t ||
+                               (finite(err) && finite(p_buf[t]) && finite(g_buf[t])))) {
+          break;
+        }
+        bool pok = true;
+        if (active_t && normal) {
+          const BasicVector<Real> pp{st * p_buf[first], st * p_buf[first + 1],
+                                     st * p_buf[first + 2]};
+          const BasicVector<Real> vp{g_buf[first] / st, g_buf[first + 1] / st,
+                                     g_buf[first + 2] / st};
+          pok = error(pp, vp, mu_i) <= threshold;
+        }
+        if (__syncthreads_and(pok)) {
+          Real u_new = 0;
+          if (active_t) {
+            const Real gt1 = g_buf[first + 1], gt2 = g_buf[first + 2];
+            u_new = -(g_buf[t] + (normal ? mu_i * ::hypot(gt1, gt2) : Real(0))) /
+                    rho;
+          }
+          if (!__syncthreads_and(!active_t || finite(u_new))) {
+            break;
+          }
+          if (active_t) {
+            x_reg = p_buf[t];
+            z_buf[t] = p_buf[t];
+            dual_buf[t] = u_new;
+          }
+          __syncthreads();
+          return true;
+        }
+        if (active_t) {
+          rhs_buf[t] = -err;
+          for (int j = 0; j < n; ++j) {
+            const Real sj = scale[j / 3];
+            const Real hij = st * tri_get(w, t, j) * sj;
+            const Real id = t == j ? Real(1) : Real(0);
+            Real val = act ? hij : id;
+            if (act && !normal) {
+              if (mu_i == Real(0)) {
+                val = id;
+              } else if (slip) {
+                const Real dvn =
+                    (j == first ? Real(1) : Real(0)) -
+                    (st * tri_get(w, first, j) * sj) / sigma;
+                const Real dv1 =
+                    (j == first + 1 ? Real(1) : Real(0)) -
+                    (st * tri_get(w, first + 1, j) * sj) / sigma;
+                const Real dv2 =
+                    (j == first + 2 ? Real(1) : Real(0)) -
+                    (st * tri_get(w, first + 2, j) * sj) / sigma;
+                const Real dv = t == first + 1 ? dv1 : dv2;
+                const Real dotv = u1 * dv1 + u2 * dv2;
+                val = id - mu_i * (dvn * dir + pn * (dv - dir * dotv) / mag);
+              }
+            }
+            J[t * n + j] = val + id * gshift;
+          }
+        }
+        __syncthreads();
+        if (!block_gauss_jordan<warps>(J, rhs_buf, g_buf, warp_buf, n, flag)) {
+          break;
+        }
+        if (active_t) {
+          p_buf[t] += rhs_buf[t];
+        }
+        __syncthreads();
+        eval(p_buf, err, pn, u1, u2, dir, mag, act, slip);
+      }
+    }
+    if (active_t) {
+      p_buf[t] = p_save_gj;
+    }
+    __syncthreads();
+    eval(p_buf, err, pn, u1, u2, dir, mag, act, slip);
+    return false;
+  };
+
   for (int attempt = 0; attempt <= max_steps; ++attempt) {
     if (!__syncthreads_and(!active_t ||
                            (finite(err) && finite(p_buf[t]) && finite(g_buf[t])))) {
@@ -1700,6 +1791,15 @@ __device__ __noinline__ bool refine_block(const Real *w, const Real *scale, Real
       }
       __syncthreads();
       return true;
+    }
+    if constexpr (damped && !std::is_same_v<Real, float>) {
+      if (attempt == max_steps || (attempt >= 16 && attempt % 16 == 0)) {
+        const Real n2_chk =
+            block_sum<warps>(active_t ? err * err : Real(0), warp_buf);
+        if (n2_chk < Real(1e-4) && try_gj_finish()) {
+          return true;
+        }
+      }
     }
     if (attempt == max_steps) {
       break;
@@ -1758,7 +1858,7 @@ __device__ __noinline__ bool refine_block(const Real *w, const Real *scale, Real
       Real *A = J + std::size_t(n) * std::size_t(n);
       const Real p_old = active_t ? p_buf[t] : Real(0);
       bool accepted = false;
-      for (int lm = 0; lm < 6 && !accepted; ++lm) {
+      for (int lm = 0; lm < 10 && !accepted; ++lm) {
         Real jt_e_reg = 0;
         if (active_t) {
           const int row_base = tri_off(t);
@@ -1779,12 +1879,12 @@ __device__ __noinline__ bool refine_block(const Real *w, const Real *scale, Real
         __syncthreads();
         // Temporarily reuse p_buf as col_a during LDL^T (p_old is in register).
         if (!block_ldlt_inplace(A, p_buf, n, flag)) {
-          cur_shift = ::fmin(cur_shift * Real(10), Real(1e2));
+          cur_shift = ::fmin(::fmax(cur_shift * Real(10), min_shift), Real(1e2));
           continue;
         }
         block_ldlt_solve(A, rhs_buf, n);
         if (!__syncthreads_and(!active_t || finite(rhs_buf[t]))) {
-          cur_shift = ::fmin(cur_shift * Real(10), Real(1e2));
+          cur_shift = ::fmin(::fmax(cur_shift * Real(10), min_shift), Real(1e2));
           continue;
         }
         const Real d_step = active_t ? rhs_buf[t] : Real(0);
@@ -1793,7 +1893,7 @@ __device__ __noinline__ bool refine_block(const Real *w, const Real *scale, Real
             Real(2) * block_sum<warps>(active_t ? jt_e_reg * d_step : Real(0),
                                        warp_buf);
         if (!(slope < Real(0)) || !finite(slope)) {
-          cur_shift = ::fmin(cur_shift * Real(10), Real(1e2));
+          cur_shift = ::fmin(::fmax(cur_shift * Real(10), min_shift), Real(1e2));
           continue;
         }
         Real alpha = Real(1);
@@ -1811,8 +1911,8 @@ __device__ __noinline__ bool refine_block(const Real *w, const Real *scale, Real
             accepted = true;
             cur_shift =
                 alpha == Real(1) && try_n2 < Real(.25) * cur_n2
-                    ? ::fmax(cur_shift * Real(.1), Real(1e-14))
-                    : ::fmax(cur_shift * Real(.5), Real(1e-14));
+                    ? ::fmax(cur_shift * Real(.1), min_shift)
+                    : ::fmax(cur_shift * Real(.5), min_shift);
             break;
           }
           alpha *= Real(.5);
@@ -1827,11 +1927,41 @@ __device__ __noinline__ bool refine_block(const Real *w, const Real *scale, Real
             g_buf[t] = err;
           }
           __syncthreads();
-          cur_shift = ::fmin(cur_shift * Real(10), Real(1e2));
+          cur_shift = ::fmin(::fmax(cur_shift * Real(10), min_shift), Real(1e2));
         }
       }
       if (!accepted) {
-        return false;
+        if constexpr (damped && !std::is_same_v<Real, float>) {
+          if (cur_n2 < Real(1e-4) && try_gj_finish()) {
+            return true;
+          }
+        }
+        break;
+      }
+    }
+  }
+  if constexpr (damped) {
+    if (polish_pgs == 0) {
+      // Restore g_buf = H*p - b (the LM failure path overwrites g_buf with err).
+      eval(p_buf, err, pn, u1, u2, dir, mag, act, slip);
+      const Real end_n2 =
+          block_sum<warps>(active_t ? err * err : Real(0), warp_buf);
+      if (finite(end_n2) && end_n2 < init_n2 * Real(.25)) {
+        Real u_new = 0;
+        if (active_t) {
+          const Real gt1 = g_buf[first + 1], gt2 = g_buf[first + 2];
+          u_new = -(g_buf[t] + (normal ? mu_i * ::hypot(gt1, gt2) : Real(0))) /
+                  rho;
+        }
+        if (__syncthreads_and(!active_t ||
+                              (finite(p_buf[t]) && finite(u_new)))) {
+          if (active_t) {
+            x_reg = p_buf[t];
+            z_buf[t] = p_buf[t];
+            dual_buf[t] = u_new;
+          }
+          __syncthreads();
+        }
       }
     }
   }
@@ -1839,8 +1969,9 @@ __device__ __noinline__ bool refine_block(const Real *w, const Real *scale, Real
 }
 
 template <int rows, int warps, std::size_t work_entries, class Real>
-__device__ __noinline__ int redistribute_block(const Real *w, Real *work_buf, Real *col_a,
-                                  int n, const Real *mu, Real *scale,
+__device__ __noinline__ int redistribute_block(const Real *w, Real *work_buf,
+                                  Real *newton_ext, Real *col_a, int n,
+                                  const Real *mu, Real *scale,
                                   const Real *free_v, Real threshold,
                                   int budget, Real *p, Real *v, Real *z_buf,
                                   Real *dual_buf, Real *s_buf, Real *warp_buf,
@@ -1869,23 +2000,29 @@ __device__ __noinline__ int redistribute_block(const Real *w, Real *work_buf, Re
     dual_buf[t] = Real(0);
   }
   __syncthreads();
-  if (try_immediate && std::size_t(n) * std::size_t(n) <= work_entries) {
+  const bool smem_gj = std::size_t(n) * std::size_t(n) <= work_entries;
+  const bool smem_lm =
+      std::size_t(n) * std::size_t(n) + std::size_t(n) * (n + 1) / 2 <=
+      work_entries;
+  Real *gj_buf = smem_gj ? work_buf : newton_ext;
+  Real *lm_buf = smem_lm ? work_buf : newton_ext;
+  const bool can_gj = gj_buf != nullptr;
+  const bool can_lm = lm_buf != nullptr;
+
+  if (try_immediate && can_gj) {
     bool solved = false;
     const Real p_saved = active ? p[t] : Real(0);
-    const bool can_lm =
-        std::size_t(n) * std::size_t(n) + std::size_t(n) * (n + 1) / 2 <=
-        work_entries;
     if constexpr (std::is_same_v<Real, float>) {
       for (Real shift : {Real(1e-5), Real(1e-4), Real(1e-3)}) {
         if (!solved) {
           solved = refine_block<false, warps>(
-              w, scale, work_buf, n, mu, free_v, rho, shift, threshold, x_reg,
+              w, scale, gj_buf, n, mu, free_v, rho, shift, threshold, x_reg,
               z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
         }
       }
       if (!solved && can_lm) {
         solved = refine_block<true, warps>(
-            w, scale, work_buf, n, mu, free_v, rho, Real(1e-4), threshold,
+            w, scale, lm_buf, n, mu, free_v, rho, Real(1e-4), threshold,
             x_reg, z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
       }
     } else {
@@ -1893,13 +2030,13 @@ __device__ __noinline__ int redistribute_block(const Real *w, Real *work_buf, Re
                          Real(1e-4), Real(1e-3)}) {
         if (!solved) {
           solved = refine_block<false, warps>(
-              w, scale, work_buf, n, mu, free_v, rho, shift, threshold, x_reg,
+              w, scale, gj_buf, n, mu, free_v, rho, shift, threshold, x_reg,
               z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
         }
       }
       if (!solved && can_lm) {
         solved = refine_block<true, warps>(
-            w, scale, work_buf, n, mu, free_v, rho, Real(1e-6), threshold,
+            w, scale, lm_buf, n, mu, free_v, rho, Real(1e-6), threshold,
             x_reg, z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
       }
     }
@@ -2011,54 +2148,54 @@ __device__ __noinline__ int redistribute_block(const Real *w, Real *work_buf, Re
     }
 
     const bool try_newton =
-        (std::size_t(n) * std::size_t(n) <= work_entries) &&
+        can_gj &&
         (steps == 25 || steps == 75 ||
          (steps >= 100 && steps <= 600 && steps % 100 == 0) ||
          (steps >= 650 && steps % 50 == 0));
     if (try_newton) {
-      need_factor = true;
+      if (smem_gj || (can_lm && smem_lm)) {
+        need_factor = true;
+      }
       bool solved = false;
-      // Reuse col_a (p_buf), s_buf (g_buf) — wait: refine_block needs 3 vecs
-      // (p_buf, g_buf, rhs_buf) without touching z_buf, dual_buf, free_v.
-      // Save p[t] in a register? Even simpler: p[t] is NOT needed if we keep
-      // p_saved in a register across refine_block!
       const Real p_saved = active ? p[t] : Real(0);
-      const bool can_lm =
-          std::size_t(n) * std::size_t(n) + std::size_t(n) * (n + 1) / 2 <=
-          work_entries;
       if constexpr (std::is_same_v<Real, float>) {
         for (Real shift : {Real(1e-5), Real(1e-4), Real(1e-3)}) {
           if (!solved) {
             solved = refine_block<false, warps>(
-                w, scale, work_buf, n, mu, free_v, rho, shift, threshold, x_reg,
+                w, scale, gj_buf, n, mu, free_v, rho, shift, threshold, x_reg,
                 z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
           }
         }
         if (!solved && can_lm) {
           solved = refine_block<true, warps>(
-              w, scale, work_buf, n, mu, free_v, rho, Real(1e-3), threshold,
+              w, scale, lm_buf, n, mu, free_v, rho, Real(1e-3), threshold,
               x_reg, z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
         }
       } else {
         for (Real shift : {Real(1e-9), Real(1e-7), Real(1e-6), Real(1e-5),
-                           Real(1e-4)}) {
+                           Real(1e-4), Real(1e-3)}) {
           if (!solved) {
             solved = refine_block<false, warps>(
-                w, scale, work_buf, n, mu, free_v, rho, shift, threshold, x_reg,
+                w, scale, gj_buf, n, mu, free_v, rho, shift, threshold, x_reg,
                 z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
           }
         }
         if (!solved && can_lm) {
-          const int polish = steps >= 400 ? 64 : (steps >= 75 ? 32 : 0);
           solved = refine_block<true, warps>(
-              w, scale, work_buf, n, mu, free_v, rho, Real(1e-4), threshold,
+              w, scale, lm_buf, n, mu, free_v, rho, Real(1e-4), threshold,
+              x_reg, z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag, 0);
+        }
+        if (!solved && can_lm && steps >= 75) {
+          const int polish = steps >= 400 ? 64 : 32;
+          solved = refine_block<true, warps>(
+              w, scale, lm_buf, n, mu, free_v, rho, Real(1e-4), threshold,
               x_reg, z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag, polish);
         }
         if (!solved && can_lm && steps >= 75) {
           // Interior-cone restart: clear tangent impulses to escape bogus
           // mixed stick/slip splits on redundant multi-point rigid feet.
           solved = refine_block<true, warps>(
-              w, scale, work_buf, n, mu, free_v, rho, Real(1e-4), threshold,
+              w, scale, lm_buf, n, mu, free_v, rho, Real(1e-4), threshold,
               x_reg, z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag, -1);
         }
       }
@@ -2343,9 +2480,15 @@ __global__ void solve_islands_block(StepT<Real> step,
         const int remaining = options.max_iterations - iterations - coupled;
         const int cap = iterations == 8 ? 250 : remaining;
         const int admm_budget = remaining > cap ? cap : remaining;
+        Real *newton_ext =
+            (rows > 48 && ws.wide_newton)
+                ? (reinterpret_cast<Real *>(ws.wide_newton) +
+                   std::size_t(blockIdx.x) * wide_newton_stride)
+                : nullptr;
         const int result = redistribute_block<rows, warps, work>(
-            w, work_buf, buf1, n, mu, scale, free_v, threshold, admm_budget, p,
-            v, buf2, buf3, buf4, warp_buf, ibuf, iterations == 80);
+            w, work_buf, newton_ext, buf1, n, mu, scale, free_v, threshold,
+            admm_budget, p, v, buf2, buf3, buf4, warp_buf, ibuf,
+            iterations == 80);
         coupled += result < 0 ? -result : result;
         if (result > 0) {
           break;
@@ -2726,7 +2869,7 @@ void launch(StepT<Real> step, DeviceContactBatch contacts,
       if (contacts.capacity >= 17 && wide_limit >= 32) {
         const int per_w =
             max_ipw < contacts.capacity / 17 ? max_ipw : contacts.capacity / 17;
-        const int grid2 = cap_grid(per_w, 2048);
+        const int grid2 = cap_grid(per_w, wide_newton_blocks);
         if (grid2 > 0) {
           solve_islands_block<96, 128, 24, 2, Real>
               <<<grid2, 128, smem96, stream>>>(step, contacts, options, scratch,

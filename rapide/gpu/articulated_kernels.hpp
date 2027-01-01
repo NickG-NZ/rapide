@@ -4,6 +4,8 @@
 
 namespace rapide::gpu::detail::articulated {
 inline constexpr int tile_size = 12 * 13;
+inline constexpr int wide_newton_blocks = 256;
+inline constexpr std::size_t wide_newton_stride = 96 * 96 + 96 * 97 / 2;
 
 struct Results {
   ArticulatedSolveReport *reports = nullptr;
@@ -28,6 +30,9 @@ struct IslandWorkspace {
   int *buckets[4] = {};
   int *bucket_counts = nullptr; // [0..3]: per-bucket counts, [4]: total islands
   int *uf_scratch = nullptr;    // [worlds * 5 * num_trees] when num_trees > 64
+  // Per-block global scratch [wide_newton_blocks * wide_newton_stride] doubles
+  // for block96 dense Gauss-Jordan + LM Newton when J + J'J exceeds shared mem.
+  double *wide_newton = nullptr;
   int capacity = 0;
   int max_islands_per_world = 0;
 };

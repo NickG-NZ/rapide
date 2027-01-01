@@ -1259,10 +1259,12 @@ struct BatchSimulator::Impl {
     }
     cudaFree(aba_islands.bucket_counts);
     cudaFree(aba_islands.uf_scratch);
+    cudaFree(aba_islands.wide_newton);
     aba_islands.contact_order = nullptr;
     aba_islands.islands = nullptr;
     aba_islands.bucket_counts = nullptr;
     aba_islands.uf_scratch = nullptr;
+    aba_islands.wide_newton = nullptr;
     aba_islands.capacity = 0;
     aba_islands.max_islands_per_world = 0;
     contact_allocated_bytes -= aba_island_bytes;
@@ -1285,6 +1287,7 @@ struct BatchSimulator::Impl {
     }
     next.bucket_counts = nullptr;
     next.uf_scratch = nullptr;
+    next.wide_newton = nullptr;
     next.capacity = capacity;
     next.max_islands_per_world = max_ipw;
     std::size_t bytes = 0;
@@ -1302,10 +1305,17 @@ struct BatchSimulator::Impl {
                  bytes);
       }
       if (capacity >= 17) {
-        allocate(
-            next.buckets[2],
-            detail::checked_product(worlds, std::min(max_ipw, capacity / 17)),
-            bytes);
+        const auto wide_cap = detail::checked_product(
+            worlds, std::min(max_ipw, capacity / 17));
+        allocate(next.buckets[2], wide_cap, bytes);
+        const std::size_t active_blocks = std::min<std::size_t>(
+            wide_cap, detail::articulated::wide_newton_blocks);
+        if (active_blocks > 0) {
+          allocate(next.wide_newton,
+                   detail::checked_product(
+                       active_blocks, detail::articulated::wide_newton_stride),
+                   bytes);
+        }
       }
       if (capacity >= 33) {
         allocate(
@@ -1327,6 +1337,7 @@ struct BatchSimulator::Impl {
       }
       cudaFree(next.bucket_counts);
       cudaFree(next.uf_scratch);
+      cudaFree(next.wide_newton);
       throw;
     }
     release_aba_islands();
