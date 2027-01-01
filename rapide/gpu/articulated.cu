@@ -132,20 +132,25 @@ template <class Real> __device__ Real threshold_for(double tolerance) {
   return Real((std::is_same_v<Real, float> ? .5 : .999) * tolerance);
 }
 
-// Several coplanar points on a foot can make W singular. CG on the
-// sticking system still works when the velocity target is in its range.
-// Reject any candidate outside the cones or with a poor physical residual.
+// Several coplanar points on a foot can make W singular. Diagonal-preconditioned
+// CG on the sticking system handles mixed heavy/light inertia and still works
+// when the velocity target is in range(W). Reject any candidate outside the
+// cones or with a poor physical residual.
 template <int rows, class Real>
 __device__ int sticking(const Real (&w)[rows][rows], int n, Real mu,
-                        Real tolerance, Real &v, Real &p) {
+                        Real tolerance, Real free_speed, Real &v, Real &p) {
   const int lane = threadIdx.x;
   constexpr unsigned mask = 0xffffffffu;
   const bool active = lane < n;
   const int row = active ? lane : 0;
   const int base = 3 * (row / 3);
-  Real r = active ? -v : 0, d = r, x = active ? p : 0;
-  Real rr = warp_sum(r * r);
-  for (int k = 1; k <= 16 && rr > 0; ++k) {
+  const Real diag = active ? w[row][row] : Real(0);
+  const Real inv_d = diag > Real(0) ? Real(1) / diag : Real(0);
+  Real r = active ? -v : Real(0);
+  Real z = inv_d * r;
+  Real d = z, x = active ? p : Real(0);
+  Real rz = warp_sum(r * z);
+  for (int k = 1; k <= 24 && rz > Real(0) && finite(rz); ++k) {
     Real wd = 0;
     for (int j = 0; j < n; ++j) {
       wd += w[j][row] * __shfl_sync(mask, d, j);
@@ -154,27 +159,40 @@ __device__ int sticking(const Real (&w)[rows][rows], int n, Real mu,
       wd = 0;
     }
     const Real denom = warp_sum(d * wd);
-    if (!(denom > 0)) {
+    if (!(denom > Real(0)) || !finite(denom)) {
       break;
     }
-    const Real alpha = rr / denom;
+    const Real alpha = rz / denom;
     x += alpha * d;
     r -= alpha * wd;
-    const Real next = warp_sum(r * r);
-    if (next <= tolerance * tolerance) {
+    Real r_inf = active ? ::fabs(r) : Real(0);
+    for (int off = 16; off; off >>= 1) {
+      r_inf = ::fmax(r_inf, __shfl_xor_sync(mask, r_inf, off));
+    }
+    if (r_inf <= tolerance) {
+      Real v_cand = active ? free_speed : Real(0);
+      for (int j = 0; j < n; ++j) {
+        v_cand += w[j][row] * __shfl_sync(mask, x, j);
+      }
       const auto trial = triple(x, base);
-      const auto speed = triple(-r, base);
-      const bool ok = ::hypot(trial.y, trial.z) <= mu * trial.x &&
+      const auto speed = triple(v_cand, base);
+      const bool ok = trial.x >= Real(0) &&
+                      ::hypot(trial.y, trial.z) <= mu * trial.x &&
                       error(trial, speed, mu) <= tolerance;
       if (__all_sync(mask, !active || ok)) {
         p = x;
-        v = -r;
+        v = v_cand;
         return k;
       }
       break;
     }
-    d = r + d * (next / rr);
-    rr = next;
+    z = inv_d * r;
+    const Real rz_next = warp_sum(r * z);
+    if (!(rz_next > Real(0)) || !finite(rz_next)) {
+      break;
+    }
+    d = z + d * (rz_next / rz);
+    rz = rz_next;
   }
   return 0;
 }
@@ -1070,7 +1088,8 @@ __device__ void solve_warp_island(StepT<Real> step, DeviceContactBatch contacts,
   const bool predict =
       __all_sync(mask, !active || mu > 0) && count > 1 && (count > 4 || !warm);
   const Real threshold = threshold_for<Real>(options.tolerance);
-  const int predictor = predict ? sticking(w, n, mu, threshold, v, p) : 0;
+  const int predictor =
+      predict ? sticking(w, n, mu, threshold, free_speed, v, p) : 0;
   if constexpr (rows == 12) {
     if (matrix && !predictor) {
       const Tile<Real> t{matrix + step.world, step.worlds};
@@ -1476,69 +1495,105 @@ __device__ void block_ldlt_solve(const Real *L, Real *s, int n) {
   }
 }
 
+// Active-set diagonal-preconditioned CG sticking predictor for block islands
+// (9..32 contacts). On warm-started steps, restricts the sticking solve to
+// previously loaded or closing contacts so a few separating points do not
+// invalidate the sticking hypothesis.
 template <int rows, int warps, class Real>
 __device__ int sticking_block(const Real *w, int n, const Real *mu,
-                              Real threshold, Real *p, Real *v, Real *r_buf,
-                              Real *d_buf, Real *x_buf, Real *warp_buf) {
+                              const Real *free_v, Real threshold, bool warm,
+                              Real *p, Real *v, Real *r_buf, Real *d_buf,
+                              Real *x_buf, Real *z_buf, Real *warp_buf) {
   const int t = threadIdx.x;
   const bool active = t < n;
   const int point = active ? t / 3 : 0;
   const int base = 3 * point;
   const Real mu_i = active ? mu[point] : Real(0);
+
+  const bool warm_live =
+      active && (p[base] > Real(0) || v[base] < -threshold);
+  const bool use_subset = warm && __syncthreads_or(warm_live);
+  const bool live = active && (!use_subset || warm_live);
+
+  const Real diag = live ? tri_get(w, t, t) : Real(0);
+  const Real inv_d = diag > Real(0) ? Real(1) / diag : Real(0);
   if (active) {
-    r_buf[t] = -v[t];
-    d_buf[t] = -v[t];
-    x_buf[t] = p[t];
+    x_buf[t] = live ? p[t] : Real(0);
+    r_buf[t] = live ? -v[t] : Real(0);
+    const Real z0 = inv_d * r_buf[t];
+    z_buf[t] = z0;
+    d_buf[t] = z0;
   }
   __syncthreads();
-  Real rr = block_sum<warps>(active ? r_buf[t] * r_buf[t] : Real(0), warp_buf);
-  constexpr int max_cg = rows <= 48 ? 24 : 32;
-  for (int k = 1; k <= max_cg && rr > 0; ++k) {
+  Real rz =
+      block_sum<warps>(live ? r_buf[t] * z_buf[t] : Real(0), warp_buf);
+  constexpr int max_cg = rows <= 48 ? 32 : 48;
+  for (int k = 1; k <= max_cg && rz > Real(0) && finite(rz); ++k) {
     Real wd = 0;
-    if (active) {
+    if (live) {
       for (int j = 0; j < n; ++j) {
         wd += tri_get(w, t, j) * d_buf[j];
       }
     }
     const Real denom =
-        block_sum<warps>(active ? d_buf[t] * wd : Real(0), warp_buf);
-    if (!(denom > 0)) {
+        block_sum<warps>(live ? d_buf[t] * wd : Real(0), warp_buf);
+    if (!(denom > Real(0)) || !finite(denom)) {
       break;
     }
-    const Real alpha = rr / denom;
-    if (active) {
+    const Real alpha = rz / denom;
+    if (live) {
       x_buf[t] += alpha * d_buf[t];
       r_buf[t] -= alpha * wd;
     }
     __syncthreads();
-    const Real next =
-        block_sum<warps>(active ? r_buf[t] * r_buf[t] : Real(0), warp_buf);
-    if (next <= threshold * threshold) {
-      bool ok = true;
+    const Real r_inf =
+        block_max<warps>(live ? ::fabs(r_buf[t]) : Real(0), warp_buf);
+    if (r_inf <= threshold) {
+      // Reconstruct exact velocities for all contacts (including inactive ones)
+      // to verify cone feasibility and complementarity with zero CG drift.
       if (active) {
+        Real vc = free_v[t];
+        for (int j = 0; j < n; ++j) {
+          vc += tri_get(w, t, j) * x_buf[j];
+        }
+        z_buf[t] = vc;
+      }
+      __syncthreads();
+      bool ok = true;
+      if (active && t == base) {
         const BasicVector<Real> trial{x_buf[base], x_buf[base + 1],
                                       x_buf[base + 2]};
-        const BasicVector<Real> speed{-r_buf[base], -r_buf[base + 1],
-                                      -r_buf[base + 2]};
-        ok = ::hypot(trial.y, trial.z) <= mu_i * trial.x &&
+        const BasicVector<Real> speed{z_buf[base], z_buf[base + 1],
+                                      z_buf[base + 2]};
+        ok = trial.x >= Real(0) &&
+             ::hypot(trial.y, trial.z) <= mu_i * trial.x &&
              error(trial, speed, mu_i) <= threshold;
       }
       if (__syncthreads_and(ok)) {
         if (active) {
           p[t] = x_buf[t];
-          v[t] = -r_buf[t];
+          v[t] = z_buf[t];
         }
         __syncthreads();
         return k;
       }
       break;
     }
-    const Real beta = next / rr;
-    if (active) {
-      d_buf[t] = r_buf[t] + beta * d_buf[t];
+    if (live) {
+      z_buf[t] = inv_d * r_buf[t];
     }
     __syncthreads();
-    rr = next;
+    const Real rz_next =
+        block_sum<warps>(live ? r_buf[t] * z_buf[t] : Real(0), warp_buf);
+    if (!(rz_next > Real(0)) || !finite(rz_next)) {
+      break;
+    }
+    const Real beta = rz_next / rz;
+    if (live) {
+      d_buf[t] = z_buf[t] + beta * d_buf[t];
+    }
+    __syncthreads();
+    rz = rz_next;
   }
   return 0;
 }
@@ -1975,7 +2030,7 @@ __device__ __noinline__ int redistribute_block(const Real *w, Real *work_buf,
                                   const Real *free_v, Real threshold,
                                   int budget, Real *p, Real *v, Real *z_buf,
                                   Real *dual_buf, Real *s_buf, Real *warp_buf,
-                                  int *flag, bool try_immediate = false) {
+                                  int *flag, int immediate_mode = 0) {
   const int t = threadIdx.x;
   const bool active = t < n;
   const int point = active ? t / 3 : 0;
@@ -2009,35 +2064,51 @@ __device__ __noinline__ int redistribute_block(const Real *w, Real *work_buf,
   const bool can_gj = gj_buf != nullptr;
   const bool can_lm = lm_buf != nullptr;
 
-  if (try_immediate && can_gj) {
+  if (immediate_mode > 0 && can_gj) {
     bool solved = false;
     const Real p_saved = active ? p[t] : Real(0);
     if constexpr (std::is_same_v<Real, float>) {
-      for (Real shift : {Real(1e-5), Real(1e-4), Real(1e-3)}) {
-        if (!solved) {
-          solved = refine_block<false, warps>(
-              w, scale, gj_buf, n, mu, free_v, rho, shift, threshold, x_reg,
-              z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+      if (immediate_mode == 1) {
+        solved = refine_block<false, warps>(
+            w, scale, gj_buf, n, mu, free_v, rho, Real(1e-4), threshold, x_reg,
+            z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+      } else {
+        for (Real shift : {Real(1e-5), Real(1e-4), Real(1e-3)}) {
+          if (!solved) {
+            solved = refine_block<false, warps>(
+                w, scale, gj_buf, n, mu, free_v, rho, shift, threshold, x_reg,
+                z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+          }
         }
-      }
-      if (!solved && can_lm) {
-        solved = refine_block<true, warps>(
-            w, scale, lm_buf, n, mu, free_v, rho, Real(1e-4), threshold,
-            x_reg, z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+        if (!solved && can_lm) {
+          solved = refine_block<true, warps>(
+              w, scale, lm_buf, n, mu, free_v, rho, Real(1e-4), threshold,
+              x_reg, z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+        }
       }
     } else {
-      for (Real shift : {Real(1e-9), Real(1e-7), Real(1e-6), Real(1e-5),
-                         Real(1e-4), Real(1e-3)}) {
-        if (!solved) {
-          solved = refine_block<false, warps>(
-              w, scale, gj_buf, n, mu, free_v, rho, shift, threshold, x_reg,
-              z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+      if (immediate_mode == 1) {
+        for (Real shift : {Real(1e-7), Real(1e-4)}) {
+          if (!solved) {
+            solved = refine_block<false, warps>(
+                w, scale, gj_buf, n, mu, free_v, rho, shift, threshold, x_reg,
+                z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+          }
         }
-      }
-      if (!solved && can_lm) {
-        solved = refine_block<true, warps>(
-            w, scale, lm_buf, n, mu, free_v, rho, Real(1e-6), threshold,
-            x_reg, z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+      } else {
+        for (Real shift : {Real(1e-9), Real(1e-7), Real(1e-6), Real(1e-5),
+                           Real(1e-4), Real(1e-3)}) {
+          if (!solved) {
+            solved = refine_block<false, warps>(
+                w, scale, gj_buf, n, mu, free_v, rho, shift, threshold, x_reg,
+                z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+          }
+        }
+        if (!solved && can_lm) {
+          solved = refine_block<true, warps>(
+              w, scale, lm_buf, n, mu, free_v, rho, Real(1e-6), threshold,
+              x_reg, z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+        }
       }
     }
     if (active) {
@@ -2405,7 +2476,9 @@ __global__ void solve_islands_block(StepT<Real> step,
     }
     __syncthreads();
 
+    const Real threshold = threshold_for<Real>(options.tolerance);
     const Real mu_i = active ? mu[point] : Real(0);
+    bool warm_solved = false;
     if (warm) {
       Real trial = active ? v[t] : Real(0);
       if (active) {
@@ -2431,14 +2504,20 @@ __global__ void solve_islands_block(StepT<Real> step,
         }
       }
       __syncthreads();
+      const Real best_warm = after < before ? after : before;
+      warm_solved = best_warm <= threshold && finite(best_warm);
     }
 
-    const bool predict = __syncthreads_and(!active || mu_i > 0) && count > 1;
-    const Real threshold = threshold_for<Real>(options.tolerance);
+    const bool predict =
+        !warm_solved && __syncthreads_and(!active || mu_i > 0) && count > 1;
     const int predictor =
-        predict ? sticking_block<rows, warps>(w, n, mu, threshold, p, v, buf1,
-                                              buf2, buf3, warp_buf)
-                : 0;
+        warm_solved
+            ? 1
+            : (predict ? sticking_block<rows, warps>(w, n, mu, free_v,
+                                                     threshold, warm, p, v,
+                                                     buf1, buf2, buf3, buf4,
+                                                     warp_buf)
+                       : 0);
 
     int iterations = 0, coupled = 0;
     for (; !predictor && iterations + coupled < options.max_iterations;) {
@@ -2488,7 +2567,7 @@ __global__ void solve_islands_block(StepT<Real> step,
         const int result = redistribute_block<rows, warps, work>(
             w, work_buf, newton_ext, buf1, n, mu, scale, free_v, threshold,
             admm_budget, p, v, buf2, buf3, buf4, warp_buf, ibuf,
-            iterations == 80);
+            iterations == 80 ? 2 : 1);
         coupled += result < 0 ? -result : result;
         if (result > 0) {
           break;

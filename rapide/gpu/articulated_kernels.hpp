@@ -4,7 +4,7 @@
 
 namespace rapide::gpu::detail::articulated {
 inline constexpr int tile_size = 12 * 13;
-inline constexpr int wide_newton_blocks = 256;
+inline constexpr int wide_newton_blocks = 512;
 inline constexpr std::size_t wide_newton_stride = 96 * 96 + 96 * 97 / 2;
 
 struct Results {
