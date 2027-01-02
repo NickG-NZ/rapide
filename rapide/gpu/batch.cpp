@@ -187,8 +187,13 @@ struct BatchSimulator::Impl {
   detail::articulated::Node *nodes = nullptr;
   int *aba_dof_node = nullptr;
   int *aba_tree_dof_offset = nullptr;
+  int *aba_tree_body_offset = nullptr;
+  int *aba_tree_bodies = nullptr;
   detail::articulated::IslandWorkspace aba_islands{};
   std::size_t aba_island_bytes = 0;
+  std::size_t aba_sleep_bytes = 0;
+  bool aba_sleep_gravity_set = false;
+  Vec3 aba_sleep_gravity = Vec3::Zero();
   detail::articulated::BodyWork *body_work = nullptr;
   detail::articulated::BodyWorkT<float> *body_work32 = nullptr;
   detail::articulated::HingeDrive *aba_drives = nullptr;
@@ -515,6 +520,26 @@ struct BatchSimulator::Impl {
                                 cudaMemcpyHostToDevice, stream),
                 "Upload ABA tree offsets");
           aba_islands.tree_dof_offset = aba_tree_dof_offset;
+        }
+        if (!forest_info.tree_body_offset.empty()) {
+          allocate(aba_tree_body_offset, forest_info.tree_body_offset.size(),
+                   allocated_bytes);
+          check(cudaMemcpyAsync(aba_tree_body_offset,
+                                forest_info.tree_body_offset.data(),
+                                forest_info.tree_body_offset.size() *
+                                    sizeof(int),
+                                cudaMemcpyHostToDevice, stream),
+                "Upload ABA tree body offsets");
+          aba_islands.tree_body_offset = aba_tree_body_offset;
+        }
+        if (!forest_info.tree_bodies.empty()) {
+          allocate(aba_tree_bodies, forest_info.tree_bodies.size(),
+                   allocated_bytes);
+          check(cudaMemcpyAsync(aba_tree_bodies, forest_info.tree_bodies.data(),
+                                forest_info.tree_bodies.size() * sizeof(int),
+                                cudaMemcpyHostToDevice, stream),
+                "Upload ABA tree bodies");
+          aba_islands.tree_bodies = aba_tree_bodies;
         }
         if (options.solver == JointSolver::ArticulatedFP32) {
           allocate(body_work32, count, allocated_bytes);
@@ -1275,14 +1300,68 @@ struct BatchSimulator::Impl {
     aba_island_bytes = 0;
   }
 
-  void ensure_aba_islands(int capacity) {
-    if (capacity <= 0 ||
-        (aba_islands.num_trees <= 1 && capacity <= 8) ||
-        aba_islands.capacity >= capacity) {
+  void ensure_aba_sleep() {
+    if (aba_islands.tree_awake || aba_islands.num_trees <= 0) {
+      return;
+    }
+    const auto entries = detail::checked_product(
+        worlds, static_cast<std::size_t>(aba_islands.num_trees));
+    unsigned char *awake = nullptr;
+    unsigned char *still = nullptr;
+    int *sleep_cts = nullptr;
+    std::size_t bytes = 0;
+    try {
+      allocate(awake, entries, bytes);
+      allocate(still, entries, bytes);
+      allocate(sleep_cts, entries, bytes);
+      check(cudaMemsetAsync(awake, 1, entries * sizeof(*awake), stream),
+            "Init ABA sleep awake mask");
+      check(cudaMemsetAsync(still, 0, entries * sizeof(*still), stream),
+            "Init ABA sleep still counters");
+      check(cudaMemsetAsync(sleep_cts, 0, entries * sizeof(*sleep_cts), stream),
+            "Init ABA sleep contact counts");
+    } catch (...) {
+      cudaFree(awake);
+      cudaFree(still);
+      cudaFree(sleep_cts);
+      throw;
+    }
+    aba_islands.tree_awake = awake;
+    aba_islands.tree_still = still;
+    aba_islands.tree_sleep_contacts = sleep_cts;
+    aba_sleep_bytes = bytes;
+    contact_allocated_bytes += bytes;
+    release_contact_graphs();
+  }
+
+  void reset_aba_sleep() {
+    if (!aba_islands.tree_awake || aba_islands.num_trees <= 0) {
+      return;
+    }
+    const auto entries = detail::checked_product(
+        worlds, static_cast<std::size_t>(aba_islands.num_trees));
+    check(cudaMemsetAsync(aba_islands.tree_awake, 1, entries, stream),
+          "Reset ABA sleep awake mask");
+    check(cudaMemsetAsync(aba_islands.tree_still, 0, entries, stream),
+          "Reset ABA sleep still counters");
+    check(cudaMemsetAsync(aba_islands.tree_sleep_contacts, 0,
+                          entries * sizeof(int), stream),
+          "Reset ABA sleep contact counts");
+  }
+
+  void ensure_aba_islands(int capacity, bool need_sleep) {
+    const bool need_island_ws =
+        (capacity > 0 && (aba_islands.num_trees > 1 || capacity > 8)) ||
+        (need_sleep && aba_islands.num_trees > 0);
+    if (!need_island_ws) {
+      return;
+    }
+    if (aba_islands.bucket_counts && aba_islands.capacity >= capacity) {
       return;
     }
     const int trees = std::max(aba_islands.num_trees, 1);
-    const int max_ipw = std::min(trees, capacity);
+    const int alloc_cap = std::max(capacity, 1);
+    const int max_ipw = std::min(trees, alloc_cap);
     detail::articulated::IslandWorkspace next = aba_islands;
     next.contact_order = nullptr;
     next.islands = nullptr;
@@ -1299,7 +1378,7 @@ struct BatchSimulator::Impl {
     next.max_islands_per_world = max_ipw;
     std::size_t bytes = 0;
     try {
-      if (aba_islands.num_trees > 1) {
+      if (aba_islands.num_trees > 1 && capacity > 0) {
         allocate(next.contact_order, detail::checked_product(worlds, capacity),
                  bytes);
       }
@@ -1335,7 +1414,7 @@ struct BatchSimulator::Impl {
       allocate(next.bucket_counts, 7, bytes);
       if (aba_islands.num_trees > 64) {
         allocate(next.uf_scratch,
-                 detail::checked_product(worlds, 5 * aba_islands.num_trees),
+                 detail::checked_product(worlds, 7 * aba_islands.num_trees),
                  bytes);
       }
     } catch (...) {
@@ -1372,16 +1451,19 @@ struct BatchSimulator::Impl {
   }
 
   void ensure_aba_buffers(int capacity, bool both_results,
-                          bool need_fp64_fallback) {
+                          bool need_fp64_fallback, bool need_sleep) {
     if (!pgs_matrix && !pgs_matrix32 && capacity >= 2 && capacity <= 4 &&
-        aba_islands.num_trees <= 1) {
+        aba_islands.num_trees <= 1 && !need_sleep) {
       const auto entries =
           detail::checked_product(worlds, detail::articulated::tile_size);
       if (body_work32) allocate(pgs_matrix32, entries, allocated_bytes);
       else allocate(pgs_matrix, entries, allocated_bytes);
       release_contact_graphs();
     }
-    ensure_aba_islands(capacity);
+    if (need_sleep) {
+      ensure_aba_sleep();
+    }
+    ensure_aba_islands(capacity, need_sleep);
     const auto grow_results = [&](detail::articulated::Results &res) {
       if (res.capacity < capacity) {
         detail::Vector *next = nullptr;
@@ -1510,7 +1592,15 @@ struct BatchSimulator::Impl {
       throw std::invalid_argument("CUDA ABA/PGS requires Coulomb friction");
     }
     ensure_aba_buffers(input.capacity, /*both_results=*/false,
-                       /*need_fp64_fallback=*/false);
+                       /*need_fp64_fallback=*/false, config.enable_sleeping);
+    const Vec3 gvec{gravity.x, gravity.y, gravity.z};
+    if (config.enable_sleeping) {
+      if (!aba_sleep_gravity_set || aba_sleep_gravity != gvec) {
+        reset_aba_sleep();
+        aba_sleep_gravity = gvec;
+        aba_sleep_gravity_set = true;
+      }
+    }
     const auto run_pass = [&](const int *only) -> int {
       check(cudaMemsetAsync(failure, 0, sizeof(*failure), stream),
             "Clear ABA status");
@@ -1872,7 +1962,12 @@ struct BatchSimulator::Impl {
     cudaFree(nodes);
     cudaFree(aba_dof_node);
     cudaFree(aba_tree_dof_offset);
+    cudaFree(aba_tree_body_offset);
+    cudaFree(aba_tree_bodies);
     release_aba_islands();
+    cudaFree(aba_islands.tree_awake);
+    cudaFree(aba_islands.tree_still);
+    cudaFree(aba_islands.tree_sleep_contacts);
     cudaFree(aba_drives);
     cudaFree(aba_failed);
     cudaFree(aba_fp32_failed);
@@ -1989,6 +2084,7 @@ void BatchSimulator::set_states(std::span<const State> states) {
   }
   if (p.nodes) {
     p.aba_warm_ready = false;
+    p.reset_aba_sleep();
     check(cudaMemsetAsync(p.committed.reports, 0,
                           p.worlds * sizeof(*p.committed.reports), p.stream),
           "Reset ABA reports");
@@ -2269,6 +2365,10 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
       options.position_slop < 0 || !std::isfinite(options.fallback_tolerance) ||
       options.fallback_tolerance < 0 || options.max_iterations < 1 ||
       options.max_iterations > 1000000 ||
+      !std::isfinite(options.sleep_linear_threshold) ||
+      options.sleep_linear_threshold < 0 ||
+      !std::isfinite(options.sleep_angular_threshold) ||
+      options.sleep_angular_threshold < 0 || options.sleep_steps < 1 ||
       (options.friction_model != ContactFrictionModel::Coulomb &&
        options.friction_model != ContactFrictionModel::ConvexCone) ||
       (options.matrix_free_method != MatrixFreeContactMethod::ADMM &&
@@ -2503,7 +2603,11 @@ void BatchSimulator::step_with_contacts_stream(
   if (!std::isfinite(options.position_slop) || options.position_slop < 0 ||
       !std::isfinite(options.fallback_tolerance) ||
       options.fallback_tolerance < 0 || options.max_iterations < 1 ||
-      options.max_iterations > 1000000 || options.drive_limit_passes < 0) {
+      options.max_iterations > 1000000 || options.drive_limit_passes < 0 ||
+      !std::isfinite(options.sleep_linear_threshold) ||
+      options.sleep_linear_threshold < 0 ||
+      !std::isfinite(options.sleep_angular_threshold) ||
+      options.sleep_angular_threshold < 0 || options.sleep_steps < 1) {
     throw std::invalid_argument("Invalid contact solver options");
   }
   if (p.nodes) {
@@ -2512,6 +2616,13 @@ void BatchSimulator::step_with_contacts_stream(
     }
     DeviceScope scope(p.device);
     const auto grav = detail::pack_vector(gravity);
+    if (options.enable_sleeping &&
+        (!p.aba_sleep_gravity_set || p.aba_sleep_gravity != gravity)) {
+      p.ensure_aba_sleep();
+      p.reset_aba_sleep();
+      p.aba_sleep_gravity = gravity;
+      p.aba_sleep_gravity_set = true;
+    }
     // Bounded drives require dynamic active-set retry passes; run per-step
     // without extra host sync between collision detection and solve.
     if (p.aba_bounded_drives > 0) {
@@ -2557,7 +2668,7 @@ void BatchSimulator::step_with_contacts_stream(
         check_device_pointer(probe.contacts, p.device);
       }
       p.ensure_aba_buffers(probe.capacity, /*both_results=*/true,
-                           need_fp64_fallback);
+                           need_fp64_fallback, options.enable_sleeping);
       if (!p.aba_warm_ready) {
         p.submit_aba_async(dt, grav, probe, options, /*clear_failure=*/true);
         swap_aba();
@@ -2576,7 +2687,7 @@ void BatchSimulator::step_with_contacts_stream(
       for (int s = 0; s < substeps; ++s) {
         const auto contacts = detect(p.stream);
         p.ensure_aba_buffers(contacts.capacity, /*both_results=*/true,
-                             need_fp64_fallback);
+                             need_fp64_fallback, options.enable_sleeping);
         p.submit_aba_async(dt, grav, contacts, options,
                            /*clear_failure=*/sync_each_step);
         swap_aba();
@@ -2598,7 +2709,11 @@ void BatchSimulator::step_with_contacts_stream(
              a.max_iterations == b.max_iterations &&
              a.friction_model == b.friction_model &&
              a.warm_start == b.warm_start &&
-             a.fallback_tolerance == b.fallback_tolerance;
+             a.fallback_tolerance == b.fallback_tolerance &&
+             a.enable_sleeping == b.enable_sleeping &&
+             a.sleep_linear_threshold == b.sleep_linear_threshold &&
+             a.sleep_angular_threshold == b.sleep_angular_threshold &&
+             a.sleep_steps == b.sleep_steps;
     };
     if (!p.contact_graphs[0] || p.graph_dt != dt || p.graph_gravity != gravity ||
         !same_aba_opts(p.graph_opts, options)) {
@@ -2982,6 +3097,7 @@ void BatchSimulator::Impl::set_articulated_drives(std::span<const JointDrive> in
     throw;
   }
   release_contact_graphs();
+  reset_aba_sleep();
   cudaFree(drive_targets);
   cudaFree(aba_drives);
   cudaFree(aba_clamps);

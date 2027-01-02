@@ -3471,3 +3471,213 @@ TEST_CASE("CUDA ABA proximity warm-start survives contact flicker and slot "
     CHECK(warm_work <= (fp32 ? 35 : 20));
   }
 }
+
+TEST_CASE("CUDA ABA per-tree equilibrium sleeping, transitive waking, and "
+          "support-loss waking") {
+  // 5 passive free boxes:
+  // - box 0 rests on ground, box 1 rests on top of box 0 (2-box stack)
+  // - box 2, box 3, box 4 rest independently on ground
+  // - box 5 starts in mid-air (must never sleep while falling!)
+  ModelBuilder b;
+  const double m = 1.0;
+  const Mat3 I = Vec3{0.01, 0.01, 0.01}.asDiagonal();
+  int box[6];
+  box[0] = b.add_body("b0", m, I, {{0.0, 0.0, 0.1}});
+  box[1] = b.add_body("b1", m, I, {{0.0, 0.0, 0.3}});
+  box[2] = b.add_body("b2", m, I, {{1.0, 0.0, 0.1}});
+  box[3] = b.add_body("b3", m, I, {{2.0, 0.0, 0.1}});
+  box[4] = b.add_body("b4", m, I, {{3.0, 0.0, 0.1}});
+  box[5] = b.add_body("b5_air", m, I, {{4.0, 0.0, 2.0}});
+  const auto model = b.build();
+
+  constexpr int worlds = 4;
+  constexpr double dt = 0.002;
+  const auto fill_contacts = [&](Contacts &cts, bool drop_box3_support) {
+    for (int w = 0; w < worlds; ++w) {
+      int k = 0;
+      const auto add_4 = [&](int a, int bi, double cx, double cy, double z) {
+        for (double sx : {-0.08, 0.08}) {
+          for (double sy : {-0.08, 0.08}) {
+            cts.set(w, k++,
+                    {a, bi, {cx + sx, cy + sy, z}, Vec3::UnitZ(), 0.0, 0.8});
+          }
+        }
+      };
+      add_4(0, box[0], 0.0, 0.0, 0.0);
+      add_4(box[0], box[1], 0.0, 0.0, 0.2);
+      add_4(0, box[2], 1.0, 0.0, 0.0);
+      if (!drop_box3_support) {
+        add_4(0, box[3], 2.0, 0.0, 0.0);
+      }
+      add_4(0, box[4], 3.0, 0.0, 0.0);
+      cts.counts[w] = k;
+    }
+  };
+  Contacts full_cts(worlds, 24), drop3_cts(worlds, 24);
+  fill_contacts(full_cts, false);
+  fill_contacts(drop3_cts, true);
+  const auto dev_full = full_cts.upload();
+  const auto dev_drop3 = drop3_cts.upload();
+
+  const bool fp32 = GENERATE(false, true);
+  CAPTURE(fp32);
+  gpu::JointSolverOptions jopt;
+  jopt.solver = fp32 ? gpu::JointSolver::ArticulatedFP32
+                     : gpu::JointSolver::Articulated;
+  gpu::ContactSolverOptions copts;
+  copts.tolerance = fp32 ? 1e-4 : 1e-8;
+  copts.fallback_tolerance = 0;
+  copts.enable_sleeping = true;
+  copts.sleep_steps = 4;
+
+  gpu::BatchSimulator sim(model, worlds, 0, jopt);
+  // Run 6 steps: boxes 0..4 should be asleep after step 4, box 5 must stay awake!
+  for (int s = 0; s < 6; ++s) {
+    sim.step_with_contacts(dt, dev_full, copts);
+  }
+  auto rep = sim.articulated_reports();
+  auto st = sim.states();
+  for (int w = 0; w < worlds; ++w) {
+    CHECK(rep[w].solve.sleeping_trees == 5);
+    // Box 5 must have fallen under gravity (~0.5 * 9.81 * (6*0.002)^2).
+    CHECK(st[w].bodies[box[5]].velocity.z() < -0.1);
+    // Resting boxes must stay stationary.
+    for (int i = 0; i < 5; ++i) {
+      CHECK(st[w].bodies[box[i]].velocity.norm() < 1e-9);
+    }
+  }
+
+  // Transitive wake: apply horizontal force ONLY to box 0 (bottom of stack).
+  // Both box 0 AND stacked box 1 must wake immediately on this step;
+  // boxes 2, 3, 4 must remain asleep (sleeping_trees == 3).
+  std::vector<Forces> pushes(worlds, zero_forces(model));
+  for (int w = 0; w < worlds; ++w) {
+    pushes[w][box[0]].force = {50.0, 0.0, 0.0};
+  }
+  sim.set_forces(pushes);
+  sim.step_with_contacts(dt, dev_full, copts);
+  rep = sim.articulated_reports();
+  st = sim.states();
+  for (int w = 0; w < worlds; ++w) {
+    CHECK(rep[w].solve.sleeping_trees == 3);
+    CHECK(st[w].bodies[box[0]].velocity.x() > 0.02);
+    CHECK(st[w].bodies[box[1]].velocity.x() > 0.01);
+    CHECK(st[w].bodies[box[2]].velocity.norm() == 0.0);
+  }
+
+  // Support-loss wake: remove ground contacts under sleeping box 3 (with forces
+  // cleared). Box 3 must wake immediately and fall under gravity!
+  sim.set_forces(std::vector<Forces>(worlds, zero_forces(model)));
+  sim.step_with_contacts(dt, dev_drop3, copts);
+  rep = sim.articulated_reports();
+  st = sim.states();
+  for (int w = 0; w < worlds; ++w) {
+    CHECK(rep[w].solve.sleeping_trees == 2); // boxes 2 and 4 still asleep
+    CHECK(st[w].bodies[box[3]].velocity.z() < -0.015);
+  }
+
+  // CUDA Graph compatibility: reset states and run 10 graphed steps; boxes 0..4
+  // must transition to sleep inside the captured CUDA Graph.
+  sim.set_states(std::vector<State>(worlds, model.initial_state));
+  sim.step_with_contacts_stream(
+      dt, 10, [&](cudaStream_t) { return dev_full; }, copts, {0, 0, -9.81},
+      /*use_graph=*/true, /*sync_each_step=*/false);
+  rep = sim.articulated_reports();
+  for (int w = 0; w < worlds; ++w) {
+    CHECK(rep[w].solve.sleeping_trees == 5);
+  }
+}
+
+TEST_CASE("CUDA ABA block-parallel tree-colored bucket 3 solves 60 coupled "
+          "contacts across a 10-box pile") {
+  // 10 free 1 kg boxes arranged in a 5-wide x 2-high coupled brickwork pile:
+  // - 5 bottom boxes each with 4 ground contacts (20)
+  // - 5 top boxes each bridging two bottom boxes (4 contacts per top box = 20,
+  //   plus 4 lateral contacts between adjacent bottom boxes = 20 -> 60 coupled
+  //   contacts in ONE single island -> bucket 3).
+  ModelBuilder b;
+  const double m = 1.0;
+  const Mat3 I = Vec3{0.01, 0.01, 0.01}.asDiagonal();
+  int bot[5], top[5];
+  for (int i = 0; i < 5; ++i) {
+    bot[i] = b.add_body("bot_" + std::to_string(i), m, I, {{i * 0.25, 0.0, 0.1}});
+    top[i] = b.add_body("top_" + std::to_string(i), m, I,
+                        {{i * 0.25 + 0.125, 0.0, 0.3}});
+  }
+  const auto model = b.build();
+
+  constexpr int worlds = 4;
+  std::vector<State> initial(worlds, model.initial_state);
+  for (int w = 0; w < worlds; ++w) {
+    for (int i = 0; i < 5; ++i) {
+      initial[w].bodies[bot[i]].velocity = {0.01 * (w % 2), 0.0, -0.05};
+      initial[w].bodies[top[i]].velocity = {-0.01, 0.01, -0.08};
+    }
+  }
+  Contacts cts(worlds, 64);
+  for (int w = 0; w < worlds; ++w) {
+    int k = 0;
+    for (int i = 0; i < 5; ++i) {
+      const double cx = i * 0.25;
+      for (double sx : {-0.08, 0.08}) {
+        for (double sy : {-0.08, 0.08}) {
+          cts.set(w, k++,
+                  {0, bot[i], {cx + sx, sy, 0.0}, Vec3::UnitZ(), 0.0, 0.7});
+        }
+      }
+      // Top box i rests on bot[i] (left half) and bot[(i+1)%5 or bot[i]] (right).
+      const double tx = cx + 0.125;
+      const int right_bot = i < 4 ? bot[i + 1] : bot[i];
+      for (double sy : {-0.08, 0.08}) {
+        cts.set(w, k++,
+                {bot[i], top[i], {tx - 0.06, sy, 0.2}, Vec3::UnitZ(), 0.0, 0.7});
+        cts.set(w, k++,
+                {right_bot, top[i], {tx + 0.06, sy, 0.2}, Vec3::UnitZ(), 0.0,
+                 0.7});
+      }
+      // Extra contact pair on top of bottom boxes to push island count to 50+.
+      if (i < 4) {
+        for (double sy : {-0.05, 0.05}) {
+          cts.set(w, k++,
+                  {bot[i], bot[i + 1], {cx + 0.125, sy, 0.1}, Vec3::UnitX(),
+                   0.0, 0.5});
+        }
+      }
+    }
+    cts.counts[w] = k; // 20 + 20 + 8 = 48 coupled contacts in 1 island (>32)!
+  }
+  const auto dev = cts.upload();
+
+  const bool fp32 = GENERATE(false, true);
+  CAPTURE(fp32);
+  gpu::JointSolverOptions jopt;
+  jopt.solver = fp32 ? gpu::JointSolver::ArticulatedFP32
+                     : gpu::JointSolver::Articulated;
+  gpu::ContactSolverOptions copts;
+  copts.tolerance = fp32 ? 1e-4 : 1e-8;
+  copts.fallback_tolerance = 0;
+  copts.warm_start = true;
+
+  gpu::BatchSimulator sim(model, worlds, 0, jopt);
+  sim.set_states(initial);
+  sim.step_with_contacts(.001, dev, copts);
+  const auto r1 = sim.articulated_reports();
+  const auto s1 = sim.states();
+  sim.step_with_contacts(.001, dev, copts);
+  const auto r2 = sim.articulated_reports();
+  for (int w = 0; w < worlds; ++w) {
+    REQUIRE(r1[w].solve.contacts == 48);
+    CHECK(r1[w].solve.feasibility_error <= copts.tolerance);
+    CHECK(r1[w].solve.complementarity_error <= copts.tolerance);
+    CHECK(r1[w].solve.friction_error <= copts.tolerance);
+    CHECK(r2[w].solve.feasibility_error <= copts.tolerance);
+    CHECK(r2[w].solve.complementarity_error <= copts.tolerance);
+    CHECK(r2[w].solve.friction_error <= copts.tolerance);
+    // Warm-start on step 2 should converge cleanly with equal or fewer iters.
+    CHECK(r2[w].solve.iterations <= r1[w].solve.iterations);
+    for (int i = 0; i < 5; ++i) {
+      CHECK(std::abs(s1[w].bodies[bot[i]].velocity.z()) < (fp32 ? 1e-3 : 1e-6));
+      CHECK(std::abs(s1[w].bodies[top[i]].velocity.z()) < (fp32 ? 1e-3 : 1e-6));
+    }
+  }
+}

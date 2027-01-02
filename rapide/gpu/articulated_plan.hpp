@@ -92,6 +92,8 @@ struct ForestLayout {
   int num_trees = 0;
   std::vector<int> dof_node;
   std::vector<int> tree_dof_offset;
+  std::vector<int> tree_body_offset;
+  std::vector<int> tree_bodies;
 };
 
 inline ForestLayout forest_layout(const std::vector<Node> &nodes) {
@@ -106,6 +108,7 @@ inline ForestLayout forest_layout(const std::vector<Node> &nodes) {
   }
   layout.dof_node.assign(layout.dofs, -1);
   layout.tree_dof_offset.assign(layout.num_trees + 1, 0);
+  layout.tree_body_offset.assign(layout.num_trees + 1, 0);
   for (int i = 0; i < int(nodes.size()); ++i) {
     const auto &node = nodes[i];
     if (node.width() > 0) {
@@ -114,9 +117,21 @@ inline ForestLayout forest_layout(const std::vector<Node> &nodes) {
         layout.tree_dof_offset[node.tree + 1] += node.width();
       }
     }
+    if (node.tree >= 0) {
+      layout.tree_body_offset[node.tree + 1] += 1;
+    }
   }
   for (int t = 0; t < layout.num_trees; ++t) {
     layout.tree_dof_offset[t + 1] += layout.tree_dof_offset[t];
+    layout.tree_body_offset[t + 1] += layout.tree_body_offset[t];
+  }
+  layout.tree_bodies.assign(layout.tree_body_offset[layout.num_trees], -1);
+  std::vector<int> cursor = layout.tree_body_offset;
+  for (int i = 0; i < int(nodes.size()); ++i) {
+    const int t = nodes[i].tree;
+    if (t >= 0) {
+      layout.tree_bodies[cursor[t]++] = i;
+    }
   }
   return layout;
 }

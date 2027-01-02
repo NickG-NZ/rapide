@@ -95,6 +95,15 @@ struct ContactSolverOptions {
   // best per-world iterate when all physical residuals stay <= this bound,
   // instead of rolling back the whole batch. Set to 0 for strict rollback.
   double fallback_tolerance = 1e-3;
+  // Per-tree static equilibrium sleeping for Articulated / ArticulatedFP32
+  // multi-object scenes (CUDA Graph compatible). Passive trees sleep after
+  // sleep_steps consecutive settled steps below the linear/angular speed
+  // thresholds and wake immediately on external force, contact-count change,
+  // or transitive contact with any awake tree.
+  bool enable_sleeping = false;
+  double sleep_linear_threshold = 1e-3;
+  double sleep_angular_threshold = 1e-3;
+  int sleep_steps = 6;
 };
 
 struct ArticulatedSolveReport {
@@ -104,6 +113,8 @@ struct ArticulatedSolveReport {
   // Reduced ADMM steps on stalled manifolds count toward max_iterations.
   int redistribution_iterations = 0;
   int contacts = 0, iterations = 0;
+  // Number of passive trees skipped in verified static equilibrium this step.
+  int sleeping_trees = 0;
   // True when an ArticulatedFP32 world fell back to FP64 and succeeded.
   bool used_fallback = false;
   // True when a definitive solve accepted a bounded stall under

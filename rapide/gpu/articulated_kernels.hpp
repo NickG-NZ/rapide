@@ -33,6 +33,8 @@ struct IslandDesc {
 struct IslandWorkspace {
   const int *dof_node = nullptr;
   const int *tree_dof_offset = nullptr;
+  const int *tree_body_offset = nullptr;
+  const int *tree_bodies = nullptr;
   int num_trees = 0;
 
   int *contact_order = nullptr;
@@ -42,10 +44,15 @@ struct IslandWorkspace {
   // [0..3]: per-bucket counts, [4]: total islands,
   // [5]: hard block48 count, [6]: hard block96 count.
   int *bucket_counts = nullptr;
-  int *uf_scratch = nullptr;    // [worlds * 5 * num_trees] when num_trees > 64
+  int *uf_scratch = nullptr; // [worlds * 7 * num_trees] when num_trees > 64
   // Per-block global scratch [wide_newton_blocks * wide_newton_stride] doubles
   // for block96 dense Gauss-Jordan + LM Newton when J + J'J exceeds shared mem.
   double *wide_newton = nullptr;
+  // Persistent per-(world, tree) equilibrium sleep state (allocated lazily
+  // when ContactSolverOptions::enable_sleeping is enabled).
+  unsigned char *tree_awake = nullptr;
+  unsigned char *tree_still = nullptr;
+  int *tree_sleep_contacts = nullptr;
   int capacity = 0;
   int max_islands_per_world = 0;
 };

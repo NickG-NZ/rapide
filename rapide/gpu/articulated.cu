@@ -281,27 +281,14 @@ __global__ void prepare(StepT<Real> step, DeviceContactBatch contacts,
   }
 }
 
-__device__ int uf_find(int *parent, int x) {
-  int r = x;
-  while (parent[r] != r) {
-    r = parent[r];
-  }
-  while (parent[x] != r) {
-    const int next = parent[x];
-    parent[x] = r;
-    x = next;
-  }
-  return r;
-}
-
-// Validate contacts and partition each world's active contacts into
-// dynamically independent tree islands, bucketing by active contact count.
+// Validate contacts, handle per-tree equilibrium wake/sleep gating, and
+// partition active awake contacts into dynamically independent tree islands.
 template <class Real>
 __global__ void prepare_islands(StepT<Real> step, DeviceContactBatch contacts,
                                 Results scratch, IslandWorkspace ws, int dofs,
-                                int wide_limit, const int *only,
-                                const int *only_any, int *world_failed,
-                                int *failure) {
+                                int wide_limit, bool sleep_active,
+                                const int *only, const int *only_any,
+                                int *world_failed, int *failure) {
   if (only_any && !*only_any) {
     return;
   }
@@ -319,9 +306,7 @@ __global__ void prepare_islands(StepT<Real> step, DeviceContactBatch contacts,
     return;
   }
   const int count = report.contacts;
-  if (!count) {
-    return;
-  }
+  const int nt = ws.num_trees;
   const auto emit_bucket = [&](int c) -> int {
     if (c <= 8) {
       return 0;
@@ -334,47 +319,118 @@ __global__ void prepare_islands(StepT<Real> step, DeviceContactBatch contacts,
     }
     return 3;
   };
-  if (ws.num_trees <= 1) {
-    const int idx = atomicAdd(&ws.bucket_counts[4], 1);
-    ws.islands[idx] = {int(step.world), 0, count, 0};
-    const int b = emit_bucket(count);
-    ws.buckets[b][atomicAdd(&ws.bucket_counts[b], 1)] = idx;
-    return;
+  if (!sleep_active) {
+    if (!count) {
+      return;
+    }
+    if (nt <= 1) {
+      const int idx = atomicAdd(&ws.bucket_counts[4], 1);
+      ws.islands[idx] = {int(step.world), 0, count, 0};
+      const int b = emit_bucket(count);
+      ws.buckets[b][atomicAdd(&ws.bucket_counts[b], 1)] = idx;
+      return;
+    }
   }
   const DeviceContact *pts =
-      contacts.contacts + step.world * contacts.capacity;
-  const int nt = ws.num_trees;
+      contacts.contacts ? contacts.contacts + step.world * contacts.capacity
+                        : nullptr;
   int local_parent[64], local_id[64], local_cnt[64], local_off[64],
-      local_min_dof[64];
+      local_min_dof[64], local_tcnt[64], local_isl_awake[64];
   int *parent = local_parent;
   int *island_id = local_id;
   int *island_cnt = local_cnt;
   int *island_off = local_off;
   int *island_min_dof = local_min_dof;
+  int *tcnt = local_tcnt;
+  int *island_awake = local_isl_awake;
+  const std::size_t uf_stride = nt > 64 ? step.worlds : 1;
   if (nt > 64) {
-    int *base = ws.uf_scratch + step.world * (5 * nt);
+    const std::size_t plane = std::size_t(nt) * step.worlds;
+    int *base = ws.uf_scratch + step.world;
     parent = base;
-    island_id = base + nt;
-    island_cnt = base + 2 * nt;
-    island_off = base + 3 * nt;
-    island_min_dof = base + 4 * nt;
+    island_id = base + plane;
+    island_cnt = base + 2 * plane;
+    island_off = base + 3 * plane;
+    island_min_dof = base + 4 * plane;
+    tcnt = base + 5 * plane;
+    island_awake = base + 6 * plane;
   }
+  const auto uf_at = [&](int *arr, int k) -> int & {
+    return arr[std::size_t(k) * uf_stride];
+  };
+  const auto uf_find_s = [&](int x) -> int {
+    int r = x;
+    while (uf_at(parent, r) != r) {
+      r = uf_at(parent, r);
+    }
+    while (uf_at(parent, x) != r) {
+      const int next = uf_at(parent, x);
+      uf_at(parent, x) = r;
+      x = next;
+    }
+    return r;
+  };
   for (int t = 0; t < nt; ++t) {
-    parent[t] = t;
-    island_id[t] = -1;
+    uf_at(parent, t) = t;
+    uf_at(island_id, t) = -1;
+    if (sleep_active) {
+      uf_at(tcnt, t) = 0;
+    }
   }
   for (int i = 0; i < count; ++i) {
     const int ta = step.nodes[pts[i].a].tree;
     const int tb = step.nodes[pts[i].b].tree;
+    if (sleep_active) {
+      if (ta >= 0) {
+        ++uf_at(tcnt, ta);
+      }
+      if (tb >= 0 && tb != ta) {
+        ++uf_at(tcnt, tb);
+      }
+    }
     if (ta >= 0 && tb >= 0) {
-      const int ra = uf_find(parent, ta);
-      const int rb = uf_find(parent, tb);
+      const int ra = uf_find_s(ta);
+      const int rb = uf_find_s(tb);
       if (ra != rb) {
         if (ra < rb) {
-          parent[rb] = ra;
+          uf_at(parent, rb) = ra;
         } else {
-          parent[ra] = rb;
+          uf_at(parent, ra) = rb;
         }
+      }
+    }
+  }
+  const auto sleep_idx = [&](int t) -> std::size_t {
+    return std::size_t(t) * step.worlds + step.world;
+  };
+  if (sleep_active) {
+    for (int t = 0; t < nt; ++t) {
+      const std::size_t sidx = sleep_idx(t);
+      if (ws.tree_awake[sidx]) {
+        continue;
+      }
+      bool wake = (uf_at(tcnt, t) != ws.tree_sleep_contacts[sidx]);
+      if (!wake && ws.tree_body_offset && ws.tree_bodies) {
+        const int b0 = ws.tree_body_offset[t];
+        const int b1 = ws.tree_body_offset[t + 1];
+        for (int k = b0; k < b1; ++k) {
+          const int b = ws.tree_bodies[k];
+          if (step.drives && step.drives[b].targets) {
+            wake = true;
+            break;
+          }
+          const Wrench wf =
+              load_force(step.forces, step.bodies * step.worlds, step.index(b));
+          if (wf.force.x != 0 || wf.force.y != 0 || wf.force.z != 0 ||
+              wf.torque.x != 0 || wf.torque.y != 0 || wf.torque.z != 0) {
+            wake = true;
+            break;
+          }
+        }
+      }
+      if (wake) {
+        ws.tree_awake[sidx] = 1;
+        ws.tree_still[sidx] = 0;
       }
     }
   }
@@ -383,40 +439,98 @@ __global__ void prepare_islands(StepT<Real> step, DeviceContactBatch contacts,
     const int ta = step.nodes[pts[i].a].tree;
     const int tb = step.nodes[pts[i].b].tree;
     const int t = ta >= 0 ? ta : tb;
-    const int r = uf_find(parent, t);
-    int id = island_id[r];
+    const int r = uf_find_s(t);
+    int id = uf_at(island_id, r);
     if (id < 0) {
       id = num_islands++;
-      island_id[r] = id;
-      island_cnt[id] = 0;
-      island_min_dof[id] = dofs;
+      uf_at(island_id, r) = id;
+      uf_at(island_cnt, id) = 0;
+      uf_at(island_min_dof, id) = dofs;
+      if (sleep_active) {
+        uf_at(island_awake, id) = 0;
+      }
     }
-    if (ta >= 0 && ws.tree_dof_offset[ta] < island_min_dof[id]) {
-      island_min_dof[id] = ws.tree_dof_offset[ta];
+    if (ta >= 0 && ws.tree_dof_offset[ta] < uf_at(island_min_dof, id)) {
+      uf_at(island_min_dof, id) = ws.tree_dof_offset[ta];
     }
-    if (tb >= 0 && ws.tree_dof_offset[tb] < island_min_dof[id]) {
-      island_min_dof[id] = ws.tree_dof_offset[tb];
+    if (tb >= 0 && ws.tree_dof_offset[tb] < uf_at(island_min_dof, id)) {
+      uf_at(island_min_dof, id) = ws.tree_dof_offset[tb];
     }
-    ++island_cnt[id];
+    if (sleep_active) {
+      if (ta >= 0 && ws.tree_awake[sleep_idx(ta)]) {
+        uf_at(island_awake, id) = 1;
+      }
+      if (tb >= 0 && ws.tree_awake[sleep_idx(tb)]) {
+        uf_at(island_awake, id) = 1;
+      }
+    }
+    ++uf_at(island_cnt, id);
+  }
+  if (sleep_active) {
+    // Transitive wake: any sleeping tree sharing an island with an awake tree
+    // wakes up immediately on this step before factoring runs.
+    int sleeping = 0;
+    for (int t = 0; t < nt; ++t) {
+      const std::size_t sidx = sleep_idx(t);
+      if (!ws.tree_awake[sidx] && uf_at(tcnt, t) > 0) {
+        const int id = uf_at(island_id, uf_find_s(t));
+        if (id >= 0 && uf_at(island_awake, id)) {
+          ws.tree_awake[sidx] = 1;
+          ws.tree_still[sidx] = 0;
+        }
+      }
+      if (ws.tree_awake[sidx]) {
+        ws.tree_sleep_contacts[sidx] = uf_at(tcnt, t);
+      } else {
+        ++sleeping;
+      }
+    }
+    report.sleeping_trees = sleeping;
+  }
+  if (!count) {
+    return;
   }
   int cursor = int(step.world * contacts.capacity);
+  int emit_count = 0;
   for (int id = 0; id < num_islands; ++id) {
-    island_off[id] = cursor;
-    cursor += island_cnt[id];
+    if (!sleep_active || uf_at(island_awake, id)) {
+      uf_at(island_off, id) = cursor;
+      cursor += uf_at(island_cnt, id);
+      ++emit_count;
+    }
   }
-  for (int i = 0; i < count; ++i) {
-    const int ta = step.nodes[pts[i].a].tree;
-    const int tb = step.nodes[pts[i].b].tree;
-    const int r = uf_find(parent, ta >= 0 ? ta : tb);
-    const int id = island_id[r];
-    ws.contact_order[island_off[id]++] = i;
+  if (!emit_count) {
+    return;
   }
-  const int first = atomicAdd(&ws.bucket_counts[4], num_islands);
+  if (ws.contact_order) {
+    for (int i = 0; i < count; ++i) {
+      const int ta = step.nodes[pts[i].a].tree;
+      const int tb = step.nodes[pts[i].b].tree;
+      const int r = uf_find_s(ta >= 0 ? ta : tb);
+      const int id = uf_at(island_id, r);
+      if (sleep_active && !uf_at(island_awake, id)) {
+        continue;
+      }
+      ws.contact_order[uf_at(island_off, id)++] = i;
+    }
+  } else {
+    for (int id = 0; id < num_islands; ++id) {
+      if (!sleep_active || uf_at(island_awake, id)) {
+        uf_at(island_off, id) += uf_at(island_cnt, id);
+      }
+    }
+  }
+  int out_idx = atomicAdd(&ws.bucket_counts[4], emit_count);
   for (int id = 0; id < num_islands; ++id) {
-    const int idx = first + id;
-    const int c = island_cnt[id];
-    const int min_dof = island_min_dof[id] < dofs ? island_min_dof[id] : 0;
-    ws.islands[idx] = {int(step.world), island_off[id] - c, c, min_dof};
+    if (sleep_active && !uf_at(island_awake, id)) {
+      continue;
+    }
+    const int idx = out_idx++;
+    const int c = uf_at(island_cnt, id);
+    const int min_dof =
+        uf_at(island_min_dof, id) < dofs ? uf_at(island_min_dof, id) : 0;
+    const int off = ws.contact_order ? (uf_at(island_off, id) - c) : 0;
+    ws.islands[idx] = {int(step.world), off, c, min_dof};
     const int b = emit_bucket(c);
     ws.buckets[b][atomicAdd(&ws.bucket_counts[b], 1)] = idx;
   }
@@ -424,7 +538,8 @@ __global__ void prepare_islands(StepT<Real> step, DeviceContactBatch contacts,
 
 template <class Real>
 __global__ void factor(StepT<Real> step, double beta_dt, int start,
-                       Results scratch, const int *only, const int *only_any,
+                       Results scratch, const unsigned char *tree_awake,
+                       int num_trees, const int *only, const int *only_any,
                        int *world_failed, int *failure) {
   if (only_any && !*only_any) {
     return;
@@ -436,7 +551,14 @@ __global__ void factor(StepT<Real> step, double beta_dt, int start,
   if (atomicAdd(&scratch.reports[step.world].iterations, 0) < 0) {
     return;
   }
-  if (!step.factor_chain(step.nodes[start + blockIdx.y].chain, beta_dt)) {
+  const int chain = step.nodes[start + blockIdx.y].chain;
+  if (tree_awake) {
+    const int tree = step.nodes[chain].tree;
+    if (tree >= 0 && !tree_awake[std::size_t(tree) * step.worlds + step.world]) {
+      return;
+    }
+  }
+  if (!step.factor_chain(chain, beta_dt)) {
     atomicExch(&scratch.reports[step.world].iterations, -1);
     if (world_failed) {
       world_failed[step.world] = 1;
@@ -447,6 +569,7 @@ __global__ void factor(StepT<Real> step, double beta_dt, int start,
 
 template <class Real>
 __global__ void recover_level(StepT<Real> step, int start, Results scratch,
+                              const unsigned char *tree_awake, int num_trees,
                               const int *only, const int *only_any) {
   if (only_any && !*only_any) {
     return;
@@ -456,7 +579,14 @@ __global__ void recover_level(StepT<Real> step, int start, Results scratch,
       scratch.reports[step.world].iterations < 0) {
     return;
   }
-  step.recover_chain(step.nodes[start + blockIdx.y].chain);
+  const int chain = step.nodes[start + blockIdx.y].chain;
+  if (tree_awake) {
+    const int tree = step.nodes[chain].tree;
+    if (tree >= 0 && !tree_awake[std::size_t(tree) * step.worlds + step.world]) {
+      return;
+    }
+  }
+  step.recover_chain(chain);
 }
 
 // One thread per world for small coupled manifolds. The nonlinear
@@ -3182,87 +3312,412 @@ __global__ void solve_islands_block_hard(StepT<Real> step,
   }
 }
 
-// Matrix-free per-island PGS for >32 coupled contacts (no contact-count limit).
-template <class Real>
+inline constexpr int mf_smem_cap = 256;
+
+// Graph-color up to mf_smem_cap contacts by touched trees (c_ta, c_tb) so
+// every contact in a color round touches strictly disjoint dynamic trees.
+__device__ void build_mf_colors(int count, const int *c_ta, const int *c_tb,
+                                int *color_pts, int *color_off,
+                                int *num_colors_s) {
+  if (threadIdx.x != 0) {
+    return;
+  }
+  unsigned assigned[8] = {};
+  int out_pos = 0;
+  int nc = 0;
+  color_off[0] = 0;
+  while (out_pos < count) {
+    unsigned tree_used[8] = {};
+    int overflow_trees[32];
+    int n_overflow = 0;
+    const auto is_used = [&](int tree) -> bool {
+      if (tree < 0) {
+        return false;
+      }
+      if (tree < 256) {
+        return (tree_used[tree >> 5] & (1u << (tree & 31))) != 0;
+      }
+      for (int k = 0; k < n_overflow; ++k) {
+        if (overflow_trees[k] == tree) {
+          return true;
+        }
+      }
+      return n_overflow >= 32;
+    };
+    const auto mark_used = [&](int tree) {
+      if (tree < 0) {
+        return;
+      }
+      if (tree < 256) {
+        tree_used[tree >> 5] |= (1u << (tree & 31));
+      } else if (n_overflow < 32) {
+        overflow_trees[n_overflow++] = tree;
+      }
+    };
+    for (int phase = 0; phase < 2; ++phase) {
+      for (int i = 0; i < count; ++i) {
+        if (assigned[i >> 5] & (1u << (i & 31))) {
+          continue;
+        }
+        const int tai = c_ta[i], tbi = c_tb[i];
+        const bool two_tree = (tai >= 0 && tbi >= 0);
+        if ((phase == 0) != two_tree) {
+          continue;
+        }
+        if (is_used(tai) || is_used(tbi)) {
+          continue;
+        }
+        const int need_ov = int(tai >= 256) + int(tbi >= 256 && tbi != tai);
+        if (n_overflow + need_ov > 32 && out_pos > color_off[nc]) {
+          continue;
+        }
+        assigned[i >> 5] |= (1u << (i & 31));
+        mark_used(tai);
+        mark_used(tbi);
+        color_pts[out_pos++] = i;
+      }
+    }
+    color_off[++nc] = out_pos;
+  }
+  *num_colors_s = nc;
+}
+
+// Block-parallel tree-colored matrix-free PGS for >32 coupled contacts (no
+// contact-count limit). Precomputes 3x3 diagonal blocks W_ii once in parallel,
+// screens proximity warm-starts, and updates disjoint-tree contacts concurrently
+// per color round using fused single-walk frame velocity queries.
+template <int threads, class Real>
 __global__ void solve_islands_mf(StepT<Real> step, DeviceContactBatch contacts,
                                  ContactSolverOptions options, Results scratch,
-                                 IslandWorkspace ws, const int *only_any,
-                                 int *world_failed, int *failure) {
+                                 Results previous, IslandWorkspace ws,
+                                 const int *only_any, int *world_failed,
+                                 int *failure) {
   if (only_any && !*only_any) {
     return;
   }
   const int total = ws.bucket_counts[3];
-  const int stride = gridDim.x * blockDim.x;
-  for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
-       idx += stride) {
+  if (!total) {
+    return;
+  }
+  constexpr int warps = threads / 32;
+  __shared__ MobilityT<Real> diag_w[mf_smem_cap];
+  __shared__ int slot_s[mf_smem_cap];
+  __shared__ int c_ta[mf_smem_cap];
+  __shared__ int c_tb[mf_smem_cap];
+  __shared__ int color_pts[mf_smem_cap];
+  __shared__ int color_off[mf_smem_cap + 1];
+  __shared__ Real warp_buf[warps];
+  __shared__ int num_colors_s;
+  __shared__ int bad_flag;
+
+  const int t = threadIdx.x;
+  const Real threshold = threshold_for<Real>(options.tolerance);
+  for (int idx = blockIdx.x; idx < total; idx += gridDim.x) {
     const IslandDesc desc = ws.islands[ws.buckets[3][idx]];
     step.world = desc.world;
     auto &report = scratch.reports[step.world];
-    if (report.iterations < 0 || !desc.count) {
+    const int count = desc.count;
+    if (report.iterations < 0 || !count) {
       continue;
     }
     const DeviceContact *world_pts =
         contacts.contacts + step.world * contacts.capacity;
-    int iterations = 0;
-    for (;;) {
-      ++iterations;
-      for (int i = 0; i < desc.count; ++i) {
-        const int s = ws.contact_order ? ws.contact_order[desc.offset + i] : i;
-        const auto &c = world_pts[s];
-        if (!step.project(c, frame(c, step.dt, options),
-                          scratch.impulses[step.index(s)])) {
-          atomicExch(&report.iterations, -1);
-          if (world_failed) {
-            world_failed[step.world] = 1;
+
+    // Unlimited-contact serial fallback for >mf_smem_cap coupled contacts in
+    // one island, still accelerated by single-walk visit_diag_block/vel.
+    if (count > mf_smem_cap) {
+      if (!t) {
+        int iterations = 0;
+        for (;;) {
+          ++iterations;
+          for (int i = 0; i < count; ++i) {
+            const int s =
+                ws.contact_order ? ws.contact_order[desc.offset + i] : i;
+            const auto &c = world_pts[s];
+            const auto f = frame(c, step.dt, options);
+            const auto a = step.visit_diag_block(c, f);
+            const auto vel = step.visit_frame_vel(c, f);
+            if (!finite(a.nn) || !finite(vel) || !finite(f.bias)) {
+              atomicExch(&report.iterations, -1);
+              if (world_failed) {
+                world_failed[step.world] = 1;
+              }
+              atomicCAS(failure, 0, int(step.world) + 1);
+              break;
+            }
+            const BasicVector<Real> old =
+                scratch.impulses[step.index(s)].template cast<Real>();
+            BasicVector<Real> next{};
+            if (a.nn > Real(0) && (old.x > Real(0) || vel.x < Real(0))) {
+              if (c.friction == 0) {
+                next.x = ::fmax(Real(0), old.x - vel.x / a.nn);
+              } else {
+                next = a.update(old, vel, Real(c.friction));
+              }
+            }
+            if (!finite(next)) {
+              atomicExch(&report.iterations, -1);
+              if (world_failed) {
+                world_failed[step.world] = 1;
+              }
+              atomicCAS(failure, 0, int(step.world) + 1);
+              break;
+            }
+            const auto delta = next - old;
+            if (delta.x != 0 || delta.y != 0 || delta.z != 0) {
+              step.template visit<true>(
+                  c, f.n * double(delta.x) + f.t * double(delta.y) +
+                         f.u * double(delta.z));
+              scratch.impulses[step.index(s)] = next.template cast<double>();
+            }
           }
-          atomicCAS(failure, 0, int(step.world) + 1);
-          return;
+          if (report.iterations < 0) {
+            break;
+          }
+          Real max_e = 0;
+          for (int i = 0; i < count; ++i) {
+            const int s =
+                ws.contact_order ? ws.contact_order[desc.offset + i] : i;
+            const auto &c = world_pts[s];
+            const auto vel = step.visit_frame_vel(c, frame(c, step.dt, options));
+            const auto p = scratch.impulses[step.index(s)].template cast<Real>();
+            max_e = ::fmax(max_e, error(p, vel, Real(c.friction)));
+          }
+          if (!finite(max_e)) {
+            atomicExch(&report.iterations, -1);
+            if (world_failed) {
+              world_failed[step.world] = 1;
+            }
+            atomicCAS(failure, 0, int(step.world) + 1);
+            break;
+          }
+          if (max_e <= threshold || iterations >= options.max_iterations) {
+            break;
+          }
+        }
+        if (report.iterations >= 0) {
+          if (scratch.keys) {
+            for (int i = 0; i < count; ++i) {
+              const int s =
+                  ws.contact_order ? ws.contact_order[desc.offset + i] : i;
+              scratch.keys[step.index(s)] = make_warm_key(world_pts[s]);
+            }
+          }
+          atomicMax(&report.iterations, iterations);
         }
       }
-      ArticulatedSolveReport local{};
-      bool ok = true;
-      for (int i = 0; i < desc.count; ++i) {
-        const int s = ws.contact_order ? ws.contact_order[desc.offset + i] : i;
-        const auto &c = world_pts[s];
-        const auto f = frame(c, step.dt, options);
-        const auto vn = step.template visit<false>(c, f.n);
-        const auto vt = step.template visit<false>(c, f.t);
-        const auto vu = step.template visit<false>(c, f.u);
-        const Vector v{double(vn.velocity) + f.bias, double(vt.velocity),
-                       double(vu.velocity)};
-        ok &= StepT<Real>::residual(scratch.impulses[step.index(s)], v,
-                                    c.friction, local);
+      __syncthreads();
+      continue;
+    }
+
+    if (!t) {
+      bad_flag = 0;
+    }
+    __syncthreads();
+
+    const int prev_count =
+        options.warm_start ? previous.reports[step.world].contacts : 0;
+    const bool warm = prev_count > 0;
+    bool local_has_warm = false;
+    for (int i = t; i < count; i += threads) {
+      const int s = ws.contact_order ? ws.contact_order[desc.offset + i] : i;
+      slot_s[i] = s;
+      const DeviceContact c = world_pts[s];
+      c_ta[i] = step.nodes[c.a].tree;
+      c_tb[i] = step.nodes[c.b].tree;
+      const ContactFrame f = frame(c, step.dt, options);
+      const MobilityT<Real> a = step.visit_diag_block(c, f);
+      diag_w[i] = a;
+      if (!finite(a.nn) || !finite(a.nt) || !finite(a.nu) || !finite(a.tt) ||
+          !finite(a.tu) || !finite(a.uu) || !finite(f.bias)) {
+        bad_flag = 1;
       }
-      if (!ok) {
+      if (warm) {
+        const BasicVector<Real> wi = match_warm_impulse(
+            step, previous, prev_count, report.contacts, s, c, Real(c.friction));
+        if (wi.x != Real(0) || wi.y != Real(0) || wi.z != Real(0)) {
+          scratch.impulses[step.index(s)] = wi.template cast<double>();
+          local_has_warm = true;
+        }
+      }
+    }
+    __syncthreads();
+    if (bad_flag) {
+      if (!t) {
         atomicExch(&report.iterations, -1);
         if (world_failed) {
           world_failed[step.world] = 1;
         }
         atomicCAS(failure, 0, int(step.world) + 1);
-        return;
       }
-      if (local.feasibility_error <= options.tolerance &&
-          local.complementarity_error <= options.tolerance &&
-          local.friction_error <= options.tolerance) {
+      __syncthreads();
+      continue;
+    }
+
+    build_mf_colors(count, c_ta, c_tb, color_pts, color_off, &num_colors_s);
+    __syncthreads();
+    const int num_colors = num_colors_s;
+
+    // Screen and apply matched warm-start impulses in parallel color rounds.
+    bool warm_solved = false;
+    if (__syncthreads_or(local_has_warm)) {
+      Real before_local = 0;
+      for (int i = t; i < count; i += threads) {
+        const int s = slot_s[i];
+        const DeviceContact c = world_pts[s];
+        const BasicVector<Real> vel =
+            step.visit_frame_vel(c, frame(c, step.dt, options));
+        before_local += error({}, vel, Real(c.friction));
+      }
+      const Real before_sum = block_sum<warps>(before_local, warp_buf);
+      for (int col = 0; col < num_colors; ++col) {
+        const int k0 = color_off[col];
+        const int m = color_off[col + 1] - k0;
+        for (int k = t; k < m; k += threads) {
+          const int s = slot_s[color_pts[k0 + k]];
+          const Vector imp = scratch.impulses[step.index(s)];
+          if (imp.x != 0 || imp.y != 0 || imp.z != 0) {
+            const DeviceContact c = world_pts[s];
+            const ContactFrame f = frame(c, step.dt, options);
+            step.template visit<true>(c,
+                                      f.n * imp.x + f.t * imp.y + f.u * imp.z);
+          }
+        }
+        __syncthreads();
+      }
+      Real after_local = 0, after_max_local = 0;
+      for (int i = t; i < count; i += threads) {
+        const int s = slot_s[i];
+        const DeviceContact c = world_pts[s];
+        const BasicVector<Real> vel =
+            step.visit_frame_vel(c, frame(c, step.dt, options));
+        const BasicVector<Real> imp =
+            scratch.impulses[step.index(s)].template cast<Real>();
+        const Real e = error(imp, vel, Real(c.friction));
+        after_local += e;
+        after_max_local = ::fmax(after_max_local, e);
+      }
+      const Real after_sum = block_sum<warps>(after_local, warp_buf);
+      const Real after_max = block_max<warps>(after_max_local, warp_buf);
+      if (after_sum < before_sum && finite(after_sum)) {
+        warm_solved = after_max <= threshold && finite(after_max);
+      } else {
+        // Revert rejected warm-start impulses cleanly.
+        for (int col = 0; col < num_colors; ++col) {
+          const int k0 = color_off[col];
+          const int m = color_off[col + 1] - k0;
+          for (int k = t; k < m; k += threads) {
+            const int s = slot_s[color_pts[k0 + k]];
+            const Vector imp = scratch.impulses[step.index(s)];
+            if (imp.x != 0 || imp.y != 0 || imp.z != 0) {
+              const DeviceContact c = world_pts[s];
+              const ContactFrame f = frame(c, step.dt, options);
+              step.template visit<true>(
+                  c, f.n * -imp.x + f.t * -imp.y + f.u * -imp.z);
+              scratch.impulses[step.index(s)] = {};
+            }
+          }
+          __syncthreads();
+        }
+      }
+    }
+
+    int iterations = 0;
+    for (; !warm_solved && iterations < options.max_iterations;) {
+      ++iterations;
+      for (int col = 0; col < num_colors; ++col) {
+        const int k0 = color_off[col];
+        const int m = color_off[col + 1] - k0;
+        for (int k = t; k < m; k += threads) {
+          const int ci = color_pts[k0 + k];
+          const int s = slot_s[ci];
+          const DeviceContact c = world_pts[s];
+          const ContactFrame f = frame(c, step.dt, options);
+          const BasicVector<Real> vel = step.visit_frame_vel(c, f);
+          const BasicVector<Real> old =
+              scratch.impulses[step.index(s)].template cast<Real>();
+          const MobilityT<Real> a = diag_w[ci];
+          BasicVector<Real> next{};
+          if (a.nn > Real(0) && (old.x > Real(0) || vel.x < Real(0))) {
+            if (c.friction == 0) {
+              next.x = ::fmax(Real(0), old.x - vel.x / a.nn);
+            } else {
+              next = a.update(old, vel, Real(c.friction));
+            }
+          }
+          if (!finite(next)) {
+            bad_flag = 1;
+          } else {
+            const BasicVector<Real> delta = next - old;
+            if (delta.x != Real(0) || delta.y != Real(0) ||
+                delta.z != Real(0)) {
+              step.template visit<true>(
+                  c, f.n * double(delta.x) + f.t * double(delta.y) +
+                         f.u * double(delta.z));
+              scratch.impulses[step.index(s)] = next.template cast<double>();
+            }
+          }
+        }
+        __syncthreads();
+      }
+      if (bad_flag) {
         break;
       }
-      if (iterations >= options.max_iterations) {
+      Real local_max_e = 0;
+      for (int i = t; i < count; i += threads) {
+        const int s = slot_s[i];
+        const DeviceContact c = world_pts[s];
+        const BasicVector<Real> vel =
+            step.visit_frame_vel(c, frame(c, step.dt, options));
+        const BasicVector<Real> imp =
+            scratch.impulses[step.index(s)].template cast<Real>();
+        local_max_e = ::fmax(local_max_e, error(imp, vel, Real(c.friction)));
+      }
+      const Real max_e = block_max<warps>(local_max_e, warp_buf);
+      if (!finite(max_e)) {
+        if (!t) {
+          bad_flag = 1;
+        }
+        __syncthreads();
+        break;
+      }
+      if (max_e <= threshold) {
         break;
       }
     }
+
+    if (bad_flag) {
+      if (!t) {
+        atomicExch(&report.iterations, -1);
+        if (world_failed) {
+          world_failed[step.world] = 1;
+        }
+        atomicCAS(failure, 0, int(step.world) + 1);
+      }
+      __syncthreads();
+      continue;
+    }
+
     if (scratch.keys) {
-      for (int i = 0; i < desc.count; ++i) {
-        const int s = ws.contact_order ? ws.contact_order[desc.offset + i] : i;
+      for (int i = t; i < count; i += threads) {
+        const int s = slot_s[i];
         scratch.keys[step.index(s)] = make_warm_key(world_pts[s]);
       }
     }
-    atomicMax(&report.iterations, iterations);
+    if (!t) {
+      atomicMax(&report.iterations, iterations);
+      if (warm_solved) {
+        atomicMax(&report.sticking_iterations, 1);
+      }
+    }
+    __syncthreads();
   }
 }
 
 template <bool do_recover, class Real>
 __global__ void finish(StepT<Real> step, DeviceContactBatch contacts,
                        ContactSolverOptions options, Results scratch,
+                       const unsigned char *tree_awake, int num_trees,
                        const int *only, const int *only_any, int *world_failed,
                        bool allow_fallback_tol, bool mark_used_fallback,
                        int *failure) {
@@ -3277,8 +3732,28 @@ __global__ void finish(StepT<Real> step, DeviceContactBatch contacts,
   if (r.iterations < 0) {
     return;
   }
+  const auto is_awake = [&](int tree) -> bool {
+    return tree < 0 || tree_awake[std::size_t(tree) * step.worlds + step.world];
+  };
   if constexpr (do_recover) {
-    step.recover();
+    if (!tree_awake) {
+      step.recover();
+    } else {
+      for (int k = 0; k < step.bodies; ++k) {
+        const int i = step.nodes[k].order;
+        const int parent = step.nodes[i].parent;
+        if (parent >= 0) {
+          const int tree = step.nodes[i].tree;
+          if (tree >= 0 && !is_awake(tree)) {
+            continue;
+          }
+          auto &w = step.body(i);
+          const auto &l = w.link;
+          const auto x = motion(step.body(parent).velocity, l.offset) + l.bias;
+          w.velocity = x + l.axis * (l.speed - inner(l.gain, x));
+        }
+      }
+    }
   }
   const auto *points = contacts.contacts
                            ? contacts.contacts + step.world * contacts.capacity
@@ -3286,6 +3761,15 @@ __global__ void finish(StepT<Real> step, DeviceContactBatch contacts,
   bool ok = true;
   for (int i = 0; i < r.contacts; ++i) {
     const auto &c = points[i];
+    if (tree_awake) {
+      const int ta = step.nodes[c.a].tree;
+      const int tb = step.nodes[c.b].tree;
+      const bool a_asleep = (ta < 0) || !is_awake(ta);
+      const bool b_asleep = (tb < 0) || !is_awake(tb);
+      if (a_asleep && b_asleep) {
+        continue;
+      }
+    }
     ok &= step.check_contact(c, frame(c, step.dt, options),
                              scratch.impulses[step.index(i)], r);
   }
@@ -3316,7 +3800,8 @@ __global__ void finish(StepT<Real> step, DeviceContactBatch contacts,
 // parallel, preserving the maximum original-row error in the report.
 template <class Real>
 __global__ void integrate(StepT<Real> step, ContactSolverOptions options,
-                          Results scratch, const int *only, const int *only_any,
+                          Results scratch, const unsigned char *tree_awake,
+                          int num_trees, const int *only, const int *only_any,
                           int *world_failed, int *failure) {
   if (only_any && !*only_any) {
     return;
@@ -3328,6 +3813,16 @@ __global__ void integrate(StepT<Real> step, ContactSolverOptions options,
     return;
   }
   const int i = blockIdx.y;
+  if (tree_awake) {
+    const int tree = step.nodes[i].tree;
+    if (tree >= 0 && !tree_awake[std::size_t(tree) * step.worlds + step.world]) {
+      auto s = step.state(i);
+      s.omega = {};
+      s.velocity = {};
+      store_state(step.candidate, step.bodies * step.worlds, step.index(i), s);
+      return;
+    }
+  }
   double error = 0;
   if (!step.integrate_body(i, options.joint_baumgarte / step.dt,
                            options.tolerance, error)) {
@@ -3343,6 +3838,73 @@ __global__ void integrate(StepT<Real> step, ContactSolverOptions options,
     atomicMax(reinterpret_cast<unsigned long long *>(
                   &scratch.reports[step.world].joint_error),
               static_cast<unsigned long long>(__double_as_longlong(error)));
+  }
+}
+
+// Update per-(world, tree) equilibrium sleep counters after a successful step.
+template <class Real>
+__global__ void update_sleep(StepT<Real> step, ContactSolverOptions options,
+                             Results scratch, IslandWorkspace ws,
+                             const int *only, const int *only_any,
+                             const int *world_failed) {
+  if (only_any && !*only_any) {
+    return;
+  }
+  step.world = blockIdx.x * blockDim.x + threadIdx.x;
+  const int tree = blockIdx.y;
+  if (step.world >= step.worlds || tree >= ws.num_trees ||
+      (only && !only[step.world]) ||
+      scratch.reports[step.world].iterations < 0 ||
+      (world_failed && world_failed[step.world])) {
+    return;
+  }
+  const std::size_t idx = std::size_t(tree) * step.worlds + step.world;
+  if (!ws.tree_awake[idx]) {
+    return;
+  }
+  const double v_tol2 =
+      options.sleep_linear_threshold * options.sleep_linear_threshold;
+  const double w_tol2 =
+      options.sleep_angular_threshold * options.sleep_angular_threshold;
+  const int b0 = ws.tree_body_offset[tree];
+  const int b1 = ws.tree_body_offset[tree + 1];
+  for (int k = b0; k < b1; ++k) {
+    const int b = ws.tree_bodies[k];
+    if (step.drives && step.drives[b].targets) {
+      ws.tree_still[idx] = 0;
+      return;
+    }
+    const Wrench wf =
+        load_force(step.forces, step.bodies * step.worlds, step.index(b));
+    if (wf.force.x != 0 || wf.force.y != 0 || wf.force.z != 0 ||
+        wf.torque.x != 0 || wf.torque.y != 0 || wf.torque.z != 0) {
+      ws.tree_still[idx] = 0;
+      return;
+    }
+    const PackedBodyState s =
+        load_state(step.candidate, step.bodies * step.worlds, step.index(b));
+    if (s.velocity.squared_norm() > v_tol2 ||
+        s.omega.squared_norm() > w_tol2) {
+      ws.tree_still[idx] = 0;
+      return;
+    }
+  }
+  const int next_still = int(ws.tree_still[idx]) + 1;
+  if (next_still >= options.sleep_steps) {
+    ws.tree_awake[idx] = 0;
+    ws.tree_still[idx] =
+        static_cast<unsigned char>(options.sleep_steps < 255 ? options.sleep_steps
+                                                             : 255);
+    for (int k = b0; k < b1; ++k) {
+      const int b = ws.tree_bodies[k];
+      auto s =
+          load_state(step.candidate, step.bodies * step.worlds, step.index(b));
+      s.omega = {};
+      s.velocity = {};
+      store_state(step.candidate, step.bodies * step.worlds, step.index(b), s);
+    }
+  } else {
+    ws.tree_still[idx] = static_cast<unsigned char>(next_still);
   }
 }
 
@@ -3486,9 +4048,14 @@ void launch(StepT<Real> step, DeviceContactBatch contacts,
             LaunchOptions launch_opts) {
   constexpr int threads = 64;
   const int blocks = (step.worlds + threads - 1) / threads;
+  const bool sleep_active =
+      options.enable_sleeping && islands.tree_awake != nullptr &&
+      islands.num_trees > 0;
+  const unsigned char *tree_awake = sleep_active ? islands.tree_awake : nullptr;
   const bool use_islands =
-      contacts.capacity > 0 &&
-      (islands.num_trees > 1 || contacts.capacity > 8);
+      (contacts.capacity > 0 &&
+       (islands.num_trees > 1 || contacts.capacity > 8)) ||
+      sleep_active;
 
   const int wide_limit = launch_opts.wide_limit;
   constexpr std::size_t fast_smem48 = block_fast_smem_bytes<48, 24, Real>();
@@ -3502,8 +4069,8 @@ void launch(StepT<Real> step, DeviceContactBatch contacts,
   if (use_islands) {
     cudaMemsetAsync(islands.bucket_counts, 0, 7 * sizeof(int), stream);
     prepare_islands<<<blocks, threads, 0, stream>>>(
-        step, contacts, scratch, islands, dofs, wide_limit, only, only_any,
-        world_failed, failure);
+        step, contacts, scratch, islands, dofs, wide_limit, sleep_active, only,
+        only_any, world_failed, failure);
   } else {
     prepare<<<blocks, threads, 0, stream>>>(step, contacts, scratch, only,
                                             only_any, world_failed, failure);
@@ -3512,8 +4079,8 @@ void launch(StepT<Real> step, DeviceContactBatch contacts,
   for (int i = depth - 1; i >= 0; --i) {
     const dim3 grid(blocks, levels[i + 1] - levels[i]);
     factor<<<grid, threads, 0, stream>>>(
-        step, options.joint_baumgarte / step.dt, levels[i], scratch, only,
-        only_any, world_failed, failure);
+        step, options.joint_baumgarte / step.dt, levels[i], scratch, tree_awake,
+        islands.num_trees, only, only_any, world_failed, failure);
   }
 
   if (contacts.capacity > 0) {
@@ -3581,12 +4148,11 @@ void launch(StepT<Real> step, DeviceContactBatch contacts,
         const int per_w = max_ipw < contacts.capacity / (wide_limit + 1)
                               ? max_ipw
                               : contacts.capacity / (wide_limit + 1);
-        const int total_mf = cap_grid(per_w, 65535);
-        const int mf_blocks = (total_mf + threads - 1) / threads;
-        if (mf_blocks > 0) {
-          solve_islands_mf<<<mf_blocks, threads, 0, stream>>>(
-              step, contacts, options, scratch, islands, only_any, world_failed,
-              failure);
+        const int grid3 = cap_grid(per_w, 512);
+        if (grid3 > 0) {
+          solve_islands_mf<128, Real><<<grid3, 128, 0, stream>>>(
+              step, contacts, options, scratch, previous, islands, only_any,
+              world_failed, failure);
         }
       }
     }
@@ -3596,20 +4162,26 @@ void launch(StepT<Real> step, DeviceContactBatch contacts,
     for (int i = 0; i < depth; ++i) {
       const dim3 grid(blocks, levels[i + 1] - levels[i]);
       recover_level<<<grid, threads, 0, stream>>>(step, levels[i], scratch,
+                                                  tree_awake, islands.num_trees,
                                                   only, only_any);
     }
     finish<false><<<blocks, threads, 0, stream>>>(
-        step, contacts, options, scratch, only, only_any, world_failed,
-        launch_opts.allow_fallback_tol, launch_opts.mark_used_fallback,
-        failure);
+        step, contacts, options, scratch, tree_awake, islands.num_trees, only,
+        only_any, world_failed, launch_opts.allow_fallback_tol,
+        launch_opts.mark_used_fallback, failure);
   } else {
     finish<true><<<blocks, threads, 0, stream>>>(
-        step, contacts, options, scratch, only, only_any, world_failed,
-        launch_opts.allow_fallback_tol, launch_opts.mark_used_fallback,
-        failure);
+        step, contacts, options, scratch, tree_awake, islands.num_trees, only,
+        only_any, world_failed, launch_opts.allow_fallback_tol,
+        launch_opts.mark_used_fallback, failure);
   }
   integrate<<<dim3(blocks, step.bodies), threads, 0, stream>>>(
-      step, options, scratch, only, only_any, world_failed, failure);
+      step, options, scratch, tree_awake, islands.num_trees, only, only_any,
+      world_failed, failure);
+  if (sleep_active) {
+    update_sleep<<<dim3(blocks, islands.num_trees), threads, 0, stream>>>(
+        step, options, scratch, islands, only, only_any, world_failed);
+  }
 }
 
 template void launch(StepT<double>, DeviceContactBatch, ContactSolverOptions,

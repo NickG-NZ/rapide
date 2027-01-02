@@ -81,6 +81,14 @@ template <class Real> struct InertiaT {
            columns[4] * v.linear.y + columns[5] * v.linear.z;
   }
 
+  // Block-diagonal apply for a 1-body free rigid body (I^-1_world, m^-1 I_3).
+  RAPIDE_ABA_HD SpatialT<Real> apply_diag(SpatialT<Real> v) const {
+    return {columns[0].angular * v.angular.x +
+                columns[1].angular * v.angular.y +
+                columns[2].angular * v.angular.z,
+            v.linear * columns[3].linear.x};
+  }
+
   // Only floating roots need a six-dimensional solve. Invert their SPD
   // articulated inertia once for all subsequent contact impulses.
   RAPIDE_ABA_HD bool invert() {
@@ -387,6 +395,33 @@ template <class Real> struct StepT {
       body(start).velocity = {};
       return true;
     }
+    // O(1) analytical inverse for a 1-body free rigid body (no children):
+    // skips 6x6 articulated inertia assembly and Gauss-Jordan inversion.
+    if (nodes[start].kind == Kind::Floating && nodes[start].child < 0) {
+      const auto &p = properties[start];
+      if (!(p.inverse_mass > 0)) {
+        return false;
+      }
+      const auto s =
+          predict(p, state(start), load_force(forces, bodies * worlds, index(start)),
+                  gravity, dt);
+      const auto q = s.orientation;
+      const auto qc = q.conjugate();
+      Inertia inv{};
+      for (int j = 0; j < 3; ++j) {
+        inv.columns[j].angular =
+            q.rotate(p.inverse_inertia * qc.rotate(basis(j))).template cast<Real>();
+      }
+      const Real inv_m = Real(p.inverse_mass);
+      inv.columns[3].linear = {inv_m, Real(0), Real(0)};
+      inv.columns[4].linear = {Real(0), inv_m, Real(0)};
+      inv.columns[5].linear = {Real(0), Real(0), inv_m};
+      auto &out = body(start);
+      out.inertia = inv;
+      out.velocity = {q.rotate(s.omega).template cast<Real>(),
+                      s.velocity.template cast<Real>()};
+      return finite(out.velocity.angular) && finite(out.velocity.linear);
+    }
     Inertia inertia{};
     Spatial momentum{};
     for (int child = nodes[start].child; child >= 0;
@@ -518,7 +553,8 @@ template <class Real> struct StepT {
       auto &w = body(i);
       const auto &node = nodes[i];
       if (node.kind == Kind::Floating) {
-        const auto dv = w.inertia.apply(f);
+        const auto dv =
+            node.child < 0 ? w.inertia.apply_diag(f) : w.inertia.apply(f);
         if constexpr (apply) {
           w.velocity = w.velocity + dv;
         } else {
@@ -550,6 +586,126 @@ template <class Real> struct StepT {
       i = node.parent;
     }
     return result;
+  }
+
+  // Compute the 3x3 diagonal mobility block W_ii in a single ancestor walk
+  // (6x fewer walks than probing n, t, u, n+t, n+u, t+u separately).
+  RAPIDE_ABA_HD MobilityT<Real> visit_diag_block(const DeviceContact &c,
+                                                 const ContactFrame &f) const {
+    int a = c.a, b = c.b;
+    const V fn = f.n.template cast<Real>();
+    const V ft = f.t.template cast<Real>();
+    const V fu = f.u.template cast<Real>();
+    const V ra = (state(a).position - c.point).template cast<Real>();
+    const V rb = (c.point - state(b).position).template cast<Real>();
+    Spatial fa_n{ra.cross(fn), fn * Real(-1)};
+    Spatial fa_t{ra.cross(ft), ft * Real(-1)};
+    Spatial fa_u{ra.cross(fu), fu * Real(-1)};
+    Spatial fb_n{rb.cross(fn), fn};
+    Spatial fb_t{rb.cross(ft), ft};
+    Spatial fb_u{rb.cross(fu), fu};
+    Real nn = 0, nt = 0, nu = 0, tt = 0, tu = 0, uu = 0;
+    while (a >= 0 || b >= 0) {
+      if (a == b) {
+        fa_n = fa_n + fb_n;
+        fa_t = fa_t + fb_t;
+        fa_u = fa_u + fb_u;
+        b = -1;
+      }
+      const bool left = b < 0 || (a >= 0 && nodes[a].depth >= nodes[b].depth);
+      int &i = left ? a : b;
+      Spatial &wn = left ? fa_n : fb_n;
+      Spatial &wt = left ? fa_t : fb_t;
+      Spatial &wu = left ? fa_u : fb_u;
+      const auto &w = body(i);
+      const auto &node = nodes[i];
+      if (node.kind == Kind::Floating) {
+        const bool diag = node.child < 0;
+        const auto dvn = diag ? w.inertia.apply_diag(wn) : w.inertia.apply(wn);
+        const auto dvt = diag ? w.inertia.apply_diag(wt) : w.inertia.apply(wt);
+        const auto dvu = diag ? w.inertia.apply_diag(wu) : w.inertia.apply(wu);
+        nn += inner(wn, dvn);
+        nt += inner(wn, dvt);
+        nu += inner(wn, dvu);
+        tt += inner(wt, dvt);
+        tu += inner(wt, dvu);
+        uu += inner(wu, dvu);
+      } else if (node.kind != Kind::Static) {
+        const auto &l = w.link;
+        const Real sn = inner(wn, l.axis);
+        const Real st = inner(wt, l.axis);
+        const Real su = inner(wu, l.axis);
+        wn = transpose(wn - l.gain * sn, l.offset);
+        wt = transpose(wt - l.gain * st, l.offset);
+        wu = transpose(wu - l.gain * su, l.offset);
+        if (node.kind != Kind::Fixed) {
+          const Real inv = l.inverse;
+          nn += sn * sn * inv;
+          nt += sn * st * inv;
+          nu += sn * su * inv;
+          tt += st * st * inv;
+          tu += st * su * inv;
+          uu += su * su * inv;
+        }
+      }
+      i = node.parent;
+    }
+    return {nn, nt, nu, tt, tu, uu};
+  }
+
+  // Compute the 3-axis contact velocity (vn + bias, vt, vu) in a single
+  // ancestor walk without loading any articulated inertia matrices.
+  RAPIDE_ABA_HD BasicVector<Real> visit_frame_vel(const DeviceContact &c,
+                                                  const ContactFrame &f) const {
+    int a = c.a, b = c.b;
+    const V fn = f.n.template cast<Real>();
+    const V ft = f.t.template cast<Real>();
+    const V fu = f.u.template cast<Real>();
+    const V ra = (state(a).position - c.point).template cast<Real>();
+    const V rb = (c.point - state(b).position).template cast<Real>();
+    Spatial fa_n{ra.cross(fn), fn * Real(-1)};
+    Spatial fa_t{ra.cross(ft), ft * Real(-1)};
+    Spatial fa_u{ra.cross(fu), fu * Real(-1)};
+    Spatial fb_n{rb.cross(fn), fn};
+    Spatial fb_t{rb.cross(ft), ft};
+    Spatial fb_u{rb.cross(fu), fu};
+    Real vn = Real(f.bias), vt = 0, vu = 0;
+    while (a >= 0 || b >= 0) {
+      if (a == b) {
+        fa_n = fa_n + fb_n;
+        fa_t = fa_t + fb_t;
+        fa_u = fa_u + fb_u;
+        b = -1;
+      }
+      const bool left = b < 0 || (a >= 0 && nodes[a].depth >= nodes[b].depth);
+      int &i = left ? a : b;
+      Spatial &wn = left ? fa_n : fb_n;
+      Spatial &wt = left ? fa_t : fb_t;
+      Spatial &wu = left ? fa_u : fb_u;
+      const auto &w = body(i);
+      const auto &node = nodes[i];
+      if (node.kind == Kind::Floating) {
+        vn += inner(wn, w.velocity);
+        vt += inner(wt, w.velocity);
+        vu += inner(wu, w.velocity);
+      } else if (node.kind != Kind::Static) {
+        const auto &l = w.link;
+        const Real sn = inner(wn, l.axis);
+        const Real st = inner(wt, l.axis);
+        const Real su = inner(wu, l.axis);
+        wn = wn - l.gain * sn;
+        wt = wt - l.gain * st;
+        wu = wu - l.gain * su;
+        vn += sn * l.speed + inner(wn, l.bias);
+        vt += st * l.speed + inner(wt, l.bias);
+        vu += su * l.speed + inner(wu, l.bias);
+        wn = transpose(wn, l.offset);
+        wt = transpose(wt, l.offset);
+        wu = transpose(wu, l.offset);
+      }
+      i = node.parent;
+    }
+    return {vn, vt, vu};
   }
 
   RAPIDE_ABA_HD void recover_chain(int start) const {
