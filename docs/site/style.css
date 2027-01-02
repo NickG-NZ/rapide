@@ -82,20 +82,13 @@ header {
   top: .06em;
   width: .41em;
   height: .57em;
-  border-inline: .16em solid var(--accent);
+  border-inline: .16em solid #1877e8;
   transform: skew(-13deg);
   margin-right: .15em;
 }
 nav { gap: clamp(21px, 3vw, 40px); }
 nav a { padding: 12px 0; font-size: 15px; font-weight: 500; }
-nav a:hover, footer a:hover, #motion:hover { color: var(--link); }
-#motion {
-  height: 35px;
-  width: 35px;
-  border-radius: 50%;
-  border: 1px solid var(--line);
-  flex: none;
-}
+nav a:hover, footer a:hover { color: var(--link); }
 .title-block { text-align: center; padding: clamp(39px,4vw,58px) 5% 21px; }
 h1,h2,h3,h4 { color: var(--ink); font-weight: 600; line-height: 1.17; text-wrap: balance; }
 h1 { font-size: clamp(55px,5.4vw,79px); letter-spacing: -.06em; }

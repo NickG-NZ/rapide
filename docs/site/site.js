@@ -2,7 +2,6 @@ const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 const dialog = document.querySelector('dialog');
 const replays = [...document.querySelectorAll('.gallery a')];
 const player = dialog.querySelector('video');
-const motion = document.querySelector('#motion');
 const visible = new Set();
 let selected = 0;
 let enabled = !reduced.matches;
@@ -12,9 +11,6 @@ for (const link of replays) link.querySelector('video').dataset.src = link.href;
 // Stream only the visible automatic replays. The reader controls the full
 // bicycle recording and the expanded views independently.
 function updatePlayback() {
-  motion.querySelector('use').setAttribute('href', enabled ? '#pause' : '#play');
-  motion.title = enabled ? 'Pause animations' : 'Play animations';
-  motion.setAttribute('aria-label', motion.title);
   for (const video of document.querySelectorAll('video[data-src]')) {
     if (!enabled || document.hidden || dialog.open || !visible.has(video)) {
       video.pause();
@@ -37,11 +33,6 @@ const observer = new IntersectionObserver(entries => {
   updatePlayback();
 });
 document.querySelectorAll('video[data-src]').forEach(video => observer.observe(video));
-motion.hidden = false;
-motion.addEventListener('click', () => {
-  enabled = !enabled;
-  updatePlayback();
-});
 reduced.addEventListener('change', () => {
   enabled = !reduced.matches;
   updatePlayback();
