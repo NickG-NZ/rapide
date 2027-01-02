@@ -40,9 +40,9 @@ struct IslandWorkspace {
   int *contact_order = nullptr;
   IslandDesc *islands = nullptr;
   int *buckets[4] = {};
-  int *hard_buckets[2] = {};
+  int *hard_buckets[3] = {};
   // [0..3]: per-bucket counts, [4]: total islands,
-  // [5]: hard block48 count, [6]: hard block96 count.
+  // [5]: hard block48 count, [6]: hard block96 count, [7]: hard bucket-3 count.
   int *bucket_counts = nullptr;
   int *uf_scratch = nullptr; // [worlds * 7 * num_trees] when num_trees > 64
   // Per-block global scratch [wide_newton_blocks * wide_newton_stride] doubles

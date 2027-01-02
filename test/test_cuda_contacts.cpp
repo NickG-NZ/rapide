@@ -3681,3 +3681,227 @@ TEST_CASE("CUDA ABA block-parallel tree-colored bucket 3 solves 60 coupled "
     }
   }
 }
+
+TEST_CASE("CUDA ABA bucket-3 matrix-free PADMM solves 100:1 mass-ratio stack "
+          "and 156-contact 30-block cascade") {
+  SECTION("100:1 heavy-on-light 40-contact coupled stack (triggers mf_hard)") {
+    // 10 boxes in a physically bridged 3+2+3+2 brickwork stack where the top
+    // layer is 20 kg and the lower three layers are 0.2 kg (100:1 mass ratio,
+    // cond(S W S) ~ 8.9e4) -> pure PGS stalls, exercising equilibrated
+    // matrix-free PADMM + symmetric colored Block-SSOR semismooth Newton.
+    ModelBuilder b;
+    const double xs_l0[3] = {0.0, 0.22, 0.44};
+    const double xs_l1[2] = {0.11, 0.33};
+    int l0[3], l1[2], l2[3], l3[2];
+    const auto add_box = [&](const std::string &name, double mass, double x,
+                             double z) {
+      const double s = 0.2;
+      const double inertia = mass * s * s / 6.0;
+      const Mat3 I = Vec3{inertia, inertia, inertia}.asDiagonal();
+      return b.add_body(name, mass, I, {{x, 0.0, z}});
+    };
+    for (int i = 0; i < 3; ++i) {
+      l0[i] = add_box("l0_" + std::to_string(i), 0.2, xs_l0[i], 0.1);
+    }
+    for (int i = 0; i < 2; ++i) {
+      l1[i] = add_box("l1_" + std::to_string(i), 0.2, xs_l1[i], 0.3);
+    }
+    for (int i = 0; i < 3; ++i) {
+      l2[i] = add_box("l2_" + std::to_string(i), 0.2, xs_l0[i], 0.5);
+    }
+    for (int i = 0; i < 2; ++i) {
+      l3[i] = add_box("l3_" + std::to_string(i), 20.0, xs_l1[i], 0.7);
+    }
+    const auto model = b.build();
+
+    constexpr int worlds = 4;
+    std::vector<State> initial(worlds, model.initial_state);
+    for (int w = 0; w < worlds; ++w) {
+      for (int i = 1; i <= 10; ++i) {
+        initial[w].bodies[i].velocity = {0.03 * (i % 2 ? -1 : 1), 0.01, -0.05};
+      }
+    }
+    Contacts cts(worlds, 48);
+    for (int w = 0; w < worlds; ++w) {
+      int k = 0;
+      // Layer 0 (3 boxes) vs ground: 12 contacts.
+      for (int i = 0; i < 3; ++i) {
+        for (double sx : {-0.07, 0.07}) {
+          for (double sy : {-0.07, 0.07}) {
+            cts.set(w, k++,
+                    {0, l0[i], {xs_l0[i] + sx, sy, 0.0}, Vec3::UnitZ(), 0.0,
+                     0.8});
+          }
+        }
+      }
+      // Layer 1 (2 boxes) bridging layer 0: 8 contacts.
+      for (int i = 0; i < 2; ++i) {
+        for (double sy : {-0.07, 0.07}) {
+          cts.set(w, k++,
+                  {l0[i], l1[i], {xs_l1[i] - 0.06, sy, 0.2}, Vec3::UnitZ(), 0.0,
+                   0.8});
+          cts.set(w, k++,
+                  {l0[i + 1], l1[i], {xs_l1[i] + 0.06, sy, 0.2}, Vec3::UnitZ(),
+                   0.0, 0.8});
+        }
+      }
+      // Layer 2 (3 boxes) resting on layer 1: 12 contacts.
+      for (double sy : {-0.07, 0.07}) {
+        for (double sx : {0.03, 0.08}) {
+          cts.set(w, k++,
+                  {l1[0], l2[0], {sx, sy, 0.4}, Vec3::UnitZ(), 0.0, 0.8});
+        }
+        cts.set(w, k++, {l1[0], l2[1], {0.16, sy, 0.4}, Vec3::UnitZ(), 0.0, 0.8});
+        cts.set(w, k++, {l1[1], l2[1], {0.28, sy, 0.4}, Vec3::UnitZ(), 0.0, 0.8});
+        for (double sx : {0.36, 0.41}) {
+          cts.set(w, k++,
+                  {l1[1], l2[2], {sx, sy, 0.4}, Vec3::UnitZ(), 0.0, 0.8});
+        }
+      }
+      // Layer 3 (2 heavy 20 kg boxes) bridging layer 2: 8 contacts.
+      for (int i = 0; i < 2; ++i) {
+        for (double sy : {-0.07, 0.07}) {
+          cts.set(w, k++,
+                  {l2[i], l3[i], {xs_l1[i] - 0.06, sy, 0.6}, Vec3::UnitZ(), 0.0,
+                   0.8});
+          cts.set(w, k++,
+                  {l2[i + 1], l3[i], {xs_l1[i] + 0.06, sy, 0.6}, Vec3::UnitZ(),
+                   0.0, 0.8});
+        }
+      }
+      cts.counts[w] = k; // 12 + 8 + 12 + 8 = 40 coupled contacts in 1 island.
+    }
+    const auto dev = cts.upload();
+
+    const bool fp32 = GENERATE(false, true);
+    CAPTURE(fp32);
+    gpu::JointSolverOptions jopt;
+    jopt.solver = fp32 ? gpu::JointSolver::ArticulatedFP32
+                       : gpu::JointSolver::Articulated;
+    gpu::ContactSolverOptions copts;
+    copts.tolerance = fp32 ? 1e-4 : 1e-8;
+    copts.fallback_tolerance = 0;
+    copts.warm_start = false;
+
+    gpu::BatchSimulator sim(model, worlds, 0, jopt);
+    sim.set_states(initial);
+    sim.step_with_contacts(.001, dev, copts);
+    const auto rep = sim.articulated_reports();
+    for (int w = 0; w < worlds; ++w) {
+      REQUIRE(rep[w].solve.contacts == 40);
+      CHECK(rep[w].solve.redistribution_iterations > 0);
+      CHECK(rep[w].solve.feasibility_error <= copts.tolerance);
+      CHECK(rep[w].solve.complementarity_error <= copts.tolerance);
+      CHECK(rep[w].solve.friction_error <= copts.tolerance);
+    }
+  }
+
+  SECTION("156-contact 30-block colliding cascade (>128 contacts/island)") {
+    // 30 free boxes (3 layers x 10 wide brickwork) hit from the side by a
+    // heavy 10 kg ram -> 156 coupled frictional contacts in ONE island,
+    // exercising the dual-contact-per-thread (count > 128) path in bucket 3.
+    ModelBuilder b;
+    const Mat3 I1 = Vec3{0.0067, 0.0067, 0.0067}.asDiagonal();
+    int grid[3][10];
+    for (int ly = 0; ly < 3; ++ly) {
+      for (int c = 0; c < 10; ++c) {
+        const double x = c * 0.22 + (ly % 2) * 0.11;
+        const double z = 0.1 + ly * 0.2;
+        grid[ly][c] =
+            b.add_body("g_" + std::to_string(ly * 10 + c), 1.0, I1, {{x, 0, z}});
+      }
+    }
+    const int ram = b.add_body("ram", 10.0, I1 * 10.0, {{-0.22, 0.0, 0.1}});
+    const auto model = b.build();
+
+    constexpr int worlds = 4;
+    std::vector<State> initial(worlds, model.initial_state);
+    for (int w = 0; w < worlds; ++w) {
+      initial[w].bodies[ram].velocity = {0.8, 0.0, 0.0};
+    }
+    Contacts cts(worlds, 168);
+    for (int w = 0; w < worlds; ++w) {
+      int k = 0;
+      // 10 bottom boxes + ram vs ground: 44 contacts.
+      for (int c = 0; c < 10; ++c) {
+        const double x = c * 0.22;
+        for (double sx : {-0.07, 0.07}) {
+          for (double sy : {-0.07, 0.07}) {
+            cts.set(w, k++,
+                    {0, grid[0][c], {x + sx, sy, 0.0}, Vec3::UnitZ(), 0.0, 0.6});
+          }
+        }
+      }
+      for (double sx : {-0.07, 0.07}) {
+        for (double sy : {-0.07, 0.07}) {
+          cts.set(w, k++,
+                  {0, ram, {-0.22 + sx, sy, 0.0}, Vec3::UnitZ(), 0.0, 0.6});
+        }
+      }
+      // Ram hitting grid[0][0] (2 contacts) + 9 horizontal pairs in layer 0 (18).
+      for (double sy : {-0.05, 0.05}) {
+        cts.set(w, k++, {ram, grid[0][0], {-0.11, sy, 0.1}, Vec3::UnitX(), 0.0, 0.5});
+      }
+      for (int c = 0; c < 9; ++c) {
+        for (double sy : {-0.05, 0.05}) {
+          cts.set(w, k++,
+                  {grid[0][c], grid[0][c + 1], {c * 0.22 + 0.11, sy, 0.1},
+                   Vec3::UnitX(), 0.0, 0.5});
+        }
+      }
+      // Layer 1 resting on layer 0 (40 contacts) + layer 2 on layer 1 (40 contacts)
+      // + 6 lateral contacts in layer 1 (12 contacts) -> 156 coupled contacts.
+      for (int ly = 1; ly < 3; ++ly) {
+        const double z = ly * 0.2;
+        for (int c = 0; c < 10; ++c) {
+          const int left_b = (ly == 1) ? grid[0][c] : grid[1][c > 0 ? c - 1 : 0];
+          const int right_b =
+              (ly == 1) ? grid[0][c < 9 ? c + 1 : 9] : grid[1][c];
+          const double x = c * 0.22 + (ly % 2) * 0.11;
+          for (double sy : {-0.06, 0.06}) {
+            cts.set(w, k++,
+                    {left_b, grid[ly][c], {x - 0.05, sy, z}, Vec3::UnitZ(), 0.0,
+                     0.6});
+            cts.set(w, k++,
+                    {right_b, grid[ly][c], {x + 0.05, sy, z}, Vec3::UnitZ(), 0.0,
+                     0.6});
+          }
+        }
+      }
+      for (int c = 0; c < 6; ++c) {
+        for (double sy : {-0.05, 0.05}) {
+          cts.set(w, k++,
+                  {grid[1][c], grid[1][c + 1], {c * 0.22 + 0.22, sy, 0.3},
+                   Vec3::UnitX(), 0.0, 0.5});
+        }
+      }
+      cts.counts[w] = k;
+    }
+    const auto dev = cts.upload();
+
+    const bool fp32 = GENERATE(false, true);
+    CAPTURE(fp32);
+    gpu::JointSolverOptions jopt;
+    jopt.solver = fp32 ? gpu::JointSolver::ArticulatedFP32
+                       : gpu::JointSolver::Articulated;
+    gpu::ContactSolverOptions copts;
+    copts.tolerance = fp32 ? 1e-4 : 1e-8;
+    copts.fallback_tolerance = 0;
+    copts.warm_start = false;
+
+    gpu::BatchSimulator sim(model, worlds, 0, jopt);
+    sim.set_states(initial);
+    sim.step_with_contacts(.001, dev, copts);
+    const auto rep = sim.articulated_reports();
+    const auto st = sim.states();
+    for (int w = 0; w < worlds; ++w) {
+      REQUIRE(rep[w].solve.contacts == 156);
+      CHECK(rep[w].solve.feasibility_error <= copts.tolerance);
+      CHECK(rep[w].solve.complementarity_error <= copts.tolerance);
+      CHECK(rep[w].solve.friction_error <= copts.tolerance);
+      // Impulse wave must propagate across the hit bottom row.
+      CHECK(st[w].bodies[grid[0][0]].velocity.x() > 0.05);
+      CHECK(st[w].bodies[ram].velocity.x() < 0.78);
+    }
+  }
+}

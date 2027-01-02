@@ -708,6 +708,97 @@ template <class Real> struct StepT {
     return {vn, vt, vu};
   }
 
+  // Matrix-free Delassus matvec helpers for bucket 3 PADMM/PCG.
+  // Reuse BodyWorkT::momentum (dead after factor_chain) to accumulate
+  // delta velocities dv = M^-1 J' d without touching solved velocities.
+  RAPIDE_ABA_HD void visit_apply_delta(const DeviceContact &c,
+                                       Vector impulse) const {
+    int a = c.a, b = c.b;
+    const V fdir = impulse.template cast<Real>();
+    Spatial fa{(state(a).position - c.point).template cast<Real>().cross(fdir),
+               fdir * Real(-1)};
+    Spatial fb{(c.point - state(b).position).template cast<Real>().cross(fdir),
+               fdir};
+    while (a >= 0 || b >= 0) {
+      if (a == b) {
+        fa = fa + fb;
+        b = -1;
+      }
+      const bool left = b < 0 || (a >= 0 && nodes[a].depth >= nodes[b].depth);
+      int &i = left ? a : b;
+      auto &f = left ? fa : fb;
+      auto &w = body(i);
+      const auto &node = nodes[i];
+      if (node.kind == Kind::Floating) {
+        const auto dv =
+            node.child < 0 ? w.inertia.apply_diag(f) : w.inertia.apply(f);
+        w.momentum = w.momentum + dv;
+      } else if (node.kind != Kind::Static) {
+        const auto &l = w.link;
+        const Real s = inner(f, l.axis);
+        f = f - l.gain * s;
+        if (node.kind != Kind::Fixed) {
+          w.momentum.angular.x += s * l.inverse;
+        }
+        f = transpose(f, l.offset);
+      }
+      i = node.parent;
+    }
+  }
+
+  RAPIDE_ABA_HD BasicVector<Real> visit_read_delta(const DeviceContact &c,
+                                                   const ContactFrame &f) const {
+    int a = c.a, b = c.b;
+    const V fn = f.n.template cast<Real>();
+    const V ft = f.t.template cast<Real>();
+    const V fu = f.u.template cast<Real>();
+    const V ra = (state(a).position - c.point).template cast<Real>();
+    const V rb = (c.point - state(b).position).template cast<Real>();
+    Spatial fa_n{ra.cross(fn), fn * Real(-1)};
+    Spatial fa_t{ra.cross(ft), ft * Real(-1)};
+    Spatial fa_u{ra.cross(fu), fu * Real(-1)};
+    Spatial fb_n{rb.cross(fn), fn};
+    Spatial fb_t{rb.cross(ft), ft};
+    Spatial fb_u{rb.cross(fu), fu};
+    Real vn = 0, vt = 0, vu = 0;
+    while (a >= 0 || b >= 0) {
+      if (a == b) {
+        fa_n = fa_n + fb_n;
+        fa_t = fa_t + fb_t;
+        fa_u = fa_u + fb_u;
+        b = -1;
+      }
+      const bool left = b < 0 || (a >= 0 && nodes[a].depth >= nodes[b].depth);
+      int &i = left ? a : b;
+      Spatial &wn = left ? fa_n : fb_n;
+      Spatial &wt = left ? fa_t : fb_t;
+      Spatial &wu = left ? fa_u : fb_u;
+      const auto &w = body(i);
+      const auto &node = nodes[i];
+      if (node.kind == Kind::Floating) {
+        vn += inner(wn, w.momentum);
+        vt += inner(wt, w.momentum);
+        vu += inner(wu, w.momentum);
+      } else if (node.kind != Kind::Static) {
+        const auto &l = w.link;
+        const Real sn = inner(wn, l.axis);
+        const Real st = inner(wt, l.axis);
+        const Real su = inner(wu, l.axis);
+        wn = transpose(wn - l.gain * sn, l.offset);
+        wt = transpose(wt - l.gain * st, l.offset);
+        wu = transpose(wu - l.gain * su, l.offset);
+        if (node.kind != Kind::Fixed) {
+          const Real dq = w.momentum.angular.x;
+          vn += sn * dq;
+          vt += st * dq;
+          vu += su * dq;
+        }
+      }
+      i = node.parent;
+    }
+    return {vn, vt, vu};
+  }
+
   RAPIDE_ABA_HD void recover_chain(int start) const {
     int i = nodes[start].chain_top;
     if (i < 0) {

@@ -1282,7 +1282,7 @@ struct BatchSimulator::Impl {
       cudaFree(aba_islands.buckets[b]);
       aba_islands.buckets[b] = nullptr;
     }
-    for (int h = 0; h < 2; ++h) {
+    for (int h = 0; h < 3; ++h) {
       cudaFree(aba_islands.hard_buckets[h]);
       aba_islands.hard_buckets[h] = nullptr;
     }
@@ -1368,7 +1368,7 @@ struct BatchSimulator::Impl {
     for (int b = 0; b < 4; ++b) {
       next.buckets[b] = nullptr;
     }
-    for (int h = 0; h < 2; ++h) {
+    for (int h = 0; h < 3; ++h) {
       next.hard_buckets[h] = nullptr;
     }
     next.bucket_counts = nullptr;
@@ -1406,12 +1406,12 @@ struct BatchSimulator::Impl {
         }
       }
       if (capacity >= 33) {
-        allocate(
-            next.buckets[3],
-            detail::checked_product(worlds, std::min(max_ipw, capacity / 33)),
-            bytes);
+        const auto b3_cap = detail::checked_product(
+            worlds, std::min(max_ipw, capacity / 33));
+        allocate(next.buckets[3], b3_cap, bytes);
+        allocate(next.hard_buckets[2], b3_cap, bytes);
       }
-      allocate(next.bucket_counts, 7, bytes);
+      allocate(next.bucket_counts, 8, bytes);
       if (aba_islands.num_trees > 64) {
         allocate(next.uf_scratch,
                  detail::checked_product(worlds, 7 * aba_islands.num_trees),
@@ -1423,7 +1423,7 @@ struct BatchSimulator::Impl {
       for (int b = 0; b < 4; ++b) {
         cudaFree(next.buckets[b]);
       }
-      for (int h = 0; h < 2; ++h) {
+      for (int h = 0; h < 3; ++h) {
         cudaFree(next.hard_buckets[h]);
       }
       cudaFree(next.bucket_counts);
