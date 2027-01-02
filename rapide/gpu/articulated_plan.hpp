@@ -105,21 +105,18 @@ inline ForestLayout forest_layout(const std::vector<Node> &nodes) {
     }
   }
   layout.dof_node.assign(layout.dofs, -1);
-  layout.tree_dof_offset.assign(layout.num_trees, layout.dofs);
+  layout.tree_dof_offset.assign(layout.num_trees + 1, 0);
   for (int i = 0; i < int(nodes.size()); ++i) {
     const auto &node = nodes[i];
     if (node.width() > 0) {
       layout.dof_node[node.dof] = i;
       if (node.tree >= 0) {
-        layout.tree_dof_offset[node.tree] =
-            std::min(layout.tree_dof_offset[node.tree], node.dof);
+        layout.tree_dof_offset[node.tree + 1] += node.width();
       }
     }
   }
-  for (int &offset : layout.tree_dof_offset) {
-    if (offset == layout.dofs) {
-      offset = 0;
-    }
+  for (int t = 0; t < layout.num_trees; ++t) {
+    layout.tree_dof_offset[t + 1] += layout.tree_dof_offset[t];
   }
   return layout;
 }

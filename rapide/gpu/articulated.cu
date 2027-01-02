@@ -132,6 +132,69 @@ template <class Real> __device__ Real threshold_for(double tolerance) {
   return Real((std::is_same_v<Real, float> ? .5 : .999) * tolerance);
 }
 
+__device__ __forceinline__ bool share_tree(int ta1, int tb1, int ta2, int tb2) {
+  return (ta1 >= 0 && (ta1 == ta2 || ta1 == tb2)) ||
+         (tb1 >= 0 && (tb1 == ta2 || tb1 == tb2));
+}
+
+__device__ __forceinline__ WarmKey make_warm_key(const DeviceContact &c) {
+  return {c.a, c.b, float(c.point.x), float(c.point.y), float(c.point.z), 0};
+}
+
+// Match a current contact to a previous-step impulse by body pair and spatial
+// proximity so flickering contact counts/slots preserve warm starts.
+template <class Real>
+__device__ BasicVector<Real>
+match_warm_impulse(const StepT<Real> &step, Results previous, int prev_count,
+                   int cur_total_contacts, int slot, const DeviceContact &c,
+                   Real mu) {
+  if (prev_count <= 0 || !previous.impulses || !previous.keys) {
+    return {};
+  }
+  const float cx = float(c.point.x);
+  const float cy = float(c.point.y);
+  const float cz = float(c.point.z);
+  constexpr float fast_d2 = 1e-4f;   // (1.0 cm)^2
+  constexpr float max_d2 = 2.25e-4f; // (1.5 cm)^2
+  bool slot_same_pair = false;
+  if (slot < prev_count) {
+    const WarmKey k = previous.keys[step.index(slot)];
+    if (k.a == c.a && k.b == c.b) {
+      slot_same_pair = true;
+      const float dx = cx - k.px;
+      const float dy = cy - k.py;
+      const float dz = cz - k.pz;
+      if (dx * dx + dy * dy + dz * dz <= fast_d2) {
+        return cone(previous.impulses[step.index(slot)].template cast<Real>(),
+                    mu);
+      }
+    }
+  }
+  int best_q = -1;
+  float best_d2 = max_d2;
+  for (int q = 0; q < prev_count; ++q) {
+    const WarmKey k = previous.keys[step.index(q)];
+    if (k.a == c.a && k.b == c.b) {
+      const float dx = cx - k.px;
+      const float dy = cy - k.py;
+      const float dz = cz - k.pz;
+      const float d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 <= best_d2) {
+        best_d2 = d2;
+        best_q = q;
+      }
+    }
+  }
+  if (best_q >= 0) {
+    return cone(previous.impulses[step.index(best_q)].template cast<Real>(),
+                mu);
+  }
+  if (slot_same_pair && prev_count == cur_total_contacts) {
+    return cone(previous.impulses[step.index(slot)].template cast<Real>(), mu);
+  }
+  return {};
+}
+
 // Several coplanar points on a foot can make W singular. Diagonal-preconditioned
 // CG on the sticking system handles mixed heavy/light inertia and still works
 // when the velocity target is in range(W). Reject any candidate outside the
@@ -966,7 +1029,9 @@ template <int rows, class Real>
 __device__ void solve_warp_island(StepT<Real> step, DeviceContactBatch contacts,
                                   ContactSolverOptions options, Results scratch,
                                   Results previous, int dofs,
-                                  const int *dof_node, const int *contact_order,
+                                  const int *dof_node,
+                                  const int *tree_dof_offset,
+                                  const int *contact_order,
                                   IslandDesc desc, Real *matrix,
                                   Real *jac, Real *response,
                                   Real (&w)[rows][rows]) {
@@ -983,36 +1048,64 @@ __device__ void solve_warp_island(StepT<Real> step, DeviceContactBatch contacts,
   const bool active = lane < n;
   const int point = active ? lane / 3 : 0;
   const int axis = lane % 3;
+  const int base = 3 * point;
   const int slot =
       active ? (contact_order ? contact_order[desc.offset + point] : point) : 0;
   Real mu = 0, v = 0, p = 0;
-  const bool warm =
-      options.warm_start &&
-      previous.reports[step.world].contacts == report.contacts;
+  const int prev_count =
+      options.warm_start ? previous.reports[step.world].contacts : 0;
+  const bool warm = prev_count > 0;
   const DeviceContact *world_pts =
       contacts.contacts + step.world * contacts.capacity;
   DeviceContact c{};
   ContactFrame f{};
   Vector dir{};
+  int ta = -1, tb = -1;
+  int my_next_dof = INT_MAX;
   if (active) {
     c = world_pts[slot];
     f = frame(c, step.dt, options);
     mu = c.friction;
     dir = axis == 0 ? f.n : axis == 1 ? f.t : f.u;
-    if (warm) {
-      p = component(
-          cone(previous.impulses[step.index(slot)].template cast<Real>(), mu),
-          axis);
+    ta = step.nodes[c.a].tree;
+    tb = step.nodes[c.b].tree;
+    if (tree_dof_offset) {
+      if (ta >= 0) {
+        const int lo = tree_dof_offset[ta], hi = tree_dof_offset[ta + 1];
+        if (lo < hi && lo < my_next_dof) {
+          my_next_dof = lo;
+        }
+      }
+      if (tb >= 0) {
+        const int lo = tree_dof_offset[tb], hi = tree_dof_offset[tb + 1];
+        if (lo < hi && lo < my_next_dof) {
+          my_next_dof = lo;
+        }
+      }
+    } else {
+      my_next_dof = desc.min_dof;
+    }
+    if (warm && axis == 0) {
+      const auto wi = match_warm_impulse(step, previous, prev_count,
+                                         report.contacts, slot, c, mu);
+      jac[base] = wi.x;
+      jac[base + 1] = wi.y;
+      jac[base + 2] = wi.z;
     }
     for (int j = 0; j < n; ++j) {
       w[j][lane] = 0;
     }
+  }
+  __syncwarp();
+  if (active && warm) {
+    p = jac[lane];
   }
 
   // Assemble W = J M^-1 J' in 32-DOF tiles, skipping untouched DOF ranges.
   int base_dof = desc.min_dof;
   int tile_len = 0;
   bool single_tile = true;
+  bool have_v = false;
   unsigned touched_mask = 0;
   for (int pass = 0;; ++pass) {
     tile_len = dofs - base_dof;
@@ -1022,27 +1115,39 @@ __device__ void solve_warp_island(StepT<Real> step, DeviceContactBatch contacts,
     if (tile_len < 0) {
       tile_len = 0;
     }
-    int next_dof = INT_MAX;
+    const int tile_end = base_dof + tile_len;
+    const bool touches_tile = active && my_next_dof < tile_end;
     unsigned local_touched = 0;
-    if (active) {
+    if (touches_tile) {
       for (int k = 0; k < tile_len; ++k) {
         jac[k * rows + lane] = 0;
         response[k * rows + lane] = 0;
       }
+      int next_dof = INT_MAX;
       TiledColumns<rows, tile, Real> cols{
           jac + lane, response + lane, base_dof, &next_dof,
           pass == 0 ? &local_touched : nullptr};
       const auto resp = step.template visit<false>(c, dir, cols);
-      if (pass == 0) {
+      my_next_dof = next_dof;
+      if (!have_v) {
         v = resp.velocity + (axis == 0 ? Real(f.bias) : Real(0));
+        have_v = true;
+      }
+    } else if (pass == 0 && active) {
+      for (int k = 0; k < tile_len; ++k) {
+        response[k * rows + lane] = 0;
       }
     }
     if (pass == 0) {
       touched_mask = warp_or_u32(local_touched);
     }
+    const unsigned touched_lanes = __ballot_sync(mask, touches_tile);
     __syncwarp();
-    if (active) {
+    if (touches_tile) {
       for (int j = 0; j < n; ++j) {
+        if (!(touched_lanes & (1u << j))) {
+          continue;
+        }
         Real dot = 0;
 #pragma unroll 4
         for (int k = 0; k < tile_len; ++k) {
@@ -1051,7 +1156,7 @@ __device__ void solve_warp_island(StepT<Real> step, DeviceContactBatch contacts,
         w[j][lane] += dot;
       }
     }
-    const int next_base = warp_min_int(next_dof);
+    const int next_base = warp_min_int(active ? my_next_dof : INT_MAX);
     if (next_base == INT_MAX) {
       break;
     }
@@ -1059,37 +1164,49 @@ __device__ void solve_warp_island(StepT<Real> step, DeviceContactBatch contacts,
     base_dof = next_base;
     __syncwarp();
   }
+  if (active && !have_v) {
+    const auto resp = step.template visit<false>(c, dir);
+    v = resp.velocity + (axis == 0 ? Real(f.bias) : Real(0));
+  }
   __syncwarp();
 
   const int row = active ? lane : 0;
-  const int base = 3 * point;
   const Real free_speed = v;
-  if (warm) {
+  const Real threshold = threshold_for<Real>(options.tolerance);
+  const bool has_warm = warm && __any_sync(mask, active && p != Real(0));
+  bool warm_solved = false;
+  if (has_warm) {
     Real trial = v;
     for (int j = 0; j < n; ++j) {
       trial += w[j][row] * __shfl_sync(mask, p, j);
     }
-    // Slot order and even bodies can change. Screen the whole candidate
-    // against the current contact problem before using it.
-    Real before = error({}, triple(v, base), mu);
-    Real after = error(triple(p, base), triple(trial, base), mu);
+    const auto v_tri = triple(v, base);
+    const auto p_tri = triple(p, base);
+    const auto t_tri = triple(trial, base);
+    const Real e_before = (active && axis == 0) ? error({}, v_tri, mu) : Real(0);
+    const Real e_after =
+        (active && axis == 0) ? error(p_tri, t_tri, mu) : Real(0);
+    const Real before_sum = warp_sum(e_before);
+    const Real after_sum = warp_sum(e_after);
+    Real after_max = e_after;
     for (int offset = 16; offset; offset >>= 1) {
-      before = ::fmax(before, __shfl_xor_sync(mask, before, offset));
-      after = ::fmax(after, __shfl_xor_sync(mask, after, offset));
+      after_max = ::fmax(after_max, __shfl_xor_sync(mask, after_max, offset));
     }
-    if (after < before) {
+    if (after_sum < before_sum && finite(after_sum)) {
       v = trial;
+      warm_solved = after_max <= threshold && finite(after_max);
     } else {
       p = 0;
     }
   }
   // Try full sticking on cold support or a broad patch. Favor a warm
   // sweep on small manifolds, especially when a point is already sliding.
-  const bool predict =
-      __all_sync(mask, !active || mu > 0) && count > 1 && (count > 4 || !warm);
-  const Real threshold = threshold_for<Real>(options.tolerance);
+  const bool predict = !warm_solved && __all_sync(mask, !active || mu > 0) &&
+                       count > 1 && (count > 4 || !has_warm);
   const int predictor =
-      predict ? sticking(w, n, mu, threshold, free_speed, v, p) : 0;
+      warm_solved
+          ? 1
+          : (predict ? sticking(w, n, mu, threshold, free_speed, v, p) : 0);
   if constexpr (rows == 12) {
     if (matrix && !predictor) {
       const Tile<Real> t{matrix + step.world, step.worlds};
@@ -1101,6 +1218,9 @@ __device__ void solve_warp_island(StepT<Real> step, DeviceContactBatch contacts,
         t.at(12, row) = v;
         if (axis == 0) {
           scratch.impulses[step.index(slot)] = impulse.template cast<double>();
+          if (scratch.keys) {
+            scratch.keys[step.index(slot)] = make_warm_key(c);
+          }
         }
       }
       return;
@@ -1145,6 +1265,9 @@ __device__ void solve_warp_island(StepT<Real> step, DeviceContactBatch contacts,
   const auto impulse = triple(p, base);
   if (active && axis == 0) {
     scratch.impulses[step.index(slot)] = impulse.template cast<double>();
+    if (scratch.keys) {
+      scratch.keys[step.index(slot)] = make_warm_key(c);
+    }
   }
   if (single_tile && dof_node) {
     // All touched DOFs live in [base_dof, base_dof + tile_len) and response
@@ -1207,6 +1330,7 @@ __global__ void solve_contacts_direct(StepT<Real> step,
                                       ContactSolverOptions options,
                                       Results scratch, Results previous,
                                       int dofs, const int *dof_node,
+                                      const int *tree_dof_offset,
                                       Real *matrix, const int *only,
                                       const int *only_any) {
   if (only_any && !*only_any) {
@@ -1219,8 +1343,8 @@ __global__ void solve_contacts_direct(StepT<Real> step,
   __shared__ Real jac[32 * rows], response[32 * rows], w[rows][rows];
   const IslandDesc desc{world, 0, scratch.reports[world].contacts, 0};
   solve_warp_island<rows, Real>(step, contacts, options, scratch, previous,
-                                dofs, dof_node, nullptr, desc, matrix, jac,
-                                response, w);
+                                dofs, dof_node, tree_dof_offset, nullptr, desc,
+                                matrix, jac, response, w);
 }
 
 template <int rows, class Real>
@@ -1237,12 +1361,20 @@ __global__ void solve_islands_warp(StepT<Real> step,
   for (int idx = blockIdx.x; idx < total; idx += gridDim.x) {
     const IslandDesc desc = ws.islands[ws.buckets[0][idx]];
     solve_warp_island<rows, Real>(step, contacts, options, scratch, previous,
-                                  dofs, ws.dof_node, ws.contact_order, desc,
-                                  nullptr, jac, response, w);
+                                  dofs, ws.dof_node, ws.tree_dof_offset,
+                                  ws.contact_order, desc, nullptr, jac,
+                                  response, w);
   }
 }
 
 // ── Block-level coupled solver for 9..16 (rows=48) and 17..32 (rows=96) ──────
+
+inline constexpr int max_color_width = 8;
+
+template <class Real>
+__host__ __device__ constexpr int fast_pgs_sweeps_for() {
+  return std::is_same_v<Real, float> ? 32 : 12;
+}
 
 __device__ __forceinline__ int tri_off(int r) { return (r * (r + 1)) >> 1; }
 
@@ -1267,12 +1399,30 @@ __host__ __device__ constexpr std::size_t block_work_entries() {
 }
 
 template <int rows, int tile, class Real>
-__host__ __device__ constexpr std::size_t block_smem_bytes() {
+__host__ __device__ constexpr std::size_t block_fast_smem_bytes() {
+  constexpr std::size_t tri = std::size_t(rows) * (rows + 1) / 2;
+  constexpr std::size_t work = std::size_t(2) * tile * rows;
+  constexpr std::size_t pts = rows / 3;
+  // w[tri] + work_buf[work] (aliases jac+response, then buf1..buf4) +
+  // p, v, free_v + mu[pts] + warp_buf[8] + delta_s[3 * max_color_width]
+  constexpr std::size_t reals =
+      tri + work + 3 * std::size_t(rows) + pts + 8 + 3 * max_color_width;
+  // ibuf[16] + c_ta/c_tb/touched_pt/color_pts[pts] + color_off[pts+1] + nc[1]
+  constexpr std::size_t ints = 16 + 5 * pts + 2;
+  return reals * sizeof(Real) + ints * sizeof(int);
+}
+
+template <int rows, int tile, class Real>
+__host__ __device__ constexpr std::size_t block_hard_smem_bytes() {
   constexpr std::size_t tri = std::size_t(rows) * (rows + 1) / 2;
   constexpr std::size_t work = block_work_entries<rows, tile, Real>();
-  // w[tri] + union(jac+response, factor, J)[work] + 8 * rows vectors + scalars
-  constexpr std::size_t vecs = 8 * std::size_t(rows) + 16;
-  return (tri + work + vecs) * sizeof(Real) + 16 * sizeof(int);
+  constexpr std::size_t pts = rows / 3;
+  // w[tri] + work_buf[work] + 7*rows vectors + mu[pts] + scale[pts] +
+  // warp_buf[8] + delta_s[3 * max_color_width]
+  constexpr std::size_t reals =
+      tri + work + 7 * std::size_t(rows) + 2 * pts + 8 + 3 * max_color_width;
+  constexpr std::size_t ints = 16 + 5 * pts + 2;
+  return reals * sizeof(Real) + ints * sizeof(int);
 }
 
 template <int rows, int warps, class Real>
@@ -1321,8 +1471,10 @@ __device__ bool block_ldlt_scaled(const Real *w, const Real *scale, Real *L,
     if (t > k && t < n) {
       const int base = tri_off(t);
       const Real l_tk = L[base + k];
-      for (int c = k + 1; c <= t; ++c) {
-        L[base + c] -= l_tk * col_a[c];
+      if (l_tk != Real(0)) {
+        for (int c = k + 1; c <= t; ++c) {
+          L[base + c] -= l_tk * col_a[c];
+        }
       }
     }
     __syncthreads();
@@ -1463,8 +1615,10 @@ __device__ bool block_ldlt_inplace(Real *L, Real *col_a, int n, int *flag) {
     if (t > k && t < n) {
       const int base = tri_off(t);
       const Real l_tk = L[base + k];
-      for (int c = k + 1; c <= t; ++c) {
-        L[base + c] -= l_tk * col_a[c];
+      if (l_tk != Real(0)) {
+        for (int c = k + 1; c <= t; ++c) {
+          L[base + c] -= l_tk * col_a[c];
+        }
       }
     }
     __syncthreads();
@@ -1497,11 +1651,12 @@ __device__ void block_ldlt_solve(const Real *L, Real *s, int n) {
 
 // Active-set diagonal-preconditioned CG sticking predictor for block islands
 // (9..32 contacts). On warm-started steps, restricts the sticking solve to
-// previously loaded or closing contacts so a few separating points do not
-// invalidate the sticking hypothesis.
+// previously loaded or closing contacts, and runs up to 2 active-set updates
+// when lifting/closing normal contacts are the only violation (no sliding).
 template <int rows, int warps, class Real>
-__device__ int sticking_block(const Real *w, int n, const Real *mu,
+__device__ int sticking_block(const Real *w, int n, int count, const Real *mu,
                               const Real *free_v, Real threshold, bool warm,
+                              int ta, int tb, const int *c_ta, const int *c_tb,
                               Real *p, Real *v, Real *r_buf, Real *d_buf,
                               Real *x_buf, Real *z_buf, Real *warp_buf) {
   const int t = threadIdx.x;
@@ -1513,87 +1668,140 @@ __device__ int sticking_block(const Real *w, int n, const Real *mu,
   const bool warm_live =
       active && (p[base] > Real(0) || v[base] < -threshold);
   const bool use_subset = warm && __syncthreads_or(warm_live);
-  const bool live = active && (!use_subset || warm_live);
+  bool live = active && (!use_subset || warm_live);
 
-  const Real diag = live ? tri_get(w, t, t) : Real(0);
-  const Real inv_d = diag > Real(0) ? Real(1) / diag : Real(0);
+  const Real diag = active ? tri_get(w, t, t) : Real(0);
+  const Real inv_d_all = diag > Real(0) ? Real(1) / diag : Real(0);
   if (active) {
     x_buf[t] = live ? p[t] : Real(0);
     r_buf[t] = live ? -v[t] : Real(0);
-    const Real z0 = inv_d * r_buf[t];
-    z_buf[t] = z0;
-    d_buf[t] = z0;
   }
-  __syncthreads();
-  Real rz =
-      block_sum<warps>(live ? r_buf[t] * z_buf[t] : Real(0), warp_buf);
-  constexpr int max_cg = rows <= 48 ? 32 : 48;
-  for (int k = 1; k <= max_cg && rz > Real(0) && finite(rz); ++k) {
-    Real wd = 0;
-    if (live) {
-      for (int j = 0; j < n; ++j) {
-        wd += tri_get(w, t, j) * d_buf[j];
-      }
-    }
-    const Real denom =
-        block_sum<warps>(live ? d_buf[t] * wd : Real(0), warp_buf);
-    if (!(denom > Real(0)) || !finite(denom)) {
-      break;
-    }
-    const Real alpha = rz / denom;
-    if (live) {
-      x_buf[t] += alpha * d_buf[t];
-      r_buf[t] -= alpha * wd;
+  int total_iters = 0;
+  for (int as = 0; as < 3; ++as) {
+    const Real inv_d = live ? inv_d_all : Real(0);
+    if (active) {
+      const Real z0 = inv_d * r_buf[t];
+      z_buf[t] = z0;
+      d_buf[t] = z0;
     }
     __syncthreads();
-    const Real r_inf =
-        block_max<warps>(live ? ::fabs(r_buf[t]) : Real(0), warp_buf);
-    if (r_inf <= threshold) {
-      // Reconstruct exact velocities for all contacts (including inactive ones)
-      // to verify cone feasibility and complementarity with zero CG drift.
-      if (active) {
-        Real vc = free_v[t];
-        for (int j = 0; j < n; ++j) {
-          vc += tri_get(w, t, j) * x_buf[j];
+    Real rz =
+        block_sum<warps>(live ? r_buf[t] * z_buf[t] : Real(0), warp_buf);
+    const int max_cg =
+        (as == 0) ? (rows <= 48 ? 32 : 64) : (rows <= 48 ? 24 : 32);
+    bool cg_converged = false;
+    for (int k = 1; k <= max_cg && rz > Real(0) && finite(rz); ++k) {
+      ++total_iters;
+      Real wd = 0;
+      if (live) {
+        for (int jp = 0; jp < count; ++jp) {
+          if (share_tree(ta, tb, c_ta[jp], c_tb[jp])) {
+            const int j = 3 * jp;
+            wd += tri_get(w, t, j) * d_buf[j] +
+                  tri_get(w, t, j + 1) * d_buf[j + 1] +
+                  tri_get(w, t, j + 2) * d_buf[j + 2];
+          }
         }
-        z_buf[t] = vc;
+      }
+      const Real denom =
+          block_sum<warps>(live ? d_buf[t] * wd : Real(0), warp_buf);
+      if (!(denom > Real(0)) || !finite(denom)) {
+        break;
+      }
+      const Real alpha = rz / denom;
+      if (live) {
+        x_buf[t] += alpha * d_buf[t];
+        r_buf[t] -= alpha * wd;
       }
       __syncthreads();
-      bool ok = true;
-      if (active && t == base) {
-        const BasicVector<Real> trial{x_buf[base], x_buf[base + 1],
-                                      x_buf[base + 2]};
-        const BasicVector<Real> speed{z_buf[base], z_buf[base + 1],
-                                      z_buf[base + 2]};
-        ok = trial.x >= Real(0) &&
-             ::hypot(trial.y, trial.z) <= mu_i * trial.x &&
-             error(trial, speed, mu_i) <= threshold;
+      const Real r_inf =
+          block_max<warps>(live ? ::fabs(r_buf[t]) : Real(0), warp_buf);
+      if (r_inf <= threshold) {
+        cg_converged = true;
+        break;
       }
-      if (__syncthreads_and(ok)) {
-        if (active) {
-          p[t] = x_buf[t];
-          v[t] = z_buf[t];
+      if (live) {
+        z_buf[t] = inv_d * r_buf[t];
+      }
+      __syncthreads();
+      const Real rz_next =
+          block_sum<warps>(live ? r_buf[t] * z_buf[t] : Real(0), warp_buf);
+      if (!(rz_next > Real(0)) || !finite(rz_next)) {
+        break;
+      }
+      const Real beta = rz_next / rz;
+      if (live) {
+        d_buf[t] = z_buf[t] + beta * d_buf[t];
+      }
+      __syncthreads();
+      rz = rz_next;
+    }
+    if (!cg_converged) {
+      break;
+    }
+    // Reconstruct exact velocities for all contacts (including inactive ones)
+    // to verify cone feasibility and complementarity with zero CG drift.
+    if (active) {
+      Real vc = free_v[t];
+      for (int jp = 0; jp < count; ++jp) {
+        if (share_tree(ta, tb, c_ta[jp], c_tb[jp])) {
+          const int j = 3 * jp;
+          vc += tri_get(w, t, j) * x_buf[j] +
+                tri_get(w, t, j + 1) * x_buf[j + 1] +
+                tri_get(w, t, j + 2) * x_buf[j + 2];
         }
-        __syncthreads();
-        return k;
       }
-      break;
-    }
-    if (live) {
-      z_buf[t] = inv_d * r_buf[t];
+      z_buf[t] = vc;
     }
     __syncthreads();
-    const Real rz_next =
-        block_sum<warps>(live ? r_buf[t] * z_buf[t] : Real(0), warp_buf);
-    if (!(rz_next > Real(0)) || !finite(rz_next)) {
+    bool ok = true;
+    bool cone_ok = true;
+    if (active && t == base) {
+      const BasicVector<Real> trial{x_buf[base], x_buf[base + 1],
+                                    x_buf[base + 2]};
+      const BasicVector<Real> speed{z_buf[base], z_buf[base + 1],
+                                    z_buf[base + 2]};
+      cone_ok = trial.x <= Real(0) ||
+                ::hypot(trial.y, trial.z) <= mu_i * trial.x;
+      ok = trial.x >= Real(0) && cone_ok &&
+           error(trial, speed, mu_i) <= threshold;
+    }
+    if (__syncthreads_and(ok)) {
+      if (active) {
+        p[t] = x_buf[t];
+        v[t] = z_buf[t];
+      }
+      __syncthreads();
+      return total_iters;
+    }
+    // If all positive-normal contacts stayed inside their friction cones and
+    // only normal separation/closing mismatched, update the active set once.
+    if (as >= 2 || !__syncthreads_and(cone_ok)) {
       break;
     }
-    const Real beta = rz_next / rz;
-    if (live) {
-      d_buf[t] = z_buf[t] + beta * d_buf[t];
+    const bool next_live =
+        active && (x_buf[base] > Real(0) || z_buf[base] < -threshold);
+    if (!__syncthreads_or(next_live != live) || !__syncthreads_or(next_live)) {
+      break;
+    }
+    live = next_live;
+    if (active) {
+      x_buf[t] = (live && x_buf[base] > Real(0)) ? x_buf[t] : Real(0);
     }
     __syncthreads();
-    rz = rz_next;
+    if (active) {
+      Real vel = free_v[t];
+      for (int jp = 0; jp < count; ++jp) {
+        if (share_tree(ta, tb, c_ta[jp], c_tb[jp])) {
+          const int j = 3 * jp;
+          vel += tri_get(w, t, j) * x_buf[j] +
+                 tri_get(w, t, j + 1) * x_buf[j + 1] +
+                 tri_get(w, t, j + 2) * x_buf[j + 2];
+        }
+      }
+      r_buf[t] = live ? -vel : Real(0);
+    }
+    __syncthreads();
   }
   return 0;
 }
@@ -2069,9 +2277,13 @@ __device__ __noinline__ int redistribute_block(const Real *w, Real *work_buf,
     const Real p_saved = active ? p[t] : Real(0);
     if constexpr (std::is_same_v<Real, float>) {
       if (immediate_mode == 1) {
-        solved = refine_block<false, warps>(
-            w, scale, gj_buf, n, mu, free_v, rho, Real(1e-4), threshold, x_reg,
-            z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+        for (Real shift : {Real(1e-4), Real(1e-3)}) {
+          if (!solved) {
+            solved = refine_block<false, warps>(
+                w, scale, gj_buf, n, mu, free_v, rho, shift, threshold, x_reg,
+                z_buf, dual_buf, p, col_a, s_buf, warp_buf, flag);
+          }
+        }
       } else {
         for (Real shift : {Real(1e-5), Real(1e-4), Real(1e-3)}) {
           if (!solved) {
@@ -2352,41 +2564,283 @@ __device__ __noinline__ int redistribute_block(const Real *w, Real *work_buf,
   return -steps;
 }
 
-template <int rows, int threads, int tile, int bucket_id, class Real>
-__global__ void solve_islands_block(StepT<Real> step,
-                                    DeviceContactBatch contacts,
-                                    ContactSolverOptions options,
-                                    Results scratch, Results previous, int dofs,
-                                    IslandWorkspace ws, const int *only_any) {
+// Partition contacts into color rounds where contacts in the same round touch
+// strictly disjoint trees (so W_ij == 0 identically between them).
+__device__ void build_tree_colors(int count, const int *c_ta, const int *c_tb,
+                                  int *color_pts, int *color_off,
+                                  int *num_colors_s) {
+  if (threadIdx.x != 0) {
+    return;
+  }
+  unsigned assigned = 0;
+  int out_pos = 0;
+  int nc = 0;
+  color_off[0] = 0;
+  while (out_pos < count) {
+    int batch_ta[max_color_width];
+    int batch_tb[max_color_width];
+    int m = 0;
+    // Schedule 2-tree coupling contacts first so they pair with other robots'
+    // 1-tree ground contacts in the same color round.
+    for (int phase = 0; phase < 2 && m < max_color_width; ++phase) {
+      for (int i = 0; i < count && m < max_color_width; ++i) {
+        if (assigned & (1u << i)) {
+          continue;
+        }
+        const int tai = c_ta[i], tbi = c_tb[i];
+        const bool two_tree = (tai >= 0 && tbi >= 0);
+        if ((phase == 0) != two_tree) {
+          continue;
+        }
+        bool conflict = false;
+        for (int k = 0; k < m; ++k) {
+          if (share_tree(tai, tbi, batch_ta[k], batch_tb[k])) {
+            conflict = true;
+            break;
+          }
+        }
+        if (!conflict) {
+          assigned |= (1u << i);
+          batch_ta[m] = tai;
+          batch_tb[m] = tbi;
+          color_pts[out_pos++] = i;
+          ++m;
+        }
+      }
+    }
+    color_off[++nc] = out_pos;
+  }
+  *num_colors_s = nc;
+}
+
+// Tree-sparse tiled Delassus assembly: each contact walks only tiles that
+// overlap its remaining untouched DOFs, and dot products skip disjoint-tree
+// pairs where W_ij == 0 structurally.
+template <int rows, int tile, int warps, class Real>
+__device__ void assemble_block_delassus(
+    const StepT<Real> &step, const DeviceContact &c, const ContactFrame &f,
+    const Vector &dir, int dofs, int min_dof, const int *tree_dof_offset,
+    bool active, int point, int axis, int ta, int tb, const int *c_ta,
+    const int *c_tb, int *touched_pt, Real *w, Real *jac, Real *response,
+    Real *v, Real *free_v, int *ibuf) {
+  const int t = threadIdx.x;
+  int my_next_dof = INT_MAX;
+  if (active) {
+    if (tree_dof_offset) {
+      if (ta >= 0) {
+        const int lo = tree_dof_offset[ta], hi = tree_dof_offset[ta + 1];
+        if (lo < hi && lo < my_next_dof) {
+          my_next_dof = lo;
+        }
+      }
+      if (tb >= 0) {
+        const int lo = tree_dof_offset[tb], hi = tree_dof_offset[tb + 1];
+        if (lo < hi && lo < my_next_dof) {
+          my_next_dof = lo;
+        }
+      }
+    } else {
+      my_next_dof = min_dof;
+    }
+  }
+  int base_dof = min_dof;
+  bool have_v = false;
+  for (int pass = 0;; ++pass) {
+    int tile_len = dofs - base_dof;
+    if (tile_len > tile) {
+      tile_len = tile;
+    }
+    if (tile_len < 0) {
+      tile_len = 0;
+    }
+    const int tile_end = base_dof + tile_len;
+    const bool touches_tile = active && my_next_dof < tile_end;
+    if (active && axis == 0) {
+      touched_pt[point] = touches_tile ? 1 : 0;
+    }
+    if (touches_tile) {
+      for (int k = 0; k < tile_len; ++k) {
+        jac[k * rows + t] = 0;
+        response[k * rows + t] = 0;
+      }
+      int next_dof = INT_MAX;
+      TiledColumns<rows, tile, Real> cols{jac + t, response + t, base_dof,
+                                          &next_dof, nullptr};
+      const auto resp = step.template visit<false>(c, dir, cols);
+      my_next_dof = next_dof;
+      if (!have_v) {
+        v[t] = resp.velocity + (axis == 0 ? Real(f.bias) : Real(0));
+        have_v = true;
+      }
+    }
+    __syncthreads();
+    if (touches_tile) {
+      const int row_base = tri_off(t);
+      for (int j = 0; j <= t; ++j) {
+        const int jp = j / 3;
+        if (!touched_pt[jp] || !share_tree(ta, tb, c_ta[jp], c_tb[jp])) {
+          continue;
+        }
+        Real dot = 0;
+#pragma unroll 4
+        for (int k = 0; k < tile_len; ++k) {
+          dot += jac[k * rows + t] * response[k * rows + j];
+        }
+        w[row_base + j] += dot;
+      }
+    }
+    const int next_base =
+        block_min_int<warps>(active ? my_next_dof : INT_MAX, ibuf);
+    if (next_base == INT_MAX) {
+      break;
+    }
+    base_dof = next_base;
+    __syncthreads();
+  }
+  if (active && !have_v) {
+    const auto resp = step.template visit<false>(c, dir);
+    v[t] = resp.velocity + (axis == 0 ? Real(f.bias) : Real(0));
+  }
+  if (active) {
+    free_v[t] = v[t];
+  }
+  __syncthreads();
+}
+
+// Parallel tree-colored PGS sweep: updates up to max_color_width disjoint-tree
+// contacts simultaneously per color round, reducing barriers and serial latency
+// by ~N_robots with exact Gauss-Seidel equivalence.
+template <class Real>
+__device__ void block_colored_pgs_sweep(
+    const Real *w, const Real *mu, bool active, int ta, int tb, const int *c_ta,
+    const int *c_tb, const int *color_pts, const int *color_off, int num_colors,
+    Real *p, Real *v, Real *delta_s) {
+  const int t = threadIdx.x;
+  for (int col = 0; col < num_colors; ++col) {
+    const int k0 = color_off[col];
+    const int m = color_off[col + 1] - k0;
+    if (t < m) {
+      const int pt = color_pts[k0 + t];
+      const int j = 3 * pt;
+      const MobilityT<Real> a{tri_get(w, j, j),         tri_get(w, j + 1, j),
+                              tri_get(w, j + 2, j),     tri_get(w, j + 1, j + 1),
+                              tri_get(w, j + 2, j + 1), tri_get(w, j + 2, j + 2)};
+      const BasicVector<Real> old{p[j], p[j + 1], p[j + 2]};
+      const BasicVector<Real> speed{v[j], v[j + 1], v[j + 2]};
+      const auto next = a.update(old, speed, mu[pt]);
+      const auto delta = next - old;
+      p[j] = next.x;
+      p[j + 1] = next.y;
+      p[j + 2] = next.z;
+      delta_s[3 * t] = delta.x;
+      delta_s[3 * t + 1] = delta.y;
+      delta_s[3 * t + 2] = delta.z;
+    }
+    __syncthreads();
+    if (active) {
+      Real dv = 0;
+      for (int k = 0; k < m; ++k) {
+        const Real dx = delta_s[3 * k];
+        const Real dy = delta_s[3 * k + 1];
+        const Real dz = delta_s[3 * k + 2];
+        if (dx == Real(0) && dy == Real(0) && dz == Real(0)) {
+          continue;
+        }
+        const int pt = color_pts[k0 + k];
+        if (share_tree(ta, tb, c_ta[pt], c_tb[pt])) {
+          const int j = 3 * pt;
+          dv += tri_get(w, t, j) * dx +
+                tri_get(w, t, j + 1) * dy +
+                tri_get(w, t, j + 2) * dz;
+        }
+      }
+      v[t] += dv;
+    }
+    __syncthreads();
+  }
+}
+
+// Apply solved impulses in parallel across disjoint-tree contacts in each
+// color round.
+template <class Real>
+__device__ void block_colored_apply(const StepT<Real> &step,
+                                    const DeviceContact *world_pts,
+                                    const ContactSolverOptions &options,
+                                    Results scratch, const IslandWorkspace &ws,
+                                    const IslandDesc &desc,
+                                    const int *color_pts, const int *color_off,
+                                    int num_colors) {
+  const int t = threadIdx.x;
+  for (int col = 0; col < num_colors; ++col) {
+    const int k0 = color_off[col];
+    const int m = color_off[col + 1] - k0;
+    if (t < m) {
+      const int pt = color_pts[k0 + t];
+      const int s = ws.contact_order ? ws.contact_order[desc.offset + pt] : pt;
+      const Vector imp = scratch.impulses[step.index(s)];
+      if (imp.x != 0 || imp.y != 0 || imp.z != 0) {
+        const auto &ci = world_pts[s];
+        const auto fi = frame(ci, step.dt, options);
+        step.template visit<true>(ci,
+                                  fi.n * imp.x + fi.t * imp.y + fi.u * imp.z);
+      }
+    }
+    __syncthreads();
+  }
+}
+
+// Lean high-occupancy fast-path kernel for block48 / block96: runs tree-sparse
+// Delassus assembly, proximity warm-start, active-set Jacobi PCG, and up to
+// fast_pgs_sweeps of tree-colored PGS. Unconverged islands are compacted into
+// hard_buckets[hard_id] for the heavy ADMM + Newton tail kernel.
+template <int rows, int threads, int tile, int bucket_id, int hard_id,
+          class Real>
+__global__ void solve_islands_block_fast(StepT<Real> step,
+                                         DeviceContactBatch contacts,
+                                         ContactSolverOptions options,
+                                         Results scratch, Results previous,
+                                         int dofs, IslandWorkspace ws,
+                                         const int *only_any) {
   if (only_any && !*only_any) {
+    return;
+  }
+  const int total = ws.bucket_counts[bucket_id];
+  if (!total) {
     return;
   }
   constexpr int warps = threads / 32;
   constexpr std::size_t tri = std::size_t(rows) * (rows + 1) / 2;
-  constexpr std::size_t work = block_work_entries<rows, tile, Real>();
+  constexpr std::size_t work = std::size_t(2) * tile * rows;
+  constexpr int pts = rows / 3;
   extern __shared__ unsigned char smem_raw[];
   Real *smem = reinterpret_cast<Real *>(smem_raw);
   Real *w = smem;
   Real *work_buf = w + tri;
   Real *jac = work_buf;
   Real *response = work_buf + std::size_t(tile) * rows;
-  Real *p = work_buf + work;
-  Real *v = p + rows;
-  Real *free_v = v + rows;
-  Real *buf1 = free_v + rows;
+  // buf1..buf4 alias jac/response after Delassus assembly finishes.
+  Real *buf1 = work_buf;
   Real *buf2 = buf1 + rows;
   Real *buf3 = buf2 + rows;
   Real *buf4 = buf3 + rows;
-  Real *mu = buf4 + rows; // mu[rows/3], scale[rows/3], warp_buf[8], delta_s[3]
-  Real *scale = mu + (rows / 3);
-  Real *warp_buf = scale + (rows / 3);
+  Real *p = work_buf + work;
+  Real *v = p + rows;
+  Real *free_v = v + rows;
+  Real *mu = free_v + rows;
+  Real *warp_buf = mu + pts;
   Real *delta_s = warp_buf + 8;
-  int *ibuf = reinterpret_cast<int *>(mu + rows + 16);
+  int *ibuf = reinterpret_cast<int *>(delta_s + 3 * max_color_width);
+  int *c_ta = ibuf + 16;
+  int *c_tb = c_ta + pts;
+  int *touched_pt = c_tb + pts;
+  int *color_pts = touched_pt + pts;
+  int *color_off = color_pts + pts;
+  int *num_colors_s = color_off + (pts + 1);
 
   const int t = threadIdx.x;
-  const int total = ws.bucket_counts[bucket_id];
   for (int idx = blockIdx.x; idx < total; idx += gridDim.x) {
-    const IslandDesc desc = ws.islands[ws.buckets[bucket_id][idx]];
+    const int island_idx = ws.buckets[bucket_id][idx];
+    const IslandDesc desc = ws.islands[island_idx];
     step.world = desc.world;
     auto &report = scratch.reports[step.world];
     const int count = desc.count;
@@ -2402,88 +2856,63 @@ __global__ void solve_islands_block(StepT<Real> step,
         active
             ? (ws.contact_order ? ws.contact_order[desc.offset + point] : point)
             : 0;
-    const bool warm =
-        options.warm_start &&
-        previous.reports[step.world].contacts == report.contacts;
+    const int prev_count =
+        options.warm_start ? previous.reports[step.world].contacts : 0;
+    const bool warm = prev_count > 0;
     const DeviceContact *world_pts =
         contacts.contacts + step.world * contacts.capacity;
     DeviceContact c{};
     ContactFrame f{};
     Vector dir{};
+    int ta = -1, tb = -1;
     if (active) {
       c = world_pts[slot];
       f = frame(c, step.dt, options);
+      ta = step.nodes[c.a].tree;
+      tb = step.nodes[c.b].tree;
+      dir = axis == 0 ? f.n : axis == 1 ? f.t : f.u;
       if (axis == 0) {
         mu[point] = Real(c.friction);
+        c_ta[point] = ta;
+        c_tb[point] = tb;
+        const BasicVector<Real> wi =
+            warm ? match_warm_impulse(step, previous, prev_count,
+                                      report.contacts, slot, c,
+                                      Real(c.friction))
+                 : BasicVector<Real>{};
+        p[base] = wi.x;
+        p[base + 1] = wi.y;
+        p[base + 2] = wi.z;
       }
-      dir = axis == 0 ? f.n : axis == 1 ? f.t : f.u;
-      p[t] = warm ? component(cone(previous.impulses[step.index(slot)]
-                                       .template cast<Real>(),
-                                   Real(c.friction)),
-                              axis)
-                  : Real(0);
       const int row_base = tri_off(t);
       for (int j = 0; j <= t; ++j) {
         w[row_base + j] = 0;
       }
     }
     __syncthreads();
-
-    // Tiled W = J M^-1 J' assembly (lower triangle only).
-    int base_dof = desc.min_dof;
-    for (int pass = 0;; ++pass) {
-      int tile_len = dofs - base_dof;
-      if (tile_len > tile) {
-        tile_len = tile;
-      }
-      if (tile_len < 0) {
-        tile_len = 0;
-      }
-      int next_dof = INT_MAX;
-      if (active) {
-        for (int k = 0; k < tile_len; ++k) {
-          jac[k * rows + t] = 0;
-          response[k * rows + t] = 0;
-        }
-        TiledColumns<rows, tile, Real> cols{jac + t, response + t, base_dof,
-                                            &next_dof, nullptr};
-        const auto resp = step.template visit<false>(c, dir, cols);
-        if (pass == 0) {
-          v[t] = resp.velocity + (axis == 0 ? Real(f.bias) : Real(0));
-        }
-      }
-      __syncthreads();
-      if (active) {
-        const int row_base = tri_off(t);
-        for (int j = 0; j <= t; ++j) {
-          Real dot = 0;
-#pragma unroll 4
-          for (int k = 0; k < tile_len; ++k) {
-            dot += jac[k * rows + t] * response[k * rows + j];
-          }
-          w[row_base + j] += dot;
-        }
-      }
-      const int next_base = block_min_int<warps>(next_dof, ibuf);
-      if (next_base == INT_MAX) {
-        break;
-      }
-      base_dof = next_base;
-      __syncthreads();
-    }
-    if (active) {
-      free_v[t] = v[t];
-    }
+    build_tree_colors(count, c_ta, c_tb, color_pts, color_off, num_colors_s);
     __syncthreads();
+    const int num_colors = *num_colors_s;
+
+    assemble_block_delassus<rows, tile, warps, Real>(
+        step, c, f, dir, dofs, desc.min_dof, ws.tree_dof_offset, active, point,
+        axis, ta, tb, c_ta, c_tb, touched_pt, w, jac, response, v, free_v,
+        ibuf);
 
     const Real threshold = threshold_for<Real>(options.tolerance);
     const Real mu_i = active ? mu[point] : Real(0);
+    const bool has_warm = warm && __syncthreads_or(active && p[t] != Real(0));
     bool warm_solved = false;
-    if (warm) {
+    if (has_warm) {
       Real trial = active ? v[t] : Real(0);
       if (active) {
-        for (int j = 0; j < n; ++j) {
-          trial += tri_get(w, t, j) * p[j];
+        for (int jp = 0; jp < count; ++jp) {
+          if (share_tree(ta, tb, c_ta[jp], c_tb[jp])) {
+            const int j = 3 * jp;
+            trial += tri_get(w, t, j) * p[j] +
+                     tri_get(w, t, j + 1) * p[j + 1] +
+                     tri_get(w, t, j + 2) * p[j + 2];
+          }
         }
         buf1[t] = trial;
       }
@@ -2494,18 +2923,20 @@ __global__ void solve_islands_block(StepT<Real> step,
         after_e = error({p[base], p[base + 1], p[base + 2]},
                         {buf1[base], buf1[base + 1], buf1[base + 2]}, mu_i);
       }
-      const Real before = block_max<warps>(before_e, warp_buf);
-      const Real after = block_max<warps>(after_e, warp_buf);
-      if (active) {
-        if (after < before) {
+      const Real before_sum = block_sum<warps>(before_e, warp_buf);
+      const Real after_sum = block_sum<warps>(after_e, warp_buf);
+      const Real after_max = block_max<warps>(after_e, warp_buf);
+      if (after_sum < before_sum && finite(after_sum)) {
+        if (active) {
           v[t] = buf1[t];
-        } else {
+        }
+        warm_solved = after_max <= threshold && finite(after_max);
+      } else {
+        if (active) {
           p[t] = 0;
         }
       }
       __syncthreads();
-      const Real best_warm = after < before ? after : before;
-      warm_solved = best_warm <= threshold && finite(best_warm);
     }
 
     const bool predict =
@@ -2513,39 +2944,205 @@ __global__ void solve_islands_block(StepT<Real> step,
     const int predictor =
         warm_solved
             ? 1
-            : (predict ? sticking_block<rows, warps>(w, n, mu, free_v,
-                                                     threshold, warm, p, v,
-                                                     buf1, buf2, buf3, buf4,
-                                                     warp_buf)
+            : (predict ? sticking_block<rows, warps>(
+                             w, n, count, mu, free_v, threshold, has_warm, ta,
+                             tb, c_ta, c_tb, p, v, buf1, buf2, buf3, buf4,
+                             warp_buf)
                        : 0);
 
-    int iterations = 0, coupled = 0;
-    for (; !predictor && iterations + coupled < options.max_iterations;) {
+    bool converged = predictor != 0;
+    int iterations = 0;
+    constexpr int fast_sweeps = fast_pgs_sweeps_for<Real>();
+    const int fast_limit =
+        options.max_iterations < fast_sweeps ? options.max_iterations
+                                             : fast_sweeps;
+    for (; !converged && iterations < fast_limit;) {
       ++iterations;
-      for (int j = 0; j < n; j += 3) {
-        if (!t) {
-          const MobilityT<Real> a{tri_get(w, j, j),         tri_get(w, j + 1, j),
-                                  tri_get(w, j + 2, j),     tri_get(w, j + 1, j + 1),
-                                  tri_get(w, j + 2, j + 1), tri_get(w, j + 2, j + 2)};
-          const BasicVector<Real> old{p[j], p[j + 1], p[j + 2]};
-          const BasicVector<Real> speed{v[j], v[j + 1], v[j + 2]};
-          const auto next = a.update(old, speed, mu[j / 3]);
-          const auto delta = next - old;
-          p[j] = next.x;
-          p[j + 1] = next.y;
-          p[j + 2] = next.z;
-          delta_s[0] = delta.x;
-          delta_s[1] = delta.y;
-          delta_s[2] = delta.z;
-        }
-        __syncthreads();
-        if (active) {
-          v[t] += tri_get(w, t, j) * delta_s[0] +
-                  tri_get(w, t, j + 1) * delta_s[1] +
-                  tri_get(w, t, j + 2) * delta_s[2];
-        }
-        __syncthreads();
+      block_colored_pgs_sweep(w, mu, active, ta, tb, c_ta, c_tb, color_pts,
+                              color_off, num_colors, p, v, delta_s);
+      bool ok = true;
+      if (active && axis == 0) {
+        ok = error({p[base], p[base + 1], p[base + 2]},
+                   {v[base], v[base + 1], v[base + 2]}, mu_i) <= threshold;
       }
+      if (__syncthreads_and(ok)) {
+        converged = true;
+        break;
+      }
+    }
+
+    if (active && axis == 0) {
+      scratch.impulses[step.index(slot)] =
+          BasicVector<Real>{p[base], p[base + 1], p[base + 2]}
+              .template cast<double>();
+      if (scratch.keys) {
+        scratch.keys[step.index(slot)] = make_warm_key(c);
+      }
+    }
+    __syncthreads();
+
+    if (!converged && iterations < options.max_iterations) {
+      // Defer to the compacted hard-tail kernel without applying impulses yet.
+      if (!t) {
+        ws.hard_buckets[hard_id]
+                       [atomicAdd(&ws.bucket_counts[5 + hard_id], 1)] =
+            island_idx;
+      }
+      __syncthreads();
+      continue;
+    }
+
+    block_colored_apply(step, world_pts, options, scratch, ws, desc, color_pts,
+                        color_off, num_colors);
+    if (!t) {
+      atomicMax(&report.iterations, iterations);
+      atomicMax(&report.sticking_iterations, predictor);
+    }
+    __syncthreads();
+  }
+}
+
+// Compacted hard-tail kernel for unconverged block48 / block96 islands:
+// inherits the fast_pgs_sweeps PGS iterate from scratch.impulses and runs
+// immediate Gauss-Jordan + ADMM + damped LM Newton + remaining PGS sweeps.
+template <int rows, int threads, int tile, int hard_id, class Real>
+__global__ void solve_islands_block_hard(StepT<Real> step,
+                                         DeviceContactBatch contacts,
+                                         ContactSolverOptions options,
+                                         Results scratch, int dofs,
+                                         IslandWorkspace ws,
+                                         const int *only_any) {
+  if (only_any && !*only_any) {
+    return;
+  }
+  const int total = ws.bucket_counts[5 + hard_id];
+  if (!total) {
+    return;
+  }
+  constexpr int warps = threads / 32;
+  constexpr std::size_t tri = std::size_t(rows) * (rows + 1) / 2;
+  constexpr std::size_t work = block_work_entries<rows, tile, Real>();
+  constexpr int pts = rows / 3;
+  extern __shared__ unsigned char smem_raw[];
+  Real *smem = reinterpret_cast<Real *>(smem_raw);
+  Real *w = smem;
+  Real *work_buf = w + tri;
+  Real *jac = work_buf;
+  Real *response = work_buf + std::size_t(tile) * rows;
+  Real *p = work_buf + work;
+  Real *v = p + rows;
+  Real *free_v = v + rows;
+  Real *buf1 = free_v + rows;
+  Real *buf2 = buf1 + rows;
+  Real *buf3 = buf2 + rows;
+  Real *buf4 = buf3 + rows;
+  Real *mu = buf4 + rows;
+  Real *scale = mu + pts;
+  Real *warp_buf = scale + pts;
+  Real *delta_s = warp_buf + 8;
+  int *ibuf = reinterpret_cast<int *>(delta_s + 3 * max_color_width);
+  int *c_ta = ibuf + 16;
+  int *c_tb = c_ta + pts;
+  int *touched_pt = c_tb + pts;
+  int *color_pts = touched_pt + pts;
+  int *color_off = color_pts + pts;
+  int *num_colors_s = color_off + (pts + 1);
+
+  const int t = threadIdx.x;
+  for (int idx = blockIdx.x; idx < total; idx += gridDim.x) {
+    const IslandDesc desc = ws.islands[ws.hard_buckets[hard_id][idx]];
+    step.world = desc.world;
+    auto &report = scratch.reports[step.world];
+    const int count = desc.count;
+    if (report.iterations < 0 || !count) {
+      continue;
+    }
+    const int n = count * 3;
+    const bool active = t < n;
+    const int point = active ? t / 3 : 0;
+    const int axis = t % 3;
+    const int base = 3 * point;
+    const int slot =
+        active
+            ? (ws.contact_order ? ws.contact_order[desc.offset + point] : point)
+            : 0;
+    const DeviceContact *world_pts =
+        contacts.contacts + step.world * contacts.capacity;
+    DeviceContact c{};
+    ContactFrame f{};
+    Vector dir{};
+    int ta = -1, tb = -1;
+    if (active) {
+      c = world_pts[slot];
+      f = frame(c, step.dt, options);
+      ta = step.nodes[c.a].tree;
+      tb = step.nodes[c.b].tree;
+      dir = axis == 0 ? f.n : axis == 1 ? f.t : f.u;
+      if (axis == 0) {
+        mu[point] = Real(c.friction);
+        c_ta[point] = ta;
+        c_tb[point] = tb;
+      }
+      // Inherit the fast_pgs_sweeps PGS iterate saved by solve_islands_block_fast.
+      p[t] = component(
+          scratch.impulses[step.index(slot)].template cast<Real>(), axis);
+      const int row_base = tri_off(t);
+      for (int j = 0; j <= t; ++j) {
+        w[row_base + j] = 0;
+      }
+    }
+    __syncthreads();
+    build_tree_colors(count, c_ta, c_tb, color_pts, color_off, num_colors_s);
+    __syncthreads();
+    const int num_colors = *num_colors_s;
+
+    assemble_block_delassus<rows, tile, warps, Real>(
+        step, c, f, dir, dofs, desc.min_dof, ws.tree_dof_offset, active, point,
+        axis, ta, tb, c_ta, c_tb, touched_pt, w, jac, response, v, free_v,
+        ibuf);
+
+    // Reconstruct v = free_v + W * p for the inherited iterate.
+    if (active) {
+      Real vel = free_v[t];
+      for (int jp = 0; jp < count; ++jp) {
+        if (share_tree(ta, tb, c_ta[jp], c_tb[jp])) {
+          const int j = 3 * jp;
+          vel += tri_get(w, t, j) * p[j] +
+                 tri_get(w, t, j + 1) * p[j + 1] +
+                 tri_get(w, t, j + 2) * p[j + 2];
+        }
+      }
+      v[t] = vel;
+    }
+    __syncthreads();
+
+    const Real threshold = threshold_for<Real>(options.tolerance);
+    const Real mu_i = active ? mu[point] : Real(0);
+    Real *newton_ext =
+        (rows > 48 && ws.wide_newton)
+            ? (reinterpret_cast<Real *>(ws.wide_newton) +
+               std::size_t(blockIdx.x) * wide_newton_stride)
+            : nullptr;
+
+    int iterations = fast_pgs_sweeps_for<Real>();
+    int coupled = 0;
+    bool solved = false;
+    if (options.max_iterations > iterations) {
+      const int remaining = options.max_iterations - iterations;
+      const int admm_budget = remaining > 250 ? 250 : remaining;
+      const int result = redistribute_block<rows, warps, work>(
+          w, work_buf, newton_ext, buf1, n, mu, scale, free_v, threshold,
+          admm_budget, p, v, buf2, buf3, buf4, warp_buf, ibuf, 1);
+      coupled += result < 0 ? -result : result;
+      if (result > 0) {
+        solved = true;
+      }
+    }
+
+    for (; !solved && iterations + coupled < options.max_iterations;) {
+      ++iterations;
+      block_colored_pgs_sweep(w, mu, active, ta, tb, c_ta, c_tb, color_pts,
+                              color_off, num_colors, p, v, delta_s);
       bool ok = true;
       if (active && axis == 0) {
         ok = error({p[base], p[base + 1], p[base + 2]},
@@ -2554,45 +3151,31 @@ __global__ void solve_islands_block(StepT<Real> step,
       if (__syncthreads_and(ok)) {
         break;
       }
-      if ((iterations == 8 || iterations == 80) &&
-          options.max_iterations > iterations + coupled) {
+      if (iterations == 80 && options.max_iterations > iterations + coupled) {
         const int remaining = options.max_iterations - iterations - coupled;
-        const int cap = iterations == 8 ? 250 : remaining;
-        const int admm_budget = remaining > cap ? cap : remaining;
-        Real *newton_ext =
-            (rows > 48 && ws.wide_newton)
-                ? (reinterpret_cast<Real *>(ws.wide_newton) +
-                   std::size_t(blockIdx.x) * wide_newton_stride)
-                : nullptr;
         const int result = redistribute_block<rows, warps, work>(
             w, work_buf, newton_ext, buf1, n, mu, scale, free_v, threshold,
-            admm_budget, p, v, buf2, buf3, buf4, warp_buf, ibuf,
-            iterations == 80 ? 2 : 1);
+            remaining, p, v, buf2, buf3, buf4, warp_buf, ibuf, 2);
         coupled += result < 0 ? -result : result;
         if (result > 0) {
           break;
         }
       }
     }
+
     if (active && axis == 0) {
       scratch.impulses[step.index(slot)] =
           BasicVector<Real>{p[base], p[base + 1], p[base + 2]}
               .template cast<double>();
+      if (scratch.keys) {
+        scratch.keys[step.index(slot)] = make_warm_key(c);
+      }
     }
     __syncthreads();
+    block_colored_apply(step, world_pts, options, scratch, ws, desc, color_pts,
+                        color_off, num_colors);
     if (!t) {
-      for (int i = 0; i < count; ++i) {
-        const int s = ws.contact_order ? ws.contact_order[desc.offset + i] : i;
-        const Vector imp = scratch.impulses[step.index(s)];
-        if (imp.x != 0 || imp.y != 0 || imp.z != 0) {
-          const auto &ci = world_pts[s];
-          const auto fi = frame(ci, step.dt, options);
-          step.template visit<true>(
-              ci, fi.n * imp.x + fi.t * imp.y + fi.u * imp.z);
-        }
-      }
       atomicMax(&report.iterations, iterations);
-      atomicMax(&report.sticking_iterations, predictor);
       atomicMax(&report.redistribution_iterations, coupled);
     }
     __syncthreads();
@@ -2665,6 +3248,12 @@ __global__ void solve_islands_mf(StepT<Real> step, DeviceContactBatch contacts,
       }
       if (iterations >= options.max_iterations) {
         break;
+      }
+    }
+    if (scratch.keys) {
+      for (int i = 0; i < desc.count; ++i) {
+        const int s = ws.contact_order ? ws.contact_order[desc.offset + i] : i;
+        scratch.keys[step.index(s)] = make_warm_key(world_pts[s]);
       }
     }
     atomicMax(&report.iterations, iterations);
@@ -2833,21 +3422,42 @@ int configure_wide_limit(int device, bool fp32) {
   int max_optin = 48 * 1024;
   cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin,
                          device);
-  const std::size_t smem96 =
-      fp32 ? block_smem_bytes<96, 24, float>()
-           : block_smem_bytes<96, 24, double>();
-  if (smem96 <= 48 * 1024) {
+  const std::size_t fast_smem96 =
+      fp32 ? block_fast_smem_bytes<96, 24, float>()
+           : block_fast_smem_bytes<96, 24, double>();
+  const std::size_t hard_smem96 =
+      fp32 ? block_hard_smem_bytes<96, 24, float>()
+           : block_hard_smem_bytes<96, 24, double>();
+  const std::size_t need =
+      fast_smem96 > hard_smem96 ? fast_smem96 : hard_smem96;
+  if (need <= 48 * 1024) {
     return 32;
   }
-  if (smem96 <= static_cast<std::size_t>(max_optin)) {
+  if (need <= static_cast<std::size_t>(max_optin)) {
     if (fp32) {
-      cudaFuncSetAttribute(solve_islands_block<96, 128, 24, 2, float>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           static_cast<int>(smem96));
+      if (fast_smem96 > 48 * 1024) {
+        cudaFuncSetAttribute(
+            solve_islands_block_fast<96, 128, 24, 2, 1, float>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(fast_smem96));
+      }
+      if (hard_smem96 > 48 * 1024) {
+        cudaFuncSetAttribute(solve_islands_block_hard<96, 128, 24, 1, float>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(hard_smem96));
+      }
     } else {
-      cudaFuncSetAttribute(solve_islands_block<96, 128, 24, 2, double>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           static_cast<int>(smem96));
+      if (fast_smem96 > 48 * 1024) {
+        cudaFuncSetAttribute(
+            solve_islands_block_fast<96, 128, 24, 2, 1, double>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(fast_smem96));
+      }
+      if (hard_smem96 > 48 * 1024) {
+        cudaFuncSetAttribute(solve_islands_block_hard<96, 128, 24, 1, double>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(hard_smem96));
+      }
     }
     return 32;
   }
@@ -2881,14 +3491,16 @@ void launch(StepT<Real> step, DeviceContactBatch contacts,
       (islands.num_trees > 1 || contacts.capacity > 8);
 
   const int wide_limit = launch_opts.wide_limit;
-  constexpr std::size_t smem48 = block_smem_bytes<48, 24, Real>();
-  constexpr std::size_t smem96 = block_smem_bytes<96, 24, Real>();
+  constexpr std::size_t fast_smem48 = block_fast_smem_bytes<48, 24, Real>();
+  constexpr std::size_t hard_smem48 = block_hard_smem_bytes<48, 24, Real>();
+  constexpr std::size_t fast_smem96 = block_fast_smem_bytes<96, 24, Real>();
+  constexpr std::size_t hard_smem96 = block_hard_smem_bytes<96, 24, Real>();
   const int *only = launch_opts.only;
   const int *only_any = launch_opts.only_any;
   int *world_failed = launch_opts.world_failed;
 
   if (use_islands) {
-    cudaMemsetAsync(islands.bucket_counts, 0, 5 * sizeof(int), stream);
+    cudaMemsetAsync(islands.bucket_counts, 0, 7 * sizeof(int), stream);
     prepare_islands<<<blocks, threads, 0, stream>>>(
         step, contacts, scratch, islands, dofs, wide_limit, only, only_any,
         world_failed, failure);
@@ -2912,11 +3524,12 @@ void launch(StepT<Real> step, DeviceContactBatch contacts,
       if (contacts.capacity <= 4) {
         solve_contacts_direct<12><<<step.worlds, 32, 0, stream>>>(
             step, contacts, options, scratch, previous, dofs, islands.dof_node,
-            matrix, only, only_any);
+            islands.tree_dof_offset, matrix, only, only_any);
       } else {
         solve_contacts_direct<24><<<step.worlds, 32, 0, stream>>>(
             step, contacts, options, scratch, previous, dofs, islands.dof_node,
-            static_cast<Real *>(nullptr), only, only_any);
+            islands.tree_dof_offset, static_cast<Real *>(nullptr), only,
+            only_any);
       }
       if (matrix) {
         sweep<<<blocks, threads, 0, stream>>>(step, contacts, options, scratch,
@@ -2937,23 +3550,31 @@ void launch(StepT<Real> step, DeviceContactBatch contacts,
       if (contacts.capacity >= 9) {
         const int per_w =
             max_ipw < contacts.capacity / 9 ? max_ipw : contacts.capacity / 9;
-        const int grid1 = cap_grid(per_w, 2048);
-        if (grid1 > 0) {
-          solve_islands_block<48, 64, 24, 1, Real>
-              <<<grid1, 64, smem48, stream>>>(step, contacts, options, scratch,
-                                              previous, dofs, islands,
-                                              only_any);
+        const int grid1_fast = cap_grid(per_w, 1024);
+        const int grid1_hard = cap_grid(per_w, 512);
+        if (grid1_fast > 0) {
+          solve_islands_block_fast<48, 64, 24, 1, 0, Real>
+              <<<grid1_fast, 64, fast_smem48, stream>>>(
+                  step, contacts, options, scratch, previous, dofs, islands,
+                  only_any);
+          solve_islands_block_hard<48, 64, 24, 0, Real>
+              <<<grid1_hard, 64, hard_smem48, stream>>>(
+                  step, contacts, options, scratch, dofs, islands, only_any);
         }
       }
       if (contacts.capacity >= 17 && wide_limit >= 32) {
         const int per_w =
             max_ipw < contacts.capacity / 17 ? max_ipw : contacts.capacity / 17;
-        const int grid2 = cap_grid(per_w, wide_newton_blocks);
-        if (grid2 > 0) {
-          solve_islands_block<96, 128, 24, 2, Real>
-              <<<grid2, 128, smem96, stream>>>(step, contacts, options, scratch,
-                                               previous, dofs, islands,
-                                               only_any);
+        const int grid2_fast = cap_grid(per_w, 1024);
+        const int grid2_hard = cap_grid(per_w, wide_newton_blocks);
+        if (grid2_fast > 0) {
+          solve_islands_block_fast<96, 128, 24, 2, 1, Real>
+              <<<grid2_fast, 128, fast_smem96, stream>>>(
+                  step, contacts, options, scratch, previous, dofs, islands,
+                  only_any);
+          solve_islands_block_hard<96, 128, 24, 1, Real>
+              <<<grid2_hard, 128, hard_smem96, stream>>>(
+                  step, contacts, options, scratch, dofs, islands, only_any);
         }
       }
       if (contacts.capacity > wide_limit) {

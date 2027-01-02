@@ -3362,3 +3362,112 @@ TEST_CASE("CUDA ABA block96 wide-island FP64 and FP32 Newton solves 30 coupled c
     CHECK(rep[w].solve.friction_error <= copts.tolerance);
   }
 }
+
+TEST_CASE("CUDA ABA proximity warm-start survives contact flicker and slot "
+          "reordering in block96") {
+  // Three 25 kg bases supporting a 4 kg crate with 30 coupled contacts.
+  // Step 1 solves 30 contacts; Step 2 drops one contact (29 contacts) AND
+  // reverses the slot order. Warm-start must match the remaining 29 contacts
+  // by (body_a, body_b, position) and converge with strictly fewer iterations
+  // than a cold solve.
+  ModelBuilder b;
+  int bases[3];
+  for (int r = 0; r < 3; ++r) {
+    const double a = 2.0 * 3.141592653589793 * r / 3.0;
+    bases[r] = b.add_body("base_" + std::to_string(r), 25.0,
+                          Mat3::Identity() * 2.5,
+                          {{std::cos(a), std::sin(a), 0.5}});
+  }
+  const int box = b.add_body("crate", 4.0, Vec3{0.06, 0.06, 0.1}.asDiagonal(),
+                             {{0, 0, 0.9}});
+  const auto model = b.build();
+
+  constexpr int worlds = 4;
+  std::vector<State> initial(worlds, model.initial_state);
+  for (int w = 0; w < worlds; ++w) {
+    for (int r = 0; r < 3; ++r) {
+      initial[w].bodies[bases[r]].velocity = {0.03 * (r - 1), -0.02, -0.05};
+    }
+    initial[w].bodies[box].velocity = {0.04, 0.02, -0.06};
+  }
+  std::vector<HardContact> base_pts;
+  for (int r = 0; r < 3; ++r) {
+    const double a = 2.0 * 3.141592653589793 * r / 3.0;
+    const double cx = std::cos(a), cy = std::sin(a);
+    for (int k = 0; k < 8; ++k) {
+      const double ang = 2.0 * 3.141592653589793 * k / 8.0;
+      const double rad = (k % 2 == 0) ? 0.14 : 0.08;
+      base_pts.push_back(
+          {0, bases[r],
+           {cx + rad * std::cos(ang), cy + rad * std::sin(ang), 0.0},
+           Vec3::UnitZ(), 0.0, 0.8});
+    }
+    const double sx = -std::sin(a), sy = std::cos(a);
+    for (int k : {-1, 1}) {
+      base_pts.push_back(
+          {bases[r], box,
+           {0.8 * cx + 0.1 * k * sx, 0.8 * cy + 0.1 * k * sy, 0.85},
+           Vec3::UnitZ(), -1e-4, 0.8});
+    }
+  }
+  REQUIRE(base_pts.size() == 30);
+
+  Contacts c30(worlds, 30), c29_rev(worlds, 30);
+  for (int w = 0; w < worlds; ++w) {
+    c30.counts[w] = 30;
+    for (int i = 0; i < 30; ++i) {
+      c30.set(w, i, base_pts[i]);
+    }
+    // Drop slot 0 and reverse the remaining 29 contacts.
+    c29_rev.counts[w] = 29;
+    for (int i = 0; i < 29; ++i) {
+      c29_rev.set(w, i, base_pts[29 - i]);
+    }
+  }
+  const auto dev30 = c30.upload();
+  const auto dev29 = c29_rev.upload();
+
+  const bool fp32 = GENERATE(false, true);
+  CAPTURE(fp32);
+  gpu::JointSolverOptions jopt;
+  jopt.solver = fp32 ? gpu::JointSolver::ArticulatedFP32
+                     : gpu::JointSolver::Articulated;
+  gpu::ContactSolverOptions warm_opts;
+  warm_opts.tolerance = fp32 ? 1e-4 : 1e-8;
+  warm_opts.fallback_tolerance = 0;
+  warm_opts.warm_start = true;
+  gpu::ContactSolverOptions cold_opts = warm_opts;
+  cold_opts.warm_start = false;
+
+  gpu::BatchSimulator sim_warm(model, worlds, 0, jopt);
+  sim_warm.set_states(initial);
+  // Step 1 arrests initial impact; Step 2 establishes steady-state 30-contact
+  // support impulses; Step 3 flickers to 29 contacts in reversed slot order.
+  sim_warm.step_with_contacts(.001, dev30, warm_opts);
+  sim_warm.step_with_contacts(.001, dev30, warm_opts);
+  const auto mid_states = sim_warm.states();
+  sim_warm.step_with_contacts(.001, dev29, warm_opts);
+  const auto warm_rep = sim_warm.articulated_reports();
+
+  gpu::BatchSimulator sim_cold(model, worlds, 0, jopt);
+  sim_cold.set_states(mid_states);
+  sim_cold.step_with_contacts(.001, dev29, cold_opts);
+  const auto cold_rep = sim_cold.articulated_reports();
+
+  for (int w = 0; w < worlds; ++w) {
+    REQUIRE(warm_rep[w].solve.contacts == 29);
+    CHECK(warm_rep[w].solve.feasibility_error <= warm_opts.tolerance);
+    CHECK(warm_rep[w].solve.complementarity_error <= warm_opts.tolerance);
+    CHECK(warm_rep[w].solve.friction_error <= warm_opts.tolerance);
+    const int warm_work =
+        warm_rep[w].solve.iterations + warm_rep[w].solve.redistribution_iterations;
+    const int cold_work =
+        cold_rep[w].solve.iterations + cold_rep[w].solve.redistribution_iterations;
+    CAPTURE(w, warm_work, cold_work, warm_rep[w].solve.sticking_iterations,
+            cold_rep[w].solve.sticking_iterations);
+    // Warm-start with flickered count + reversed slots should finish with
+    // dramatically less work than cold-start (no heavy ADMM tail).
+    CHECK(warm_work < cold_work);
+    CHECK(warm_work <= (fp32 ? 35 : 20));
+  }
+}

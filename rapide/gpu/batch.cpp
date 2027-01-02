@@ -1257,6 +1257,10 @@ struct BatchSimulator::Impl {
       cudaFree(aba_islands.buckets[b]);
       aba_islands.buckets[b] = nullptr;
     }
+    for (int h = 0; h < 2; ++h) {
+      cudaFree(aba_islands.hard_buckets[h]);
+      aba_islands.hard_buckets[h] = nullptr;
+    }
     cudaFree(aba_islands.bucket_counts);
     cudaFree(aba_islands.uf_scratch);
     cudaFree(aba_islands.wide_newton);
@@ -1285,6 +1289,9 @@ struct BatchSimulator::Impl {
     for (int b = 0; b < 4; ++b) {
       next.buckets[b] = nullptr;
     }
+    for (int h = 0; h < 2; ++h) {
+      next.hard_buckets[h] = nullptr;
+    }
     next.bucket_counts = nullptr;
     next.uf_scratch = nullptr;
     next.wide_newton = nullptr;
@@ -1300,14 +1307,16 @@ struct BatchSimulator::Impl {
       allocate(next.buckets[0], detail::checked_product(worlds, max_ipw),
                bytes);
       if (capacity >= 9) {
-        allocate(next.buckets[1],
-                 detail::checked_product(worlds, std::min(max_ipw, capacity / 9)),
-                 bytes);
+        const auto b1_cap = detail::checked_product(
+            worlds, std::min(max_ipw, capacity / 9));
+        allocate(next.buckets[1], b1_cap, bytes);
+        allocate(next.hard_buckets[0], b1_cap, bytes);
       }
       if (capacity >= 17) {
         const auto wide_cap = detail::checked_product(
             worlds, std::min(max_ipw, capacity / 17));
         allocate(next.buckets[2], wide_cap, bytes);
+        allocate(next.hard_buckets[1], wide_cap, bytes);
         const std::size_t active_blocks = std::min<std::size_t>(
             wide_cap, detail::articulated::wide_newton_blocks);
         if (active_blocks > 0) {
@@ -1323,7 +1332,7 @@ struct BatchSimulator::Impl {
             detail::checked_product(worlds, std::min(max_ipw, capacity / 33)),
             bytes);
       }
-      allocate(next.bucket_counts, 5, bytes);
+      allocate(next.bucket_counts, 7, bytes);
       if (aba_islands.num_trees > 64) {
         allocate(next.uf_scratch,
                  detail::checked_product(worlds, 5 * aba_islands.num_trees),
@@ -1334,6 +1343,9 @@ struct BatchSimulator::Impl {
       cudaFree(next.islands);
       for (int b = 0; b < 4; ++b) {
         cudaFree(next.buckets[b]);
+      }
+      for (int h = 0; h < 2; ++h) {
+        cudaFree(next.hard_buckets[h]);
       }
       cudaFree(next.bucket_counts);
       cudaFree(next.uf_scratch);
@@ -1373,11 +1385,24 @@ struct BatchSimulator::Impl {
     const auto grow_results = [&](detail::articulated::Results &res) {
       if (res.capacity < capacity) {
         detail::Vector *next = nullptr;
-        allocate(next, detail::checked_product(worlds, capacity),
-                 contact_allocated_bytes);
-        contact_allocated_bytes -= worlds * res.capacity * sizeof(*next);
+        detail::articulated::WarmKey *next_keys = nullptr;
+        std::size_t added = 0;
+        try {
+          const auto slots = detail::checked_product(worlds, capacity);
+          allocate(next, slots, added);
+          allocate(next_keys, slots, added);
+        } catch (...) {
+          cudaFree(next);
+          cudaFree(next_keys);
+          throw;
+        }
+        contact_allocated_bytes += added;
+        contact_allocated_bytes -=
+            worlds * res.capacity * (sizeof(*next) + sizeof(*next_keys));
         cudaFree(res.impulses);
+        cudaFree(res.keys);
         res.impulses = next;
+        res.keys = next_keys;
         res.capacity = capacity;
         release_contact_graphs();
       }
@@ -1860,8 +1885,10 @@ struct BatchSimulator::Impl {
     cudaFree(pgs_matrix);
     cudaFree(scratch.reports);
     cudaFree(scratch.impulses);
+    cudaFree(scratch.keys);
     cudaFree(committed.reports);
     cudaFree(committed.impulses);
+    cudaFree(committed.keys);
     cudaFree(solver_work);
     release_contacts(contact_ws);
     release_contact_sparse(contact_jw);

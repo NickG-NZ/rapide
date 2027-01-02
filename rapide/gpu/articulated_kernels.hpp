@@ -7,9 +7,19 @@ inline constexpr int tile_size = 12 * 13;
 inline constexpr int wide_newton_blocks = 512;
 inline constexpr std::size_t wide_newton_stride = 96 * 96 + 96 * 97 / 2;
 
+struct WarmKey {
+  int a = -1;
+  int b = -1;
+  float px = 0;
+  float py = 0;
+  float pz = 0;
+  int pad = 0;
+};
+
 struct Results {
   ArticulatedSolveReport *reports = nullptr;
   Vector *impulses = nullptr;
+  WarmKey *keys = nullptr;
   int capacity = 0;
 };
 
@@ -28,7 +38,10 @@ struct IslandWorkspace {
   int *contact_order = nullptr;
   IslandDesc *islands = nullptr;
   int *buckets[4] = {};
-  int *bucket_counts = nullptr; // [0..3]: per-bucket counts, [4]: total islands
+  int *hard_buckets[2] = {};
+  // [0..3]: per-bucket counts, [4]: total islands,
+  // [5]: hard block48 count, [6]: hard block96 count.
+  int *bucket_counts = nullptr;
   int *uf_scratch = nullptr;    // [worlds * 5 * num_trees] when num_trees > 64
   // Per-block global scratch [wide_newton_blocks * wide_newton_stride] doubles
   // for block96 dense Gauss-Jordan + LM Newton when J + J'J exceeds shared mem.
