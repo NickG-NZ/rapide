@@ -24,8 +24,8 @@
   <meta name="twitter:image:alt" content="An ANYmal C quadruped trotting in Rapide with its foot contacts highlighted.">
   <link rel="icon" href="assets/brand/rapide-icon.png" type="image/png" sizes="512x512">
   <link rel="preload" as="font" href="site/geist-latin.woff2" type="font/woff2" crossorigin>
-  <link rel="preload" as="image" href="site/trot.webp?v=2">
-  <link rel="stylesheet" href="site/style.css?v=7">
+  <link rel="preload" as="image" href="site/rapide-launch.webp">
+  <link rel="stylesheet" href="site/style.css?v=8">
   <script defer src="site/site.js?v=4"></script>
 </head>
 <body id="top">
@@ -61,6 +61,13 @@
         <a href="https://github.com/NickG-NZ/rapide"><svg><use href="#github"/></svg>Code</a>
       </div>
     </div>
+
+    <video id="launch-film" class="shell" controls playsinline preload="none"
+           poster="site/rapide-launch.webp" src="site/rapide-launch.mp4"
+           aria-label="Rapide launch film, 47 seconds">
+      <track kind="captions" src="site/rapide-launch.vtt" srclang="en" label="English">
+      <a href="site/rapide-launch.mp4">Watch the Rapide launch film</a>
+    </video>
 
     <section id="abstract" class="shell" aria-labelledby="abstract-title">
       <video id="trot" muted loop playsinline preload="none" poster="site/trot.webp?v=2" data-src="site/trot.mp4?v=2"

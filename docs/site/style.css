@@ -88,6 +88,13 @@ h1 { font-size: clamp(55px,5.4vw,79px); letter-spacing: -.06em; }
 .references a, .text-link { color: var(--link); gap: 7px; }
 .references a:hover, .text-link:hover { text-decoration: underline; text-underline-offset: 4px; }
 .forthcoming { color: var(--muted); font-weight: 420; }
+#launch-film {
+  max-width: 920px;
+  aspect-ratio: 16 / 9;
+  margin-block: 12px 24px;
+  border-radius: 10px;
+  background: #101d29;
+}
 h2 { font-size: clamp(32px,2.8vw,42px); letter-spacing: -.044em; margin-bottom: 20px; }
 h3 { font-size: clamp(24px,2.15vw,31px); letter-spacing: -.033em; margin: 52px 0 18px; }
 h4 { font-size: 21px; letter-spacing: -.03em; margin-bottom: 12px; }
