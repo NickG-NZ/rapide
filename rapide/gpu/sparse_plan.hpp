@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace rapide::gpu::detail {
@@ -12,8 +13,11 @@ namespace rapide::gpu::detail {
 // within a world, but keep 32-bit indices into the full update stream.
 inline constexpr int max_branches = 4;
 using SparseIndex = std::uint16_t;
-static_assert(max_joint_rows * (max_joint_rows + 1) / 2 + max_joint_rows <=
-              65535);
+// Rows and packed widths fit a byte in the default build.
+using RowIndex = std::conditional_t<wide_joints, std::uint16_t, std::uint8_t>;
+// One bit per hinge.
+using HingeMask = std::conditional_t<wide_joints, std::uint64_t, unsigned>;
+inline constexpr HingeMask one_hinge = 1;
 
 struct alignas(8) SparseColumn {
   SparseIndex first, end, row; // Diagonal first. Zero end denotes an idle lane.
@@ -25,10 +29,10 @@ struct alignas(8) SparseColumn {
 inline constexpr int lanes_per_column = 32 / max_branches;
 struct alignas(8) SubstitutionLane {
   SparseIndex first;
-  std::uint8_t row, length; // Includes diagonal. Zero length denotes an idle lane.
-  std::uint8_t targets[2];
+  RowIndex row, length; // Includes diagonal. Zero length denotes an idle lane.
+  RowIndex targets[2];
 };
-static_assert(sizeof(SubstitutionLane) == 8);
+static_assert(sizeof(SubstitutionLane) == (wide_joints ? 16 : 8));
 struct alignas(8) SparseWave {
   int begin, end;
 };
@@ -41,16 +45,15 @@ struct alignas(8) SparseUpdate {
 // in a wider column with other neighbors before or after its triangle.
 struct alignas(8) BranchPanel {
   SparseIndex first;
-  std::uint8_t row, neighbor; // Equal for an unused branch.
+  RowIndex row, neighbor; // Equal for an unused branch.
   SparseIndex neighbor_first;
-  std::uint8_t width, prefix;
+  RowIndex width, prefix;
 };
-static_assert(sizeof(BranchPanel) == 8);
+static_assert(sizeof(BranchPanel) == (wide_joints ? 16 : 8));
 // Residual rows are interleaved in groups of 32. A lane advances one
 // stride per term, preserving the order of the original physical entries.
 inline constexpr int residual_stride = 32;
 static_assert(max_joint_rows % residual_stride == 0);
-static_assert(max_joint_rows * max_joint_rows + residual_stride <= 65535);
 struct alignas(4) SparseTerm {
   SparseIndex slot, other;
 };
@@ -61,15 +64,15 @@ struct alignas(4) ResidualRow {
 // Endpoint indices address the two halves of the matrix kernel's shared
 // arrays. The low bits retain the row even for an initially zero fill slot.
 struct alignas(4) RowCoupling {
-  std::uint8_t p, q, count;
+  RowIndex p, q;
+  std::uint8_t count;
   std::int8_t linear;
 };
-static_assert(max_joint_rows == 128);
 
 inline RowCoupling row_coupling(int a, int b,
                                 const std::vector<JointRow> &joints,
                                 const std::vector<BodyProperties> &bodies) {
-  RowCoupling pair{std::uint8_t(a), std::uint8_t(b), 0, 0};
+  RowCoupling pair{RowIndex(a), RowIndex(b), 0, 0};
   for (int s = 0; s < 2; ++s) {
     const int id = s ? joints[a].b : joints[a].a;
     if (bodies[id].inverse_mass == 0 ||
@@ -183,8 +186,8 @@ inline void plan_branch_panels(int n, SparsePlan &plan,
         first = col.end;
         next = out.end;
       }
-      group[lane] = {head.first, std::uint8_t(a), std::uint8_t(b), parent.first,
-                     std::uint8_t(width), std::uint8_t(prefix)};
+      group[lane] = {head.first, RowIndex(a), RowIndex(b), parent.first,
+                     RowIndex(width), RowIndex(prefix)};
     }
     plan.branches.insert(plan.branches.end(), group, group + max_branches);
   }
@@ -288,28 +291,29 @@ inline void plan_forward_paths(int n, SparsePlan &plan,
                                int panel_rows = detail::panel_rows) {
   plan.forward_paths.clear();
   plan.serial_rows = 0;
-  if (!mark_response_panels(n, plan, panel_rows)) {
+  // Paths track reachable hinges in a mask. Larger models use every wave.
+  if (n / panel_rows > int(8 * sizeof(HingeMask)) ||
+      !mark_response_panels(n, plan, panel_rows)) {
     return;
   }
   plan.serial_rows = serial_forward_rows(n, plan, panel_rows);
   const auto waves = plan.waves.size() - plan.serial_rows;
-  static_assert(max_joint_rows / detail::panel_rows <= 32);
   const int count = n / panel_rows;
   // The verified panels partition the rows into consecutive hinges. Each path has count slots with zero end marking unused slots.
   plan.forward_paths.resize((count + 1) * count);
   for (int source = 0; source <= count; ++source) {
     auto *next = plan.forward_paths.data() + source * count;
-    unsigned reached = source == count ? ~0u : 1u << source;
+    HingeMask reached = source == count ? ~HingeMask(0) : one_hinge << source;
     for (std::size_t w = 0; w < waves; w += panel_rows) {
       for (int branch = 0; branch < max_branches; ++branch) {
         const auto head = plan.columns[w * max_branches + branch];
-        if (!head.end || !(reached & (1u << (head.row / panel_rows)))) {
+        if (!head.end || !(reached & (one_hinge << (head.row / panel_rows)))) {
           continue;
         }
         *next++ = head;
         // Every external row occurs in the first column of the panel.
         for (int i = head.first + 1; i < head.end; ++i) {
-          reached |= 1u << ((plan.pairs[i] % n) / panel_rows);
+          reached |= one_hinge << ((plan.pairs[i] % n) / panel_rows);
         }
       }
     }
@@ -387,17 +391,21 @@ inline SparsePlan plan_sparse(int n, const std::vector<int> &physical) {
     }
   }
 
+  if (plan.pairs.size() + n > 65535) {
+    throw std::invalid_argument("Joint graph has too much fill for the sparse solver");
+  }
+
   // Store the substitution schedule in lane order for a coalesced read
   // per wave. Relative lengths let lanes check bounds without the offset.
   plan.substitutions.reserve(plan.columns.size() * lanes_per_column);
   for (const auto &col : plan.columns) {
     for (int lane = 0; lane < lanes_per_column; ++lane) {
-      SubstitutionLane item{col.first, std::uint8_t(col.row),
-                            std::uint8_t(col.end - col.first), {}};
+      SubstitutionLane item{col.first, RowIndex(col.row),
+                            RowIndex(col.end - col.first), {}};
       int i = col.first + 1 + lane;
       for (auto &target : item.targets) {
         if (i < col.end) {
-          target = std::uint8_t(plan.pairs[i] % n);
+          target = RowIndex(plan.pairs[i] % n);
         }
         i += lanes_per_column;
       }
@@ -448,6 +456,9 @@ inline SparsePlan plan_sparse(int n, const std::vector<int> &physical) {
       for (auto term : terms[r]) {
         plan.terms[next] = term;
         next += residual_stride;
+      }
+      if (next > 65535) {
+        throw std::invalid_argument("Joint graph is too dense for the sparse solver");
       }
       plan.residual_rows.push_back({SparseIndex(start), SparseIndex(next)});
     }

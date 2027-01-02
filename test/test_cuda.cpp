@@ -263,7 +263,7 @@ TEST_CASE(
   options.solver = gpu::JointSolver::Direct;
   REQUIRE_THROWS_AS(gpu::BatchSimulator(model, 1, 0, options),
                     std::invalid_argument);
-  model.joints.assign(26, mechanism.model.joints.front());
+  model.joints.assign(gpu::max_joint_rows / 5 + 1, mechanism.model.joints.front());
   REQUIRE_THROWS_AS(gpu::BatchSimulator(model, 1), std::invalid_argument);
   options.solver = gpu::JointSolver::MixedDirect;
   REQUIRE_THROWS_AS(gpu::BatchSimulator(model, 1, 0, options),
@@ -1140,7 +1140,8 @@ TEST_CASE("CUDA grouped hinge refinement matches physical impulses") {
       cpu.advance(.001, loads[w], {0, 0, -9.81});
     }
     check_joint_state(states[w], cpu.state());
-    REQUIRE_FALSE(reports[w].used_fallback);
+    // Builds with more joint rows leave out some FP32 paths and use FP64 there.
+    REQUIRE((gpu::wide_joints || !reports[w].used_fallback));
     REQUIRE(reports[w].rank == cpu.report().rank);
     REQUIRE(reports[w].stabilization_error <= config.velocity_tolerance);
     for (int r = 0; r < cpu.report().constraint_rows; ++r) {
@@ -1151,6 +1152,7 @@ TEST_CASE("CUDA grouped hinge refinement matches physical impulses") {
 }
 
 TEST_CASE("CUDA branch elimination retries a skipped pivot inside a chain") {
+  if (gpu::wide_joints) SKIP("Builds with more joint rows use FP64 here");
   const bool grouped = GENERATE(false, true);
   const int links = grouped ? 12 : 7;
   const int worlds = grouped ? 16387 : 3;

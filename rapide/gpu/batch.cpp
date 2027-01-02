@@ -8,6 +8,8 @@
 #include "rapide/gpu/matrix_free_kernels.hpp"
 #include "rapide/gpu/matrix_free_plan.hpp"
 #include "rapide/gpu/packing.hpp"
+#include "rapide/gpu/scene_exact.hpp"
+#include "rapide/gpu/scene_kernels.hpp"
 #include "rapide/maximal/hinge_tree.hpp"
 #include <algorithm>
 #include <array>
@@ -1071,7 +1073,7 @@ struct BatchSimulator::Impl {
               options.profile ? markers : nullptr, event_count),
           "Record contact step events");
     check(cudaGetLastError(), "Launch GPU contact ADMM");
-    if (bounded_rows) {
+    if (bounded_rows && contacts.stage != detail::ContactWorkspace::Stage::Reduce) {
       check(detail::hinge5::launch_drive_limits(
                 joints, rows, joint.drives, body_count,
                 current + start, candidate + start, worlds, active, contacts,
@@ -2297,7 +2299,7 @@ ContactImpulseBatch BatchSimulator::contact_impulses() const {
   }
   for (std::size_t w = 0; w < reports.size(); ++w) {
     const int n =
-        std::min(std::max(0, reports[w].rows), max_contact_solver_rows);
+        std::min(std::max(0, reports[w].rows), max_constraint_rows);
     std::copy_n(reports[w].impulses, n, out.values.data() + out.offsets[w]);
   }
   return out;
@@ -2466,10 +2468,10 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
   }
   // The collision buffer's pitch can be larger than the active manifold.
   // Clamp before multiplication. Assembly checks actual row counts on device.
-  const int slots = std::min(contacts.capacity, max_contact_solver_rows);
+  const int slots = std::min(contacts.capacity, max_constraint_rows);
   p.reserve_contacts(
       std::clamp(std::max(p.rows, p.bounded_rows) + 3 * slots, 1,
-                 max_contact_solver_rows));
+                 max_constraint_rows));
   const auto size = p.contact_group_size ? p.contact_group_size : p.worlds;
   // All groups launch the same stages, even when only a subset of
   // their worlds need the FP64 pass.
@@ -2528,10 +2530,10 @@ void BatchSimulator::step_with_contacts(double dt, DeviceContactBatch contacts,
           message << ": its " << r.contacts << " contacts need "
                   << p.rows + r.contacts << " solver rows without friction or "
                   << frictional << " with it";
-          if (frictional > max_contact_solver_rows) {
-            message << ", and this build allows " << max_contact_solver_rows
-                    << "; rebuild with a larger RAPIDE_GPU_CONTACT_ROWS "
-                       "(see tools/gpu/contact_rows.py)";
+          if (frictional > max_constraint_rows) {
+            message << ", and this build allows " << max_constraint_rows
+                    << "; rebuild with a larger RAPIDE_GPU_CONSTRAINT_ROWS "
+                       "(see tools/gpu/constraint_rows.py)";
           } else {
             message << ", and the contact buffer's capacity reserves "
                     << p.contact_ws.stride;
@@ -2831,10 +2833,10 @@ void BatchSimulator::step_with_contacts_stream(
   // Warm up workspace allocation and warm-start history before graph capture.
   while (substeps > 0 && (!p.contact_ws.stride || (use_graph && !p.contact_ws.older_valid))) {
     const auto probe = detect(p.stream);
-    const int slots = std::min(probe.capacity, max_contact_solver_rows);
+    const int slots = std::min(probe.capacity, max_constraint_rows);
     p.reserve_contacts(
         std::clamp(std::max(p.rows, p.bounded_rows) + 3 * slots, 1,
-                   max_contact_solver_rows));
+                   max_constraint_rows));
     check(cudaMemsetAsync(p.failure, 0,
                           p.contact_streams * sizeof(detail::StepStatus),
                           p.stream),
@@ -3351,5 +3353,305 @@ void BatchSimulator::step(double dt, const Vec3 &gravity) {
         "Read integration timing");
   }
   p.commit(dt, timings);
+}
+
+struct ExactScene::Impl {
+  std::vector<std::unique_ptr<BatchSimulator>> batches;
+  detail::SceneView view;
+  std::size_t worlds, bytes = 0;
+  int device, body_count = 1, linked = 0;
+  ContactSolveReport *committed = nullptr;
+  int *status = nullptr; // split, linked solve, count of linked worlds
+  bool history = false;
+
+  BatchSimulator::Impl &batch(int t) const { return *batches.at(t)->impl_; }
+
+  Impl(std::vector<SceneRobot> robots, std::size_t count, int linked, int id)
+      : worlds(count), device(id) {
+    if (robots.empty() || robots.size() > detail::max_robot_types || !count ||
+        count > INT_MAX || linked < 1 || 3 * linked > max_constraint_rows) {
+      throw std::invalid_argument("Invalid scene size");
+    }
+    view.types = int(robots.size());
+    view.worlds = int(count);
+    view.capacity = linked;
+    for (int t = 0; t < view.types; ++t) {
+      const auto &r = robots[t];
+      if (r.copies < 1 || r.contacts < 1 || r.model.bodies.size() < 2) {
+        throw std::invalid_argument("Invalid scene robot");
+      }
+      for (std::size_t b = 0; b < r.model.bodies.size(); ++b) {
+        if (r.model.bodies[b].dynamic() != (b > 0)) {
+          throw std::invalid_argument("Scene robots need body 0 as their only fixed body");
+        }
+      }
+      auto &v = view.robot[t];
+      v.copies = r.copies;
+      v.moving = int(r.model.bodies.size()) - 1;
+      v.joints = int(r.model.joints.size());
+      v.first_body = body_count;
+      v.first_robot = view.robots;
+      v.capacity = r.contacts;
+      body_count += v.copies * v.moving;
+      view.robots += v.copies;
+      // Linked solves need the sparse elimination at any number of rows.
+      JointSolverOptions config;
+      if (!r.model.joints.empty()) {
+        config.solver = JointSolver::SparseDirect;
+      }
+      batches.push_back(std::make_unique<BatchSimulator>(
+          r.model, detail::checked_product(count, r.copies), id, config));
+      whole(t);
+    }
+    if (view.robots > detail::max_scene_robots) {
+      throw std::invalid_argument("A scene holds at most 32 robots");
+    }
+    DeviceScope scope(device);
+    try {
+      for (int t = 0; t < view.types; ++t) {
+        auto &v = view.robot[t];
+        const auto n = count * v.copies;
+        allocate(v.contacts, detail::checked_product(n, v.capacity), bytes);
+        allocate(v.slots, detail::checked_product(n, v.capacity), bytes);
+        allocate(v.counts, n, bytes);
+        allocate(v.status, n, bytes);
+        allocate(v.coupled, n, bytes);
+      }
+      const auto points = detail::checked_product(count, linked);
+      allocate(view.contacts, points, bytes);
+      allocate(view.sides, points, bytes);
+      allocate(view.pending, count, bytes);
+      allocate(view.counts, count, bytes);
+      allocate(view.status, count, bytes);
+      if (view.robots > 1) {
+        auto &ws = view.ws;
+        ws.stride = 3 * linked + 1; // Newton keeps its right hand side here
+        const auto rows = detail::checked_product(count, ws.stride);
+        allocate(ws.matrix, detail::checked_product(rows, ws.stride), bytes);
+        allocate(ws.factor, detail::checked_product(rows, ws.stride), bytes);
+        allocate(ws.rhs, rows, bytes);
+        allocate(ws.scale, rows, bytes);
+        allocate(ws.impulses, rows, bytes);
+        allocate(ws.reports, count, bytes);
+        allocate(committed, count, bytes);
+        for (auto *reports : {ws.reports, committed}) {
+          check(cudaMemset(reports, 0, count * sizeof(*reports)),
+                "Clear linked contact reports");
+        }
+      }
+      allocate(status, 3, bytes);
+    } catch (...) {
+      release();
+      throw;
+    }
+  }
+
+  // Linked robots need every copy's scratch at once.
+  void whole(int t) {
+    auto &p = batch(t);
+    if (p.nodes || p.matrix_free) {
+      throw std::invalid_argument("Scenes use the direct maximal solvers");
+    }
+    p.contact_group_size = 0;
+    p.contact_streams = 1;
+  }
+
+  void release() noexcept {
+    for (auto &v : view.robot) {
+      cudaFree(v.contacts);
+      cudaFree(v.slots);
+      cudaFree(v.counts);
+      cudaFree(v.status);
+      cudaFree(v.coupled);
+    }
+    cudaFree(view.contacts);
+    cudaFree(view.sides);
+    cudaFree(view.pending);
+    cudaFree(view.counts);
+    cudaFree(view.status);
+    release_contacts(view.ws);
+    cudaFree(committed);
+    cudaFree(status);
+  }
+
+  ~Impl() { release(); }
+
+  void step(double dt, DeviceContactBatch input, ContactSolverOptions options,
+            detail::Vector gravity) {
+    DeviceScope scope(device);
+    const auto stream = batch(0).stream;
+    check(cudaMemsetAsync(status, 0, 3 * sizeof(int), stream), "Clear scene status");
+    detail::split_contacts(view, input, status, status + 2, stream);
+    int result[3]{};
+    const auto read = [&] {
+      check(cudaMemcpyAsync(result, status, sizeof(result),
+                            cudaMemcpyDeviceToHost, stream), "Read scene status");
+      check(cudaStreamSynchronize(stream), "Finish scene stage");
+    };
+    read();
+    if (result[0]) {
+      throw std::runtime_error("Invalid or too many scene contacts");
+    }
+    linked = result[2];
+    if (linked) {
+      // Reduced systems must stay in FP64 until they have been added.
+      options.precision = ContactPrecision::FP64;
+    }
+    std::vector<char> older(view.types);
+    for (int t = 0; t < view.types; ++t) {
+      auto &p = batch(t);
+      const int rows = p.rows + 3 * view.robot[t].capacity;
+      if (rows > max_constraint_rows) {
+        throw std::length_error("A robot's joint and contact rows exceed "
+                                "RAPIDE_GPU_CONSTRAINT_ROWS");
+      }
+      p.reserve_contacts(rows);
+      older[t] = std::exchange(p.contact_ws.older_valid, false);
+    }
+    // A pass can move servos on or off their effort limits.
+    constexpr int passes = 8;
+    for (int pass = 0; solve(dt, options, gravity, older, read, result); ++pass) {
+      if (pass == passes) {
+        throw std::runtime_error("Servo effort limits did not settle");
+      }
+    }
+    for (int t = 0; t < view.types; ++t) {
+      auto &p = batch(t);
+      std::swap(p.current, p.candidate);
+      std::swap(p.committed_contact_reports, p.contact_ws.reports);
+      p.contact_ws.older_valid = true;
+      if (p.rows) {
+        std::swap(p.committed_reports, p.ws.reports);
+      }
+    }
+    history = linked;
+    if (linked) {
+      std::swap(committed, view.ws.reports);
+    }
+  }
+
+  // Returns whether servo limits changed, so that the step must repeat.
+  template <class Read>
+  bool solve(double dt, const ContactSolverOptions &options, detail::Vector gravity,
+             const std::vector<char> &older, Read read, const int *result) {
+    using Stage = detail::ContactWorkspace::Stage;
+    const auto stream = batch(0).stream;
+    const auto launch = [&](int t, Stage stage) {
+      auto &p = batch(t);
+      const auto &v = view.robot[t];
+      p.contact_ws.stage = stage;
+      p.contact_ws.coupled = linked ? v.coupled : nullptr;
+      int unused = 0;
+      p.submit_contacts(0, gravity, dt, {v.contacts, v.counts, v.status, v.capacity},
+                        options, older[t], unused, false, stage != Stage::Recover);
+      p.contact_ws.stage = Stage::Full;
+      p.contact_ws.coupled = nullptr;
+    };
+    for (int t = 0; t < view.types; ++t) {
+      launch(t, linked ? Stage::Reduce : Stage::Full);
+    }
+    if (linked) {
+      for (int t = 0; t < view.types; ++t) {
+        check(cudaStreamSynchronize(batch(t).stream), "Finish joint elimination");
+        view.robot[t].ws = batch(t).contact_ws;
+        view.robot[t].joint_rows = batch(t).rows;
+      }
+      view.dt = dt;
+      view.ws.previous = options.warm_start && history ? committed : nullptr;
+      detail::gather_scene(view, options, status + 1, stream);
+      check(cudaMemsetAsync(view.pending, 1, worlds * sizeof(int), stream),
+            "Mark linked worlds");
+      check(detail::solve_scene(view, options, stream), "Solve linked contacts");
+      view.ws.only = view.pending;
+      detail::hinge5::launch_reduced_contacts(
+          worlds, {view.contacts, view.counts, view.status, view.capacity},
+          options, view.ws, status + 1, stream);
+      detail::scatter_scene(view, stream);
+      read();
+      if (result[1]) {
+        std::vector<ContactSolveReport> reports(worlds);
+        check(cudaMemcpy(reports.data(), view.ws.reports, worlds * sizeof(ContactSolveReport),
+                         cudaMemcpyDeviceToHost), "Read linked reports");
+        std::ostringstream message;
+        message << "Linked contact solve failed";
+        for (const auto &r : reports) {
+          if (r.status) {
+            message << ": contacts=" << r.contacts << ", iterations=" << r.iterations
+                    << ", feasibility=" << r.feasibility_error
+                    << ", complementarity=" << r.complementarity_error
+                    << ", friction=" << r.friction_error;
+            break;
+          }
+        }
+        throw std::runtime_error(message.str());
+      }
+      for (int t = 0; t < view.types; ++t) {
+        launch(t, Stage::Recover);
+      }
+    }
+    check(cudaGetLastError(), "Launch scene step");
+    bool again = false;
+    for (int t = 0; t < view.types; ++t) {
+      auto &p = batch(t);
+      detail::StepStatus done{};
+      check(cudaMemcpyAsync(&done, p.failure, sizeof(done),
+                            cudaMemcpyDeviceToHost, p.stream), "Read robot status");
+      check(cudaStreamSynchronize(p.stream), "Finish robots");
+      again |= done.saturated != 0;
+      if (!done.solve && !done.integration) {
+        continue;
+      }
+      std::vector<ContactSolveReport> reports(p.worlds);
+      check(cudaMemcpy(reports.data(), p.contact_ws.reports,
+                       p.worlds * sizeof(ContactSolveReport),
+                       cudaMemcpyDeviceToHost), "Read robot reports");
+      std::ostringstream message;
+      message << "Robot solve failed: type=" << t;
+      for (std::size_t i = 0; i < p.worlds; ++i) {
+        const auto &r = reports[i];
+        if (r.status) {
+          message << ", copy=" << i / worlds << ", status=" << r.status
+                  << ", contacts=" << r.contacts << ", iterations=" << r.iterations
+                  << ", feasibility=" << r.feasibility_error
+                  << ", complementarity=" << r.complementarity_error
+                  << ", friction=" << r.friction_error;
+          break;
+        }
+      }
+      throw std::runtime_error(message.str());
+    }
+    return again;
+  }
+};
+
+ExactScene::ExactScene(std::vector<SceneRobot> robots, std::size_t worlds,
+                       int linked, int device)
+    : impl_(std::make_unique<Impl>(std::move(robots), worlds, linked, device)) {}
+
+ExactScene::~ExactScene() = default;
+
+void ExactScene::set_drives(int type, std::span<const JointDrive> drives) {
+  impl_->batches.at(type)->set_joint_drives(drives);
+  impl_->whole(type);
+}
+
+detail::ExactPart ExactScene::part(int type) const {
+  auto &p = impl_->batch(type);
+  return {p.current, p.forces, p.drive_targets, p.committed_contact_reports, p.rows};
+}
+
+void ExactScene::forget() { impl_->history = false; }
+
+void ExactScene::step(double dt, DeviceContactBatch contacts,
+                      ContactSolverOptions options, detail::Vector gravity) {
+  impl_->step(dt, contacts, options, gravity);
+}
+
+std::size_t ExactScene::workspace_bytes() const {
+  auto total = impl_->bytes;
+  for (const auto &b : impl_->batches) {
+    total += b->workspace_bytes();
+  }
+  return total;
 }
 } // namespace rapide::gpu

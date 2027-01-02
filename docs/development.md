@@ -84,27 +84,31 @@ CMake uses its detected CUDA compiler and default target architecture. Override
 installation or GPU. Enabling CUDA without a compiler is an explicit configuration
 error. Disable it again with `-DRAPIDE_WITH_CUDA=OFF`.
 
-### Contact row limit
+### Constraint and joint row limits
 
 `step_with_contacts` solves each world's joints and contacts together. Add
 one row per point to the joint rows if all points in the world are
 frictionless. If any point has friction, add three rows per point instead.
-The CMake variable `RAPIDE_GPU_CONTACT_ROWS` limits the total at compile time.
-Choose a multiple of 32 from 224 (the default) to 1024. The joint block
-still has a separate limit of 128 rows. A larger block can slow smaller
-scenes, so use the smallest limit that fits.
+The CMake variable `RAPIDE_GPU_CONSTRAINT_ROWS` limits the total at compile time.
+Choose a multiple of 32 from 224 (the default) to 1024.
 
-`tools/gpu/contact_rows.py` works out the value for a scene, estimates the device
-memory of the contact workspace, and can configure and build with it:
+`RAPIDE_GPU_JOINT_ROWS` separately limits the joint rows: five per revolute
+joint, or six with a servo. Choose a multiple of 32 from 128 (the default) to
+384. Models with joints other than hinges can use up to 320. The constraint limit must be at least 96 rows larger, which leaves room for
+32 frictional contacts. Larger limits can slow smaller scenes, so use the
+smallest that fit.
+
+`tools/gpu/constraint_rows.py` works out both values for a scene, estimates the device
+memory of the contact workspace, and can configure and build with them:
 
 ```sh
-uv run --locked python tools/gpu/contact_rows.py --robot anymal_c --contacts 100
-uv run --locked python tools/gpu/contact_rows.py --hinges 12 --contacts 100 --build
+uv run --locked python tools/gpu/constraint_rows.py --robot anymal_c --contacts 100
+uv run --locked python tools/gpu/constraint_rows.py --hinges 12 --servos --contacts 100 --build
 ```
 
 A step whose world needs more rows than the build allows is rejected, and the
-error names the row count it needs. On Modal, set the environment variable
-`RAPIDE_GPU_CONTACT_ROWS` before `modal run tools/gpu/modal_cuda.py`; add
+error names the row count it needs. On Modal, set the environment variables
+`RAPIDE_GPU_CONSTRAINT_ROWS` and `RAPIDE_GPU_JOINT_ROWS` before `modal run tools/gpu/modal_cuda.py`; add
 `--capacity` to run `gpu_contact_capacity`, which steps stacked boxes up to the
 limit of the build.
 
@@ -404,6 +408,41 @@ contact systems without joint rows or after joint elimination. The solver checks
 constraints. Set `ContactSolverOptions::warm_start = false` for a cold start.
 With profiling enabled, the five timing fields cover assembly, elimination,
 ADMM, recovery with residual checks, and integration in order.
+
+### Scenes with several robots and objects
+
+`SceneSimulator` steps worlds that hold any mix of robots, mechanisms and loose
+objects, which may touch each other. Each model is added once, with its number of
+copies per world and the most contacts one copy can have at a time. Joints can be
+of any type and may form closed loops. A world holds up to 32 robots and objects of
+8 models.
+
+```cpp
+#include "rapide/gpu/scene.hpp"
+
+gpu::SceneSimulator scene({{humanoid, 2, 24}, {crate, 1, 16}}, 4096);
+scene.set_states(0, humanoid_states); // entry copy * worlds + world
+scene.set_states(1, crate_states);
+scene.set_joint_drives(0, drives);
+scene.set_joint_targets(0, targets);
+scene.step(.002, contacts);
+```
+
+Contacts name bodies by scene ID. Zero is the fixed world, and
+`scene.body(type, copy, body)` gives the rest. `copy_poses_to_device` writes poses
+in the same order for collision detection.
+
+The default tolerance is 1e-4. Down to 1e-6, an FP32 solve is checked against the
+original equations in FP64. It has no limit on joint rows, and needs no
+special build for large robots. Worlds it cannot finish fall back to a dense FP64
+solve of the same step, which tighter tolerances always use. `exact_worlds()`
+counts them. `RAPIDE_GPU_CONSTRAINT_ROWS` and
+`RAPIDE_GPU_JOINT_ROWS` only limit that solve.
+
+Parts can be wedged between surfaces that they penetrate, such as a plug jammed in
+its socket. No impulses can then undo every penetration in one step. The
+simulator keeps the penetration for that step, lets friction grip, and sets
+`accepted_fallback` in that world's report.
 
 ### Articulated trees with contact
 

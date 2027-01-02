@@ -99,13 +99,13 @@ def with_mounted_sources(
 
 
 def build_cuda(image: modal.Image, targets: str, *, tests: bool, parallel: int = 2,
-               contact_rows: int = 224, architectures: str = "80;89;90;120") -> modal.Image:
+               constraint_rows: int = 224, joint_rows: int = 128, architectures: str = "80;89;90;120") -> modal.Image:
     # Conan runs before CMakeLists.txt is copied, so no root preset is generated.
     return image.run_commands(
         f"{UV} cmake -S . -B build/Release -G Ninja "
         "-DCMAKE_TOOLCHAIN_FILE=build/Release/generators/conan_toolchain.cmake "
         "-DCMAKE_BUILD_TYPE=Release -DRAPIDE_WITH_CUDA=ON "
-        f"-DBUILD_TESTING={'ON' if tests else 'OFF'} -DRAPIDE_GPU_CONTACT_ROWS={contact_rows} "
+        f"-DBUILD_TESTING={'ON' if tests else 'OFF'} -DRAPIDE_GPU_CONSTRAINT_ROWS={constraint_rows} -DRAPIDE_GPU_JOINT_ROWS={joint_rows} "
         f"'-DCMAKE_CUDA_ARCHITECTURES={architectures}'",
         f"{UV} cmake --build build/Release --parallel {parallel} --target {targets}",
     )
@@ -126,10 +126,10 @@ def dependency_fingerprint(root: Path) -> str:
     return digest.hexdigest()[:12]
 
 
-def make_cache_key(root: Path, *, arch: str, contact_rows: int, newton: bool) -> str:
+def make_cache_key(root: Path, *, arch: str, constraint_rows: int, joint_rows: int, newton: bool) -> str:
     arch_tag = arch.replace(";", "_")
     kind = "newton" if newton else "cuda"
-    return f"{kind}-sm{arch_tag}-rows{contact_rows}-{dependency_fingerprint(root)}"
+    return f"{kind}-sm{arch_tag}-rows{constraint_rows}-joints{joint_rows}-{dependency_fingerprint(root)}"
 
 
 def _max_mtime_ns(root: Path) -> int:
@@ -202,7 +202,8 @@ def build_in_volume(
     *,
     cache_key: str,
     arch: str,
-    contact_rows: int,
+    constraint_rows: int,
+    joint_rows: int,
     targets: list[str],
     tests: bool = True,
     newton: bool = False,
@@ -232,7 +233,8 @@ def build_in_volume(
         "-DCMAKE_BUILD_TYPE=Release",
         "-DRAPIDE_WITH_CUDA=ON",
         f"-DBUILD_TESTING={'ON' if tests else 'OFF'}",
-        f"-DRAPIDE_GPU_CONTACT_ROWS={contact_rows}",
+        f"-DRAPIDE_GPU_CONSTRAINT_ROWS={constraint_rows}",
+        f"-DRAPIDE_GPU_JOINT_ROWS={joint_rows}",
         f"-DCMAKE_CUDA_ARCHITECTURES={arch}",
     ]
     if newton:
@@ -253,7 +255,7 @@ def build_in_volume(
     build_id = uuid.uuid4().hex
     try:
         if needs_configure:
-            print(f"[build] configuring {cache_key} (sm_{arch}, rows={contact_rows})", flush=True)
+            print(f"[build] configuring {cache_key} (sm_{arch}, rows={constraint_rows}, joint rows={joint_rows})", flush=True)
             subprocess.run(configure_cmd, cwd=REMOTE, env=env, check=True)
             config_stamp.write_text(expected_config)
 

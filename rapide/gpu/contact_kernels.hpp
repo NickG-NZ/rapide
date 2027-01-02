@@ -26,6 +26,13 @@ struct ContactWorkspace {
   // When set, solve only worlds with a nonzero entry and leave the
   // candidate states and reports of all others untouched.
   const int *only = nullptr;
+  // Scenes of several robots stop after elimination, solve the contacts of
+  // linked robots together and resume at recovery.
+  enum class Stage { Full, Reduce, Recover } stage = Stage::Full;
+  // Worlds with a nonzero entry leave their contacts to the linked solve.
+  const int *coupled = nullptr;
+  // The system in matrix has already had its joints eliminated.
+  bool reduced = false;
 };
 
 // Six timestamps for a normal step. The optional predictor records

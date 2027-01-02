@@ -8,19 +8,19 @@ namespace rapide::gpu {
 // in a world are frictionless, or three per point if any has friction.
 // This limit sets the largest block width. Smaller solves can use fewer
 // threads. The default fits 128 joint rows and 32 frictional contacts.
-// Set RAPIDE_GPU_CONTACT_ROWS in CMake for the whole build. Every translation
+// Set RAPIDE_GPU_CONSTRAINT_ROWS in CMake for the whole build. Every translation
 // unit must see the same value because it sizes ContactSolveReport.
-// tools/gpu/contact_rows.py picks the smallest limit that fits a scene.
-#ifndef RAPIDE_GPU_CONTACT_ROWS
-#define RAPIDE_GPU_CONTACT_ROWS 224
+// tools/gpu/constraint_rows.py picks the smallest limit that fits a scene.
+#ifndef RAPIDE_GPU_CONSTRAINT_ROWS
+#define RAPIDE_GPU_CONSTRAINT_ROWS 224
 #endif
-inline constexpr int max_contact_solver_rows = RAPIDE_GPU_CONTACT_ROWS;
+inline constexpr int max_constraint_rows = RAPIDE_GPU_CONSTRAINT_ROWS;
 // A CUDA block has at most 1024 threads. The first 224 lanes hold the joint
 // rows and the reduced contact system.
-static_assert(max_contact_solver_rows % 32 == 0 &&
-              max_contact_solver_rows >= 224 &&
-              max_contact_solver_rows <= 1024,
-              "RAPIDE_GPU_CONTACT_ROWS must be a multiple of 32 from 224 to 1024");
+static_assert(max_constraint_rows % 32 == 0 &&
+              max_constraint_rows >= 224 &&
+              max_constraint_rows <= 1024,
+              "RAPIDE_GPU_CONSTRAINT_ROWS must be a multiple of 32 from 224 to 1024");
 
 // Plain device data. Point is world-space, normal is A to B, gap < 0
 // penetrates. A and B are body indices within the same world; tangential
@@ -148,9 +148,9 @@ struct ContactSolveReport {
   double complementarity_error = 0, friction_error = 0, penalty = 0;
   double inner_residual = 0;
   // Joint rows first, then normal-only rows if all mu=0, otherwise n,t1,t2.
-  // Truncated to max_contact_solver_rows; use BatchSimulator::contact_impulses()
+  // Truncated to max_constraint_rows; use BatchSimulator::contact_impulses()
   // for complete variable-length downloads beyond 224 rows.
-  double impulses[max_contact_solver_rows] = {};
+  double impulses[max_constraint_rows] = {};
 };
 
 /** Complete variable-length impulse download in model order (joint rows first,

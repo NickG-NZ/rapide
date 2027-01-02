@@ -129,7 +129,7 @@ public:
   /** Coupled joint/contact velocity solve, then pose integration with no
    *  position projection. Contacts must describe current committed poses.
    *  All contact buffers must be complete/idle on this simulator's CUDA device.
-   *  ADMM requires at most max_contact_solver_rows active rows per world.
+   *  ADMM requires at most max_constraint_rows active rows per world.
    *  Each active point uses one row if all are frictionless, three otherwise.
    *  Excess rows, bad input status, malformed contacts, nonconvergence or
    *  integration failure roll back the batch, time, and committed reports.
@@ -167,10 +167,11 @@ public:
   std::vector<ContactSolveReport> contact_reports() const;
   /** Complete variable-length impulse download of the last successful contact
    *  step in model order (joint rows first, then contact rows). Supports
-   *  arbitrary active row counts beyond max_contact_solver_rows. */
+   *  arbitrary active row counts beyond max_constraint_rows. */
   ContactImpulseBatch contact_impulses() const;
 
 private:
+  friend class ExactScene;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

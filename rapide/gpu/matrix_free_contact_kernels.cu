@@ -163,7 +163,7 @@ __global__ void mf_assemble_contacts_kernel(
     report.complementarity_error = report.friction_error = report.penalty = 0.;
     report.inner_residual = 0.;
   }
-  for (int r = tid; r < max_contact_solver_rows; r += blockDim.x) {
+  for (int r = tid; r < max_constraint_rows; r += blockDim.x) {
     report.impulses[r] = 0.;
   }
   for (int r = tid; r < ws.stride; r += blockDim.x) {
@@ -1251,7 +1251,7 @@ __global__ void mf_solve_contacts_admm_warp(
         if (!any_err_bad && finite(fe) && finite(ce) && finite(fre) &&
             fe <= options.tolerance && ce <= options.tolerance &&
             fre <= options.tolerance) {
-          for (int r = lane; r < n && r < max_contact_solver_rows; r += 32) {
+          for (int r = lane; r < n && r < max_constraint_rows; r += 32) {
             report.impulses[r] = imp_out[r];
           }
           if (lane < body_count) {
@@ -2094,7 +2094,7 @@ __global__ void mf_solve_contacts_admm_warp(
       if (pe <= options.impulse_tolerance && de <= options.tolerance &&
           fe <= options.tolerance && ce <= options.tolerance &&
           fre <= options.tolerance) {
-        for (int r = lane; r < n && r < max_contact_solver_rows; r += 32) {
+        for (int r = lane; r < n && r < max_constraint_rows; r += 32) {
           report.impulses[r] = imp_out[r];
         }
         if (lane < body_count) {
@@ -2764,7 +2764,7 @@ __global__ void mf_solve_contacts_admm(
           for (int i = tid; i < n; i += blockDim.x) {
             const double imp = p_pcg[i];
             ws.impulses[base + i] = imp;
-            if (i < max_contact_solver_rows) {
+            if (i < max_constraint_rows) {
               report.impulses[i] = imp;
             }
           }
@@ -3378,7 +3378,7 @@ __global__ void mf_solve_contacts_admm(
         for (int i = tid; i < n; i += blockDim.x) {
           const double imp = p_pcg[i];
           ws.impulses[base + i] = imp;
-          if (i < max_contact_solver_rows) {
+          if (i < max_constraint_rows) {
             report.impulses[i] = imp;
           }
         }
@@ -3712,7 +3712,7 @@ __global__ void mf_solve_contacts_twist_sweep(
         for (int i = tid; i < n; i += blockDim.x) {
           const double imp = p_phys[i];
           ws.impulses[base + i] = imp;
-          if (i < max_contact_solver_rows) {
+          if (i < max_constraint_rows) {
             report.impulses[i] = imp;
           }
         }

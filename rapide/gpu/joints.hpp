@@ -37,7 +37,16 @@ enum class JointSolver {
   ArticulatedFP32
 };
 enum class MatrixFreePreconditioner { Diagonal, BlockJacobi, BlockSSOR };
-inline constexpr int max_joint_rows = 128;
+// Set RAPIDE_GPU_JOINT_ROWS in CMake for the whole build.
+#ifndef RAPIDE_GPU_JOINT_ROWS
+#define RAPIDE_GPU_JOINT_ROWS 128
+#endif
+inline constexpr int max_joint_rows = RAPIDE_GPU_JOINT_ROWS;
+inline constexpr bool wide_joints = max_joint_rows > 128;
+static_assert(max_joint_rows % 32 == 0 && max_joint_rows >= 128 && max_joint_rows <= 384);
+// Joints other than hinges also keep their axes in shared memory. This many
+// rows fit 48 KB.
+inline constexpr int max_axis_rows = 320;
 inline constexpr int warp_joint_rows = 32;
 
 struct JointSolverOptions {
@@ -118,6 +127,12 @@ struct JointRow {
 struct DriveGain {
   double stiffness, damping, armature, limit;
   int drive;
+  bool turns = true; // an angle, which wraps, rather than a distance
+
+  RAPIDE_JOINT_HD double error(double position, double target) const {
+    return turns ? ::remainder(position - target, 6.283185307179586)
+                 : position - target;
+  }
 };
 
 // rows maps each bilateral row to its entry of gains, or -1 for a hard
@@ -154,15 +169,14 @@ struct DriveInput {
     return dt * (dt * g.stiffness + g.damping) + g.armature;
   }
 
-  // Bias of a drive row at hinge angle error and rate before this step.
+  // Bias of a drive row at joint position and rate before this step.
   RAPIDE_JOINT_HD double bias(int entry, double angle, double rate,
                               std::size_t world, std::size_t worlds) const {
     const auto &g = gains[entry];
     if (const int held = clamp(entry, world)) {
       return rate + held * dt * g.limit / stiffness(entry, world);
     }
-    const double error =
-        ::remainder(angle - targets[g.drive * worlds + world], 6.283185307179586);
+    const double error = g.error(angle, targets[g.drive * worlds + world]);
     return (g.armature * rate - dt * g.stiffness * error) /
            stiffness(entry, world);
   }

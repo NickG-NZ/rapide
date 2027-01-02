@@ -134,7 +134,7 @@ void run(int boxes, int height, int worlds, int steps) {
     }
   }
   std::replace(failure.begin(), failure.end(), ',', ';');
-  std::cout << max_contact_solver_rows << ',' << boxes << ',' << height << ','
+  std::cout << max_constraint_rows << ',' << boxes << ',' << height << ','
             << 12 * boxes << ',' << worlds << ',' << done << ',' << steps << ','
             << max_contacts << ',' << (done ? solve_ms / done : 0.) << ','
             << (done ? mean_iterations / done : 0.) << ',' << max_iterations
@@ -152,7 +152,7 @@ int main(int argc, char **argv) {
               << "row_limit,boxes,stack_height,rows,worlds,steps_done,steps,"
                  "max_contacts,ms_per_step,mean_iterations,max_iterations,"
                  "max_height_error,max_speed,failure\n";
-    const int most = max_contact_solver_rows / 12;
+    const int most = max_constraint_rows / 12;
     for (int height : {1, 2, 4}) {
       std::set<int> sizes;
       for (int boxes : {4, 8, 16, 32, 64, most}) {

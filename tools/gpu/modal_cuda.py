@@ -26,8 +26,11 @@ from tools.gpu.modal_build import (
 )
 
 # Rows per world in the contact solve. Set the environment variable before
-# `modal run`; tools/gpu/contact_rows.py picks a value.
-CONTACT_ROWS = int(os.environ.get("RAPIDE_GPU_CONTACT_ROWS", "224"))
+# `modal run`; tools/gpu/constraint_rows.py picks a value.
+CONSTRAINT_ROWS = int(os.environ.get("RAPIDE_GPU_CONSTRAINT_ROWS", "224"))
+JOINT_ROWS = int(os.environ.get("RAPIDE_GPU_JOINT_ROWS", "128"))
+if "RAPIDE_GPU_CONTACT_ROWS" in os.environ:
+    raise SystemExit("RAPIDE_GPU_CONTACT_ROWS is now RAPIDE_GPU_CONSTRAINT_ROWS")
 NEWTON_TESTS = ("contacts", "complex", "admm", "shapes")
 
 
@@ -78,7 +81,7 @@ image = build_baked_cuda(
     source_image,
     "test_gpu_packing test_cuda test_robot_models gpu_batch_rollout gpu_joint_benchmark "
     "gpu_robot_benchmark gpu_foot_benchmark gpu_contact_capacity",
-    tests=True, contact_rows=CONTACT_ROWS,
+    tests=True, constraint_rows=CONSTRAINT_ROWS, joint_rows=JOINT_ROWS,
 )
 
 # Mount-only images for incremental builds: local edits upload via content-addressed
@@ -100,7 +103,8 @@ newton_source_mount_image = with_mounted_sources(
 def build_cuda_targets(
     cache_key: str,
     arch: str,
-    contact_rows: int,
+    constraint_rows: int,
+    joint_rows: int,
     targets: list[str],
     clean: bool = False,
 ) -> dict[str, object]:
@@ -109,7 +113,7 @@ def build_cuda_targets(
         build_cache,
         cache_key=cache_key,
         arch=arch,
-        contact_rows=contact_rows,
+        constraint_rows=constraint_rows, joint_rows=joint_rows,
         targets=targets,
         tests=True,
         newton=False,
@@ -134,10 +138,10 @@ def validate(benchmark: bool = False, robots: bool = False, large: bool = False,
     if not build_dir:
         info = build_cuda_targets.remote(
             cache_key=make_cache_key(
-                Path(REMOTE), arch=GPU_ARCHITECTURES["L4"], contact_rows=CONTACT_ROWS, newton=False
+                Path(REMOTE), arch=GPU_ARCHITECTURES["L4"], constraint_rows=CONSTRAINT_ROWS, joint_rows=JOINT_ROWS, newton=False
             ),
             arch=GPU_ARCHITECTURES["L4"],
-            contact_rows=CONTACT_ROWS,
+            constraint_rows=CONSTRAINT_ROWS, joint_rows=JOINT_ROWS,
             targets=_targets_for_validate(
                 benchmark=benchmark, robots=robots, large=large, feet=feet,
                 extended_feet=extended_feet, distinct_heights=distinct_heights,
@@ -227,7 +231,8 @@ if _include_newton():
     def build_newton(
         cache_key: str,
         arch: str,
-        contact_rows: int,
+        constraint_rows: int,
+        joint_rows: int,
         targets: list[str],
         clean: bool = False,
     ) -> dict[str, object]:
@@ -236,7 +241,7 @@ if _include_newton():
             build_cache,
             cache_key=cache_key,
             arch=arch,
-            contact_rows=contact_rows,
+            constraint_rows=constraint_rows, joint_rows=joint_rows,
             targets=targets,
             tests=True,
             newton=True,
@@ -263,10 +268,10 @@ if _include_newton():
             info = build_newton.remote(
                 cache_key=make_cache_key(
                     Path(REMOTE), arch=GPU_ARCHITECTURES["L4"],
-                    contact_rows=CONTACT_ROWS, newton=True,
+                    constraint_rows=CONSTRAINT_ROWS, joint_rows=JOINT_ROWS, newton=True,
                 ),
                 arch=GPU_ARCHITECTURES["L4"],
-                contact_rows=CONTACT_ROWS,
+                constraint_rows=CONSTRAINT_ROWS, joint_rows=JOINT_ROWS,
                 targets=_targets_for_newton(benchmark=benchmark),
             )
             build_dir = str(info["build_dir"])
@@ -323,10 +328,10 @@ if _include_newton():
             info = build_newton.remote(
                 cache_key=make_cache_key(
                     Path(REMOTE), arch=GPU_ARCHITECTURES["L4"],
-                    contact_rows=CONTACT_ROWS, newton=True,
+                    constraint_rows=CONSTRAINT_ROWS, joint_rows=JOINT_ROWS, newton=True,
                 ),
                 arch=GPU_ARCHITECTURES["L4"],
-                contact_rows=CONTACT_ROWS,
+                constraint_rows=CONSTRAINT_ROWS, joint_rows=JOINT_ROWS,
                 targets=["gpu_h1_walk"],
             )
             build_dir = str(info["build_dir"])
@@ -362,13 +367,13 @@ def main(output_dir: str = "build/modal", gpu: str = "L4", benchmark: bool = Fal
 
     arch = cuda_architectures or os.environ.get("RAPIDE_CUDA_ARCHITECTURES", "") or GPU_ARCHITECTURES[gpu]
     use_newton = bool(h1_walk_args or newton)
-    cache_key = make_cache_key(ROOT, arch=arch, contact_rows=CONTACT_ROWS, newton=use_newton)
+    cache_key = make_cache_key(ROOT, arch=arch, constraint_rows=CONSTRAINT_ROWS, joint_rows=JOINT_ROWS, newton=use_newton)
 
     if h1_walk_args:
         # Seconds, worlds, shove time, contact slots and optionally
         # "limited" for servo effort limits: "10 64 3 64".
         build_info = build_newton.remote(
-            cache_key=cache_key, arch=arch, contact_rows=CONTACT_ROWS,
+            cache_key=cache_key, arch=arch, constraint_rows=CONSTRAINT_ROWS, joint_rows=JOINT_ROWS,
             targets=["gpu_h1_walk"], clean=clean,
         )
         artifacts = h1_walk.with_options(gpu=request).remote(
@@ -378,7 +383,7 @@ def main(output_dir: str = "build/modal", gpu: str = "L4", benchmark: bool = Fal
         )
     elif newton:
         build_info = build_newton.remote(
-            cache_key=cache_key, arch=arch, contact_rows=CONTACT_ROWS,
+            cache_key=cache_key, arch=arch, constraint_rows=CONSTRAINT_ROWS, joint_rows=JOINT_ROWS,
             targets=_targets_for_newton(benchmark=benchmark), clean=clean,
         )
         artifacts = validate_newton.with_options(gpu=request).remote(
@@ -390,7 +395,7 @@ def main(output_dir: str = "build/modal", gpu: str = "L4", benchmark: bool = Fal
         )
     else:
         build_info = build_cuda_targets.remote(
-            cache_key=cache_key, arch=arch, contact_rows=CONTACT_ROWS,
+            cache_key=cache_key, arch=arch, constraint_rows=CONSTRAINT_ROWS, joint_rows=JOINT_ROWS,
             targets=_targets_for_validate(
                 benchmark=benchmark, robots=robots, large=large, feet=feet,
                 extended_feet=extended_feet, distinct_heights=distinct_heights,
@@ -413,7 +418,7 @@ def main(output_dir: str = "build/modal", gpu: str = "L4", benchmark: bool = Fal
         (destination / name).write_text(content)
     (destination / "result.json").write_text(
         json.dumps({"status": "passed", "gpu": gpu, "cuda_architectures": arch,
-                    "contact_rows": CONTACT_ROWS, "build_seconds": build_info["build_seconds"],
+                    "constraint_rows": CONSTRAINT_ROWS, "joint_rows": JOINT_ROWS, "build_seconds": build_info["build_seconds"],
                     "cache_key": cache_key, "cuda_filter": cuda_filter,
                     "capacity": capacity, "newton": newton, "benchmark": benchmark,
                     "robots": robots, "large": large, "feet": feet, "extended_feet": extended_feet,

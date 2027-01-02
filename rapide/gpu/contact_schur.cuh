@@ -50,13 +50,32 @@ struct HingeBasis {
   __device__ int offset(int start) const { return start == first ? 0 : width; }
 };
 
+// The compact path keeps the factor and every basis column in shared memory.
+__host__ __device__ inline bool basis_fits(const JointWorkspace &jw) {
+  const int nb = jw.joint_count * hinge_rows;
+  return !wide_joints || jw.pair_count + nb * (HingeBasis::columns + 1) <= 6144;
+}
+
+// Mechanisms too large for 32 response columns in 48 KiB take fewer at a
+// time. When even eight do not fit beside the factor, read it from global
+// memory.
+struct ResponseTile {
+  int columns;
+  bool global;
+};
+__host__ __device__ inline ResponseTile tile_layout(int nb, const JointWorkspace &jw) {
+  const int beside = (6144 - jw.pair_count) / nb - 1;
+  return beside >= 8 ? ResponseTile{beside < 32 ? beside : 32, false}
+                     : ResponseTile{6144 / nb - 1 < 32 ? 6144 / nb - 1 : 32, true};
+}
+
 // All warps see the same immutable contact spans. Recompute this choice
 // in recovery so the compact and general paths need no extra global state.
 __device__ HingeBasis contact_basis(const JointWorkspace &jw,
                                     const ContactEndpoints *spans, int m,
                                     bool allow_small = false) {
   // The intermediate E' A^-1 E W must fit in the retired factor buffer.
-  if (!jw.revolute_only || m <= 0 ||
+  if (!basis_fits(jw) || !jw.revolute_only || m <= 0 ||
       (!allow_small && m <= HingeBasis::columns) ||
       jw.pair_count < HingeBasis::columns * m) {
     return {};
@@ -121,7 +140,8 @@ __global__ void factor_contact_joints(int nb, JointWorkspace jw,
     }
   }
   if constexpr (!mixed) {
-    if (report.rows - nb > limit) {
+    // Linked robots solve their contacts together, outside this workspace.
+    if (report.rows - nb > (ws.coupled && ws.coupled[world] ? lanes : limit)) {
       expand_joints(nb, jw, ws, failure);
       return;
     }
@@ -165,7 +185,10 @@ __global__ void factor_contact_joints(int nb, JointWorkspace jw,
     tail.columns += skip * max_branches;
   }
   rank += factor_sparse(tail, factor, cutoff, valid);
-  if (!__all_sync(full_warp, valid && rank == nb)) {
+  // Closed loops repeat joint equations. Dropping the repeats does not change
+  // the response to contacts, and linked robots have no other solver here.
+  const bool redundant = !mixed && ws.coupled && ws.coupled[world];
+  if (!__all_sync(full_warp, valid && (rank == nb || redundant))) {
     if constexpr (mixed) {
       if (!lane) {
         report.status = 2;
@@ -341,9 +364,9 @@ template <bool cache_rows, bool compact, bool panels, int serial, class Scalar>
 __device__ __forceinline__ void solve_columns(
     int nb, const JointWorkspace &jw, const ContactWorkspace &ws,
     std::size_t base, const double *h, Scalar *factor, int start, int columns,
-    HingeBasis basis, unsigned *paths = nullptr) {
+    HingeBasis basis, HingeMask *paths = nullptr, Scalar *vectors = nullptr) {
   const int stride = ws.stride, lane = threadIdx.x;
-  Scalar *b = factor + jw.pair_count;
+  Scalar *b = vectors ? vectors : factor + jw.pair_count;
   Scalar *x = b + nb;
   // Small response sets use half a warp per branch. Synchronization
   // between waves always covers the entire block.
@@ -352,9 +375,8 @@ __device__ __forceinline__ void solve_columns(
   const auto plan = jw.sparse;
   // Both sweeps repeatedly look up the row of each coefficient.
   // Keep just that byte in shared memory when the block has room.
-  auto *target = reinterpret_cast<unsigned char *>(x + nb * columns);
+  auto *target = reinterpret_cast<RowIndex *>(x + nb * columns);
   if constexpr (cache_rows) {
-    static_assert(max_joint_rows <= 256);
     for (int i = lane; i < jw.pair_count; i += blockDim.x) {
       target[i] = jw.pairs[i] % max_joint_rows;
     }
@@ -380,7 +402,7 @@ __device__ __forceinline__ void solve_columns(
         span.first = basis.row(lane);
         span.end = span.first + 1;
       }
-      unsigned support = 0;
+      HingeMask support = 0;
       if (span.first < span.end) {
         const int count = nb / panel_rows;
         const int first = span.first / panel_rows;
@@ -391,7 +413,7 @@ __device__ __forceinline__ void solve_columns(
           if (!col.end) {
             break;
           }
-          support |= (1u << (col.row / panel_rows));
+          support |= (one_hinge << (col.row / panel_rows));
           substitute_panel<false>(col, factor, jw.pairs, x + lane, columns);
         }
       }
@@ -399,7 +421,7 @@ __device__ __forceinline__ void solve_columns(
         for (int k = 0; k < serial; k += panel_rows) {
           const auto *tail = plan.columns + (plan.wave_count - serial) * max_branches;
           const int r = tail[k * max_branches].row;
-          support |= (1u << (r / panel_rows));
+          support |= (one_hinge << (r / panel_rows));
         }
         paths[lane] = support;
       }
@@ -467,15 +489,19 @@ template <bool cache_rows, bool panels, int serial>
 __device__ void eliminate_wide_contacts(int nb, int m, const JointWorkspace &jw,
                                         const ContactWorkspace &ws,
                                         std::size_t base, const double *h,
-                                        double *factor) {
+                                        double *factor, double *b,
+                                        int width = warp_rows) {
   const int stride = ws.stride, lane = threadIdx.x;
   double *response = ws.factor + base * stride;
-  double *b = factor + jw.pair_count;
   double *x = b + nb;
-  for (int start = 0; start < m; start += warp_rows) {
-    const int columns = min(warp_rows, m - start);
+  // A single warp reads a small system column by column.
+  const bool small = m <= warp_rows;
+  double *packed = response + nb * stride;
+  // The first tile also finishes the free response, even without contacts.
+  for (int start = 0; start == 0 || start < m; start += width) {
+    const int columns = min(width, m - start);
     solve_columns<cache_rows, false, panels, serial>(
-        nb, jw, ws, base, h, factor, start, columns, {});
+        nb, jw, ws, base, h, factor, start, columns, {}, nullptr, b);
     for (int i = lane; i < nb * columns; i += blockDim.x) {
       const int c = i / nb, r = i % nb;
       response[(start + c) * nb + r] = x[r * columns + c];
@@ -487,14 +513,15 @@ __device__ void eliminate_wide_contacts(int nb, int m, const JointWorkspace &jw,
       for (int r = span.first; r < span.end; ++r) {
         v -= h[row * stride + r] * x[r * columns + c];
       }
-      response[row * stride + start + c] = v;
+      (small ? packed[(start + c) * m + row - nb]
+             : response[row * stride + start + c]) = v;
     }
     __syncthreads();
   }
-  if (lane < nb) {
-    response[m * nb + lane] = b[lane];
+  // There can be more joint or contact rows than lanes.
+  for (int i = lane; i < nb; i += blockDim.x) {
+    response[m * nb + i] = b[i];
   }
-  // There can be more contact rows than lanes.
   for (int i = lane; i < m; i += blockDim.x) {
     const int row = nb + i;
     const auto span = ws.ids[base + row];
@@ -502,7 +529,7 @@ __device__ void eliminate_wide_contacts(int nb, int m, const JointWorkspace &jw,
     for (int r = span.first; r < span.end; ++r) {
       v -= h[row * stride + r] * b[r];
     }
-    response[row * stride + m] = v;
+    (small ? packed[m * m + i] : response[row * stride + m]) = v;
   }
 }
 
@@ -538,6 +565,27 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
     return;
   }
   const int columns = compact ? HingeBasis::columns : m;
+  if constexpr (wide_joints && !compact && !deferred && !cache_rows) {
+    if (jw.pair_count + nb * (min(ws.stride - nb, warp_rows) + 1) > 6144) {
+      const auto tile = tile_layout(nb, jw);
+      double *source = ws.factor + base * stride;
+      double *local = storage;
+      double *vectors = tile.global ? storage : storage + jw.pair_count;
+      if (tile.global) {
+        // Responses overwrite the front of this block, never its end.
+        local = source + nb * stride - jw.pair_count;
+      }
+      for (int i = lane; i < jw.pair_count; i += blockDim.x) {
+        local[i] = source[i];
+      }
+      for (int i = lane; i < nb; i += blockDim.x) {
+        vectors[i] = source[jw.pair_count + i];
+      }
+      __syncthreads();
+      eliminate_wide_contacts<false, panels, serial>(nb, m, jw, ws, base, h, local, vectors, tile.columns);
+      return;
+    }
+  }
   for (int i = lane; i < jw.pair_count + nb; i += blockDim.x) {
     factor[i] = ws.factor[base * stride + i];
   }
@@ -545,7 +593,7 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
     if (m > warp_rows) {
       // Forward paths omit the serial tail. Use the same plan for every tile.
       eliminate_wide_contacts<cache_rows, panels, serial>(nb, m, jw, ws, base,
-                                                         h, factor);
+                                                         h, factor, factor + jw.pair_count);
       return;
     }
   }
@@ -554,14 +602,14 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
   if constexpr (deferred) {
     static_assert(panels && (serial == serial_short || serial == serial_long));
     __shared__ Scalar diagonal[max_joint_rows];
-    __shared__ unsigned paths[warp_rows + 1];
+    __shared__ HingeMask paths[warp_rows + 1];
     if constexpr (compact) {
       constexpr int width = HingeBasis::columns;
       __shared__ double values[width * (width + 1)];
       gram = values;
     }
     if (lane == 0) {
-      paths[columns] = ~0u; // The free RHS can touch any joint.
+      paths[columns] = ~HingeMask(0); // The free RHS can touch any joint.
     }
     solve_columns<false, compact, true, serial>(nb, jw, ws, base, h, factor,
                                                0, columns, basis, paths);
@@ -592,9 +640,9 @@ __global__ void eliminate_contacts(int nb, JointWorkspace jw,
       const Scalar *v = c == columns ? b : x + c;
       const int pitch = c == columns ? 1 : columns;
       Scalar sum = 0;
-      unsigned used = paths[r] & paths[c];
+      HingeMask used = paths[r] & paths[c];
       while (used) {
-        const int row = (__ffs(used) - 1) * panel_rows;
+        const int row = ((wide_joints ? __ffsll(used) : __ffs(unsigned(used))) - 1) * panel_rows;
         used &= used - 1;
 #pragma unroll
         for (int j = 0; j < panel_rows; ++j) {

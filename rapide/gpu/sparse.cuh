@@ -295,7 +295,7 @@ static void launch_sparse(int rows, std::size_t worlds, JointSolverOptions optio
                           cudaStream_t stream) {
   if (options.solver == JointSolver::MixedDirect) {
     constexpr int limit = max_joint_rows;
-    static_assert((limit * (limit + 1) / 2 + limit + 1) * sizeof(float) +
+    static_assert(wide_joints || (limit * (limit + 1) / 2 + limit + 1) * sizeof(float) +
                       limit * sizeof(double) + 64 * sizeof(Vector) <= 48 * 1024);
     const int bytes = rows * sizeof(double) +
                       (ws.pair_count + rows) * sizeof(float);

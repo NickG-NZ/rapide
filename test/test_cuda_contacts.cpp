@@ -1,7 +1,10 @@
-#include "examples/foot_collision.hpp"
+#include "examples/foot_ground.hpp"
 #include "examples/models/feet.hpp"
 #include "examples/models/four_bar.hpp"
 #include "examples/models/policy.hpp"
+#include "rapide/maximal/backend.hpp"
+#include <chrono>
+#include <iostream>
 #include "rapide/gpu/articulated_plan.hpp"
 #include "rapide/gpu/batch.hpp"
 #include "rapide/maximal/admm.hpp"
@@ -411,7 +414,7 @@ TEST_CASE("GPU ADMM routes changing active rows across the warp boundary") {
   const auto body = builder.add_body("body", 1, Mat3::Identity());
   const auto model = builder.build();
   constexpr std::array rows{0, 1, 8, 9, 16, 17, 24, 25, 31, 32, 33,
-                            gpu::max_contact_solver_rows};
+                            gpu::max_constraint_rows};
   constexpr int worlds = rows.size();
   gpu::BatchSimulator batch(model, worlds);
   Contacts contacts(worlds, rows.back() + 1);
@@ -437,7 +440,7 @@ TEST_CASE("GPU ADMM routes changing active rows across the warp boundary") {
       const double expected = r.rows ? 0. : free_speed;
       REQUIRE(std::abs(after[w].bodies[body].velocity.z() - expected) < 1e-7);
       double impulse = 0;
-      for (int i = 0; i < gpu::max_contact_solver_rows; ++i) {
+      for (int i = 0; i < gpu::max_constraint_rows; ++i) {
         if (i < r.rows) {
           REQUIRE(r.impulses[i] >= 0);
           impulse += r.impulses[i];
@@ -914,6 +917,7 @@ TEST_CASE("GPU small and wide workspaces agree on branched contact loads") {
 }
 
 TEST_CASE("GPU mixed elimination retries an impact within a warm contact batch") {
+  if (gpu::wide_joints) SKIP("Builds with more joint rows use FP64 here");
   constexpr int worlds = 4097;
   const auto name = GENERATE("anymal_c", "g1", "h1");
   CAPTURE(name);
@@ -1125,7 +1129,7 @@ TEST_CASE("GPU joint elimination preserves every G1 foot impulse") {
   // Reserve more collision slots than fit in a solve. Only active rows
   // count, including when a tangent pair straddles a tile boundary.
   // One more contact than fits beside the 115 joint rows: 37 by default.
-  const int overflow = (gpu::max_contact_solver_rows - 115) / 3 + 1;
+  const int overflow = (gpu::max_constraint_rows - 115) / 3 + 1;
   Contacts contacts(2, std::max(64, overflow));
   for (int i = 0; i < points; ++i) {
     const auto &s = feet.spheres[i % 8];
@@ -2931,7 +2935,8 @@ TEST_CASE("GPU stream contact graph and 6-row mixed precision match FP64") {
   auto mixed_1e8 = fp64_opts;
   mixed_1e8.precision = gpu::ContactPrecision::Mixed;
   const auto [m8_states, m8_mixed] = run(mixed_1e8, true);
-  REQUIRE(m8_mixed > 0);
+  // Builds with more joint rows leave out some FP32 paths and use FP64 there.
+  REQUIRE((gpu::wide_joints || m8_mixed > 0));
   for (int w = 0; w < worlds; ++w) {
     compare(m8_states[w], ref_states[w], 1e-7);
   }
@@ -2941,7 +2946,7 @@ TEST_CASE("GPU stream contact graph and 6-row mixed precision match FP64") {
   mixed_1e4.precision = gpu::ContactPrecision::Auto;
   mixed_1e4.tolerance = mixed_1e4.impulse_tolerance = 1e-4;
   const auto [m4_states, m4_mixed] = run(mixed_1e4, true);
-  REQUIRE(m4_mixed > 0);
+  REQUIRE((gpu::wide_joints || m4_mixed > 0));
   for (int w = 0; w < worlds; ++w) {
     compare(m4_states[w], ref_states[w], 5e-4);
   }
@@ -3905,3 +3910,227 @@ TEST_CASE("CUDA ABA bucket-3 matrix-free PADMM solves 100:1 mass-ratio stack "
     }
   }
 }
+
+#if RAPIDE_GPU_JOINT_ROWS >= 384
+namespace {
+// As check_step, with one implicit servo per hinge at zero angle and speed.
+void check_hands(const Model &model, const State &before, const State &after,
+                 const std::vector<HardContact> &contacts,
+                 const gpu::ContactSolveReport &report, double dt, double beta,
+                 const std::vector<JointDrive> &drives, double tolerance) {
+  const auto joints = maximal::assemble_constraints(model, before);
+  const int n = joints.jacobian.rows(), nc = contacts.size();
+  const int per = drives.empty() ? 5 : 6, nb = int(model.joints.size()) * per;
+  REQUIRE(report.rows == nb + 3 * nc);
+  const Eigen::VectorXd v = maximal::velocities(model, after);
+  Eigen::VectorXd momentum = v - maximal::velocities(model, before);
+  for (const auto &body : model.bodies) {
+    if (body.dynamic()) {
+      const int o = body.velocity_offset;
+      momentum(o + 5) += 9.81 * dt;
+      momentum.segment<3>(o) = body.inertia * momentum.segment<3>(o);
+      momentum.segment<3>(o + 3) *= body.mass;
+    }
+  }
+  double law = 0;
+  Eigen::VectorXd hard(n);
+  for (std::size_t j = 0; j < model.joints.size(); ++j) {
+    hard.segment<5>(5 * j) = Eigen::Map<const Eigen::VectorXd>(report.impulses + per * j, 5);
+    if (per == 5) continue;
+    const auto &joint = model.joints[j];
+    const auto &d = drives[j];
+    const Vec3 axis = before.bodies[joint.a].pose.orientation * joint.frame_a.orientation * Vec3::UnitZ();
+    const Vec3 a = before.bodies[joint.a].pose.orientation.conjugate() * axis;
+    const Vec3 b = before.bodies[joint.b].pose.orientation.conjugate() * axis;
+    const double p = report.impulses[6 * j + 5];
+    const int oa = model.bodies[joint.a].velocity_offset, ob = model.bodies[joint.b].velocity_offset;
+    const double rate = b.dot(v.segment<3>(ob)) - a.dot(v.segment<3>(oa));
+    momentum.segment<3>(oa) += a * p;
+    momentum.segment<3>(ob) -= b * p;
+    law = std::max(law, std::abs(p + dt * (d.stiffness * (dt * rate - d.target) + d.damping * rate) + d.armature * rate));
+  }
+  momentum -= joints.jacobian.transpose() * hard;
+  const double gap = (joints.jacobian * v + beta / dt * joints.residual).lpNorm<Eigen::Infinity>();
+  const auto cs = maximal::assemble_contacts(model, before, [&](const Model &, const State &, double) { return contacts; }, 1e6);
+  double worst = 0;
+  for (int i = 0; i < nc; ++i) {
+    const Vec3 normal = contacts[i].normal;
+    Mat3 frame;
+    frame.col(0) = normal;
+    frame.col(1) = (std::abs(normal.z()) < .9 ? Vec3{0, 0, 1} : Vec3{0, 1, 0}).cross(normal).normalized();
+    frame.col(2) = normal.cross(frame.col(1));
+    const Vec3 p = cs.frames[i].transpose() * frame * Eigen::Map<const Vec3>(report.impulses + nb + 3 * i);
+    momentum -= cs.jacobian.row(i).transpose() * p.x() + cs.tangent_jacobian.middleRows(2 * i, 2).transpose() * p.tail<2>();
+    const double vn = cs.jacobian.row(i) * v;
+    const Eigen::Vector2d slip = cs.tangent_jacobian.middleRows(2 * i, 2) * v;
+    const double limit = contacts[i].friction * p.x();
+    worst = std::max({worst, -vn, -p.x(), std::abs(vn * p.x()), p.tail<2>().norm() - limit, std::abs(p.tail<2>().dot(slip) + limit * slip.norm())});
+  }
+  std::cout << "  check: momentum " << momentum.lpNorm<Eigen::Infinity>() << " joints " << gap << " servo " << law << " contact " << worst << std::endl;
+  CHECK(momentum.lpNorm<Eigen::Infinity>() < tolerance);
+  CHECK(gap < tolerance);
+  CHECK(law < tolerance);
+  CHECK(worst < tolerance);
+}
+double seconds() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+} // namespace
+
+TEST_CASE("Hands: free fall matches the CPU", "[hands]") {
+  const std::string name = GENERATE("g1", "g1_allegro");
+  const auto model = examples::robot_model(name);
+  constexpr int worlds = 256;
+  gpu::JointSolverOptions options;
+  options.baumgarte_factor = .2;
+  gpu::BatchSimulator batch(model, worlds, 0, options);
+  std::vector<State> start;
+  for (int w = 0; w < worlds; ++w) start.push_back(examples::robot_start(model, name, w));
+  batch.set_states(start);
+  SolverOptions reference;
+  reference.stabilization = ConstraintStabilization::Baumgarte;
+  reference.baumgarte_joint_factor = .2;
+  maximal::MaximalBackend cpu;
+  cpu.setup(model, reference);
+  cpu.set_state(start[3]);
+  batch.step(.001);
+  cpu.advance(.001, zero_forces(model), {0, 0, -9.81});
+  const double t = seconds();
+  for (int i = 1; i < 30; ++i) batch.step(.001);
+  const double ms = (seconds() - t) / 29 * 1e3;
+  for (int i = 1; i < 30; ++i) cpu.advance(.001, zero_forces(model), {0, 0, -9.81});
+  const auto end = batch.states();
+  double x = 0, u = 0;
+  for (std::size_t i = 1; i < model.bodies.size(); ++i) {
+    x = std::max(x, (end[3].bodies[i].pose.position - cpu.state().bodies[i].pose.position).norm());
+    u = std::max(u, (end[3].bodies[i].omega - cpu.state().bodies[i].omega).norm());
+  }
+  std::cout << name << " fall rank " << batch.joint_reports()[3].rank << " " << ms << " ms per step of 256 worlds, position " << x << " spin " << u << std::endl;
+  CHECK(x < 1e-8);
+  CHECK(u < 1e-5);
+}
+
+TEST_CASE("Hands: servos and contacts satisfy the physics", "[hands]") {
+  const std::string name = GENERATE("g1", "g1_allegro");
+  const bool servos = GENERATE(false, true);
+  const int count = GENERATE(0, 4, 8, 10, 16, 32);
+  CAPTURE(name, servos, count);
+  const auto model = examples::robot_model(name);
+  const auto feet = examples::robot_feet(name);
+  std::vector<int> tips;
+  for (std::size_t i = 1; i < model.bodies.size(); ++i) {
+    for (const char *end : {"link_3.0", "link_7.0", "link_11.0", "link_15.0"}) {
+      if (model.bodies[i].name.ends_with(end)) tips.push_back(i);
+    }
+  }
+  if (tips.empty()) {
+    for (std::size_t i = 1; i < model.bodies.size(); ++i) {
+      if (model.bodies[i].name.find("wrist") != std::string::npos) tips.push_back(i);
+    }
+  }
+  constexpr int worlds = 64;
+  gpu::BatchSimulator batch(model, worlds);
+  std::vector<JointDrive> drives;
+  for (std::size_t j = 0; servos && j < model.joints.size(); ++j) {
+    const bool finger = model.bodies[model.joints[j].b].name.find("link_") != std::string::npos &&
+                        model.bodies[model.joints[j].b].name.find(".0") != std::string::npos;
+    drives.push_back({JointId(j), finger ? 3. : 100., finger ? .1 : 2., .02 * (j % 3), 0, finger ? 1e-4 : .01});
+  }
+  if (servos) batch.set_joint_drives(drives);
+  State state = model.initial_state;
+  for (std::size_t i = 1; i < model.bodies.size(); ++i) state.bodies[i].velocity = {.1, .03, -.2};
+  std::vector<HardContact> points;
+  for (int i = 0; i < count; ++i) {
+    if (i < int(feet.spheres.size())) {
+      const auto &s = feet.spheres[i];
+      const Vec3 c = world_point(model, state, s.body, s.center);
+      points.push_back({0, s.body, c - Vec3{0, 0, s.radius}, Vec3::UnitZ(), 0., .6});
+    } else {
+      const int body = tips[i % tips.size()];
+      const Vec3 at = state.bodies[body].pose.position + Vec3{.008 * std::cos(2. * i), .008 * std::sin(2. * i), -.01};
+      points.push_back({0, body, at, Vec3{.2 * std::sin(1. * i), .2 * std::cos(1. * i), 1.}.normalized(), 0., .8});
+    }
+  }
+  Contacts contacts(worlds, std::max(count, 1));
+  for (int w = 0; w < worlds; ++w) {
+    contacts.counts[w] = w == 1 ? 0 : count; // World 1 is in flight.
+    for (int i = 0; i < count; ++i) contacts.set(w, i, points[i]);
+  }
+  const std::vector<State> states(worlds, state);
+  const auto input = contacts.upload();
+  gpu::ContactSolverOptions options;
+  options.penalty = .03;
+  options.fallback_tolerance = 0;
+  options.warm_start = false;
+  batch.set_states(states);
+  double ms = 0;
+  try {
+    for (int repeat = 0; repeat < 3; ++repeat) {
+      batch.set_states(states);
+      const double t = seconds();
+      batch.step_with_contacts(.001, input, options);
+      ms = (seconds() - t) * 1e3;
+    }
+  } catch (const std::exception &e) {
+    std::cout << name << " servos " << servos << " contacts " << count << " FAILED " << e.what() << std::endl;
+    FAIL_CHECK(e.what());
+    return;
+  }
+  const auto report = batch.contact_reports()[worlds - 1];
+  std::cout << name << " servos " << servos << " contacts " << count << " rows " << report.rows << " eliminated " << report.eliminated_joints
+            << " iterations " << report.iterations << " " << ms << " ms per cold step of 64 worlds" << std::endl;
+  check_hands(model, state, batch.states()[worlds - 1], points, report, .001, options.joint_baumgarte, drives, 1e-6);
+  check_hands(model, state, batch.states()[1], {}, batch.contact_reports()[1], .001, options.joint_baumgarte, drives, 1e-6);
+}
+
+TEST_CASE("Hands: standing on both feet under servos", "[hands]") {
+  const std::string name = GENERATE("g1", "g1_allegro");
+  const auto model = examples::robot_model(name);
+  const auto feet = examples::robot_feet(name);
+  constexpr int worlds = 256, steps = 1000;
+  gpu::BatchSimulator batch(model, worlds);
+  std::vector<JointDrive> drives;
+  for (std::size_t j = 0; j < model.joints.size(); ++j) {
+    const auto &link = model.bodies[model.joints[j].b].name;
+    const bool finger = link.find("link_") != std::string::npos && link.ends_with(".0");
+    drives.push_back({JointId(j), finger ? 3. : 300., finger ? .1 : 10., finger ? .3 : 0., 0, finger ? 1e-4 : .01});
+  }
+  batch.set_joint_drives(drives);
+  std::vector<State> states;
+  for (int w = 0; w < worlds; ++w) states.push_back(examples::foot_start(model, feet, true, w));
+  batch.set_states(states);
+  examples::Ground ground(model, feet, worlds);
+  gpu::ContactSolverOptions options;
+  options.penalty = .03;
+  std::vector<double> times;
+  long iterations = 0, fallbacks = 0;
+  int peak = 0;
+  double residual = 0;
+  for (int k = 0; k < steps; ++k) {
+    const auto input = ground.detect(batch);
+    const double t = seconds();
+    batch.step_with_contacts(.001, input, options);
+    times.push_back((seconds() - t) * 1e3);
+    if (k % 20 == 19) {
+      for (const auto &r : batch.contact_reports()) {
+        iterations += r.iterations;
+        fallbacks += r.accepted_fallback;
+        peak = std::max(peak, r.contacts);
+        residual = std::max({residual, r.feasibility_error, r.complementarity_error, r.friction_error});
+      }
+    }
+  }
+  std::sort(times.begin(), times.end());
+  const auto end = batch.states();
+  double gap = 0, low = 1e9, high = -1e9;
+  for (const auto &s : end) {
+    const auto c = maximal::assemble_constraints(model, s);
+    gap = std::max({gap, c.position_error(), c.orientation_error()});
+    low = std::min(low, s.bodies[1].pose.position.z());
+    high = std::max(high, s.bodies[1].pose.position.z());
+  }
+  std::cout << name << " stand median " << times[steps / 2] << " p99 " << times[steps * 99 / 100] << " ms per step of 256 worlds, contacts up to " << peak
+            << " mean iterations " << double(iterations) / (worlds * steps / 20) << " fallbacks " << fallbacks << " residual " << residual
+            << " joint gap " << gap << " pelvis height " << low << " to " << high << " start " << states[0].bodies[1].pose.position.z() << std::endl;
+  CHECK(gap < 1e-3);
+  CHECK(fallbacks == 0);
+}
+#endif

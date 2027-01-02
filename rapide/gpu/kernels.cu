@@ -206,11 +206,13 @@ assemble_joint_rows(const BodyProperties *bodies, const JointRow *joints,
                                  : ws.drives.find(first + j);
       if (drive >= 0) {
         // Armature resists the change from the rate before this step.
-        const auto wa = load_state(before, count, id.a * worlds + world).omega;
-        const auto wb = load_state(before, count, id.b * worlds + world).omega;
-        value += ws.drives.bias(
-            drive, row.residual, dot(row.angular_a, wa) + dot(row.angular_b, wb),
-            world, worlds);
+        const auto old_a = load_state(before, count, id.a * worlds + world);
+        const auto old_b = load_state(before, count, id.b * worlds + world);
+        double rate = dot(row.angular_a, old_a.omega) + dot(row.angular_b, old_b.omega);
+        if constexpr (!revolute) {
+          rate += dot(row.linear_a, old_a.velocity) + dot(row.linear_b, old_b.velocity);
+        }
+        value += ws.drives.bias(drive, row.residual, rate, world, worlds);
       } else {
         value -= bias * row.residual;
         if (revolute && incoming) {
@@ -256,7 +258,10 @@ template <bool sparse, bool explicit_axes, int group, bool float_matrix,
 __device__ __forceinline__ void
 assemble_entries(const BodyProperties *bodies, const JointRow *joints, int rows,
                  const JointWorkspace &ws) {
+  // Pairs of the plan number the rows of the second body from capacity on.
+  // Shared memory holds room rows per body.
   constexpr int capacity = sparse ? max_joint_rows : HingeBand::rows;
+  constexpr int room = explicit_axes ? (capacity < max_axis_rows ? capacity : max_axis_rows) : capacity;
   static_assert(group == 1 || (sparse && group == 2));
   static_assert(!float_matrix || (sparse && !explicit_axes && group == 2));
   using Real = std::conditional_t<float_matrix, float, double>;
@@ -264,11 +269,11 @@ assemble_entries(const BodyProperties *bodies, const JointRow *joints, int rows,
   const int lane = threadIdx.x % group, i = threadIdx.x / group;
   const auto world = std::size_t(blockIdx.x) * group + lane;
   const auto o = world * rows;
-  __shared__ Triple angular[2 * capacity * group], response[2 * capacity * group];
-  __shared__ Real inverse_mass[2 * capacity];
+  __shared__ Triple angular[2 * room * group], response[2 * room * group];
+  __shared__ Real inverse_mass[2 * room];
   __shared__ int body[sparse ? 1 : 2 * capacity];
-  __shared__ Real scale[capacity * (float_matrix || paired_contacts ? group : 1)];
-  __shared__ double3 axes[explicit_axes ? capacity * group : 1];
+  __shared__ Real scale[room * (float_matrix || paired_contacts ? group : 1)];
+  __shared__ double3 axes[explicit_axes ? room * group : 1];
   const bool active = group == 1 || world < ws.jacobian.worlds;
   if (active && i < rows) {
     Real linear_norm2 = i % hinge_rows < 3 ? 1 : 0;
@@ -280,7 +285,7 @@ assemble_entries(const BodyProperties *bodies, const JointRow *joints, int rows,
     Real diagonal = 0;
 #pragma unroll
     for (int side = 0; side < 2; ++side) {
-      const int k = i + side * capacity;
+      const int k = i + side * room;
       const int id = side == 0 ? joints[i].a : joints[i].b;
       const auto exact = float_matrix
                              ? ws.refinement.angular[2 * o + side * rows + i]
@@ -342,7 +347,17 @@ assemble_entries(const BodyProperties *bodies, const JointRow *joints, int rows,
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
         if (j < pair.count) {
-          const int p = pair.p ^ (j * capacity), q = pair.q ^ (j * capacity);
+          // The second common body is at the other end of both rows.
+          const auto flip = [j](int k) {
+            if constexpr (room != capacity) {
+              return k % capacity + (k / capacity ^ j) * room;
+            } else if constexpr ((capacity & (capacity - 1)) == 0) {
+              return k ^ (j * capacity);
+            } else {
+              return !j ? k : k < capacity ? k + capacity : k - capacity;
+            }
+          };
+          const int p = flip(pair.p), q = flip(pair.q);
           const auto v = angular[p * group + lane], u = response[q * group + lane];
           w += (v.x * u.x + v.y * u.y + v.z * u.z) +
                translation * inverse_mass[p];
@@ -1054,7 +1069,7 @@ cudaError_t launch_joint_system(const BodyProperties *bodies,
       return status;
     }
   }
-  if (paired) {
+  if constexpr (!wide_joints) if (paired) {
     const auto grid = (ws.jacobian.worlds + 1) / 2;
     if (ws.refinement.angular) {
       assemble_paired<false, true><<<grid, 512, 0, stream>>>(

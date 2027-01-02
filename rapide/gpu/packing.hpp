@@ -72,6 +72,16 @@ inline JointRow pack_joint(const Model &model, const Joint &joint) {
           pack_q(joint.frame_a.orientation), pack_q(joint.frame_b.orientation)};
 }
 
+inline void check_axis_rows(const Model &model, std::size_t rows) {
+  const bool hinges = std::all_of(model.joints.begin(), model.joints.end(), [](const auto &joint) {
+    return joint.type == JointType::Revolute;
+  });
+  if (!hinges && rows > max_axis_rows) {
+    throw std::invalid_argument("Models with joints other than hinges have at most " +
+                                std::to_string(max_axis_rows) + " joint rows");
+  }
+}
+
 inline std::vector<JointRow> pack_joints(const Model &model,
                                        bool enforce_limit = true) {
   model.validate();
@@ -87,8 +97,11 @@ inline std::vector<JointRow> pack_joints(const Model &model,
     }
     if (enforce_limit && out.size() > max_joint_rows) {
       throw std::invalid_argument(
-          "CUDA joint solver supports at most 128 scalar rows per world");
+          "Joint rows exceed RAPIDE_GPU_JOINT_ROWS");
     }
+  }
+  if (enforce_limit) {
+    check_axis_rows(model, out.size());
   }
   return out;
 }
@@ -115,21 +128,17 @@ inline DrivenRows pack_drives(const Model &model,
     const auto &drive = drives[id];
     validate_drive(model, drive);
     const auto &joint = model.joints[drive.joint];
-    if (joint.type != JointType::Revolute || drive.target_velocity != 0) {
-      throw std::invalid_argument(
-          "CUDA drives need a revolute joint and zero target velocity");
+    if (drive.target_velocity != 0) {
+      throw std::invalid_argument("Maximal CUDA drives need zero target velocity");
     }
-    const auto q = [](const Eigen::Quaterniond &v) {
-      return Quaternion{v.w(), v.x(), v.y(), v.z()};
-    };
-    // The third angular row of the joint frame measures the hinge angle.
-    const JointRow row{
-        joint.a, joint.b, 2, true, false,
-        pack_vector(joint.frame_a.position - model.bodies[joint.a].com),
-        pack_vector(joint.frame_b.position - model.bodies[joint.b].com),
-        q(joint.frame_a.orientation), q(joint.frame_b.orientation)};
+    // The third row of the joint frame measures the joint coordinate.
+    const bool turns = joint.type == JointType::Revolute;
+    auto row = pack_joint(model, joint);
+    row.axis = 2;
+    row.angular = turns;
     const double unbounded = std::numeric_limits<double>::infinity();
     const auto push = [&](DriveGain gain) {
+      gain.turns = turns;
       out.map.push_back(static_cast<int>(out.gains.size()));
       out.rows.push_back(row);
       out.gains.push_back(gain);
@@ -167,8 +176,9 @@ inline DrivenRows pack_drives(const Model &model,
   }
   if (out.rows.size() > max_joint_rows) {
     throw std::invalid_argument(
-        "Joint rows and drive rows exceed 128 scalar rows per world");
+        "Joint rows and drive rows exceed RAPIDE_GPU_JOINT_ROWS");
   }
+  check_axis_rows(model, out.rows.size());
   return out;
 }
 

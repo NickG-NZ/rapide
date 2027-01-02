@@ -39,18 +39,40 @@ if(RAPIDE_WITH_CUDA)
         rapide/gpu/contact_kernels6.cu
         rapide/gpu/kernels.cu
         rapide/gpu/kernels6.cu
+        rapide/gpu/scene.cpp
+        rapide/gpu/scene.cu
+        rapide/gpu/scene_fast.cu
         rapide/gpu/matrix_free_kernels.cu
         rapide/gpu/matrix_free_contact_kernels.cu)
     target_link_libraries(rapide_cuda PUBLIC rapide PRIVATE CUDA::cudart CUDA::cusolver)
-    set(RAPIDE_GPU_CONTACT_ROWS 224 CACHE STRING
-        "Rows per world in the CUDA contact solve: a multiple of 32 from 224 to 1024 (see tools/gpu/contact_rows.py)")
-    math(EXPR contact_rows_remainder "${RAPIDE_GPU_CONTACT_ROWS} % 32")
-    if(NOT RAPIDE_GPU_CONTACT_ROWS MATCHES "^[0-9]+$" OR contact_rows_remainder
-       OR RAPIDE_GPU_CONTACT_ROWS LESS 224 OR RAPIDE_GPU_CONTACT_ROWS GREATER 1024)
-        message(FATAL_ERROR "RAPIDE_GPU_CONTACT_ROWS must be a multiple of 32 from 224 to 1024")
+    if(DEFINED RAPIDE_GPU_CONTACT_ROWS)
+        message(FATAL_ERROR "RAPIDE_GPU_CONTACT_ROWS is now RAPIDE_GPU_CONSTRAINT_ROWS; unset the old name with -URAPIDE_GPU_CONTACT_ROWS")
     endif()
-    # Public: the contact report's layout depends on it.
-    target_compile_definitions(rapide_cuda PUBLIC RAPIDE_GPU_CONTACT_ROWS=${RAPIDE_GPU_CONTACT_ROWS})
+    set(RAPIDE_GPU_CONSTRAINT_ROWS 224 CACHE STRING
+        "Joint plus contact rows per world in the CUDA contact solve: a multiple of 32 from 224 to 1024 (see tools/gpu/constraint_rows.py)")
+    set(RAPIDE_GPU_JOINT_ROWS 128 CACHE STRING
+        "Joint rows per world, including servos, on the CUDA backend: a multiple of 32 from 128 to 384")
+    foreach(limit "CONSTRAINT;224;1024" "JOINT;128;384")
+        list(GET limit 0 name)
+        list(GET limit 1 least)
+        list(GET limit 2 most)
+        set(value "${RAPIDE_GPU_${name}_ROWS}")
+        set(remainder 1)
+        if(value MATCHES "^[0-9]+$")
+            math(EXPR remainder "${value} % 32")
+        endif()
+        if(remainder OR value LESS least OR value GREATER most)
+            message(FATAL_ERROR "RAPIDE_GPU_${name}_ROWS must be a multiple of 32 from ${least} to ${most}")
+        endif()
+    endforeach()
+    math(EXPR least "${RAPIDE_GPU_JOINT_ROWS} + 96")
+    if(RAPIDE_GPU_CONSTRAINT_ROWS LESS least)
+        message(FATAL_ERROR "RAPIDE_GPU_JOINT_ROWS=${RAPIDE_GPU_JOINT_ROWS} needs RAPIDE_GPU_CONSTRAINT_ROWS of at least ${least}, for 32 frictional contacts")
+    endif()
+    # Public: the reports' layouts depend on both.
+    target_compile_definitions(rapide_cuda PUBLIC
+        RAPIDE_GPU_CONSTRAINT_ROWS=${RAPIDE_GPU_CONSTRAINT_ROWS}
+        RAPIDE_GPU_JOINT_ROWS=${RAPIDE_GPU_JOINT_ROWS})
     set_target_properties(rapide_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
     if(RAPIDE_WITH_PYTHON OR RAPIDE_WITH_NEWTON_CONTACTS)
         add_subdirectory(rapide/collision/newton)
@@ -200,6 +222,7 @@ if(BUILD_TESTING)
             endforeach()
         endif()
         add_executable(test_cuda test/test_cuda.cpp test/test_cuda_contacts.cpp
+                       test/test_cuda_scene.cpp
                        test/test_cuda_matrix_free.cpp
                        examples/foot_collision.cu)
         set_target_properties(test_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
